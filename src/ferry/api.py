@@ -44,7 +44,7 @@ class ServiceContract:
                 data = json.loads(response.read(65536))
             if (not isinstance(data, dict) or type(data.get('api')) is not int or data['api'] < 1
                     or not isinstance(data.get('version'), str)
-                    or not re.fullmatch(r'\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?', data['version'])
+                    or not re.fullmatch(r'[0-9][0-9A-Za-z.+!-]{0,63}', data['version'])
                     or not isinstance(data.get('features'), list)
                     or any(not isinstance(x, str) or not re.fullmatch(r'[a-z][a-z0-9_.]*', x)
                            for x in data['features'])):

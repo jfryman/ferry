@@ -4,7 +4,7 @@
 
 `GET /api/version` is unauthenticated and returns `{"api": 2, "version": "0.5.0",
 "features": ["run.tags"]}`. Every `/api/` response, including errors, carries `Ferry-API: 2`.
-The package semver and the API integer are independent. A service without this endpoint
+The package version (a PEP 440 string, e.g. `0.6.0`, `0.6.0rc1`, `0.6.0.dev3`) and the API integer are independent; the CLI only checks that it is a short printable version string, never compares it. A service without this endpoint
 (404) is API 1 with no features; its package version is unknown.
 
 | API | Service versions | Features | Minimum CLI |

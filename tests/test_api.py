@@ -78,3 +78,16 @@ def test_tags_cli_requires_feature_before_execution(monkeypatch, capsys):
 def test_tags_advertised():
     assert 'run.tags' in api.advertised(SimpleNamespace(settings=SimpleNamespace(mode='webhook')))['features']
     assert 'run.tag_guardrail' not in api.advertised(SimpleNamespace(settings=SimpleNamespace(mode='webhook')))['features']
+
+
+@pytest.mark.parametrize('version', ['0.6.0', '0.6.0rc1', '0.6.0.dev3', '0.6.0+local.1', '1!2.0.0'])
+def test_pep440_service_versions_are_accepted(monkeypatch, version):
+    transport(monkeypatch, dict(api=2, version=version, features=['run.tags']))
+    api.ServiceContract('https://ferry.example.com').require('run.tags', 'upgrade')
+
+
+@pytest.mark.parametrize('version', ['', 'v0.6.0', '0.6 0', 'x' * 65, '0.6.0\n'])
+def test_unprintable_or_oversized_service_versions_fail_closed(monkeypatch, version):
+    transport(monkeypatch, dict(api=2, version=version, features=['run.tags']))
+    with pytest.raises(api.ContractError):
+        api.ServiceContract('https://ferry.example.com').require('run.tags', 'upgrade')
