@@ -136,7 +136,8 @@ def run_operator(tmp_path, monkeypatch, body, extra_bin=None, opener=None, **ove
         def __exit__(self, *args): pass
         def read(self, *args):
             return json.dumps(dict(run_id='a'*32, certificate='cert-test-only', vault_password='',
-                lease_expires_at=time.time()+300, inventory_path='inventory')).encode()
+                lease_expires_at=time.time()+300, inventory_path='inventory',
+                tags=overrides.get('tags'))).encode()
     class Opener:
         def open(self, request, **kw):
             requests.append(json.loads(request.data))
@@ -230,6 +231,10 @@ def test_invalid_tags_refused_before_git_or_credentials(tags):
 
 def test_tags_select_only_tagged_task_real_ansible(tmp_path, monkeypatch, capsys):
     import ferry.operator as operator
+    import shutil
+    import sys
+    real_ansible = shutil.which('ansible-playbook') or str(Path(sys.executable).parent/'ansible-playbook')
+    assert Path(real_ansible).is_file(), 'ansible-playbook is required for this integration test'
     original = operator.subprocess.Popen
     # Exercise the real CLI-built argv with a local, no-credential playbook. The fake service
     # remains the boundary fixture; no hosts or external identity/signing services are needed.
@@ -250,10 +255,8 @@ def test_tags_select_only_tagged_task_real_ansible(tmp_path, monkeypatch, capsys
 ''')
         (repo/'inventory').write_text('localhost ansible_connection=local\n')
         # run_operator installs its fake on PATH; use the real test-env executable instead.
-        import sys
-        cmd[0] = str(Path(sys.executable).parent/'ansible-playbook')
+        cmd = [real_ansible, *cmd[1:]]
         return original(cmd, **kw)
-    monkeypatch.setattr(operator.subprocess, 'Popen', launch)
     # Only intercept the Ansible subprocess, not git/token/keygen, which also use Popen.
     def selective(cmd, **kw):
         return launch(cmd, **kw) if cmd[0] == 'ansible-playbook' else original(cmd, **kw)
@@ -264,3 +267,35 @@ def test_tags_select_only_tagged_task_real_ansible(tmp_path, monkeypatch, capsys
     assert 'SELECTED_TAG_TASK' in out
     assert 'UNSELECTED_TAG_TASK' not in out and 'unselected-task' not in out
     assert requests[0]['tags'] == 'chosen'
+
+
+@pytest.mark.parametrize('confirmation', [None, 'other'])
+def test_unconfirmed_tags_finish_failed_without_ansible(tmp_path, monkeypatch, confirmation):
+    import json
+    import ferry.operator as operator
+    requests = []
+    key_paths = []
+    original = operator.subprocess.Popen
+    def launch(cmd, **kw):
+        assert cmd[0] != 'ansible-playbook'
+        if cmd[0] == 'ssh-keygen':
+            key_paths.append(Path(cmd[-1]))
+        return original(cmd, **kw)
+    monkeypatch.setattr(operator.subprocess, 'Popen', launch)
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def read(self, *args):
+            result = {'run_id': 'a'*32}
+            if confirmation is not None:
+                result['tags'] = confirmation
+            return json.dumps(result).encode()
+    class Opener:
+        def open(self, request, **kw):
+            requests.append((request.full_url, json.loads(request.data)))
+            return Response()
+    with pytest.raises(OperatorError, match='service did not record --tags'):
+        run_operator(tmp_path, monkeypatch, 'sys.exit(99)\n', opener=Opener(), tags='x')
+    assert requests[-1][0].endswith('/finish')
+    assert requests[-1][1]['ok'] is False
+    assert key_paths and all(not key.exists() for key in key_paths)

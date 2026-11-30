@@ -67,7 +67,7 @@ ferry run -i staging --service https://ferry.example.com --limit web1 site.yml
 | `-i`, `--inventory NAME` | Inventory name from `ferry.yaml`. Defaults to the first inventory. |
 | `--limit PATTERN` | Passed to `ansible-playbook --limit` |
 | `--apply` | Run for real. Without it, the run is `--check --diff`. |
-| `--tags LIST` | Run only selected Ansible tags. Comma-separated names: ASCII letters/digits/underscore first, then letters/digits/underscore/dot/hyphen; no spaces or empty items, at most 1024 characters. The exact list is audited in `/jobs` and `ferry.runs`. Omit for all tasks. This is client-asserted intent, not a security boundary; Ansible special tags such as `all` and `always` retain their usual meaning. |
+| `--tags LIST` | Run only selected Ansible tags. Comma-separated names: ASCII letters/digits/underscore first, then letters/digits/underscore/dot/hyphen; no spaces or empty items, at most 1024 characters. The exact list is audited in `/jobs` and `ferry.runs`. Omit for all tasks; needs a service at the same version or newer; the CLI refuses if the service doesn't confirm the tags. This is client-asserted intent, not a security boundary; Ansible special tags such as `all` and `always` retain their usual meaning. |
 | `--reason TEXT` | Why the run is needed. Optional. Recorded in the audit, at most 256 characters. |
 | `--service URL` | The service's base URL. Default: `FERRY_SERVICE_URL`. |
 | `--token-command CMD` | Command that prints an identity JWT. Default: `FERRY_RUN_TOKEN_COMMAND`, else `bao read -field=token identity/oidc/token/ferry`. Parsed without a shell. |
@@ -244,6 +244,8 @@ carry:
 - the client-asserted `playbook` path
 - the `reason`, if one was given
 - the certificate **serial**, so sshd's log lines can be matched to the run
+
+A tagged check run is recorded as action `plan` in `/jobs`; check `tags` before treating it as a full plan.
 
 **Log lines**, one per event, from the `ferry.runs` logger:
 

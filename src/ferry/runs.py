@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import config
 from .run_identity import IdentityVerifier, IdentityError
+from .run_tags import validate_tags
 from .workspace import Workspace
 
 
@@ -199,12 +200,13 @@ class Runs:
         name = claims.get(self.svc.settings.run_name_claim)
         run = dict(subject=claims['sub'], display_name=clean_text(name, 128) if isinstance(name, str) else None,
                    inventory=inv, sha=sha, mode=mode)
-        from .run_tags import validate_tags
+        tags_invalid = False
         try:
             run['tags'] = validate_tags(data.get('tags'))
         except ValueError:
-            pass
-        audit_line('refused', run, status=err.status, error=err.text)
+            tags_invalid = True
+        audit_line('refused', run, status=err.status, error=err.text,
+                   **({'tags_invalid': True} if tags_invalid else {}))
         if path != '/api/runs':
             return
         try:
@@ -227,7 +229,6 @@ class Runs:
         limit = data.get('limit')
         if limit is not None and (not isinstance(limit, str) or len(limit) > 1024 or any(ord(c)<32 for c in limit)):
             raise RunError(400, 'invalid limit')
-        from .run_tags import validate_tags
         try:
             tags = validate_tags(data.get('tags'))
         except ValueError:
@@ -338,7 +339,7 @@ class Runs:
                     'trigger': 'cli', 'user': run['subject'], 'result': 'issued', 'seconds': 0})
                 audit_line('issued', run, serial=serial, certificate_expires_at=int(expires))
                 self.inflight.discard(rid)
-            return dict(run_id=rid, certificate=cert, vault_password=password,
+            return dict(run_id=rid, tags=run['tags'], certificate=cert, vault_password=password,
                         lease_expires_at=run['lease_expires_at'], inventory_path=inv.path,
                         ssh_user=svc.settings.ssh_user)
         except BaseException:

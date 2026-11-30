@@ -629,8 +629,17 @@ def test_exact_tags_in_issued_and_finished_audit(api, caplog):
     tags = 'setup,web.deploy,cache-v2,setup'
     status, run = api.request(data={**api.payload, 'tags': tags})
     assert status == 201
+    assert run['tags'] == tags
     assert api.svc.state.jobs()[0]['tags'] == tags
     assert f'tags="{tags}"' in audit_lines(caplog, 'issued')[0]
     assert api.request(f"/api/runs/{run['run_id']}/finish", {'ok': True})[0] == 200
     assert api.svc.state.jobs()[0]['tags'] == tags
     assert f'tags="{tags}"' in audit_lines(caplog, 'ok')[0]
+
+
+def test_invalid_tags_audit_never_contains_raw_input(api, caplog):
+    caplog.set_level('INFO', logger='ferry.runs')
+    assert api.request(data={**api.payload, 'tags': 'secret;invalid'})[0] == 400
+    lines = audit_lines(caplog, 'refused')
+    assert 'tags_invalid=true' in lines[0]
+    assert 'secret;invalid' not in caplog.text

@@ -13,6 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .run_tags import validate_tags
 from .runner import ferry_ansible_env
 from .results import parse_file
 from .sanitize import Redactor
@@ -56,7 +57,6 @@ def verified_sha(repo):
 
 
 def run(args):
-    from .run_tags import validate_tags
     try:
         tags = validate_tags(getattr(args, 'tags', None))
     except ValueError as e:
@@ -146,6 +146,8 @@ def run(args):
                 result = request('/api/runs', dict(inventory=args.inventory, limit=args.limit, tags=tags,
                     mode='apply' if args.apply else 'check', sha=sha, reason=getattr(args, 'reason', None), playbook=playbook.relative_to(repo).as_posix(), public_key=key.with_suffix('.pub').read_text()))
                 run_id = result['run_id']
+                if tags is not None and result.get('tags') != tags:
+                    raise OperatorError('service did not record --tags (upgrade the service); not running')
                 print(f'ferry run: {run_id} ({"apply" if args.apply else "check"})', flush=True)
                 (tmp / 'id_ed25519-cert.pub').write_text(result['certificate'])
                 vault = tmp / 'vault-password'
