@@ -6,7 +6,7 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Added
 - **Run a subset of a playbook** (#97): `ferry run --tags LIST` forwards a validated comma-separated tag list to Ansible and records the exact selection in the run audit and `/jobs`. Existing runs need no changes; omit the flag to keep running all tasks.
-- **Run the CLI service before a GitHub App exists** (PR pending): explicitly set `FERRY_MODE=run-only` with a read-only repository token file, trusted default branch, operator identity allowlists and OpenBao settings. This mode has no `/webhook` route, worker or drift scheduler; all operator run gates still apply. Existing webhook deployments are unchanged; see the run-only setup in `docs/serve.md`.
+- **Run the CLI service before a GitHub App exists** (#98): explicitly set `FERRY_MODE=run-only` with a read-only repository token file, trusted default branch, operator identity allowlists and OpenBao settings. This mode has no `/webhook` route, worker or drift scheduler; all operator run gates still apply. Existing webhook deployments are unchanged; see the run-only setup in `docs/serve.md`.
 
 ## [0.5.0] - 2026-11-25
 

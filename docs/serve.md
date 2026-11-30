@@ -411,7 +411,10 @@ from the file on every fetch; rotate it by replacing the file. No token in the U
 it synchronized if renamed. Startup fetches that branch and validates its `ferry.yaml`; every
 new run fetches it again. Missing settings, unreadable/empty token files, missing or invalid
 configuration and inaccessible branches fail closed. Nonzero `FERRY_DRIFT_INTERVAL_HOURS` is
-refused in this mode.
+refused in this mode. Unset webhook/App/GitLab settings, `FERRY_VCS` and
+`FERRY_EXECUTOR_SOCKET`, and omit `--vcs`: run-only refuses conflicting settings rather than
+silently disabling PR intake. Startup retries transient git/network and 5xx failures using
+`FERRY_STARTUP_ATTEMPTS`; authentication and missing-repository failures remain fatal.
 
 All [operator authorization](run.md#authorization) is unchanged: fixed issuer/audience JWT
 verification, subject/group allowlists **and** default-branch `run_allowed`, default-head-only

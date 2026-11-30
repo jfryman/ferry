@@ -15,7 +15,8 @@ from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook ser
   Break-glass: no PR approval; an apply must be the default-branch head; short CLI cert TTL;
   every run event audited (jobs + `ferry.runs` log line), optional `--reason`.
 - Engine, policy, scope (`--limit` from changed files), per-host results, drift textfile metrics.
-- Drivers: GitLab CI (CLI, tag locks) and `ferry serve` (GitHub App or GitLab; SQLite locks in the
+- Drivers: explicit `ferry serve` run-only mode (read-only trusted-branch fetch, operator API only),
+  GitLab CI (CLI, tag locks) and `ferry serve` (GitHub App or GitLab; SQLite locks in the
   service's state file; per-job OpenBao credentials: workload-identity login, throwaway SSH
   certificate, vault password).
 - `ferry executor`: playbooks run as another user/container that can't read the service's secrets.

@@ -183,8 +183,8 @@ Per-job credentials are enabled by setting `FERRY_OPENBAO_ADDR`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FERRY_OPENBAO_ADDR` | unset | The OpenBao address |
-| `FERRY_OPENBAO_JWT_FILE` | required with the address | The workload identity token file |
+| `FERRY_OPENBAO_ADDR` | unset | The OpenBao address; required in run-only |
+| `FERRY_OPENBAO_JWT_FILE` | required with the address | The workload identity token file; required in run-only |
 | `FERRY_OPENBAO_CA_CERT` | system trust | CA bundle for OpenBao's TLS certificate |
 | `FERRY_OPENBAO_AUTH_MOUNT` | `jwt-nomad` | The auth mount to log in at |
 | `FERRY_OPENBAO_AUTH_ROLE` | `ferry` | The auth role |
@@ -211,10 +211,10 @@ Per-job credentials are enabled by setting `FERRY_OPENBAO_ADDR`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FERRY_RUN_OIDC_ISSUER` | unset | The identity issuer. The run API is off unless this and the audience are set. |
-| `FERRY_RUN_OIDC_AUDIENCE` | unset | The expected audience |
-| `FERRY_RUN_ALLOWED_SUBJECTS` | empty | Comma-separated subjects allowed to use the API |
-| `FERRY_RUN_ALLOWED_GROUPS` | empty | Comma-separated groups allowed to use the API |
+| `FERRY_RUN_OIDC_ISSUER` | unset | The identity issuer; required in run-only. The run API is off unless this and the audience are set. |
+| `FERRY_RUN_OIDC_AUDIENCE` | unset | The expected audience; required in run-only |
+| `FERRY_RUN_ALLOWED_SUBJECTS` | empty | Comma-separated subjects allowed to use the API; this or the groups allowlist is required in run-only |
+| `FERRY_RUN_ALLOWED_GROUPS` | empty | Comma-separated groups allowed to use the API; this or the subjects allowlist is required in run-only |
 | `FERRY_RUN_LEASE_SECONDS` | `300` | Lease length |
 | `FERRY_RUN_CERT_TTL` | `15m` | Certificate TTL for CLI runs. Accepts `900`, `900s`, `15m`, `1h`. |
 | `FERRY_RUN_NAME_CLAIM` | `name` | The signed claim used as a display name |

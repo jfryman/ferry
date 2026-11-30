@@ -218,9 +218,23 @@ def _transient(e: BaseException) -> bool:
     """A startup failure worth retrying: the code host (or DNS) isn't reachable yet, or it answered 5xx."""
     import urllib.error
 
+    from .workspace import CheckoutError, WorkspaceTimeout
     from .vcs.gitlab import GitLabError
     from .vcs.github import GitHubError
 
+    if isinstance(e, WorkspaceTimeout):
+        return True
+    if isinstance(e, CheckoutError):
+        # Retry only recognizable transport failures; unknown git/config errors fail closed.
+        text = str(e).lower()
+        if any(marker in text for marker in (
+                'authentication failed', 'could not read username', 'repository not found',
+                'requested url returned error: 4', 'access denied', 'permission denied')):
+            return False
+        return any(marker in text for marker in (
+            'could not resolve host', 'could not resolve proxy', 'failed to connect',
+            'connection timed out', 'connection reset', 'network is unreachable',
+            'remote end hung up unexpectedly', 'requested url returned error: 5'))
     if isinstance(e, (GitHubError, GitLabError)):
         return e.status >= 500
     if isinstance(e, urllib.error.HTTPError):
@@ -254,11 +268,12 @@ def build_service(vcs: str | None = None):
 
     from .service import Settings
 
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     mode = _env("FERRY_MODE", "webhook")
     if mode not in ("webhook", "run-only"):
         sys.exit("ferry serve: FERRY_MODE must be webhook or run-only")
     if mode == "run-only":
-        return _build_run_only_service()
+        return _build_run_only_service(vcs)
     # Unset: GitLab if FERRY_GITLAB_URL is set, else GitHub (the service's original backend).
     kind = (vcs or _env("FERRY_VCS") or ("gitlab" if _env("FERRY_GITLAB_URL") else "github")).lower()
     if kind not in ("gitlab", "github"):
@@ -272,7 +287,6 @@ def build_service(vcs: str | None = None):
         + ([] if token else ["FERRY_GITLAB_TOKEN(_FILE)"])
     if missing:
         sys.exit(f"ferry serve: missing {', '.join(missing)}")
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     common = dict(run_name_claim=_env("FERRY_RUN_NAME_CLAIM", "name"), run_oidc_issuer=_env("FERRY_RUN_OIDC_ISSUER"),
                   run_oidc_audience=_env("FERRY_RUN_OIDC_AUDIENCE"),
                   run_allowed_subjects=tuple(x.strip() for x in (_env("FERRY_RUN_ALLOWED_SUBJECTS") or "").split(",") if x.strip()),
@@ -322,11 +336,22 @@ def build_service(vcs: str | None = None):
     )
 
 
-def _build_run_only_service():
+def _build_run_only_service(vcs=None):
     """No code-host API authority: a read-only fetch supplies the trusted config and head."""
     from .service import Service, Settings
     from .workspace import Workspace
     from . import config
+    webhook_settings = (
+        "FERRY_WEBHOOK_SECRET", "FERRY_WEBHOOK_SECRET_FILE", "FERRY_GITHUB_APP_ID",
+        "FERRY_GITHUB_APP_KEY_FILE", "FERRY_GITHUB_REPO", "FERRY_GITHUB_INSTALLATION_ID",
+        "FERRY_GITHUB_GIT_URL", "FERRY_GITLAB_URL", "FERRY_GITLAB_TOKEN",
+        "FERRY_GITLAB_TOKEN_FILE", "FERRY_GITLAB_PROJECT", "FERRY_GITLAB_GIT_URL",
+        "FERRY_EXECUTOR_SOCKET", "FERRY_VCS")
+    conflicts = [name for name in webhook_settings if name in os.environ]
+    if vcs is not None:
+        conflicts.append("--vcs")
+    if conflicts:
+        sys.exit(f"ferry serve: run-only refuses webhook settings: {', '.join(conflicts)}")
     names = ("FERRY_LOCK_DB", "FERRY_RUN_REPO_URL", "FERRY_RUN_REPO_TOKEN_FILE",
              "FERRY_DEFAULT_BRANCH", "FERRY_RUN_OIDC_ISSUER", "FERRY_RUN_OIDC_AUDIENCE",
              "FERRY_OPENBAO_ADDR", "FERRY_OPENBAO_JWT_FILE")
@@ -351,7 +376,10 @@ def _build_run_only_service():
         if not value:
             raise ValueError("ferry serve: FERRY_RUN_REPO_TOKEN_FILE is empty")
         return value
-    token()  # Fail at startup, not when the first operator requests credentials.
+    try:
+        token()  # Runtime reads still raise a normal error for the API's fail-closed path.
+    except ValueError as e:
+        sys.exit(str(e))
     if float(_env("FERRY_DRIFT_INTERVAL_HOURS", "0")) != 0:
         sys.exit("ferry serve: scheduled drift is unavailable in run-only mode")
     settings = Settings(repo=parsed.path.strip('/').removesuffix('.git'), mode="run-only",
@@ -369,7 +397,7 @@ def _build_run_only_service():
     # Check the same source used by Runs.start; every start still fetches it again.
     main, _ = workspace.main(settings.default_branch)
     if not (main / "ferry.yaml").is_file():
-        raise ValueError("ferry serve: run-only requires default-branch ferry.yaml")
+        sys.exit("ferry serve: run-only requires default-branch ferry.yaml")
     config.load(main / "ferry.yaml")
     return Service(settings=settings, vcs=None, secret=b"",
         locks=SQLiteLocks(_env("FERRY_LOCK_DB")),

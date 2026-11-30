@@ -9,6 +9,8 @@ from ferry import cli
 from ferry.service import make_handler
 from ferry.workspace import Workspace
 
+REAL_WORKSPACE_MAIN = Workspace.main
+
 
 @pytest.fixture
 def run_only_env(tmp_path, monkeypatch):
@@ -73,7 +75,7 @@ def test_unsafe_remote_refused(run_only_env, monkeypatch, url):
 def test_token_file_unusable_fails_startup(run_only_env, failure):
     token, _, _ = run_only_env
     token.unlink() if failure == 'missing' else token.write_text('')
-    with pytest.raises(ValueError, match='FERRY_RUN_REPO_TOKEN_FILE'):
+    with pytest.raises(SystemExit, match='FERRY_RUN_REPO_TOKEN_FILE'):
         cli.build_service()
 
 
@@ -85,7 +87,7 @@ def test_unavailable_trusted_config_fails_startup(run_only_env):
 
 def test_missing_ferry_yaml_fails_startup(run_only_env):
     (run_only_env[1]/'ferry.yaml').unlink()
-    with pytest.raises(ValueError, match="requires default-branch ferry.yaml"):
+    with pytest.raises(SystemExit, match="requires default-branch ferry.yaml"):
         cli.build_service()
 
 
@@ -144,3 +146,102 @@ def test_run_only_does_not_start_webhook_workers(run_only_env, monkeypatch):
     svc.recover_acks.assert_not_called()
     svc.worker.assert_not_called()
     svc.drift_scheduler.assert_not_called()
+
+
+def test_run_only_configures_info_audit_logging(run_only_env):
+    import logging
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    root.handlers = []
+    root.setLevel(logging.WARNING)
+    try:
+        cli.build_service()
+        assert root.handlers
+        assert logging.getLogger('ferry.runs').isEnabledFor(logging.INFO)
+    finally:
+        for handler in root.handlers:
+            handler.close()
+        root.handlers = handlers
+        root.setLevel(level)
+
+
+@pytest.mark.parametrize('setting', [
+    'FERRY_WEBHOOK_SECRET', 'FERRY_WEBHOOK_SECRET_FILE', 'FERRY_GITHUB_APP_ID',
+    'FERRY_GITHUB_APP_KEY_FILE', 'FERRY_GITHUB_REPO', 'FERRY_GITHUB_INSTALLATION_ID',
+    'FERRY_GITHUB_GIT_URL', 'FERRY_GITLAB_URL', 'FERRY_GITLAB_TOKEN',
+    'FERRY_GITLAB_TOKEN_FILE', 'FERRY_GITLAB_PROJECT', 'FERRY_GITLAB_GIT_URL',
+    'FERRY_EXECUTOR_SOCKET', 'FERRY_VCS', '--vcs'])
+def test_run_only_refuses_conflicting_webhook_settings(run_only_env, monkeypatch, setting):
+    if setting != '--vcs':
+        monkeypatch.setenv(setting, 'example-setting')
+    with pytest.raises(SystemExit, match='run-only refuses webhook settings: ' + setting):
+        cli.build_service('github' if setting == '--vcs' else None)
+
+
+@pytest.mark.parametrize('error,retry', [
+    ('Could not resolve host: example.com', True),
+    ('Failed to connect to example.com', True),
+    ('The requested URL returned error: 503', True),
+    ('Authentication failed', False),
+    ('The requested URL returned error: 401', False),
+    ('The requested URL returned error: 404', False),
+    ('repository not found', False),
+    ('invalid reference', False),
+])
+def test_run_only_startup_retries_transport_not_auth(run_only_env, error, retry):
+    from ferry.workspace import CheckoutError
+    main = run_only_env[2]
+    result = main.return_value
+    main.side_effect = [CheckoutError(error), result]
+    sleeps = []
+    if retry:
+        assert cli.build_service_with_retry(attempts=2, sleep=sleeps.append).settings.mode == 'run-only'
+        assert sleeps == [1.0] and main.call_count == 2
+    else:
+        with pytest.raises(CheckoutError):
+            cli.build_service_with_retry(attempts=2, sleep=sleeps.append)
+        assert not sleeps and main.call_count == 1
+
+
+def test_real_main_fetch_uses_token_header_not_url_or_argv(tmp_path, monkeypatch):
+    import base64
+    import subprocess
+    from ferry import workspace
+    # Use the environment fixture's setup without its mocked main implementation.
+    fixture = run_only_env.__wrapped__(tmp_path, monkeypatch)
+    monkeypatch.setattr(Workspace, 'main', REAL_WORKSPACE_MAIN)
+    trusted = fixture[1]
+    def git(*args):
+        return subprocess.run(['git', *args], cwd=trusted, check=True, capture_output=True, text=True).stdout.strip()
+    git('init', '-b', 'main')
+    git('config', 'user.email', 'operator@example.com')
+    git('config', 'user.name', 'Operator')
+    git('add', '.')
+    git('commit', '-m', 'trusted config')
+    sha = git('rev-parse', 'HEAD')
+    original_run = subprocess.run
+    fetches = []
+    def transport(argv, **kw):
+        if argv[:2] == ['git', 'fetch']:
+            fetches.append((list(argv), dict(kw['env'])))
+            assert argv[-2] == 'https://github.com/example/playbooks.git'
+            assert all('example-read-token' not in value for value in argv)
+            # Substitute only the transport destination; real fetch_commit/main still run git.
+            argv = [*argv[:-2], str(trusted), argv[-1]]
+        return original_run(argv, **kw)
+    monkeypatch.setattr(workspace.subprocess, 'run', transport)
+    spy = Mock(wraps=workspace.fetch_commit)
+    monkeypatch.setattr(workspace, 'fetch_commit', spy)
+    svc = cli.build_service()
+    assert svc.settings.mode == 'run-only'
+    spy.assert_called_once()
+    assert spy.call_args.args[4] == 'example-read-token'
+    assert fetches
+    argv, env = fetches[0]
+    assert env['GIT_CONFIG_KEY_0'] == 'http.extraHeader'
+    expected = base64.b64encode(b'x-access-token:example-read-token').decode()
+    assert env['GIT_CONFIG_VALUE_0'] == 'Authorization: Basic ' + expected
+    assert all(expected not in value for value in argv)
+    assert git('rev-parse', 'HEAD') == sha
+    config = (svc.workspace.root/'main/.git/config').read_text()
+    assert 'example-read-token' not in config and expected not in config

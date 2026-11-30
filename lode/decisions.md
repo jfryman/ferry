@@ -259,4 +259,15 @@ stream to hang it on yet.
 See [operator-runs.md](operator-runs.md#operator-tags-are-intent-not-authorization): tags are audited intent, not a credential boundary.
 
 ## Run-only service without code-host write authority
-See [operator-runs.md](operator-runs.md#run-only-service): explicit mode, read-only trusted-branch fetch, unchanged run gates.
+James, 2026-11-30: operator runs need a service before the GitHub App is available. An explicit
+`FERRY_MODE=run-only` uses a read-only repository token rather than waiting for App installation;
+no code-host write authority is needed to fetch the trusted default-branch config and head.
+The token is re-read from its file for each fetch and reaches git only through an environment
+HTTP header, never argv, the remote URL or `.git/config`. Webhook/App/GitLab/executor settings
+are refused rather than silently ignored, so a migration cannot accidentally leave PR intake off.
+No webhook worker, comment/check client, ack recovery or drift scheduler starts in this mode.
+The operator API retains verified identity, both allowlists, SQLite locks, short-lived credentials,
+lease expiry and the default-branch-head gate for apply. Rejected: a local config snapshot, which
+could drift from the reviewed default branch and keep authorizing stale inventories or subjects.
+Startup checks the trusted config, and every run fetches it again; missing config fails closed.
+See [operator-runs.md](operator-runs.md#run-only-service) and [summary.md](summary.md).
