@@ -58,3 +58,9 @@
 - Without a sidecar, fail closed; a restarted service cannot prove old local Ansible is gone.
   Manual verified process shutdown precedes stale local lock removal. One service owns SQLite.
 - Recheck apply switches immediately before signing and immediately before run activation/return.
+
+## Operator tags are intent, not authorization
+`ferry run --tags` accepts a bounded ASCII comma-separated list, passed as one argv value with no
+shell. CLI and API share validation; order and duplicates are preserved in persisted runs, jobs
+and audit logs. No normalization that could change intent. Tags do not constrain certificates;
+service-side tag policy is future work, not an authorization gate in this change.

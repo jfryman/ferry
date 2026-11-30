@@ -4,6 +4,9 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Added
+- **Run a subset of a playbook** (#97): `ferry run --tags LIST` forwards a validated comma-separated tag list to Ansible and records the exact selection in the run audit and `/jobs`. Existing runs need no changes; omit the flag to keep running all tasks.
+
 ## [0.5.0] - 2026-11-25
 
 ferry now answers on the change as soon as it queues a job, and keeps it to one comment per job: the

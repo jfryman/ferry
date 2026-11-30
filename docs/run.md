@@ -67,6 +67,7 @@ ferry run -i staging --service https://ferry.example.com --limit web1 site.yml
 | `-i`, `--inventory NAME` | Inventory name from `ferry.yaml`. Defaults to the first inventory. |
 | `--limit PATTERN` | Passed to `ansible-playbook --limit` |
 | `--apply` | Run for real. Without it, the run is `--check --diff`. |
+| `--tags LIST` | Run only selected Ansible tags. Comma-separated names: ASCII letters/digits/underscore first, then letters/digits/underscore/dot/hyphen; no spaces or empty items, at most 1024 characters. The exact list is audited in `/jobs` and `ferry.runs`. Omit for all tasks; needs a service at the same version or newer; the CLI refuses if the service doesn't confirm the tags. This is client-asserted intent, not a security boundary; Ansible special tags such as `all` and `always` retain their usual meaning. |
 | `--reason TEXT` | Why the run is needed. Optional. Recorded in the audit, at most 256 characters. |
 | `--service URL` | The service's base URL. Default: `FERRY_SERVICE_URL`. |
 | `--token-command CMD` | Command that prints an identity JWT. Default: `FERRY_RUN_TOKEN_COMMAND`, else `bao read -field=token identity/oidc/token/ferry`. Parsed without a shell. |
@@ -86,7 +87,7 @@ identity token (by default the `bao` CLI, logged in).
    run.
 3. Generates a throwaway ed25519 key in a private temporary directory.
 4. Runs the token command and calls `POST /api/runs` with the inventory, limit, mode, commit,
-   playbook path, reason and public key.
+   playbook path, tags, reason and public key.
 5. Receives the certificate, the vault password, the inventory path and a lease.
 6. Runs `ansible-playbook` with a minimal environment: no inherited SSH agent, OpenBao token or
    Ansible configuration, a temporary `HOME`, a private SSH ControlPath, and a copy of your
@@ -239,9 +240,12 @@ carry:
 - `trigger: cli`
 - `subject` (the stable `sub`) and `display_name`
 - the run id, inventory, limit, mode and full commit
+- the exact client-asserted `tags` list (or null for all tasks)
 - the client-asserted `playbook` path
 - the `reason`, if one was given
 - the certificate **serial**, so sshd's log lines can be matched to the run
+
+A tagged check run is recorded as action `plan` in `/jobs`; check `tags` before treating it as a full plan.
 
 **Log lines**, one per event, from the `ferry.runs` logger:
 
@@ -277,6 +281,7 @@ All calls need `Authorization: Bearer <identity JWT>` and a JSON body.
 | `playbook` | Repository-relative path, at most 512 characters |
 | `public_key` | An ed25519 SSH public key |
 | `limit` | Optional, at most 1024 characters |
+| `tags` | Optional string or null; the same validated list as `--tags`, preserved exactly in the audit |
 | `reason` | Optional. Stored with control characters removed, cut to 256 characters. Over 1024 characters is refused. |
 
 Answers 201 with `run_id`, `certificate`, `vault_password`, `inventory_path`, `ssh_user` and

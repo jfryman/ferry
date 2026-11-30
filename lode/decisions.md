@@ -254,3 +254,6 @@ Automatic plans into a base branch ferry doesn't handle get no ack (bases from t
 the ack id in a column `/jobs` doesn't serve); at startup `recover_acks` closes the ones a restart
 left behind. A rate-limited progress line during long runs was left out: the runner has no event
 stream to hang it on yet.
+
+## Operator tag selection
+See [operator-runs.md](operator-runs.md#operator-tags-are-intent-not-authorization): tags are audited intent, not a credential boundary.

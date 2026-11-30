@@ -614,3 +614,32 @@ def test_cli_certificate_uses_cli_role_when_configured(api):
     assert api.request()[0] == 201
     kw = api.bao.sign_ssh_key.call_args.kwargs
     assert kw['role'] == 'ferry-run' and kw['principal'] == 'ferry-operator'
+
+
+@pytest.mark.parametrize('tags', ['', ',web', 'web,', 'web,,db', 'web db', '--check', 'web;id',
+                                   'web\n', 'wéb', 'x'*1025, ['web'], 7])
+def test_invalid_tags_never_mint(api, tags):
+    assert api.request(data={**api.payload, 'tags': tags})[0] == 400
+    api.bao.login.assert_not_called()
+    assert api.locks.get('homelab') is None
+
+
+def test_exact_tags_in_issued_and_finished_audit(api, caplog):
+    caplog.set_level('INFO', logger='ferry.runs')
+    tags = 'setup,web.deploy,cache-v2,setup'
+    status, run = api.request(data={**api.payload, 'tags': tags})
+    assert status == 201
+    assert run['tags'] == tags
+    assert api.svc.state.jobs()[0]['tags'] == tags
+    assert f'tags="{tags}"' in audit_lines(caplog, 'issued')[0]
+    assert api.request(f"/api/runs/{run['run_id']}/finish", {'ok': True})[0] == 200
+    assert api.svc.state.jobs()[0]['tags'] == tags
+    assert f'tags="{tags}"' in audit_lines(caplog, 'ok')[0]
+
+
+def test_invalid_tags_audit_never_contains_raw_input(api, caplog):
+    caplog.set_level('INFO', logger='ferry.runs')
+    assert api.request(data={**api.payload, 'tags': 'secret;invalid'})[0] == 400
+    lines = audit_lines(caplog, 'refused')
+    assert 'tags_invalid=true' in lines[0]
+    assert 'secret;invalid' not in caplog.text

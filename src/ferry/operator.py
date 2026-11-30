@@ -13,6 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .run_tags import validate_tags
 from .runner import ferry_ansible_env
 from .results import parse_file
 from .sanitize import Redactor
@@ -56,6 +57,10 @@ def verified_sha(repo):
 
 
 def run(args):
+    try:
+        tags = validate_tags(getattr(args, 'tags', None))
+    except ValueError as e:
+        raise OperatorError(str(e)) from None
     repo = Path(args.repo).resolve()
     url = args.service.rstrip('/')
     parsed = urllib.parse.urlsplit(url)
@@ -138,9 +143,11 @@ def run(args):
                 raise OperatorError(f"couldn't generate a key (ssh-keygen"
                                     + (f" exit {code}" if code is not None else "") + f"): {detail[0][:200]}") from None
             try:
-                result = request('/api/runs', dict(inventory=args.inventory, limit=args.limit,
+                result = request('/api/runs', dict(inventory=args.inventory, limit=args.limit, tags=tags,
                     mode='apply' if args.apply else 'check', sha=sha, reason=getattr(args, 'reason', None), playbook=playbook.relative_to(repo).as_posix(), public_key=key.with_suffix('.pub').read_text()))
                 run_id = result['run_id']
+                if tags is not None and result.get('tags') != tags:
+                    raise OperatorError('service did not record --tags (upgrade the service); not running')
                 print(f'ferry run: {run_id} ({"apply" if args.apply else "check"})', flush=True)
                 (tmp / 'id_ed25519-cert.pub').write_text(result['certificate'])
                 vault = tmp / 'vault-password'
@@ -184,6 +191,8 @@ def run(args):
                     cmd += ['--check', '--diff']
                 if args.limit:
                     cmd += ['--limit', args.limit]
+                if tags is not None:
+                    cmd += ['--tags', tags]
                 cfg = config.load(repo / 'ferry.yaml')
                 red = Redactor(cfg.redact.patterns, cfg.redact.env_vars, cfg.redact.sensitive_paths,
                                environ=env, values=[result['vault_password'], result['certificate'], key.read_text()])
