@@ -4,10 +4,19 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-30
+
+ferry can now run operator jobs before a GitHub App exists (`FERRY_MODE=run-only`), run a
+subset of a playbook (`ferry run --tags`), and the CLI and service negotiate an API contract
+before anything runs. **Upgrading:** upgrade the service before (or with) the CLI. A 0.6.0 CLI
+talks to a 0.5.x service for plain runs (it reads the missing `/api/version` as API 1), but
+refuses `--tags` until the service advertises `run.tags`. The service now rejects unknown
+request fields with 400, so an older CLI sending only known fields is unaffected.
+
 ### Added
+
 - **Run a subset of a playbook** (#97): `ferry run --tags LIST` forwards a validated comma-separated tag list to Ansible and records the exact selection in the run audit and `/jobs`. Existing runs need no changes; omit the flag to keep running all tasks.
 - **Run the CLI service before a GitHub App exists** (#98): explicitly set `FERRY_MODE=run-only` with a read-only repository token file, trusted default branch, operator identity allowlists and OpenBao settings. This mode has no `/webhook` route, worker or drift scheduler; all operator run gates still apply. Existing webhook deployments are unchanged; see the run-only setup in `docs/serve.md`.
-
 - **Discover service compatibility before operator execution** (#99): `GET /api/version`
   and `Ferry-API: 2` identify the service contract; `ferry version` shows both sides. Operator runs
   now require reachable contract discovery (legacy 404 means API 1); optional features fail closed
@@ -15,7 +24,6 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 - **Require service support for operator tags** (#99): `--tags` requires advertised
   feature `run.tags` before git, credentials or Ansible; the start-response echo remains a
   second safeguard. Upgrade the service before using the flag.
-
 - **Discover run-only service mode** (#99): API 2 advertises `serve.run_only` only
   with `FERRY_MODE=run-only`; webhook mode continues to advertise only `run.tags`.
 
@@ -281,7 +289,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/jfryman/ferry/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/jfryman/ferry/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/jfryman/ferry/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/jfryman/ferry/compare/v0.4.0...v0.4.1

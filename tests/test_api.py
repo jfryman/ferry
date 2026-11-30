@@ -57,7 +57,8 @@ def test_version_output(monkeypatch, capsys):
     transport(monkeypatch, dict(api=3, version='0.6.0', features=['example.feature']))
     assert cli.main(['version']) == 0
     output = capsys.readouterr().out
-    assert 'CLI ferry 0.5.0 (API 2)' in output
+    from ferry import __version__
+    assert f'CLI ferry {__version__} (API {api.API})' in output
     assert 'service ferry 0.6.0 (API 3); features: example.feature' in output
     transport(monkeypatch, error=OSError())
     cli.main(['version'])

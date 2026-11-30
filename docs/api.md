@@ -2,15 +2,15 @@
 
 [Operator runs](run.md) · [Configuration](configuration.md)
 
-`GET /api/version` is unauthenticated and returns `{"api": 2, "version": "0.5.0",
+`GET /api/version` is unauthenticated and returns `{"api": 2, "version": "0.6.0",
 "features": ["run.tags"]}`. Every `/api/` response, including errors, carries `Ferry-API: 2`.
 The package version (a PEP 440 string, e.g. `0.6.0`, `0.6.0rc1`, `0.6.0.dev3`) and the API integer are independent; the CLI only checks that it is a short printable version string, never compares it. A service without this endpoint
 (404) is API 1 with no features; its package version is unknown.
 
 | API | Service versions | Features | Minimum CLI |
 | --- | --- | --- | --- |
-| 1 | 0.4.x–0.5.0 before the contract change | none advertised | 0.4.0 (base operator runs) |
-| 2 | Unreleased (package currently 0.5.0), with #97 and #98 | `run.tags`; `serve.run_only` in run-only mode | Unreleased for capability negotiation; 0.4.0 for base operator runs |
+| 1 | 0.4.x–0.5.x | none advertised | 0.4.0 (base operator runs) |
+| 2 | 0.6.0+ | `run.tags`; `serve.run_only` in run-only mode | 0.6.0 for capability negotiation; 0.4.0 for base operator runs |
 
 Bump the API integer on **any request or response contract change**. New optional
 capabilities also add a stable feature name to the single `ferry.api.FEATURES` registry.
@@ -19,7 +19,7 @@ and `run.tag_guardrail`. `run.tags` is advertised in both service modes;
 `serve.run_only` is advertised only with `FERRY_MODE=run-only`. The operator CLI uses the
 same endpoints in either mode and needs no mode-specific requirement.
 `run.tag_guardrail` remains absent until implemented.
-No package release bump is implied by this unreleased change; release versions follow
+Release versions follow
 [the release process](../lode/practices.md#releasing).
 
 Commands and flags declare requirements in `ferry.api.REQUIREMENTS`, mapping a
