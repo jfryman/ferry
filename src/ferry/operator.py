@@ -18,6 +18,7 @@ from .runner import ferry_ansible_env
 from .results import parse_file
 from .sanitize import Redactor
 from . import config
+from .api import check_requirements, ContractError
 
 
 class OperatorError(RuntimeError):
@@ -68,6 +69,10 @@ def run(args):
         raise OperatorError('invalid service URL')
     if parsed.scheme != 'https' and parsed.hostname not in ('localhost', '127.0.0.1', '::1') and not args.insecure_http:
         raise OperatorError('HTTPS required (local lab: --insecure-http)')
+    try:
+        check_requirements('run', args)
+    except ContractError as error:
+        raise OperatorError(str(error)) from None
     sha = verified_sha(repo)
     playbook = (repo / args.playbook).resolve()
     if not playbook.is_relative_to(repo) or not playbook.is_file():

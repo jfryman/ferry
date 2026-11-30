@@ -271,3 +271,16 @@ lease expiry and the default-branch-head gate for apply. Rejected: a local confi
 could drift from the reviewed default branch and keep authorizing stale inventories or subjects.
 Startup checks the trusted config, and every run fetches it again; missing config fails closed.
 See [operator-runs.md](operator-runs.md#run-only-service) and [summary.md](summary.md).
+
+## API contracts and explicit optional capabilities
+James and Pip, 2026-11-30: deployed services can lag their CLI; silently ignoring a new request
+field can execute an operation the service never audited. API 2 adds public version discovery,
+a version header on every API response, and rejection of unknown request fields. Every request
+or response contract change bumps the API integer; optional capabilities also get a feature name.
+One registry advertises only implemented capabilities. Commands/flags declare required features,
+checked once per invocation before git, credentials or Ansible; a missing endpoint means API 1
+without features. Missing, malformed or unreachable capability evidence never authorizes a new
+operation. Rejected: package-version comparisons or accepting unknown fields for convenience;
+features allow a newer service without requiring equal API integers. Keep the tags response echo
+as an independent safeguard when tag selection lands. See [API contract](../docs/api.md) and
+[operator runs](operator-runs.md).

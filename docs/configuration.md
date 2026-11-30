@@ -296,3 +296,9 @@ returns Ansible's exit code, 1 for a refusal, and 130 when interrupted.
 
 See [`ferry serve`](serve.md#http-endpoints-and-edge-routing) for the table and the routing rules,
 and [`ferry run`](run.md#the-run-api) for the run API.
+
+## API compatibility and version discovery
+
+`ferry version [--service URL]` reports CLI and service versions, API and capabilities.
+The URL defaults to `FERRY_SERVICE_URL`. `GET /api/version` and the `Ferry-API` response
+header describe compatibility; unknown API request fields are refused. See [API](api.md).

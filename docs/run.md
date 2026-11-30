@@ -352,3 +352,9 @@ ferry run -i staging --service https://ferry.example.com site.yml
 
 The identity token endpoint is a GET, so it is `bao read`, not `bao write`. A real deployment would
 authenticate the same entity with an OIDC login. The service does not change.
+
+## Service compatibility
+
+Operator runs discover `/api/version` before git, identity or execution work. Discovery
+must be reachable (a legacy 404 is API 1 without features). Optional flags require their
+advertised capability. Use `ferry version --service URL` to diagnose skew; see [API](api.md).

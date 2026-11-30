@@ -294,7 +294,7 @@ def test_finish_audits_metadata_not_credentials(api, ok, result):
     status, run = api.request(token=token)
     assert status == 201
     api.bao.revoke.assert_called_once_with('test-only-bao-token')
-    assert api.request(f"/api/runs/{run['run_id']}/finish", data={'ok': ok, 'output': 'private-output'}) == (
+    assert api.request(f"/api/runs/{run['run_id']}/finish", data={'ok': ok, 'changed_hosts': ['private-output']}) == (
         200, {'ok': True})
     assert api.locks.count() == 0
     job, issued = SQLiteState(api.locks.path).jobs()
@@ -654,3 +654,23 @@ def test_run_only_missing_config_after_startup_never_mints(api):
     (api.main.return_value[0]/'ferry.yaml').unlink()
     assert api.request() == (503, {'error': 'trusted config unavailable'})
     assert_not_minted(api)
+
+@pytest.mark.parametrize('route', ['start', 'lease', 'finish'])
+def test_unknown_request_fields_refused(api, route):
+    if route == 'start':
+        status, body = api.request(data={**api.payload, 'unexpected': True})
+        assert_not_minted(api)
+    else:
+        status, run = api.request()
+        assert status == 201
+        status, body = api.request(f"/api/runs/{run['run_id']}/{route}",
+                                  {'unexpected': True, **({'ok': True} if route == 'finish' else {})})
+    assert (status, body) == (400, {'error': 'unknown field: unexpected'})
+
+
+def test_current_cli_request_bodies_accepted(api):
+    status, run = api.request(data={**api.payload, 'reason': None})
+    assert status == 201
+    assert api.request(f"/api/runs/{run['run_id']}/lease", {})[0] == 200
+    assert api.request(f"/api/runs/{run['run_id']}/finish",
+                       dict(ok=True, counts={}, changed_hosts=[])) == (200, {'ok': True})

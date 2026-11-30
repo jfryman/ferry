@@ -354,6 +354,7 @@ The service has one listener. All paths are on the same port.
 | Path | Method | Authentication | Purpose |
 |---|---|---|---|
 | `/webhook` | POST | Webhook signature or secret token | Code host events |
+| `/api/version` | GET | None | Package version, API integer and capabilities; see [API compatibility](api.md) |
 | `/api/runs` | POST | Identity JWT | Start an [operator run](run.md). Answers 404 unless the run API is enabled. |
 | `/api/runs/{id}/lease` | POST | Identity JWT | Renew a run's lease |
 | `/api/runs/{id}/finish` | POST | Identity JWT | Finish a run |
@@ -368,6 +369,7 @@ network.
 At the public edge, allow only:
 
 - `POST /webhook`, restricted to the code host's source addresses where you can, and
+- `GET /api/version` for credential-free compatibility discovery.
 - `POST /api/runs` and `POST /api/runs/{id}/lease|finish`, if operators reach the service that way.
 
 Deny every other path and method. Do not expose the backend port directly. The service has no
