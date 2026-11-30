@@ -64,3 +64,12 @@
 shell. CLI and API share validation; order and duplicates are preserved in persisted runs, jobs
 and audit logs. No normalization that could change intent. Tags do not constrain certificates;
 service-side tag policy is future work, not an authorization gate in this change.
+
+## Run-only service
+`FERRY_MODE=run-only` builds the same Service/Runs with no VCS client or webhook secret.
+HTTPS repository URL + re-read token file (Contents: read) and explicit default branch reuse
+Workspace's secret-free git argv and fresh trusted config/head fetch on every start. Startup
+also fetches and validates ferry.yaml. This avoids a second local config source or stale head
+snapshot. Webhook route, ack recovery, worker and drift scheduler are not started. Existing
+drift locks are not reaped without proof; migrations must stop old execution first. Identity,
+allowlists, switches, locks and signing remain on the existing Runs path, tested in both modes.

@@ -254,6 +254,8 @@ class Runs:
         # Slow config fetches serialize only other starts, never existing lease renewals.
         with self.config_mutex:
             main, head = ws.main(svc.settings.default_branch)
+            if svc.settings.mode == 'run-only' and not (main / 'ferry.yaml').is_file():
+                raise RunError(503, 'trusted config unavailable')
             cfg = config.load(main / 'ferry.yaml')
         # An apply runs only the reviewed default-branch head (the CLI analogue of refusing a stale
         # PR plan). Check mode may name any published SHA. The SHA is still a client assertion.

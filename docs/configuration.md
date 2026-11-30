@@ -20,7 +20,7 @@ Contents:
 ## `ferry.yaml`
 
 Every key has a default. A repository with no `ferry.yaml`, a `site.yml` and an `inventory`
-directory works. Unknown keys are an error.
+directory works. Run-only serve explicitly requires default-branch `ferry.yaml`. Unknown keys are an error.
 
 A fuller example:
 
@@ -125,12 +125,15 @@ Each entry in `inventories`:
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `FERRY_MODE` | `webhook` | Explicit `run-only` disables webhook intake, workers and drift; see [run-only service](serve.md#run-only-service). Missing App variables never change the mode. |
+| `FERRY_RUN_REPO_URL` | required in run-only | HTTPS config repository URL without embedded credentials, query or fragment |
+| `FERRY_RUN_REPO_TOKEN_FILE` | required in run-only | Read-only Contents token file, re-read on each trusted-branch fetch |
 | `FERRY_VCS` | `gitlab` if `FERRY_GITLAB_URL` is set, else `github` | `github` or `gitlab`. The global `--vcs` flag overrides it. |
 | `FERRY_LOCK_DB` | required (the image sets `/var/lib/ferry/state/locks.db`) | The state file. Keep it on persistent storage. |
-| `FERRY_WEBHOOK_SECRET_FILE`, `FERRY_WEBHOOK_SECRET` | required | The webhook secret, from a file or the environment |
+| `FERRY_WEBHOOK_SECRET_FILE`, `FERRY_WEBHOOK_SECRET` | required in webhook mode | The webhook secret, from a file or the environment |
 | `FERRY_WORKDIR` | `/var/lib/ferry/work` | Checkouts and caches |
 | `FERRY_LISTEN` | `0.0.0.0:8080` | `host:port` to listen on |
-| `FERRY_DEFAULT_BRANCH` | GitHub: `main`. GitLab: the project's default branch. | The branch `ferry.yaml` is read from |
+| `FERRY_DEFAULT_BRANCH` | GitHub: `main`. GitLab: the project's default branch. | The branch `ferry.yaml` is read from; explicitly required in run-only mode (set the actual default branch) |
 | `FERRY_SSH_USER` | unset | The remote user for Ansible, for example `root` |
 | `FERRY_STARTUP_ATTEMPTS` | `8` | Attempts to reach the code host at start, with backoff |
 | `FERRY_JOB_HISTORY` | `200` | Finished jobs kept for `GET /jobs` |
@@ -180,8 +183,8 @@ Per-job credentials are enabled by setting `FERRY_OPENBAO_ADDR`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FERRY_OPENBAO_ADDR` | unset | The OpenBao address |
-| `FERRY_OPENBAO_JWT_FILE` | required with the address | The workload identity token file |
+| `FERRY_OPENBAO_ADDR` | unset | The OpenBao address; required in run-only |
+| `FERRY_OPENBAO_JWT_FILE` | required with the address | The workload identity token file; required in run-only |
 | `FERRY_OPENBAO_CA_CERT` | system trust | CA bundle for OpenBao's TLS certificate |
 | `FERRY_OPENBAO_AUTH_MOUNT` | `jwt-nomad` | The auth mount to log in at |
 | `FERRY_OPENBAO_AUTH_ROLE` | `ferry` | The auth role |
@@ -208,10 +211,10 @@ Per-job credentials are enabled by setting `FERRY_OPENBAO_ADDR`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FERRY_RUN_OIDC_ISSUER` | unset | The identity issuer. The run API is off unless this and the audience are set. |
-| `FERRY_RUN_OIDC_AUDIENCE` | unset | The expected audience |
-| `FERRY_RUN_ALLOWED_SUBJECTS` | empty | Comma-separated subjects allowed to use the API |
-| `FERRY_RUN_ALLOWED_GROUPS` | empty | Comma-separated groups allowed to use the API |
+| `FERRY_RUN_OIDC_ISSUER` | unset | The identity issuer; required in run-only. The run API is off unless this and the audience are set. |
+| `FERRY_RUN_OIDC_AUDIENCE` | unset | The expected audience; required in run-only |
+| `FERRY_RUN_ALLOWED_SUBJECTS` | empty | Comma-separated subjects allowed to use the API; this or the groups allowlist is required in run-only |
+| `FERRY_RUN_ALLOWED_GROUPS` | empty | Comma-separated groups allowed to use the API; this or the subjects allowlist is required in run-only |
 | `FERRY_RUN_LEASE_SECONDS` | `300` | Lease length |
 | `FERRY_RUN_CERT_TTL` | `15m` | Certificate TTL for CLI runs. Accepts `900`, `900s`, `15m`, `1h`. |
 | `FERRY_RUN_NAME_CLAIM` | `name` | The signed claim used as a display name |

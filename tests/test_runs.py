@@ -74,9 +74,13 @@ def certificate(expires, serial=42):
     return 'ssh-ed25519-cert-v01@openssh.com ' + base64.b64encode(blob).decode()
 
 
-@pytest.fixture
-def api(repo, tmp_path, monkeypatch, signer):
+@pytest.fixture(params=["webhook", "run-only"])
+def api(request, repo, tmp_path, monkeypatch, signer):
     world = World(repo, tmp_path/'operator-world')
+    world.svc.settings.mode = request.param
+    if request.param == 'run-only':
+        world.svc.vcs = None
+        world.svc.secret = b''
     world.now = NOW
     world.svc.clock = lambda: world.now
     settings = world.svc.settings
@@ -643,3 +647,10 @@ def test_invalid_tags_audit_never_contains_raw_input(api, caplog):
     lines = audit_lines(caplog, 'refused')
     assert 'tags_invalid=true' in lines[0]
     assert 'secret;invalid' not in caplog.text
+
+def test_run_only_missing_config_after_startup_never_mints(api):
+    if api.svc.settings.mode != 'run-only':
+        pytest.skip('run-only trusted config requirement')
+    (api.main.return_value[0]/'ferry.yaml').unlink()
+    assert api.request() == (503, {'error': 'trusted config unavailable'})
+    assert_not_minted(api)

@@ -193,6 +193,7 @@ class _JobVCS:
 @dataclass
 class Settings:
     repo: str  # OWNER/NAME (GitLab: path_with_namespace) this service is for
+    mode: str = "webhook"  # explicit opt-in; run-only never mounts webhook intake
     project_id: str | None = None  # GitLab: the numeric project id, also accepted in webhooks
     default_branch: str = "main"
     ssh_user: str | None = None
@@ -241,7 +242,7 @@ class Service:
     access = "write access"
 
     settings: Settings
-    vcs: GitHubBackend
+    vcs: GitHubBackend | None
     locks: LockStore
     workspace: Workspace
     secret: bytes
@@ -1138,7 +1139,8 @@ def make_handler(service: Service, max_body: int | None = None):
 
         def do_POST(self):
             is_run = self.path == "/api/runs" or self.path.startswith("/api/runs/")
-            if self.path != "/webhook" and not (is_run and service.runs):
+            is_webhook = self.path == "/webhook" and service.settings.mode == "webhook"
+            if not is_webhook and not (is_run and service.runs):
                 return self._send(404, "not found")
             if self.headers.get("Transfer-Encoding"):
                 self.close_connection = True
@@ -1194,10 +1196,12 @@ class BoundedHTTPServer(ThreadingHTTPServer):
 
 
 def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
-    service.recover_acks()  # before the worker: jobs the last run left queued or running (#89)
+    if service.settings.mode == "webhook":
+        service.recover_acks()  # before the worker: jobs the last run left queued or running (#89)
     stop = threading.Event()
-    threading.Thread(target=service.worker, args=(stop,), daemon=True, name="ferry-worker").start()
-    threading.Thread(target=service.drift_scheduler, args=(stop,), daemon=True, name="ferry-drift").start()
+    if service.settings.mode == "webhook":
+        threading.Thread(target=service.worker, args=(stop,), daemon=True, name="ferry-worker").start()
+        threading.Thread(target=service.drift_scheduler, args=(stop,), daemon=True, name="ferry-drift").start()
     def expire_runs():
         while not stop.wait(1):
             try:

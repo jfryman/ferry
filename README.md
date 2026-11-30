@@ -130,6 +130,13 @@ pip install 'git+https://github.com/jfryman/ferry@vX.Y.Z' 'ansible-core~=2.20.0'
 The project is not published on PyPI. A different package there is named `ferry`, so do not
 install it by bare name.
 
+## Run the CLI service without webhooks
+
+Before a GitHub App exists, explicitly select `FERRY_MODE=run-only`. A read-only repository
+token supplies the trusted default-branch configuration; operator identity, locks, switches
+and signing gates still apply. See [run-only serve](docs/serve.md#run-only-service) for the
+required environment settings and security limits.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

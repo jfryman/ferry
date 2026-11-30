@@ -110,6 +110,9 @@ Use HTTPS, and pin SSH host keys in `~/.ssh/known_hosts`. Plain HTTP is accepted
 
 ## Enabling the run API
 
+No GitHub App yet? [Run-only serve](serve.md#run-only-service) explicitly enables this API
+without webhook intake. The same identity, authorization, lock and certificate gates apply.
+
 The API is off by default. `POST /api/runs` answers 404 unless **both** of these are set on the
 service:
 
