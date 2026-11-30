@@ -35,7 +35,7 @@ Semver. A new feature or env var is a minor bump; fixes only are a patch.
    a `CHANGELOG.md` section (`## [X.Y.Z] - date`, Added/Security/Changed/Fixed, PR numbers, plus
    the compare link at the bottom). Merge it.
 2. Tag the merge commit on `main` with an annotated tag: `git tag -a vX.Y.Z -m "ferry X.Y.Z"`, then
-   `git push <github-remote> vX.Y.Z`.
+   `git push <github-remote> vX.Y.Z` (tagger: the maintainer's signing identity, as on earlier tags).
 3. The `image` workflow checks that the tag matches `pyproject.toml`, then pushes
    `ghcr.io/jfryman/ferry:vX.Y.Z`, `X.Y` and `latest`.
 4. `gh release create vX.Y.Z --title "ferry X.Y.Z" --notes-file <the changelog section>`.
@@ -44,6 +44,9 @@ Semver. A new feature or env var is a minor bump; fixes only are a patch.
 6. The wheel: a GitLab CI pipeline (`.gitlab-ci.yml`) publishes it to its project's PyPI registry
    when the same tag reaches that copy of the repo. Consumers pin the version and install it with
    `--no-deps` from that registry only, because of the name clash with a public `ferry` package.
+7. Keep that GitLab copy identical to GitHub: after anything lands on `main` or a tag is pushed,
+   push the same `main` and tag there. Never push branches only to the copy: a push mirror on it
+   would publish them here.
 
 ## Image CI (`.github/workflows/image.yml`)
 

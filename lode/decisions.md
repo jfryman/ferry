@@ -134,6 +134,20 @@ replaced socket, so leftovers can't catch the next job. The playbook still reads
 vault password: inherent. The static policy is a lint, not a boundary: a lookup plugin in the repo
 runs on the controller during a plan (the lab's `evil` uses one).
 
+## Plans keep the apply credential (the Atlantis model)
+2026-11-24. A plan runs the change's code with the same root-capable certificate an apply gets: a
+repo lookup plugin or a check-mode task can already run commands as root. The boundary is who can
+trigger a plan (the plan rule: writers automatically, anyone else only after a writer's
+`/ferry plan`), as in Atlantis: trusted to submit a change, trusted to execute. Rejected: a non-root
+plan principal (plans can't see what root sees, so diffs would be wrong) and a root plan inside a
+read-only systemd sandbox (D-Bus and secret-read trade-offs, too much to work around).
+
+## ferry's approval check is the floor where the code host has no rules
+2026-11-24. On GitLab CE there are no approval rules (the `approval_rules`/`approval_state` APIs
+404), so ferry's own check (an approval of the current head by a user who can apply) is the whole
+gate there. A GitLab approval-rules integration was written and declined (PR #6): nobody it would
+serve runs GitLab Premium. On GitHub, branch protection and rulesets add to it ("GitHub's own merge rules gate apply too").
+
 ## ferry serve for GitLab
 Same service, a different intake (2026-11-23): `GitLabService` subclasses `Service` and overrides only
 the webhook fast path (X-Gitlab-Token compared in constant time, since GitLab doesn't sign bodies;
