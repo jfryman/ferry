@@ -1,3 +1,6 @@
+---
+owns: ferry, ferry engine, ferry serve, ferry run, ansible plan apply drift, ferry webhook, ferry locks, ferry executor, operator runs, ferry releases
+---
 # ferry: summary
 
 Atlantis-style plan/apply/drift for Ansible. The engine is independent of any one driver: it runs
