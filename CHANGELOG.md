@@ -8,15 +8,15 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 - **Run a subset of a playbook** (#97): `ferry run --tags LIST` forwards a validated comma-separated tag list to Ansible and records the exact selection in the run audit and `/jobs`. Existing runs need no changes; omit the flag to keep running all tasks.
 - **Run the CLI service before a GitHub App exists** (#98): explicitly set `FERRY_MODE=run-only` with a read-only repository token file, trusted default branch, operator identity allowlists and OpenBao settings. This mode has no `/webhook` route, worker or drift scheduler; all operator run gates still apply. Existing webhook deployments are unchanged; see the run-only setup in `docs/serve.md`.
 
-- **Discover service compatibility before operator execution** (PR pending): `GET /api/version`
+- **Discover service compatibility before operator execution** (#99): `GET /api/version`
   and `Ferry-API: 2` identify the service contract; `ferry version` shows both sides. Operator runs
   now require reachable contract discovery (legacy 404 means API 1); optional features fail closed
   before git or credentials. Unknown API request fields return 400. See [API compatibility](docs/api.md).
-- **Require service support for operator tags** (PR pending): `--tags` requires advertised
+- **Require service support for operator tags** (#99): `--tags` requires advertised
   feature `run.tags` before git, credentials or Ansible; the start-response echo remains a
   second safeguard. Upgrade the service before using the flag.
 
-- **Discover run-only service mode** (PR pending): API 2 advertises `serve.run_only` only
+- **Discover run-only service mode** (#99): API 2 advertises `serve.run_only` only
   with `FERRY_MODE=run-only`; webhook mode continues to advertise only `run.tags`.
 
 ## [0.5.0] - 2026-11-25
