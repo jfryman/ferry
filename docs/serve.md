@@ -382,3 +382,47 @@ example has an explicit path allowlist.
   and the socket directory as shared volumes. The repository has no manifest for this yet.
 - **Local lab:** [`deploy/local/`](../deploy/local/README.md) runs the whole setup in containers on
   one machine.
+
+## Run-only service
+
+To run the CLI service before a GitHub App exists, explicitly set `FERRY_MODE=run-only`.
+Omitting App variables never selects this mode. It has no `/webhook` route (404), code-host API
+client, webhook worker, scheduled drift or webhook secret. The operator API, lease cleanup,
+`/healthz`, `/metrics`, `/jobs` and apply switches remain available.
+
+```bash
+export FERRY_MODE=run-only
+export FERRY_RUN_REPO_URL=https://github.com/example/playbooks.git
+export FERRY_RUN_REPO_TOKEN_FILE=/run/secrets/repository-read-token
+export FERRY_DEFAULT_BRANCH=main
+export FERRY_LOCK_DB=/var/lib/ferry/state/locks.db
+export FERRY_RUN_OIDC_ISSUER=https://identity.example.com
+export FERRY_RUN_OIDC_AUDIENCE=ferry-operators
+export FERRY_RUN_ALLOWED_SUBJECTS=operator-example
+export FERRY_OPENBAO_ADDR=https://bao.example.com
+export FERRY_OPENBAO_JWT_FILE=/run/secrets/workload.jwt
+ferry serve
+```
+
+Use a fine-grained repository token with **Contents: read** on only this repository. It is read
+from the file on every fetch; rotate it by replacing the file. No token in the URL or argv.
+`FERRY_RUN_REPO_URL` must be HTTPS without embedded credentials, query or fragment.
+`FERRY_DEFAULT_BRANCH` is mandatory: configure the repository's actual default branch, and keep
+it synchronized if renamed. Startup fetches that branch and validates its `ferry.yaml`; every
+new run fetches it again. Missing settings, unreadable/empty token files, missing or invalid
+configuration and inaccessible branches fail closed. Nonzero `FERRY_DRIFT_INTERVAL_HOURS` is
+refused in this mode.
+
+All [operator authorization](run.md#authorization) is unchanged: fixed issuer/audience JWT
+verification, subject/group allowlists **and** default-branch `run_allowed`, default-head-only
+apply, shared SQLite locks, apply switches and bounded certificate signing. Configure the
+same narrow CLI SSH role/principal and OpenBao workload identity as for App mode.
+
+**Threat model:** the read token grants no comments, PR or signing authority and is used only
+for the trusted branch checkout. Repository writers can change authorization on that branch;
+protect it as in webhook mode. The configured repository URL/branch and service operator are
+trusted. A stolen operator identity still needs both allowlists; the resulting certificate
+remains powerful and cannot be revoked by finishing a lease. Never expose `/jobs` or `/metrics`
+publicly, and do not mount the read token on operator workstations. Run-only does not execute
+playbooks in the service; `ferry run` executes locally. Existing stale drift locks are retained,
+not silently released: verify old execution has stopped before migrating a state file.

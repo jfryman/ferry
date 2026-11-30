@@ -114,6 +114,13 @@ def _write_summary(path: str | None, outcome) -> None:
 
 SERVE_HELP = """Run ferry as an Atlantis-style service. Settings come from the environment:
 
+  FERRY_MODE                     webhook (default) or run-only (no webhook, worker or drift)
+  FERRY_RUN_REPO_URL             run-only: HTTPS repository URL, no embedded credentials
+  FERRY_RUN_REPO_TOKEN_FILE      run-only: read-only Contents token, re-read on every fetch
+  FERRY_RUN_OIDC_ISSUER / FERRY_RUN_OIDC_AUDIENCE  run-only: required identity verifier settings
+  FERRY_RUN_ALLOWED_SUBJECTS / FERRY_RUN_ALLOWED_GROUPS  run-only: at least one nonempty allowlist
+  FERRY_OPENBAO_ADDR / FERRY_OPENBAO_JWT_FILE  run-only: required signing workload settings
+  FERRY_DEFAULT_BRANCH           run-only: required trusted branch (e.g. main)
   FERRY_VCS                      github or gitlab (or --vcs); unset: gitlab if FERRY_GITLAB_URL is set
   FERRY_WEBHOOK_SECRET_FILE      file holding the webhook secret (or FERRY_WEBHOOK_SECRET)
   FERRY_LOCK_DB                  state file on persistent storage (required): locks, seen deliveries,
@@ -247,6 +254,11 @@ def build_service(vcs: str | None = None):
 
     from .service import Settings
 
+    mode = _env("FERRY_MODE", "webhook")
+    if mode not in ("webhook", "run-only"):
+        sys.exit("ferry serve: FERRY_MODE must be webhook or run-only")
+    if mode == "run-only":
+        return _build_run_only_service()
     # Unset: GitLab if FERRY_GITLAB_URL is set, else GitHub (the service's original backend).
     kind = (vcs or _env("FERRY_VCS") or ("gitlab" if _env("FERRY_GITLAB_URL") else "github")).lower()
     if kind not in ("gitlab", "github"):
@@ -308,6 +320,61 @@ def build_service(vcs: str | None = None):
         bao=_openbao(),
         **_runner_factory(),
     )
+
+
+def _build_run_only_service():
+    """No code-host API authority: a read-only fetch supplies the trusted config and head."""
+    from .service import Service, Settings
+    from .workspace import Workspace
+    from . import config
+    names = ("FERRY_LOCK_DB", "FERRY_RUN_REPO_URL", "FERRY_RUN_REPO_TOKEN_FILE",
+             "FERRY_DEFAULT_BRANCH", "FERRY_RUN_OIDC_ISSUER", "FERRY_RUN_OIDC_AUDIENCE",
+             "FERRY_OPENBAO_ADDR", "FERRY_OPENBAO_JWT_FILE")
+    missing = [name for name in names if not _env(name)]
+    subjects = tuple(x.strip() for x in (_env("FERRY_RUN_ALLOWED_SUBJECTS") or "").split(",") if x.strip())
+    groups = tuple(x.strip() for x in (_env("FERRY_RUN_ALLOWED_GROUPS") or "").split(",") if x.strip())
+    if not subjects and not groups:
+        missing.append("FERRY_RUN_ALLOWED_SUBJECTS or FERRY_RUN_ALLOWED_GROUPS")
+    if missing:
+        sys.exit(f"ferry serve: run-only missing {', '.join(missing)}")
+    remote = _env("FERRY_RUN_REPO_URL")
+    parsed = urllib.parse.urlsplit(remote)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or
+            parsed.password is not None or parsed.query or parsed.fragment):
+        sys.exit("ferry serve: FERRY_RUN_REPO_URL must be HTTPS without credentials, query or fragment")
+    path = Path(_env("FERRY_RUN_REPO_TOKEN_FILE"))
+    def token():
+        try:
+            value = path.read_text().strip()
+        except OSError:
+            raise ValueError("ferry serve: cannot read FERRY_RUN_REPO_TOKEN_FILE") from None
+        if not value:
+            raise ValueError("ferry serve: FERRY_RUN_REPO_TOKEN_FILE is empty")
+        return value
+    token()  # Fail at startup, not when the first operator requests credentials.
+    if float(_env("FERRY_DRIFT_INTERVAL_HOURS", "0")) != 0:
+        sys.exit("ferry serve: scheduled drift is unavailable in run-only mode")
+    settings = Settings(repo=parsed.path.strip('/').removesuffix('.git'), mode="run-only",
+        default_branch=_env("FERRY_DEFAULT_BRANCH"), switch_dir=_switch_dir(),
+        run_oidc_issuer=_env("FERRY_RUN_OIDC_ISSUER"), run_oidc_audience=_env("FERRY_RUN_OIDC_AUDIENCE"),
+        run_allowed_subjects=subjects, run_allowed_groups=groups,
+        run_name_claim=_env("FERRY_RUN_NAME_CLAIM", "name"),
+        run_lease_seconds=float(_env("FERRY_RUN_LEASE_SECONDS", "300")),
+        run_cert_ttl=_env("FERRY_RUN_CERT_TTL", "15m"),
+        run_ssh_role=_env("FERRY_RUN_SSH_ROLE"), run_ssh_principal=_env("FERRY_RUN_SSH_PRINCIPAL"),
+        ssh_user=_env("FERRY_SSH_USER"), allow_commands=_allow_commands(),
+        max_body_bytes=int(_env("FERRY_MAX_BODY_BYTES", str(1024 * 1024))))
+    workspace = Workspace(_env("FERRY_WORKDIR", "/var/lib/ferry/work"), remote, token,
+                          git_timeout=_git_timeout())
+    # Check the same source used by Runs.start; every start still fetches it again.
+    main, _ = workspace.main(settings.default_branch)
+    if not (main / "ferry.yaml").is_file():
+        raise ValueError("ferry serve: run-only requires default-branch ferry.yaml")
+    config.load(main / "ferry.yaml")
+    return Service(settings=settings, vcs=None, secret=b"",
+        locks=SQLiteLocks(_env("FERRY_LOCK_DB")),
+        state=SQLiteState(_env("FERRY_LOCK_DB"), job_history=int(_env("FERRY_JOB_HISTORY", "200"))),
+        workspace=workspace, bao=_openbao())
 
 
 def _build_gitlab_service(required: dict, secret: str, token, common: dict, workdir: str):

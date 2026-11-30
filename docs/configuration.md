@@ -20,7 +20,7 @@ Contents:
 ## `ferry.yaml`
 
 Every key has a default. A repository with no `ferry.yaml`, a `site.yml` and an `inventory`
-directory works. Unknown keys are an error.
+directory works. Run-only serve explicitly requires default-branch `ferry.yaml`. Unknown keys are an error.
 
 A fuller example:
 
@@ -125,12 +125,15 @@ Each entry in `inventories`:
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `FERRY_MODE` | `webhook` | Explicit `run-only` disables webhook intake, workers and drift; see [run-only service](serve.md#run-only-service). Missing App variables never change the mode. |
+| `FERRY_RUN_REPO_URL` | required in run-only | HTTPS config repository URL without embedded credentials, query or fragment |
+| `FERRY_RUN_REPO_TOKEN_FILE` | required in run-only | Read-only Contents token file, re-read on each trusted-branch fetch |
 | `FERRY_VCS` | `gitlab` if `FERRY_GITLAB_URL` is set, else `github` | `github` or `gitlab`. The global `--vcs` flag overrides it. |
 | `FERRY_LOCK_DB` | required (the image sets `/var/lib/ferry/state/locks.db`) | The state file. Keep it on persistent storage. |
-| `FERRY_WEBHOOK_SECRET_FILE`, `FERRY_WEBHOOK_SECRET` | required | The webhook secret, from a file or the environment |
+| `FERRY_WEBHOOK_SECRET_FILE`, `FERRY_WEBHOOK_SECRET` | required in webhook mode | The webhook secret, from a file or the environment |
 | `FERRY_WORKDIR` | `/var/lib/ferry/work` | Checkouts and caches |
 | `FERRY_LISTEN` | `0.0.0.0:8080` | `host:port` to listen on |
-| `FERRY_DEFAULT_BRANCH` | GitHub: `main`. GitLab: the project's default branch. | The branch `ferry.yaml` is read from |
+| `FERRY_DEFAULT_BRANCH` | GitHub: `main`. GitLab: the project's default branch. | The branch `ferry.yaml` is read from; explicitly required in run-only mode (set the actual default branch) |
 | `FERRY_SSH_USER` | unset | The remote user for Ansible, for example `root` |
 | `FERRY_STARTUP_ATTEMPTS` | `8` | Attempts to reach the code host at start, with backoff |
 | `FERRY_JOB_HISTORY` | `200` | Finished jobs kept for `GET /jobs` |

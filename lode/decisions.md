@@ -257,3 +257,6 @@ stream to hang it on yet.
 
 ## Operator tag selection
 See [operator-runs.md](operator-runs.md#operator-tags-are-intent-not-authorization): tags are audited intent, not a credential boundary.
+
+## Run-only service without code-host write authority
+See [operator-runs.md](operator-runs.md#run-only-service): explicit mode, read-only trusted-branch fetch, unchanged run gates.
