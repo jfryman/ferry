@@ -1679,3 +1679,20 @@ def test_queued_statuses_for_known_inventories(world):
     assert states(posted, "ferry/plan: homelab")[-1] == ("pending", "queued")
     world.deliver("issue_comment", world.comment_event("/ferry plan nope"))  # not an inventory: no status
     assert not states(posted, "ferry/plan: nope")
+
+
+@pytest.mark.parametrize('mode', ['webhook', 'run-only'])
+def test_api_version_and_error_headers(http, world, mode):
+    world.svc.settings.mode = mode
+    from ferry import __version__
+    from ferry.api import API
+    http = f'http://{http[0]}:{http[1]}'
+    with urllib.request.urlopen(http + '/api/version') as response:
+        assert response.headers['Ferry-API'] == str(API)
+        features = ['run.tags'] + (['serve.run_only'] if mode == 'run-only' else [])
+        assert json.load(response) == dict(api=API, version=__version__, features=features)
+    for path, status in [('/api/missing', 404), ('/api/version?unexpected=1', 400)]:
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(http + path)
+        assert error.value.code == status
+        assert error.value.headers['Ferry-API'] == str(API)

@@ -138,6 +138,18 @@ class Runs:
                     raise ValueError()
             except ValueError:
                 raise RunError(400, 'bad json')
+            fields = {
+                '/api/runs': {'inventory', 'limit', 'mode', 'sha', 'reason', 'playbook', 'public_key', 'tags'},
+            }
+            route = re.fullmatch(r'/api/runs/([a-f0-9]{32})/(lease|finish)', path)
+            allowed = fields.get(path)
+            if route:
+                allowed = set() if route[2] == 'lease' else {'ok', 'counts', 'changed_hosts'}
+            if allowed is None:
+                raise RunError(404, 'unknown run')
+            unknown = data.keys() - allowed
+            if unknown and path == '/api/runs':
+                raise RunError(400, 'unknown field: ' + sorted(unknown)[0])
             self.svc.recover_drift()
             self.expire()
             if path == '/api/runs':
@@ -155,6 +167,8 @@ class Runs:
                     raise RunError(403, 'different subject')
                 if run.get('state', 'active') != 'active':
                     raise RunError(409, 'run pending')
+                if unknown:
+                    raise RunError(400, 'unknown field: ' + sorted(unknown)[0])
                 if m[2] == 'lease':
                     run['lease_expires_at'] = min(self.svc.clock() + self.svc.settings.run_lease_seconds,
                                                   run['certificate_expires_at'])

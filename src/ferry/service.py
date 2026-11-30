@@ -1108,13 +1108,21 @@ def make_handler(service: Service, max_body: int | None = None):
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
+            if urllib.parse.urlsplit(self.path).path.startswith("/api/"):
+                from .api import API
+                self.send_header("Ferry-API", str(API))
             self.end_headers()
             self.wfile.write(data)
 
         def do_GET(self):
             url = urllib.parse.urlsplit(self.path)
             path, query = url.path, urllib.parse.parse_qs(url.query)
-            if path == "/healthz":
+            if path == "/api/version":
+                from .api import advertised
+                if query:
+                    return self._send(400, json.dumps({"error": "unknown field: " + sorted(query)[0]}), "application/json")
+                self._send(200, json.dumps(advertised(service)), "application/json")
+            elif path == "/healthz":
                 # No error text here: it can name internal hosts and paths, and /healthz is unauthenticated.
                 last = {k: service.last_job[k] for k in ("job", "pr", "ok", "seconds") if k in service.last_job}
                 sw = service.switches()

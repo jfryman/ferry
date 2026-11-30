@@ -1,5 +1,7 @@
 """The operator refuses unpublished/dirty code before asking for any credential."""
 import subprocess
+from contextlib import closing
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -93,6 +95,8 @@ def test_operator_redacts_both_streams_and_preserves_exit(tmp_path, monkeypatch,
                 inventory_path='inventory')).encode()
     class Opener:
         def open(self, request, **kw):
+            if request.get_method() == "GET":
+                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags"]}'))
             requests.append(json.loads(request.data))
             return Response()
     monkeypatch.setattr(operator.urllib.request, 'build_opener', lambda *args: Opener())
@@ -140,6 +144,8 @@ def run_operator(tmp_path, monkeypatch, body, extra_bin=None, opener=None, **ove
                 tags=overrides.get('tags'))).encode()
     class Opener:
         def open(self, request, **kw):
+            if request.get_method() == "GET":
+                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags"]}'))
             requests.append(json.loads(request.data))
             return Response()
     monkeypatch.setattr(operator.urllib.request, 'build_opener', lambda *args: opener or Opener())
@@ -203,6 +209,8 @@ def test_refusal_reason_reaches_the_operator(tmp_path, monkeypatch):
     import ferry.operator as operator
     class Refusing:
         def open(self, request, **kw):
+            if request.get_method() == 'GET':
+                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags"]}'))
             raise http_error(409, 'application/json', b'{"error": "inventory locked"}')
     with pytest.raises(operator.OperatorError) as e:
         run_operator(tmp_path, monkeypatch, 'sys.exit(0)\n', opener=Refusing())
@@ -292,6 +300,8 @@ def test_unconfirmed_tags_finish_failed_without_ansible(tmp_path, monkeypatch, c
             return json.dumps(result).encode()
     class Opener:
         def open(self, request, **kw):
+            if request.get_method() == 'GET':
+                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags"]}'))
             requests.append((request.full_url, json.loads(request.data)))
             return Response()
     with pytest.raises(OperatorError, match='service did not record --tags'):

@@ -567,6 +567,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--inventory")
     s.add_argument("files", nargs="+")
 
+    s = sub.add_parser("version", help="CLI and service API versions and capabilities")
+    s.add_argument("--service", default=_env("FERRY_SERVICE_URL", "https://ferry.example.com"))
+
     sub.add_parser("policy")
     s = sub.add_parser("run", help="run locally with a service-owned lock and per-run credentials")
     s.add_argument("playbook")
@@ -593,6 +596,18 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--reason", help="shown on the PR when a command is refused")
 
     args = p.parse_args(argv)
+
+    if args.cmd == "version":
+        from . import __version__
+        from .api import API, ServiceContract, ContractError
+        print(f"CLI ferry {__version__} (API {API})")
+        try:
+            info = ServiceContract(args.service).info
+            print(f"service ferry {info['version']} (API {info['api']}); features: "
+                  + (', '.join(info['features']) or 'none'))
+        except ContractError:
+            print("service unreachable")
+        return 0
 
     if args.cmd == "run":
         from .operator import run, OperatorError

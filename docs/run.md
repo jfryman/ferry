@@ -67,7 +67,7 @@ ferry run -i staging --service https://ferry.example.com --limit web1 site.yml
 | `-i`, `--inventory NAME` | Inventory name from `ferry.yaml`. Defaults to the first inventory. |
 | `--limit PATTERN` | Passed to `ansible-playbook --limit` |
 | `--apply` | Run for real. Without it, the run is `--check --diff`. |
-| `--tags LIST` | Run only selected Ansible tags. Comma-separated names: ASCII letters/digits/underscore first, then letters/digits/underscore/dot/hyphen; no spaces or empty items, at most 1024 characters. The exact list is audited in `/jobs` and `ferry.runs`. Omit for all tasks; needs a service at the same version or newer; the CLI refuses if the service doesn't confirm the tags. This is client-asserted intent, not a security boundary; Ansible special tags such as `all` and `always` retain their usual meaning. |
+| `--tags LIST` | Run only selected Ansible tags. Comma-separated names: ASCII letters/digits/underscore first, then letters/digits/underscore/dot/hyphen; no spaces or empty items, at most 1024 characters. The exact list is audited in `/jobs` and `ferry.runs`. Omit for all tasks; requires service feature `run.tags`; the CLI also refuses if the service does not confirm the exact tags. This is client-asserted intent, not a security boundary; Ansible special tags such as `all` and `always` retain their usual meaning. |
 | `--reason TEXT` | Why the run is needed. Optional. Recorded in the audit, at most 256 characters. |
 | `--service URL` | The service's base URL. Default: `FERRY_SERVICE_URL`. |
 | `--token-command CMD` | Command that prints an identity JWT. Default: `FERRY_RUN_TOKEN_COMMAND`, else `bao read -field=token identity/oidc/token/ferry`. Parsed without a shell. |
@@ -352,3 +352,9 @@ ferry run -i staging --service https://ferry.example.com site.yml
 
 The identity token endpoint is a GET, so it is `bao read`, not `bao write`. A real deployment would
 authenticate the same entity with an OIDC login. The service does not change.
+
+## Service compatibility
+
+Operator runs discover `/api/version` before git, identity or execution work. Discovery
+must be reachable (a legacy 404 is API 1 without features). Optional flags require their
+advertised capability. Use `ferry version --service URL` to diagnose skew; see [API](api.md).
