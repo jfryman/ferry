@@ -65,7 +65,7 @@ def audit_line(event, run, **extra):
     """One greppable audit log line per CLI run event: who, what inventory, what SHA, when."""
     fields = dict(run=run.get('run_id'), subject=run.get('subject'), name=run.get('display_name'),
                   inventory=run.get('inventory'), sha=run.get('sha'), mode=run.get('mode'),
-                  limit=run.get('limit'), playbook=run.get('playbook'), reason=run.get('reason'), **extra)
+                  limit=run.get('limit'), tags=run.get('tags'), playbook=run.get('playbook'), reason=run.get('reason'), **extra)
     log.info("cli run %s: %s", event, ' '.join(f'{k}={json.dumps(v)}' for k, v in fields.items() if v is not None))
 
 
@@ -199,6 +199,11 @@ class Runs:
         name = claims.get(self.svc.settings.run_name_claim)
         run = dict(subject=claims['sub'], display_name=clean_text(name, 128) if isinstance(name, str) else None,
                    inventory=inv, sha=sha, mode=mode)
+        from .run_tags import validate_tags
+        try:
+            run['tags'] = validate_tags(data.get('tags'))
+        except ValueError:
+            pass
         audit_line('refused', run, status=err.status, error=err.text)
         if path != '/api/runs':
             return
@@ -222,6 +227,11 @@ class Runs:
         limit = data.get('limit')
         if limit is not None and (not isinstance(limit, str) or len(limit) > 1024 or any(ord(c)<32 for c in limit)):
             raise RunError(400, 'invalid limit')
+        from .run_tags import validate_tags
+        try:
+            tags = validate_tags(data.get('tags'))
+        except ValueError:
+            raise RunError(400, 'invalid tags')
         # Validate before locking or calling OpenBao. Only throwaway ed25519 public keys accepted.
         try:
             from cryptography.hazmat.primitives.serialization import load_ssh_public_key
@@ -267,7 +277,7 @@ class Runs:
         name = clean_text(name, 128) or claims['sub']
         holder = f"run:{rid} ({name}; sub={claims['sub']})"
         run = dict(run_id=rid, holder=holder, subject=claims['sub'], display_name=name, inventory=inv.name,
-                   limit=limit, mode=data['mode'], sha=data['sha'], playbook=playbook, reason=reason, state='pending', started=now,
+                   limit=limit, tags=tags, mode=data['mode'], sha=data['sha'], playbook=playbook, reason=reason, state='pending', started=now,
                    certificate_serial=None, certificate_expires_at=now + svc.settings.run_lease_seconds,
                    lease_expires_at=now + svc.settings.run_lease_seconds)
         # Same table/transaction as PR locks. Persist the initial lease atomically with acquire:

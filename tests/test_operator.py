@@ -206,3 +206,61 @@ def test_refusal_reason_reaches_the_operator(tmp_path, monkeypatch):
     with pytest.raises(operator.OperatorError) as e:
         run_operator(tmp_path, monkeypatch, 'sys.exit(0)\n', opener=Refusing())
     assert str(e.value) == 'service refused request (HTTP 409): inventory locked'
+
+
+def test_tags_are_one_argv_value_and_exact_request(tmp_path, monkeypatch, capsys):
+    tags = 'setup,web.deploy,cache-v2,setup'
+    rc, requests = run_operator(tmp_path, monkeypatch,
+        'import json\nprint(json.dumps(sys.argv[1:]))\n', tags=tags)
+    assert rc == 0
+    import json
+    argv = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert argv[argv.index('--tags')+1] == tags
+    assert requests[0]['tags'] == tags
+
+
+@pytest.mark.parametrize('tags', ['', ',web', 'web,', 'web,,db', 'web db', '--check', 'web;id',
+                                   'web\n', 'wéb', 'x'*1025, ['web'], 7])
+def test_invalid_tags_refused_before_git_or_credentials(tags):
+    from types import SimpleNamespace
+    from ferry.operator import run
+    with pytest.raises(OperatorError, match='tags must'):
+        run(SimpleNamespace(tags=tags))
+
+
+def test_tags_select_only_tagged_task_real_ansible(tmp_path, monkeypatch, capsys):
+    import ferry.operator as operator
+    original = operator.subprocess.Popen
+    # Exercise the real CLI-built argv with a local, no-credential playbook. The fake service
+    # remains the boundary fixture; no hosts or external identity/signing services are needed.
+    def launch(cmd, **kw):
+        repo = Path(kw['cwd'])
+        (repo/'site.yml').write_text('''- hosts: localhost
+  gather_facts: false
+  connection: local
+  tasks:
+    - name: selected-task
+      ansible.builtin.debug:
+        msg: SELECTED_TAG_TASK
+      tags: chosen
+    - name: unselected-task
+      ansible.builtin.debug:
+        msg: UNSELECTED_TAG_TASK
+      tags: other
+''')
+        (repo/'inventory').write_text('localhost ansible_connection=local\n')
+        # run_operator installs its fake on PATH; use the real test-env executable instead.
+        import sys
+        cmd[0] = str(Path(sys.executable).parent/'ansible-playbook')
+        return original(cmd, **kw)
+    monkeypatch.setattr(operator.subprocess, 'Popen', launch)
+    # Only intercept the Ansible subprocess, not git/token/keygen, which also use Popen.
+    def selective(cmd, **kw):
+        return launch(cmd, **kw) if cmd[0] == 'ansible-playbook' else original(cmd, **kw)
+    monkeypatch.setattr(operator.subprocess, 'Popen', selective)
+    rc, requests = run_operator(tmp_path, monkeypatch, 'sys.exit(99)\n', tags='chosen')
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert 'SELECTED_TAG_TASK' in out
+    assert 'UNSELECTED_TAG_TASK' not in out and 'unselected-task' not in out
+    assert requests[0]['tags'] == 'chosen'
