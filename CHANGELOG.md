@@ -16,6 +16,9 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   feature `run.tags` before git, credentials or Ansible; the start-response echo remains a
   second safeguard. Upgrade the service before using the flag.
 
+- **Discover run-only service mode** (PR pending): API 2 advertises `serve.run_only` only
+  with `FERRY_MODE=run-only`; webhook mode continues to advertise only `run.tags`.
+
 ## [0.5.0] - 2026-11-25
 
 ferry now answers on the change as soon as it queues a job, and keeps it to one comment per job: the

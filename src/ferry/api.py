@@ -10,7 +10,10 @@ from . import __version__
 
 API = 2
 # The sole advertised-feature registry: capability -> service predicate.
-FEATURES = {'run.tags': lambda service: True}
+FEATURES = {
+    'run.tags': lambda service: True,
+    'serve.run_only': lambda service: service.settings.mode == 'run-only',
+}
 # A command/flag declares its requirement here: (command, attribute) -> (feature, remedy).
 REQUIREMENTS = {('run', 'tags'): ('run.tags', 'upgrade the service or drop --tags')}
 

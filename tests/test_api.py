@@ -76,5 +76,5 @@ def test_tags_cli_requires_feature_before_execution(monkeypatch, capsys):
 
 
 def test_tags_advertised():
-    assert 'run.tags' in api.advertised(SimpleNamespace())['features']
-    assert 'run.tag_guardrail' not in api.advertised(SimpleNamespace())['features']
+    assert 'run.tags' in api.advertised(SimpleNamespace(settings=SimpleNamespace(mode='webhook')))['features']
+    assert 'run.tag_guardrail' not in api.advertised(SimpleNamespace(settings=SimpleNamespace(mode='webhook')))['features']

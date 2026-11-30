@@ -10,12 +10,15 @@ The package semver and the API integer are independent. A service without this e
 | API | Service versions | Features | Minimum CLI |
 | --- | --- | --- | --- |
 | 1 | 0.4.x–0.5.0 before the contract change | none advertised | 0.4.0 (base operator runs) |
-| 2 | Unreleased (package currently 0.5.0), with #97 | `run.tags` | Unreleased for capability negotiation; 0.4.0 for base operator runs |
+| 2 | Unreleased (package currently 0.5.0), with #97 and #98 | `run.tags`; `serve.run_only` in run-only mode | Unreleased for capability negotiation; 0.4.0 for base operator runs |
 
 Bump the API integer on **any request or response contract change**. New optional
 capabilities also add a stable feature name to the single `ferry.api.FEATURES` registry.
 Update this table in the same change. Reserved names are `run.tags`, `serve.run_only`
-and `run.tag_guardrail`; `run.tags` is now advertised; the others remain absent until implemented.
+and `run.tag_guardrail`. `run.tags` is advertised in both service modes;
+`serve.run_only` is advertised only with `FERRY_MODE=run-only`. The operator CLI uses the
+same endpoints in either mode and needs no mode-specific requirement.
+`run.tag_guardrail` remains absent until implemented.
 No package release bump is implied by this unreleased change; release versions follow
 [the release process](../lode/practices.md#releasing).
 
