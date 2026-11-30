@@ -10,9 +10,9 @@ from . import __version__
 
 API = 2
 # The sole advertised-feature registry: capability -> service predicate.
-FEATURES = {}
+FEATURES = {'run.tags': lambda service: True}
 # A command/flag declares its requirement here: (command, attribute) -> (feature, remedy).
-REQUIREMENTS = {}
+REQUIREMENTS = {('run', 'tags'): ('run.tags', 'upgrade the service or drop --tags')}
 
 
 class ContractError(RuntimeError):

@@ -3,19 +3,19 @@
 [Operator runs](run.md) · [Configuration](configuration.md)
 
 `GET /api/version` is unauthenticated and returns `{"api": 2, "version": "0.5.0",
-"features": []}`. Every `/api/` response, including errors, carries `Ferry-API: 2`.
+"features": ["run.tags"]}`. Every `/api/` response, including errors, carries `Ferry-API: 2`.
 The package semver and the API integer are independent. A service without this endpoint
 (404) is API 1 with no features; its package version is unknown.
 
 | API | Service versions | Features | Minimum CLI |
 | --- | --- | --- | --- |
 | 1 | 0.4.x–0.5.0 before the contract change | none advertised | 0.4.0 (base operator runs) |
-| 2 | Unreleased (package currently 0.5.0) | none on main | Unreleased for capability negotiation; 0.4.0 for base operator runs |
+| 2 | Unreleased (package currently 0.5.0), with #97 | `run.tags` | Unreleased for capability negotiation; 0.4.0 for base operator runs |
 
 Bump the API integer on **any request or response contract change**. New optional
 capabilities also add a stable feature name to the single `ferry.api.FEATURES` registry.
 Update this table in the same change. Reserved names are `run.tags`, `serve.run_only`
-and `run.tag_guardrail`; none is advertised until its implementation lands.
+and `run.tag_guardrail`; `run.tags` is now advertised; the others remain absent until implemented.
 No package release bump is implied by this unreleased change; release versions follow
 [the release process](../lode/practices.md#releasing).
 
@@ -40,7 +40,7 @@ identity verification. Existing field validation and authorization still apply.
 
 | Endpoint | Accepted fields |
 | --- | --- |
-| `POST /api/runs` | `inventory`, `limit`, `mode`, `sha`, `reason`, `playbook`, `public_key` |
+| `POST /api/runs` | `inventory`, `limit`, `mode`, `sha`, `reason`, `playbook`, `public_key`, `tags` |
 | `POST /api/runs/<id>/lease` | none (`{}`); this is the heartbeat |
 | `POST /api/runs/<id>/finish` | `ok`, `counts`, `changed_hosts` |
 | `GET /api/version` | no query fields |

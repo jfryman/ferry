@@ -62,3 +62,19 @@ def test_version_output(monkeypatch, capsys):
     transport(monkeypatch, error=OSError())
     cli.main(['version'])
     assert 'service unreachable' in capsys.readouterr().out
+
+
+def test_tags_cli_requires_feature_before_execution(monkeypatch, capsys):
+    transport(monkeypatch, dict(api=2, version='0.5.0', features=[]))
+    def forbidden(*a, **kwargs):
+        pytest.fail('execution started without run.tags')
+    monkeypatch.setattr(operator, 'verified_sha', forbidden)
+    monkeypatch.setattr(operator.subprocess, 'run', forbidden)
+    monkeypatch.setattr(operator.subprocess, 'Popen', forbidden)
+    assert cli.main(['run', 'site.yml', '--tags', 'x']) == 1
+    assert 'service ferry 0.5.0 (API 2) lacks run.tags; upgrade the service or drop --tags' in capsys.readouterr().err
+
+
+def test_tags_advertised():
+    assert 'run.tags' in api.advertised(SimpleNamespace())['features']
+    assert 'run.tag_guardrail' not in api.advertised(SimpleNamespace())['features']

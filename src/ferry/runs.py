@@ -139,7 +139,7 @@ class Runs:
             except ValueError:
                 raise RunError(400, 'bad json')
             fields = {
-                '/api/runs': {'inventory', 'limit', 'mode', 'sha', 'reason', 'playbook', 'public_key'},
+                '/api/runs': {'inventory', 'limit', 'mode', 'sha', 'reason', 'playbook', 'public_key', 'tags'},
             }
             route = re.fullmatch(r'/api/runs/([a-f0-9]{32})/(lease|finish)', path)
             allowed = fields.get(path)

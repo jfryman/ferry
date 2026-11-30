@@ -12,6 +12,9 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   and `Ferry-API: 2` identify the service contract; `ferry version` shows both sides. Operator runs
   now require reachable contract discovery (legacy 404 means API 1); optional features fail closed
   before git or credentials. Unknown API request fields return 400. See [API compatibility](docs/api.md).
+- **Require service support for operator tags** (PR pending): `--tags` requires advertised
+  feature `run.tags` before git, credentials or Ansible; the start-response echo remains a
+  second safeguard. Upgrade the service before using the flag.
 
 ## [0.5.0] - 2026-11-25
 

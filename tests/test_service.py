@@ -1687,7 +1687,7 @@ def test_api_version_and_error_headers(http):
     http = f'http://{http[0]}:{http[1]}'
     with urllib.request.urlopen(http + '/api/version') as response:
         assert response.headers['Ferry-API'] == str(API)
-        assert json.load(response) == dict(api=API, version=__version__, features=[])
+        assert json.load(response) == dict(api=API, version=__version__, features=['run.tags'])
     for path, status in [('/api/missing', 404), ('/api/version?unexpected=1', 400)]:
         with pytest.raises(urllib.error.HTTPError) as error:
             urllib.request.urlopen(http + path)
