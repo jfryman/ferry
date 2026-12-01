@@ -60,6 +60,7 @@ def verified_sha(repo):
 def run(args):
     try:
         tags = validate_tags(getattr(args, 'tags', None))
+        skip_tags = validate_tags(getattr(args, 'skip_tags', None))
     except ValueError as e:
         raise OperatorError(str(e)) from None
     repo = Path(args.repo).resolve()
@@ -148,11 +149,16 @@ def run(args):
                 raise OperatorError(f"couldn't generate a key (ssh-keygen"
                                     + (f" exit {code}" if code is not None else "") + f"): {detail[0][:200]}") from None
             try:
-                result = request('/api/runs', dict(inventory=args.inventory, limit=args.limit, tags=tags,
-                    mode='apply' if args.apply else 'check', sha=sha, reason=getattr(args, 'reason', None), playbook=playbook.relative_to(repo).as_posix(), public_key=key.with_suffix('.pub').read_text()))
+                payload = dict(inventory=args.inventory, limit=args.limit, tags=tags,
+                    mode='apply' if args.apply else 'check', sha=sha, reason=getattr(args, 'reason', None), playbook=playbook.relative_to(repo).as_posix(), public_key=key.with_suffix('.pub').read_text())
+                if skip_tags is not None:
+                    payload['skip_tags'] = skip_tags
+                result = request('/api/runs', payload)
                 run_id = result['run_id']
                 if tags is not None and result.get('tags') != tags:
                     raise OperatorError('service did not record --tags (upgrade the service); not running')
+                if skip_tags is not None and result.get('skip_tags') != skip_tags:
+                    raise OperatorError('service did not record --skip-tags (upgrade the service); not running')
                 print(f'ferry run: {run_id} ({"apply" if args.apply else "check"})', flush=True)
                 (tmp / 'id_ed25519-cert.pub').write_text(result['certificate'])
                 vault = tmp / 'vault-password'
@@ -198,6 +204,8 @@ def run(args):
                     cmd += ['--limit', args.limit]
                 if tags is not None:
                     cmd += ['--tags', tags]
+                if skip_tags is not None:
+                    cmd += ['--skip-tags', skip_tags]
                 cfg = config.load(repo / 'ferry.yaml')
                 red = Redactor(cfg.redact.patterns, cfg.redact.env_vars, cfg.redact.sensitive_paths,
                                environ=env, values=[result['vault_password'], result['certificate'], key.read_text()])

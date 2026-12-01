@@ -66,7 +66,7 @@ def audit_line(event, run, **extra):
     """One greppable audit log line per CLI run event: who, what inventory, what SHA, when."""
     fields = dict(run=run.get('run_id'), subject=run.get('subject'), name=run.get('display_name'),
                   inventory=run.get('inventory'), sha=run.get('sha'), mode=run.get('mode'),
-                  limit=run.get('limit'), tags=run.get('tags'), playbook=run.get('playbook'), reason=run.get('reason'), **extra)
+                  limit=run.get('limit'), tags=run.get('tags'), skip_tags=run.get('skip_tags'), playbook=run.get('playbook'), reason=run.get('reason'), **extra)
     log.info("cli run %s: %s", event, ' '.join(f'{k}={json.dumps(v)}' for k, v in fields.items() if v is not None))
 
 
@@ -139,7 +139,7 @@ class Runs:
             except ValueError:
                 raise RunError(400, 'bad json')
             fields = {
-                '/api/runs': {'inventory', 'limit', 'mode', 'sha', 'reason', 'playbook', 'public_key', 'tags'},
+                '/api/runs': {'inventory', 'limit', 'mode', 'sha', 'reason', 'playbook', 'public_key', 'tags', 'skip_tags'},
             }
             route = re.fullmatch(r'/api/runs/([a-f0-9]{32})/(lease|finish)', path)
             allowed = fields.get(path)
@@ -219,7 +219,13 @@ class Runs:
             run['tags'] = validate_tags(data.get('tags'))
         except ValueError:
             tags_invalid = True
+        skip_tags_invalid = False
+        try:
+            run['skip_tags'] = validate_tags(data.get('skip_tags'))
+        except ValueError:
+            skip_tags_invalid = True
         audit_line('refused', run, status=err.status, error=err.text,
+                   **({'skip_tags_invalid': True} if skip_tags_invalid else {}),
                    **({'tags_invalid': True} if tags_invalid else {}))
         if path != '/api/runs':
             return
@@ -247,6 +253,10 @@ class Runs:
             tags = validate_tags(data.get('tags'))
         except ValueError:
             raise RunError(400, 'invalid tags')
+        try:
+            skip_tags = validate_tags(data.get('skip_tags'))
+        except ValueError:
+            raise RunError(400, 'invalid skip_tags')
         # Validate before locking or calling OpenBao. Only throwaway ed25519 public keys accepted.
         try:
             from cryptography.hazmat.primitives.serialization import load_ssh_public_key
@@ -294,7 +304,7 @@ class Runs:
         name = clean_text(name, 128) or claims['sub']
         holder = f"run:{rid} ({name}; sub={claims['sub']})"
         run = dict(run_id=rid, holder=holder, subject=claims['sub'], display_name=name, inventory=inv.name,
-                   limit=limit, tags=tags, mode=data['mode'], sha=data['sha'], playbook=playbook, reason=reason, state='pending', started=now,
+                   limit=limit, tags=tags, skip_tags=skip_tags, mode=data['mode'], sha=data['sha'], playbook=playbook, reason=reason, state='pending', started=now,
                    certificate_serial=None, certificate_expires_at=now + svc.settings.run_lease_seconds,
                    lease_expires_at=now + svc.settings.run_lease_seconds)
         # Same table/transaction as PR locks. Persist the initial lease atomically with acquire:
@@ -355,7 +365,7 @@ class Runs:
                     'trigger': 'cli', 'user': run['subject'], 'result': 'issued', 'seconds': 0})
                 audit_line('issued', run, serial=serial, certificate_expires_at=int(expires))
                 self.inflight.discard(rid)
-            return dict(run_id=rid, tags=run['tags'], certificate=cert, vault_password=password,
+            return dict(run_id=rid, tags=run['tags'], skip_tags=run['skip_tags'], certificate=cert, vault_password=password,
                         lease_expires_at=run['lease_expires_at'], inventory_path=inv.path,
                         ssh_user=svc.settings.ssh_user)
         except BaseException:

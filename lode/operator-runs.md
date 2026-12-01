@@ -73,3 +73,10 @@ also fetches and validates ferry.yaml. This avoids a second local config source 
 snapshot. Webhook route, ack recovery, worker and drift scheduler are not started. Existing
 drift locks are not reaped without proof; migrations must stop old execution first. Identity,
 allowlists, switches, locks and signing remain on the existing Runs path, tested in both modes.
+
+
+## Operator skip tags
+`--skip-tags` mirrors tag selection with shared validation, preserved order/duplicates, one argv
+value and exact audit fields (`skip_tags`, or `skip_tags_invalid` without raw refused input).
+API 3 feature `run.skip_tags` plus a 201 echo gates execution. `/jobs` includes the asserted list;
+no certificate policy is implied. Both flags can be combined. See [API](../docs/api.md).
