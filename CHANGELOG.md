@@ -4,6 +4,24 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-01
+
+The service can read its own startup secrets from OpenBao KV, and SSH host pins can live in the
+config repository instead of a scheduler-mounted `known_hosts`. The service API goes from 4 to 5.
+
+**Upgrading:**
+- **Service before CLI, strictly.** A 0.9.0 CLI requires API 5 (`run.known_hosts`) for *every*
+  `ferry run`, not only new flags: against a 0.8.0 service it refuses before requesting any
+  credentials. An older CLI keeps working against a 0.9.0 service but does not enforce
+  repository pins.
+- **Re-plan open changes after upgrading the service.** The config schema gains an `ssh`
+  section, which changes the config digest recorded in plans, so applying a plan made before
+  the upgrade is refused as stale. Plan again (`/ferry plan`) and apply the new plan.
+- No config or env changes are required, and no state DB migration. With `ssh.known_hosts`
+  unset and the existing `_FILE`/inline secret sources, SSH and startup behave as in 0.8.0.
+- Adopting either feature is optional and separate: see docs/serve.md ("Direct startup from
+  OpenBao") and docs/configuration.md#ssh.
+
 ### Added
 
 - **Load service secrets directly from OpenBao** (#111): exclusive `_OPENBAO` sources for App key, webhook secret and GitLab token. Restart to rotate; no API contract change.
@@ -336,7 +354,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/jfryman/ferry/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/jfryman/ferry/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/jfryman/ferry/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/jfryman/ferry/compare/v0.5.0...v0.6.0

@@ -7,7 +7,12 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.8.0; per-release detail in CHANGELOG.md)
+## State (0.9.0; per-release detail in CHANGELOG.md)
+
+- Startup secrets straight from OpenBao KV v2 (0.9.0, #111): `FERRY_*_OPENBAO=<path>#<field>`,
+  exclusive with `_FILE`/inline; read once at startup, restart to rotate. Repository-managed SSH
+  host pins (0.9.0, #112): `ssh.known_hosts` in default-branch ferry.yaml; API 5 `run.known_hosts`.
+  A 0.9.0 CLI needs an API 5 service for every run; the new schema changes plan digests (re-plan).
 
 - `ferry run --skip-tags` (0.8.0, #109) and checked `ferry run --limit` (0.8.0, #108): the CLI
   validates and resolves the limit against the pinned local inventory before any credentials;
