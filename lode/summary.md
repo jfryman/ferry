@@ -7,7 +7,11 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.4.0)
+## State (0.7.0; per-release detail in CHANGELOG.md)
+
+- MR plans can be narrowed: `/ferry plan --limit PATTERN` (0.7.0, #102). Ansible resolves the
+  pattern in the runner; the marker records `run_limit` and apply uses exactly that. See
+  decisions.md and docs/concepts.md#limiting-a-plan.
 
 - `ferry run`: operator Ansible is local; the service verifies OpenBao RS256 identity JWTs,
   authorizes global + default-branch inventory allowlists, owns renewable SQLite leases and
