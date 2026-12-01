@@ -30,7 +30,7 @@ import json
 import logging
 
 from .service import Job, Service, _valid_id, parse_time
-from .webhook import classify_command, command_groups
+from .webhook import classify_command, command_groups, command_options
 
 log = logging.getLogger("ferry.gitlab_service")
 
@@ -149,8 +149,14 @@ class GitLabService(Service):
     def _on_note_command(self, p: dict, m, delivery: str) -> tuple[int, str]:
         note = p["object_attributes"]
         user = (p.get("user") or {}).get("username", "")
-        action, inventory, named, limit = command_groups(m)
         iid = int(p["merge_request"]["iid"])
+        action, inventory, named, limit = command_groups(m)
+        opts = command_options(m)
+        tags, skip_tags = opts.get("tags"), opts.get("skip-tags")
+        bad_tags = self._tags_refusal(action, tags, skip_tags)
+        if bad_tags:
+            self.vcs.post_note(iid, bad_tags)
+            return 202, f"{action} refused: bad tags"
         bad_limit = self._limit_refusal(action, limit)
         if bad_limit:  # before anything else: costs nothing, and says why
             self.vcs.post_note(iid, bad_limit)
@@ -173,7 +179,7 @@ class GitLabService(Service):
         if sha is None:
             return 202, f"{action} refused: the head isn't the one commented on"
         return self._enqueue(Job(action, iid, sha, user, inventory, delivery, pinned=True,
-                                 comment_id=note["id"], limit=limit))
+                                 comment_id=note["id"], limit=limit, tags=tags, skip_tags=skip_tags))
 
     def _head_since(self, number: int, sha: str) -> float | None:
         try:

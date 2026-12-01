@@ -35,6 +35,8 @@ class RunRequest:
     diff: bool = True
     extra_vars_file: str | None = None
     extra_env: dict[str, str] = field(default_factory=dict)
+    tags: str | None = None
+    skip_tags: str | None = None
 
 
 class Runner(Protocol):
@@ -79,6 +81,9 @@ class AnsibleRunner:
         cmd = ["-i", req.inventory, req.playbook]
         if req.limit:
             cmd += ["--limit", req.limit]
+        for flag, value in (("--tags", req.tags), ("--skip-tags", req.skip_tags)):
+            if value is not None:
+                cmd += [flag, value]
         if req.check:
             cmd.append("--check")
         if req.diff:

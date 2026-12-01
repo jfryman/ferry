@@ -271,6 +271,8 @@ Used by `ferry plan`, `apply`, `unlock`, `drift`, `scope` and `policy`.
 | `CI_DEFAULT_BRANCH`, `FERRY_DEFAULT_BRANCH` | The default branch. `FERRY_DEFAULT_BRANCH` wins. |
 | `FERRY_MR_IID` | The merge request, when `CI_MERGE_REQUEST_IID` is not set |
 | `FERRY_USER` | The commenting user. Trusted only when `CI_PIPELINE_SOURCE` is `trigger`. |
+| `FERRY_TAGS` | `ferry plan` only: default for `--tags`, a validated comma-separated Ansible task selection. Apply uses the plan's; automatic push/MR pipelines ignore it, and drift does not inherit it. |
+| `FERRY_SKIP_TAGS` | `ferry plan` only: default for `--skip-tags`, the same tag-list validation. Apply uses the plan's; automatic push/MR pipelines ignore it, and drift does not inherit it. |
 | `FERRY_LIMIT` | `ferry plan` only: the default for `--limit`, an Ansible host pattern that [narrows the plan](concepts.md#limiting-a-plan). `ferry apply` uses the plan's. |
 | `FERRY_GITHUB_TOKEN` | GitHub token (required for GitHub) |
 | `FERRY_GITHUB_REPO`, `GITHUB_REPOSITORY` | The repository as `OWNER/NAME` |

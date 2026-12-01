@@ -208,6 +208,16 @@ When ferry cannot determine something, it refuses. This is a rule, and changes m
 - An operator's name and subject are never posted to the code host. A change blocked by an operator
   run sees only the run id ([#57](https://github.com/jfryman/ferry/issues/57)).
 
+## Partial task plans
+
+Explicit plan commands may select `--tags` and `--skip-tags`, validated before credentials using
+`ferry run`'s bounded list rules. The trusted (HMAC-signed under serve) plan record binds the
+exact selections; apply accepts no override. The service compares the plan again after its
+credential precheck and refuses if it changed. Existing approvals and other apply gates are
+unchanged. Comments disclose partial selection; audit records retain it, never metric labels.
+Tags are intent, not a sandbox or credential boundary: ordinary Ansible `always` / `never`
+semantics apply, and a writer can skip guard tasks. See [task selection](concepts.md#selecting-tasks-in-a-plan).
+
 ## Known limits
 
 - **Check mode is not a sandbox.** See above.

@@ -172,11 +172,18 @@ class Engine:
         return policy.check(self.repo, self.cfg.policy)
 
     def plan(self, cr_id: int, sha: str, user: str, inventory: str | None = None,
-             limit: str | None = None) -> Outcome:
+             limit: str | None = None, tags: str | None = None,
+             skip_tags: str | None = None) -> Outcome:
         """Check-mode run of the change's scope. `limit` (#102, `/ferry plan --limit`): an Ansible
         pattern that narrows it; the hosts it leaves out are listed as excluded, not run."""
         assert self.vcs is not None
         inv = self.cfg.inventory(inventory)
+        from .run_tags import validate_tags
+        try:
+            validate_tags(tags)
+            validate_tags(skip_tags)
+        except ValueError as e:
+            return self._refuse("plan", cr_id, inv.name, sha, [str(e)])
         bad = limits_mod.problem(limit)
         if bad:
             return self._refuse("plan", cr_id, inv.name, sha, [bad])
@@ -205,6 +212,9 @@ class Engine:
             "config": self.cfg.digest(),
             "at": self.clock(),
         }
+        for key, value in (("tags", tags), ("skip_tags", skip_tags)):
+            if value is not None:
+                meta[key] = value
         if limit is not None:
             meta["user_limit"] = limit
         if sc.empty:
@@ -225,7 +235,8 @@ class Engine:
                 return self._refuse("plan", cr_id, inv.name, sha, [res.refusal])
             run_limit, excluded = res.run_limit, res.excluded
             meta["run_limit"] = run_limit
-        run = self.runner.run(RunRequest(self.cfg.playbook, inv.path, run_limit, check=True, diff=True))
+        run = self.runner.run(RunRequest(self.cfg.playbook, inv.path, run_limit, check=True, diff=True,
+                                         tags=tags, skip_tags=skip_tags))
         meta["clean"] = run.clean
         meta["counts"] = run.counts()
         body = render.plan_comment(inv.name, sha, sc, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
@@ -322,6 +333,12 @@ class Engine:
                                "is down on purpose, plan without it: `/ferry plan --limit 'all:!HOST'`")
             if "user_limit" in plan and not plan.get("noop") and not isinstance(plan.get("run_limit"), str):
                 reasons.append("latest plan's limit can't be read: re-run the plan")
+            from .run_tags import validate_tags
+            try:
+                validate_tags(plan.get("tags"))
+                validate_tags(plan.get("skip_tags"))
+            except ValueError:
+                reasons.append("latest plan's tags can't be read: re-run the plan")
             age_h = (self.clock() - float(plan.get("at", 0))) / 3600
             if age_h > rules.max_plan_age_hours:
                 reasons.append(f"latest plan is {age_h:.1f}h old (max {rules.max_plan_age_hours}h): re-run the plan")
@@ -358,28 +375,36 @@ class Engine:
         reasons, _ = self._apply_blockers(cr_id, sha, user, inv.name)
         return self._refuse("apply", cr_id, inv.name, sha, reasons) if reasons else None
 
-    def apply(self, cr_id: int, sha: str, user: str, inventory: str | None = None) -> Outcome:
+    def apply(self, cr_id: int, sha: str, user: str, inventory: str | None = None,
+              expected_plan: dict | None = None) -> Outcome:
         assert self.vcs is not None
         inv = self.cfg.inventory(inventory)
         bare = self.bare_apply_reason(inventory)
         if bare:
             return self._refuse("apply", cr_id, inv.name, sha, [bare])
         reasons, plan = self._apply_blockers(cr_id, sha, user, inv.name)
+        if expected_plan is not None and plan != expected_plan:
+            reasons.append("latest plan changed since the apply precheck: re-run apply after reviewing the new plan")
         if reasons:
             return self._refuse("apply", cr_id, inv.name, sha, reasons)
         assert plan is not None
         if plan.get("noop"):
             body = f"### ferry apply: `{inv.name}` @ `{sha[:8]}`\n\nNothing to apply: no host is affected."
+            body += render.task_selection(plan, self.red)
             self._post(cr_id, body)
-            return Outcome(True, "apply", note_body=body)
+            return Outcome(True, "apply", note_body=body, extra=plan)
         conflict = self._lock_conflict(inv.name, cr_id, sha, user)
         if conflict:
             return self._refuse("apply", cr_id, inv.name, sha, [conflict])
         # Exactly the plan's limit: the scope's, or the run limit a `/ferry plan --limit` recorded (#102).
         run_limit = plan.get("run_limit") if "user_limit" in plan else plan.get("limit")
-        run = self.runner.run(RunRequest(self.cfg.playbook, inv.path, run_limit, check=False, diff=True))
+        run = self.runner.run(RunRequest(self.cfg.playbook, inv.path, run_limit, check=False, diff=True,
+                                         tags=plan.get("tags"), skip_tags=plan.get("skip_tags")))
         meta = {"v": 1, "inventory": inv.name, "sha": sha, "limit": plan.get("limit"), "ok": run.clean,
                 "at": self.clock(), "user": user, "counts": run.counts()}
+        for key in ("tags", "skip_tags"):
+            if key in plan:
+                meta[key] = plan[key]
         if "user_limit" in plan:
             meta["user_limit"], meta["run_limit"] = plan.get("user_limit"), run_limit
         body = render.apply_comment(inv.name, sha, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,

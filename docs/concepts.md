@@ -89,6 +89,36 @@ example `all:!printer-2` when one host is down on purpose and would make every p
 Check mode is not a sandbox. A plan runs the change's own playbooks with real SSH access. See the
 [security model](security.md#a-plan-runs-the-changes-code).
 
+### Selecting tasks in a plan
+
+`/ferry plan --tags dns --skip-tags telemetry` narrows the tasks Ansible runs, independently of
+`--limit` (hosts). For a fleet with unrelated drift, a change to one role can plan and apply
+only that role's tasks on the hosts its scope targets. Both options also accept `--tags=LIST`
+and `--skip-tags=LIST`; the GitLab CI driver uses `ferry plan --tags/--skip-tags` or
+`FERRY_TAGS` / `FERRY_SKIP_TAGS`.
+
+- Validation is shared with `ferry run`: at most 1024 characters per list, comma-separated
+  ASCII names beginning with a letter, digit or underscore, followed by letters, digits,
+  underscores, dots or hyphens. No empty items, whitespace, templates or leading hyphens.
+  Invalid selections are refused before credentials. Order and duplicates are preserved.
+- The trusted plan record includes both exact lists. **Apply takes neither option** and uses
+  exactly the latest plan's selection, alongside its limit. A plan changed during the service's
+  apply precheck/credential step is refused; review the new plan before retrying apply.
+  Existing approval, head, config, age, scope and lock gates still apply.
+- Both result comments label task selection as partial and display tags and skip-tags (including
+  defaults). Job history retains the lists; they are never metric labels. A multi-inventory
+  result retains each inventory's selection in the service audit log.
+- Autoplans never inherit tag selection; a push plans the whole playbook again. Drift always
+  checks the whole playbook, unaffected by a PR's tags. The CI driver also ignores task selectors
+  in `push` and `merge_request_event` pipelines (unlike host limits); use a comment-triggered,
+  terminal or manual pipeline plan for explicit task selection.
+- As with `ferry run`, these are ordinary Ansible selectors, **not authorization**. Special tags
+  retain their native semantics: `always` tasks normally still run unless skipped; `never` tasks
+  stay excluded by default but can run when explicitly selecting `never` or another tag on that
+  task. `--skip-tags` still excludes matching tasks. No additional ferry policy is imposed.
+  Dynamic includes follow Ansible's tag inheritance rules; select/tag them appropriately.
+  Check mode is not a sandbox and tags can skip guard tasks; credentials are not narrowed.
+
 ## Apply gates
 
 Every gate is checked at apply time against the code host's live state. Under `ferry serve` the

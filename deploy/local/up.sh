@@ -114,12 +114,14 @@ YAML
 YAML
   cat > roles/motd/tasks/main.yml <<'YAML'
 - name: Write the motd
+  tags: [motd]
   ansible.builtin.copy:
     dest: /etc/motd
     content: "{{ motd_text }}\n"
 
 # Proves the vault password reached the job: the value is vaulted in host_vars.
 - name: Write the vaulted secret
+  tags: [vault]
   ansible.builtin.copy:
     dest: /etc/lab-secret
     content: "{{ lab_secret }}\n"

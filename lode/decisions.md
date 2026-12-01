@@ -272,6 +272,22 @@ could drift from the reviewed default branch and keep authorizing stale inventor
 Startup checks the trusted config, and every run fetches it again; missing config fails closed.
 See [operator-runs.md](operator-runs.md#run-only-service) and [summary.md](summary.md).
 
+## Plan task selection is reviewed intent, never an apply override
+
+Explicit `/ferry plan --tags/--skip-tags` uses the operator-run validator and preserves each list
+exactly in the trusted marker. Apply takes no selectors; its runner uses the marker's lists.
+The service snapshots the prechecked plan and refuses a changed record after credentials, rather
+than silently applying a different selection. Old markers without tag fields still mean default
+Ansible task selection. Plan and apply comments identify partial selection; existing job columns
+hold lists and multi-inventory result logs retain per-inventory selection, with no metric labels.
+Autoplan and drift never inherit selectors. The CI driver ignores selectors in automatic push/MR
+pipelines, unlike FERRY_LIMIT: task-selection carryover must not make an autoplan partial.
+Unlike host limits, tags need no host-resolution run:
+Ansible interprets them directly (also in the executor). Native `always` and `never` semantics
+match `ferry run`, not a new ferry policy; tags can skip guards and do not restrict credentials.
+See [task selection](../docs/concepts.md#selecting-tasks-in-a-plan),
+[security](../docs/security.md#partial-task-plans), and [summary](summary.md).
+
 ## Plan limits are resolved by Ansible, recorded as a run limit, and never given at apply
 #102, 2026-12-01: one host down on purpose made every MR plan unclean. `/ferry plan --limit PATTERN`
 narrows a plan; apply takes no limit. ferry checks only the characters (no `@` limit file, no
