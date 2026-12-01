@@ -23,7 +23,7 @@ def transport(monkeypatch, info=None, error=None):
 
 @pytest.mark.parametrize('version,features', [(2, ['example.feature']), (3, ['example.feature', 'future.feature'])])
 def test_feature_not_api_equality_and_invocation_cache(monkeypatch, version, features):
-    calls = transport(monkeypatch, dict(api=version, version='0.6.0', features=features))
+    calls = transport(monkeypatch, dict(api=version, version='0.6.0', features=[*features, 'run.known_hosts']))
     monkeypatch.setitem(api.REQUIREMENTS, ('run', 'example'), ('example.feature', 'upgrade the service or drop --example'))
     args = SimpleNamespace(service='https://ferry.example.com', example='yes')
     contract = api.check_requirements('run', args)
@@ -115,3 +115,10 @@ def test_limit_requires_checked_feature_before_git(monkeypatch):
     with pytest.raises(operator.OperatorError, match='lacks run.limit_checked'):
         operator.run(SimpleNamespace(repo='.', service='https://ferry.example.com',
                                     insecure_http=False, limit='web-1'))
+
+
+def test_base_run_requires_trusted_host_key_response_before_git(monkeypatch):
+    transport(monkeypatch, dict(api=4, version='0.8.0', features=['run.tags', 'run.skip_tags', 'run.limit_checked']))
+    monkeypatch.setattr(operator, 'verified_sha', lambda *a: pytest.fail('git reached'))
+    with pytest.raises(operator.OperatorError, match='lacks run.known_hosts'):
+        operator.run(SimpleNamespace(repo='.', service='https://ferry.example.com', insecure_http=False))

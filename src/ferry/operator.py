@@ -13,6 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .ssh import host_key_env, MAX_KNOWN_HOSTS
 from .run_tags import validate_tags
 from . import limits
 from .runner import ferry_ansible_env, AnsibleRunner
@@ -194,6 +195,17 @@ def run(args):
                 if resolved is not None and (result.get('limit_hosts') != resolved.hosts
                         or result.get('inventory_path') != selected_inventory.path):
                     raise OperatorError('service did not confirm checked --limit; not running')
+                # Mandatory negotiated response: pins come from the service's trusted branch,
+                # never from this operator's (possibly non-default) checkout.
+                if "known_hosts" not in result:
+                    raise OperatorError('service did not return trusted host keys; not running')
+                host_keys = result['known_hosts']
+                if host_keys is not None:
+                    if (not isinstance(host_keys, str) or not host_keys.strip()
+                            or len(host_keys.encode('utf-8')) > MAX_KNOWN_HOSTS):
+                        raise OperatorError('invalid trusted host keys; not running')
+                    if getattr(args, 'no_host_key_checking', False):
+                        raise OperatorError('--no-host-key-checking conflicts with configured ssh.known_hosts')
                 print(f'ferry run: {run_id} ({"apply" if args.apply else "check"})', flush=True)
                 (tmp / 'id_ed25519-cert.pub').write_text(result['certificate'])
                 vault = tmp / 'vault-password'
@@ -223,6 +235,10 @@ def run(args):
                     env['ANSIBLE_REMOTE_USER'] = result['ssh_user']
                 if result['vault_password']:
                     env['ANSIBLE_VAULT_PASSWORD_FILE'] = str(vault)
+                if host_keys is not None:
+                    pinned = tmp / 'known_hosts'
+                    pinned.write_bytes(host_keys.encode('utf-8'))
+                    env.update(host_key_env(pinned))
                 known = Path.home() / '.ssh' / 'known_hosts'
                 if known.is_file():
                     (tmp / '.ssh').mkdir(mode=0o700)

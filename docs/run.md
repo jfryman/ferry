@@ -388,3 +388,16 @@ failed and wipe the key. The actual playbook retains the original pattern and ch
 Dynamic inventory changes between resolution and execution remain possible: this is intent, not
 an authorization or immutable-host boundary. Logs keep the resolved list; `/jobs` keeps only a count.
 Invalid character refusals log `limit_invalid=true`, never the invalid raw value.
+
+### Repository-managed SSH host keys
+
+Set `ssh.known_hosts: ssh/known_hosts` in default-branch `ferry.yaml` and commit that file
+with pinned keys or `@cert-authority` lines. The service validates it before signing and sends
+its exact contents to the CLI. The CLI writes a per-run temporary copy and enables strict
+checking against only that file, without changing `/etc/ssh` or the operator's `~/.ssh`.
+Neither a PR's pins nor the local checkout can replace the default-branch file.
+Missing/empty/invalid configured files fail closed before signing. Unset keeps today's
+system/user known-hosts behavior. `--no-host-key-checking` cannot override configured pins:
+the CLI refuses before launching Ansible (a short-lived certificate may already be issued).
+Upgrade the service to API 5 (`run.known_hosts`) before using this CLI; base runs also require
+that feature so an old service cannot silently omit a configured trust policy.

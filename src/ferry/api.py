@@ -8,9 +8,10 @@ from functools import cached_property
 
 from . import __version__
 
-API = 4
+API = 5
 # The sole advertised-feature registry: capability -> service predicate.
 FEATURES = {
+    'run.known_hosts': lambda service: True,
     'run.limit_checked': lambda service: True,
     'run.skip_tags': lambda service: True,
     'run.tags': lambda service: True,
@@ -21,6 +22,7 @@ REQUIREMENTS = {
     ('run', 'limit'): ('run.limit_checked', 'upgrade the service or drop --limit'),
     ('run', 'skip_tags'): ('run.skip_tags', 'upgrade the service or drop --skip-tags'),
     ('run', 'tags'): ('run.tags', 'upgrade the service or drop --tags'),
+    ('run', None): ('run.known_hosts', 'upgrade the service to provide trusted host-key configuration'),
 }
 
 

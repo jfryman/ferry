@@ -7,6 +7,11 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 ### Added
 
 - **Load service secrets directly from OpenBao** (#111): exclusive `_OPENBAO` sources for App key, webhook secret and GitLab token. Restart to rotate; no API contract change.
+- **SSH host pins can live in the config repository** (#112): `ssh.known_hosts` selects a default-branch file for service/executor jobs and `ferry run`, including host CA entries. No scheduler mount or `/etc/ssh` write is needed; unset preserves current SSH behavior. The new config schema changes plan digests: re-plan existing changes.
+
+### Changed
+
+- **Breaking:** **Upgrade the service before the operator CLI** (#112): API 5 `run.known_hosts` returns trusted host pins (or null); every new CLI run requires this capability so older services cannot silently omit configured pins. Configured pins conflict with the lab `--no-host-key-checking` flag.
 
 ## [0.8.0] - 2026-12-01
 

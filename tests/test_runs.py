@@ -750,3 +750,30 @@ def test_checked_limit_inventory_mismatch_never_mints(api, path):
     assert api.request(data={**api.payload, 'limit_hosts': ['web-1'],
                              'limit_inventory_path': path})[0] == 409
     assert_not_minted(api)
+
+
+@pytest.mark.parametrize('content', [None, '', ' \n'])
+def test_configured_host_keys_missing_or_empty_never_mint(api, content):
+    trusted = api.main.return_value[0]
+    p = trusted / 'ferry.yaml'
+    p.write_text(p.read_text() + 'ssh:\n  known_hosts: pins\n')
+    if content is not None:
+        (trusted / 'pins').write_text(content)
+    status, body = api.request()
+    assert status == 503 and 'ssh.known_hosts' in body['error']
+    assert_not_minted(api)
+
+
+def test_trusted_host_ca_returned_unchanged(api):
+    trusted = api.main.return_value[0]
+    p = trusted / 'ferry.yaml'
+    p.write_text(p.read_text() + 'ssh:\n  known_hosts: pins\n')
+    ca = '@cert-authority *.example.com ssh-ed25519 AAAAexample CA\r\n'
+    (trusted / 'pins').write_bytes(ca.encode())
+    status, body = api.request()
+    assert status == 201 and body['known_hosts'] == ca
+
+
+def test_unconfigured_host_keys_return_null(api):
+    status, body = api.request()
+    assert status == 201 and body['known_hosts'] is None

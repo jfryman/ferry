@@ -224,3 +224,16 @@ When ferry cannot determine something, it refuses. This is a rule, and changes m
   `/jobs` off public routes.
 - **One instance.** The lock store is a single SQLite file. Losing it frees every lock.
 - **Redaction is pattern-based.** It cannot recognise a transformed secret. Use `no_log`.
+
+## Repository-managed host trust
+
+`ssh.known_hosts` is read from the trusted default-branch checkout alongside `ferry.yaml`,
+never from the change head. Its relative path cannot escape the checkout, including through
+symlinks. A missing or empty configured file refuses before OpenBao login/signing. Service
+and executor runs use that file without copying anything into `/etc/ssh`; operator runs get
+an exact snapshot from the service over the authenticated API and a per-run local file.
+Pinned public host keys and OpenSSH `@cert-authority` host-CA entries are both supported.
+With pins configured, strict checking uses only that file; global known-hosts are disabled.
+The lab `--no-host-key-checking` flag conflicts with configured pins, never weakens them.
+Repository Ansible code is still trusted to execute (and can override connection variables);
+this does not sandbox playbooks or narrow an issued SSH certificate's authority.

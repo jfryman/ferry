@@ -55,6 +55,7 @@ from typing import Callable
 from . import config as config_mod
 from . import limits as limits_mod, render
 from .credentials import OpenBao, job_credentials
+from .ssh import known_hosts, host_key_env
 from .engine import Engine
 from .locks import LockStore, Lock
 from .runner import AnsibleRunner
@@ -976,6 +977,7 @@ class Service:
                                 f"after the `/ferry {job.action}` comment")
         main_dir, _ = self.workspace.main(self.settings.default_branch)
         cfg = config_mod.load(main_dir / "ferry.yaml")  # from the default branch, never the PR
+        host_env = host_key_env(known_hosts(cfg, main_dir)[0])
         self._redactor(cfg, {})  # the error report masks ferry.yaml's patterns from here on
         self._learn(cfg)
         # Only PRs into the default branch or ferry.yaml's base_branches (#22): checked before the PR
@@ -985,7 +987,7 @@ class Service:
             raise NotHandled(why.replace("MR", self.noun))
         checkout = self.workspace.pull_request(job.pr, job.sha)
         try:
-            env = self._collections(checkout)
+            env = {**self._collections(checkout), **host_env}
             invs = [job.inventory] if job.inventory else [i.name for i in cfg.inventories]
             outcomes: dict = {}
             culprit, why = None, ""
@@ -1066,7 +1068,8 @@ class Service:
         main_dir, sha = self.workspace.main(self.settings.default_branch)
         cfg = config_mod.load(main_dir / "ferry.yaml")
         self._learn(cfg)
-        env = self._collections(main_dir)
+        host_env = host_key_env(known_hosts(cfg, main_dir)[0])
+        env = {**self._collections(main_dir), **host_env}
         results = {}
         for inv in cfg.inventories:
             held = self.locks.try_acquire(Lock(inv.name, "drift", sha, "schedule", self.clock()))

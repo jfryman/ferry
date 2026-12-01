@@ -54,7 +54,33 @@ redact:
 | `inventories` | one inventory named `default` at `inventory` | See [Inventories](#inventories). At least one is required. |
 | `base_branches` | `[]` | Branches, besides the default branch, that changes may target. Changes into any other branch are never planned or applied. |
 | `max_comment_chars` | `60000` | Upper bound on the size of a comment ferry posts |
-| `apply`, `scope`, `drift`, `guard`, `policy`, `redact` | | Sections below |
+| `apply`, `scope`, `drift`, `guard`, `policy`, `redact`, `ssh` | | Sections below |
+
+### `ssh`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `known_hosts` | unset | Repository-relative file containing pinned SSH host keys or `@cert-authority` lines. Absolute paths, traversal and symlinks escaping the repository are refused. |
+
+```yaml
+ssh:
+  known_hosts: ssh/known_hosts
+```
+
+Under `ferry serve`, both the path and file come from the **trusted default branch**, never
+from a PR head. Every service job (plan/apply/drift, including the executor) gets
+`ANSIBLE_HOST_KEY_CHECKING=True` and SSH options `UserKnownHostsFile=<trusted path>`,
+`GlobalKnownHostsFile=/dev/null`, `StrictHostKeyChecking=yes` through
+`ANSIBLE_SSH_COMMON_ARGS`. No `/etc/ssh` writes are needed. Configured files must be readable,
+nonempty UTF-8, at most 256 KiB; validation happens before credential issuance.
+The CI driver uses its own checkout, consistent with its existing config trust model.
+
+`ferry run` receives the exact default-branch file contents from the service, uses a temporary
+local copy, and never consults the PR/local checkout for these pins. This requires API 5
+`run.known_hosts`; upgrade the service before the CLI. `--no-host-key-checking` conflicts with
+configured pins and refuses before Ansible; the service may already have issued the short-lived
+certificate. With the key unset, existing system/user host-key behavior and the lab flag are
+unchanged. Adding this schema section changes the config digest: re-plan existing changes.
 
 ### Inventories
 

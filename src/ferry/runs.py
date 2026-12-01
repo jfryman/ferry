@@ -295,6 +295,11 @@ class Runs:
             if svc.settings.mode == 'run-only' and not (main / 'ferry.yaml').is_file():
                 raise RunError(503, 'trusted config unavailable')
             cfg = config.load(main / 'ferry.yaml')
+            from .ssh import known_hosts
+            try:
+                _, host_keys = known_hosts(cfg, main)
+            except ValueError as error:
+                raise RunError(503, str(error)) from None
         # An apply runs only the reviewed default-branch head (the CLI analogue of refusing a stale
         # PR plan). Check mode may name any published SHA. The SHA is still a client assertion.
         if data['mode'] == 'apply' and data['sha'] != head:
@@ -383,7 +388,7 @@ class Runs:
                 self.inflight.discard(rid)
             return dict(run_id=rid, limit_hosts=limit_hosts, tags=run['tags'], skip_tags=run['skip_tags'], certificate=cert, vault_password=password,
                         lease_expires_at=run['lease_expires_at'], inventory_path=inv.path,
-                        ssh_user=svc.settings.ssh_user)
+                        ssh_user=svc.settings.ssh_user, known_hosts=host_keys)
         except BaseException:
             with self.mutex:
                 svc.locks.release(inv.name, holder)

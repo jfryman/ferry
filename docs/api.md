@@ -2,8 +2,8 @@
 
 [Operator runs](run.md) · [Configuration](configuration.md)
 
-`GET /api/version` is unauthenticated and returns `{"api": 4, "version": "0.8.0",
-"features": ["run.limit_checked", "run.skip_tags", "run.tags"]}`. Every `/api/` response, including errors, carries `Ferry-API: 4`.
+`GET /api/version` is unauthenticated and returns `{"api": 5, "version": "0.8.0",
+"features": ["run.known_hosts", "run.limit_checked", "run.skip_tags", "run.tags"]}`. Every `/api/` response, including errors, carries `Ferry-API: 5`.
 The package version (a PEP 440 string, e.g. `0.6.0`, `0.6.0rc1`, `0.6.0.dev3`) and the API integer are independent; the CLI only checks that it is a short printable version string, never compares it. A service without this endpoint
 (404) is API 1 with no features; its package version is unknown.
 
@@ -13,6 +13,7 @@ The package version (a PEP 440 string, e.g. `0.6.0`, `0.6.0rc1`, `0.6.0.dev3`) a
 | 2 | 0.6.0+ | `run.tags`; `serve.run_only` in run-only mode | 0.6.0 for capability negotiation; 0.4.0 for base operator runs |
 | 3 | (no release; folded into 0.8.0) | API 2 features plus `run.skip_tags` | capability-aware CLI; skipping tags requires `run.skip_tags` |
 | 4 | 0.8.0+ | API 3 features plus `run.limit_checked` | capability-aware CLI; checked limits require `run.limit_checked` |
+| 5 | Unreleased | API 4 features plus `run.known_hosts` | New CLI requires `run.known_hosts` for every operator run; upgrade service first |
 
 Bump the API integer on **any request or response contract change**. New optional
 capabilities also add a stable feature name to the single `ferry.api.FEATURES` registry.
@@ -68,3 +69,12 @@ It requires `limit` and `limit_inventory_path`; the service compares that path t
 before signing, refusing mismatches. Older clients may still omit it: resolution is client-asserted, not attestation.
 Full host lists stay in the private `ferry.runs` log; `/jobs` adds only `limit_host_count` alongside
 its existing `limit`. API 4 changes the start request and 201 response contracts, not package versions.
+
+
+API 5 adds a required `known_hosts` field to the successful start response: exact trusted
+UTF-8 file contents when `ssh.known_hosts` is configured, otherwise JSON null. Missing, empty
+or invalid configured files refuse before signing. A new CLI requires `run.known_hosts` for
+all runs, not just an optional flag: it cannot know whether the service has pins configured
+before negotiation. Missing/malformed confirmation never launches Ansible. This is a response
+contract change (not merely a config addition), so it bumps the API integer. Older CLIs may
+ignore the field and do not enforce repository pins; upgrade both service and CLI to use it.

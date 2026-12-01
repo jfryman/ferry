@@ -1689,7 +1689,7 @@ def test_api_version_and_error_headers(http, world, mode):
     http = f'http://{http[0]}:{http[1]}'
     with urllib.request.urlopen(http + '/api/version') as response:
         assert response.headers['Ferry-API'] == str(API)
-        features = ['run.limit_checked', 'run.skip_tags', 'run.tags'] + (['serve.run_only'] if mode == 'run-only' else [])
+        features = ['run.known_hosts', 'run.limit_checked', 'run.skip_tags', 'run.tags'] + (['serve.run_only'] if mode == 'run-only' else [])
         assert json.load(response) == dict(api=API, version=__version__, features=features)
     for path, status in [('/api/missing', 404), ('/api/version?unexpected=1', 400)]:
         with pytest.raises(urllib.error.HTTPError) as error:

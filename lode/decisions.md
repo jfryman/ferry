@@ -322,3 +322,17 @@ Use `_OPENBAO` beside existing `_FILE`/inline names, with exactly one source per
 Read KV v2 once with the existing workload login; revoke immediately, retain values only in
 memory, restart for rotation. Startup retries transport/5xx only and suppresses upstream
 error bodies. This is service configuration, not an HTTP API contract change.
+
+## SSH host pins belong to trusted repository configuration
+James, 2026-12-01: deployments should need no wrapper scripts or templated files. Put one
+repository-wide `ssh.known_hosts` file alongside default-branch configuration, rather than
+per-inventory copies or scheduler-written `/etc/ssh` files. Reject escaping, absent or empty
+files before signing. Services/executors use the shared trusted checkout; operator starts
+return an exact snapshot which the CLI materializes in its temporary run directory.
+Host CA entries pass through unchanged. Configured pins require strict checking and conflict
+with the lab bypass flag; unset preserves existing SSH behavior. API 5 `run.known_hosts`
+is necessary because the operator start response changes; new CLIs require it for base runs
+too, otherwise an old service could silently omit policy. Upgrade service before CLI; old
+CLIs cannot enforce these pins. Adding the config schema invalidates old plan digests.
+See [configuration](../docs/configuration.md#ssh), [API](../docs/api.md), and
+[operator runs](operator-runs.md).
