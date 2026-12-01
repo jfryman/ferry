@@ -58,7 +58,8 @@ def _vcs_kind(args) -> str:
 def build_engine(args, need_vcs: bool = True) -> Engine:
     repo = Path(args.repo).resolve()
     cfg = config_mod.load(repo / args.config)
-    runner = AnsibleRunner(repo, cfg.guard.busy_marker)
+    from .ssh import known_hosts, host_key_env
+    runner = AnsibleRunner(repo, cfg.guard.busy_marker, env=host_key_env(known_hosts(cfg, repo)[0]))
     vcs = locks = None
     if need_vcs and _vcs_kind(args) == "github":
         repo_name = args.project or _env("FERRY_GITHUB_REPO") or _env("GITHUB_REPOSITORY")

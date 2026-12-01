@@ -93,11 +93,11 @@ def test_operator_redacts_both_streams_and_preserves_exit(tmp_path, monkeypatch,
         def read(self, *args):
             return json.dumps(dict(run_id='a'*32, certificate=cert,
                 vault_password=password, lease_expires_at=time.time()+300,
-                inventory_path='inventory')).encode()
+                known_hosts=None, inventory_path='inventory')).encode()
     class Opener:
         def open(self, request, **kw):
             if request.get_method() == "GET":
-                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags","run.limit_checked"]}'))
+                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags","run.limit_checked","run.known_hosts"]}'))
             requests.append(json.loads(request.data))
             return Response()
     monkeypatch.setattr(operator.urllib.request, 'build_opener', lambda *args: Opener())
@@ -142,12 +142,12 @@ def run_operator(tmp_path, monkeypatch, body, extra_bin=None, opener=None, **ove
         def __exit__(self, *args): pass
         def read(self, *args):
             return json.dumps(dict(run_id='a'*32, certificate='cert-test-only', vault_password='',
-                lease_expires_at=time.time()+300, inventory_path='inventory',
+                lease_expires_at=time.time()+300, known_hosts=overrides.get('known_hosts'), inventory_path='inventory',
                 tags=overrides.get('tags'), skip_tags=overrides.get('skip_tags'), limit_hosts=overrides.get('limit_hosts'))).encode()
     class Opener:
         def open(self, request, **kw):
             if request.get_method() == "GET":
-                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags","run.limit_checked"]}'))
+                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags","run.limit_checked","run.known_hosts"]}'))
             requests.append(json.loads(request.data))
             return Response()
     monkeypatch.setattr(operator.urllib.request, 'build_opener', lambda *args: opener or Opener())
@@ -212,7 +212,7 @@ def test_refusal_reason_reaches_the_operator(tmp_path, monkeypatch):
     class Refusing:
         def open(self, request, **kw):
             if request.get_method() == 'GET':
-                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags","run.limit_checked"]}'))
+                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags","run.limit_checked","run.known_hosts"]}'))
             raise http_error(409, 'application/json', b'{"error": "inventory locked"}')
     with pytest.raises(operator.OperatorError) as e:
         run_operator(tmp_path, monkeypatch, 'sys.exit(0)\n', opener=Refusing())
@@ -303,7 +303,7 @@ def test_unconfirmed_tags_finish_failed_without_ansible(tmp_path, monkeypatch, c
     class Opener:
         def open(self, request, **kw):
             if request.get_method() == 'GET':
-                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags","run.limit_checked"]}'))
+                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags","run.limit_checked","run.known_hosts"]}'))
             requests.append((request.full_url, json.loads(request.data)))
             return Response()
     with pytest.raises(OperatorError, match='service did not record --tags'):
@@ -357,7 +357,7 @@ def test_unconfirmed_skip_tags_finish_failed_without_ansible(tmp_path, monkeypat
     class Opener:
         def open(self, request, **kw):
             if request.get_method() == 'GET':
-                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags"]}'))
+                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags","run.known_hosts"]}'))
             requests.append((request.full_url, json.loads(request.data)))
             return Response()
     with pytest.raises(OperatorError, match='service did not record --skip-tags'):
@@ -486,11 +486,36 @@ def test_unconfirmed_checked_limit_cleans_up(tmp_path, monkeypatch, confirmation
     class Opener:
         def open(self, request, **kw):
             if request.get_method() == 'GET':
-                return closing(BytesIO(b'{"api":3,"version":"0.7.0","features":["run.limit_checked"]}'))
+                return closing(BytesIO(b'{"api":3,"version":"0.7.0","features":["run.limit_checked","run.known_hosts"]}'))
             requests.append((request.full_url, json.loads(request.data)))
-            return closing(BytesIO(json.dumps(dict(run_id='a'*32, inventory_path='inventory',
+            return closing(BytesIO(json.dumps(dict(run_id='a'*32, known_hosts=None, inventory_path='inventory',
                                                    limit_hosts=confirmation)).encode()))
     with pytest.raises(OperatorError, match='did not confirm checked --limit'):
         run_operator(tmp_path, monkeypatch, 'sys.exit(99)\n', opener=Opener(), limit='web-1')
     assert requests[-1][0].endswith('/finish') and requests[-1][1]['ok'] is False
     assert keys and all(not key.exists() for key in keys)
+
+
+@pytest.mark.parametrize('lab_flag', [False, True])
+def test_trusted_pins_pass_to_local_ssh_unchanged(tmp_path, monkeypatch, capsys, lab_flag):
+    from ferry.operator import OperatorError
+    ca = '@cert-authority *.example.com ssh-ed25519 AAAAexample CA\r\n'
+    body = '''import shlex
+from pathlib import Path
+args = shlex.split(os.environ['ANSIBLE_SSH_COMMON_ARGS'])
+pins = Path(args[1].split('=', 1)[1])
+assert pins.read_bytes() == ''' + repr(ca.encode()) + '''
+assert 'GlobalKnownHostsFile=/dev/null' in args
+assert 'StrictHostKeyChecking=yes' in args
+assert os.environ['ANSIBLE_HOST_KEY_CHECKING'] == 'True'
+print('pinned host CA verified')
+'''
+    if lab_flag:
+        with pytest.raises(OperatorError, match='conflicts with configured ssh.known_hosts'):
+            run_operator(tmp_path, monkeypatch, 'sys.exit(99)\n', known_hosts=ca,
+                         no_host_key_checking=True)
+    else:
+        rc, requests = run_operator(tmp_path, monkeypatch, body, known_hosts=ca)
+        assert rc == 0
+        assert 'pinned host CA verified' in capsys.readouterr().out
+        assert requests[-1]['ok'] is True

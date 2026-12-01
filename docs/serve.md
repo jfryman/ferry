@@ -60,7 +60,8 @@ worker thread runs the jobs in order.
   container has.
 - **A reverse proxy** in front. Only some paths may be public. See
   [edge routing](#http-endpoints-and-edge-routing).
-- **`known_hosts`** mounted at `/etc/ssh/ssh_known_hosts` in the container that runs the playbooks.
+- **Host keys**: commit a file and set `ssh.known_hosts` in default-branch `ferry.yaml`, or retain
+  the existing `/etc/ssh/ssh_known_hosts` mount when the key is unset.
 
 ## Container image
 
@@ -94,7 +95,8 @@ The service listens on port 8080 (`FERRY_LISTEN`, default `0.0.0.0:8080`). The i
 calls `/healthz`.
 
 **Host keys are checked.** Without that, anything answering on a host's address would receive an
-apply's payload, including values decrypted with the vault password. Mount a `known_hosts` file
+apply's payload, including values decrypted with the vault password. Set `ssh.known_hosts`
+in default-branch `ferry.yaml` to avoid scheduler-injected files, or mount a `known_hosts` file
 with pinned keys, or with `@cert-authority` lines if your hosts have signed host certificates.
 
 ## Minimal configuration

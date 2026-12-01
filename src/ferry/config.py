@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import yaml
 
@@ -122,7 +122,13 @@ class PolicyConfig:
 
 
 @dataclass
+class SSHConfig:
+    known_hosts: str | None = None
+
+
+@dataclass
 class Config:
+    ssh: SSHConfig = field(default_factory=SSHConfig)
     playbook: str = "site.yml"
     inventories: list[InventoryConfig] = field(
         default_factory=lambda: [InventoryConfig("default", "inventory")]
@@ -196,13 +202,18 @@ def load(path: str | Path) -> Config:
     for key, value in raw.items():
         if key == "inventories":
             cfg.inventories = [InventoryConfig(**i) for i in value]
-        elif key in ("scope", "redact", "apply", "guard", "drift", "policy"):
+        elif key in ("scope", "redact", "apply", "guard", "drift", "policy", "ssh"):
             sub = getattr(cfg, key)
             setattr(cfg, key, _merge(type(sub), value))
         elif hasattr(cfg, key):
             setattr(cfg, key, value)
         else:
             raise ValueError(f"ferry.yaml: unknown key {key!r}")
+    known = cfg.ssh.known_hosts
+    if known is not None and (not isinstance(known, str) or not known.strip()
+            or "\\" in known or PurePosixPath(known).is_absolute()
+            or any(ord(c) < 32 for c in known) or ".." in PurePosixPath(known).parts):
+        raise ValueError("ferry.yaml: ssh.known_hosts must be a repository-relative path without traversal")
     if not cfg.inventories:
         raise ValueError("ferry.yaml: at least one inventory is required")
     for inv in cfg.inventories:

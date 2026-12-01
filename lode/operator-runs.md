@@ -87,3 +87,13 @@ against its pinned local inventory before key generation/identity/signing. API 4
 `run.limit_checked` gates the flag and echoes client-asserted hosts. Private logs retain the list;
 `/jobs` adds only `limit_host_count`. No host match means no run starts. Inventory plugins execute
 locally without run credentials; the submitted inventory path must match trusted config before signing. See [API](../docs/api.md).
+
+## Trusted SSH host pins
+
+API 5 `run.known_hosts`: service validates default-branch `ssh.known_hosts` before signing,
+returns exact contents (null if unset), and the CLI creates a temporary local file for strict
+SSH checks. New CLIs require the feature for every run. Old CLIs ignore pins: upgrade both
+sides; service first. Configured pins and `--no-host-key-checking` conflict before local
+Ansible execution, though the service may already have issued the certificate.
+See [decision](decisions.md#ssh-host-pins-belong-to-trusted-repository-configuration) and
+[API contract](../docs/api.md).
