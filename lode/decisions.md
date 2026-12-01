@@ -297,3 +297,12 @@ operation. Rejected: package-version comparisons or accepting unknown fields for
 features allow a newer service without requiring equal API integers. Keep the tags response echo
 as an independent safeguard when tag selection lands. See [API contract](../docs/api.md) and
 [operator runs](operator-runs.md).
+
+
+## Operator skip tags preserve ordinary Ansible intent
+James, 2026-12-01: routine applies exclude a telemetry role, while verification runs select only
+verification tags and narrow checks use check/diff first. `--skip-tags` mirrors `--tags`: shared
+validation, one argv value, exact persisted list and service echo. API 3 `run.skip_tags` prevents
+older services silently ignoring that intent. It is not authorization: operators can skip
+repository guards and certificates are unchanged. See [operator runs](operator-runs.md) and
+[API](../docs/api.md).

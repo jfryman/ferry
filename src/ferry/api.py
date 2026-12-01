@@ -8,14 +8,18 @@ from functools import cached_property
 
 from . import __version__
 
-API = 2
+API = 3
 # The sole advertised-feature registry: capability -> service predicate.
 FEATURES = {
+    'run.skip_tags': lambda service: True,
     'run.tags': lambda service: True,
     'serve.run_only': lambda service: service.settings.mode == 'run-only',
 }
 # A command/flag declares its requirement here: (command, attribute) -> (feature, remedy).
-REQUIREMENTS = {('run', 'tags'): ('run.tags', 'upgrade the service or drop --tags')}
+REQUIREMENTS = {
+    ('run', 'skip_tags'): ('run.skip_tags', 'upgrade the service or drop --skip-tags'),
+    ('run', 'tags'): ('run.tags', 'upgrade the service or drop --tags'),
+}
 
 
 class ContractError(RuntimeError):

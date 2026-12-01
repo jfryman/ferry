@@ -674,3 +674,43 @@ def test_current_cli_request_bodies_accepted(api):
     assert api.request(f"/api/runs/{run['run_id']}/lease", {})[0] == 200
     assert api.request(f"/api/runs/{run['run_id']}/finish",
                        dict(ok=True, counts={}, changed_hosts=[])) == (200, {'ok': True})
+
+
+@pytest.mark.parametrize('tags', ['', ',web', 'web,', 'web,,db', 'web db', '--check', 'web;id',
+                                   'web\n', 'wéb', 'x'*1025, ['web'], 7])
+def test_invalid_skip_tags_never_mint(api, tags):
+    assert api.request(data={**api.payload, 'skip_tags': tags})[0] == 400
+    api.bao.login.assert_not_called()
+    assert api.locks.get('homelab') is None
+
+
+def test_exact_skip_tags_in_issued_and_finished_audit(api, caplog):
+    caplog.set_level('INFO', logger='ferry.runs')
+    tags = 'setup,web.deploy,cache-v2,setup'
+    status, run = api.request(data={**api.payload, 'skip_tags': tags})
+    assert status == 201
+    assert run['skip_tags'] == tags
+    assert api.svc.state.jobs()[0]['skip_tags'] == tags
+    assert f'skip_tags="{tags}"' in audit_lines(caplog, 'issued')[0]
+    assert api.request(f"/api/runs/{run['run_id']}/finish", {'ok': True})[0] == 200
+    assert api.svc.state.jobs()[0]['skip_tags'] == tags
+    assert f'skip_tags="{tags}"' in audit_lines(caplog, 'ok')[0]
+
+
+def test_invalid_skip_tags_audit_never_contains_raw_input(api, caplog):
+    caplog.set_level('INFO', logger='ferry.runs')
+    assert api.request(data={**api.payload, 'skip_tags': 'secret;invalid'})[0] == 400
+    lines = audit_lines(caplog, 'refused')
+    assert 'skip_tags_invalid=true' in lines[0]
+    assert 'secret;invalid' not in caplog.text
+
+
+def test_tags_and_skip_tags_are_independent_and_optional(api):
+    status, run = api.request(data={**api.payload, 'tags': 'verify,verify', 'skip_tags': 'telemetry'})
+    assert status == 201 and run['tags'] == 'verify,verify' and run['skip_tags'] == 'telemetry'
+    job = api.svc.state.jobs()[0]
+    assert job['tags'] == 'verify,verify' and job['skip_tags'] == 'telemetry'
+    assert api.request(f"/api/runs/{run['run_id']}/finish", {'ok': True})[0] == 200
+    status, run = api.request()
+    assert status == 201 and run['skip_tags'] is None
+    assert api.svc.state.jobs()[0]['skip_tags'] is None

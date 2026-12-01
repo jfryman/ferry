@@ -96,7 +96,7 @@ def test_operator_redacts_both_streams_and_preserves_exit(tmp_path, monkeypatch,
     class Opener:
         def open(self, request, **kw):
             if request.get_method() == "GET":
-                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags"]}'))
+                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags"]}'))
             requests.append(json.loads(request.data))
             return Response()
     monkeypatch.setattr(operator.urllib.request, 'build_opener', lambda *args: Opener())
@@ -141,11 +141,11 @@ def run_operator(tmp_path, monkeypatch, body, extra_bin=None, opener=None, **ove
         def read(self, *args):
             return json.dumps(dict(run_id='a'*32, certificate='cert-test-only', vault_password='',
                 lease_expires_at=time.time()+300, inventory_path='inventory',
-                tags=overrides.get('tags'))).encode()
+                tags=overrides.get('tags'), skip_tags=overrides.get('skip_tags'))).encode()
     class Opener:
         def open(self, request, **kw):
             if request.get_method() == "GET":
-                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags"]}'))
+                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags"]}'))
             requests.append(json.loads(request.data))
             return Response()
     monkeypatch.setattr(operator.urllib.request, 'build_opener', lambda *args: opener or Opener())
@@ -210,7 +210,7 @@ def test_refusal_reason_reaches_the_operator(tmp_path, monkeypatch):
     class Refusing:
         def open(self, request, **kw):
             if request.get_method() == 'GET':
-                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags"]}'))
+                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags"]}'))
             raise http_error(409, 'application/json', b'{"error": "inventory locked"}')
     with pytest.raises(operator.OperatorError) as e:
         run_operator(tmp_path, monkeypatch, 'sys.exit(0)\n', opener=Refusing())
@@ -301,7 +301,7 @@ def test_unconfirmed_tags_finish_failed_without_ansible(tmp_path, monkeypatch, c
     class Opener:
         def open(self, request, **kw):
             if request.get_method() == 'GET':
-                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags"]}'))
+                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags"]}'))
             requests.append((request.full_url, json.loads(request.data)))
             return Response()
     with pytest.raises(OperatorError, match='service did not record --tags'):
@@ -309,3 +309,84 @@ def test_unconfirmed_tags_finish_failed_without_ansible(tmp_path, monkeypatch, c
     assert requests[-1][0].endswith('/finish')
     assert requests[-1][1]['ok'] is False
     assert key_paths and all(not key.exists() for key in key_paths)
+
+
+def test_skip_tags_are_one_argv_value_and_exact_request(tmp_path, monkeypatch, capsys):
+    tags = 'setup,web.deploy,cache-v2,setup'
+    rc, requests = run_operator(tmp_path, monkeypatch,
+        'import json\nprint(json.dumps(sys.argv[1:]))\n', skip_tags=tags)
+    assert rc == 0
+    import json
+    argv = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert argv[argv.index('--skip-tags')+1] == tags
+    assert requests[0]['skip_tags'] == tags
+
+
+@pytest.mark.parametrize('tags', ['', ',web', 'web,', 'web,,db', 'web db', '--check', 'web;id',
+                                   'web\n', 'wéb', 'x'*1025, ['web'], 7])
+def test_invalid_skip_tags_refused_before_git_or_credentials(tags):
+    from types import SimpleNamespace
+    from ferry.operator import run
+    with pytest.raises(OperatorError, match='tags must'):
+        run(SimpleNamespace(skip_tags=tags))
+
+
+@pytest.mark.parametrize('confirmation', [None, 'other'])
+def test_unconfirmed_skip_tags_finish_failed_without_ansible(tmp_path, monkeypatch, confirmation):
+    import json
+    import ferry.operator as operator
+    requests = []
+    key_paths = []
+    original = operator.subprocess.Popen
+    def launch(cmd, **kw):
+        assert cmd[0] != 'ansible-playbook'
+        if cmd[0] == 'ssh-keygen':
+            key_paths.append(Path(cmd[-1]))
+        return original(cmd, **kw)
+    monkeypatch.setattr(operator.subprocess, 'Popen', launch)
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def read(self, *args):
+            result = {'run_id': 'a'*32}
+            if confirmation is not None:
+                result['skip_tags'] = confirmation
+            return json.dumps(result).encode()
+    class Opener:
+        def open(self, request, **kw):
+            if request.get_method() == 'GET':
+                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags"]}'))
+            requests.append((request.full_url, json.loads(request.data)))
+            return Response()
+    with pytest.raises(OperatorError, match='service did not record --skip-tags'):
+        run_operator(tmp_path, monkeypatch, 'sys.exit(99)\n', opener=Opener(), skip_tags='x')
+    assert requests[-1][0].endswith('/finish')
+    assert requests[-1][1]['ok'] is False
+    assert key_paths and all(not key.exists() for key in key_paths)
+
+
+@pytest.mark.parametrize('both', [False, True])
+def test_skip_tags_real_ansible(tmp_path, monkeypatch, capsys, both):
+    import ferry.operator as operator
+    import shutil
+    real_ansible = shutil.which('ansible-playbook')
+    original = operator.subprocess.Popen
+    def launch(cmd, **kw):
+        if cmd[0] == 'ansible-playbook':
+            repo = Path(kw['cwd'])
+            (repo/'site.yml').write_text("- hosts: localhost\n  gather_facts: false\n  connection: local\n  tasks:\n    - debug: {msg: KEEP_TASK}\n      tags: [chosen]\n    - debug: {msg: SKIP_TASK}\n      tags: [chosen, omitted]\n")
+            (repo/'inventory').write_text('localhost ansible_connection=local\n')
+            cmd = [real_ansible, *cmd[1:]]
+        return original(cmd, **kw)
+    monkeypatch.setattr(operator.subprocess, 'Popen', launch)
+    rc, requests = run_operator(tmp_path, monkeypatch, 'sys.exit(99)\n',
+                                skip_tags='omitted', tags='chosen' if both else None)
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert 'KEEP_TASK' in out and 'SKIP_TASK' not in out
+    assert requests[0]['skip_tags'] == 'omitted'
+
+
+def test_omitted_skip_tags_not_sent_to_older_service(tmp_path, monkeypatch):
+    rc, requests = run_operator(tmp_path, monkeypatch, 'sys.exit(0)\n')
+    assert rc == 0 and 'skip_tags' not in requests[0]

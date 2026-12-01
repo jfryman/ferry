@@ -68,6 +68,7 @@ ferry run -i staging --service https://ferry.example.com --limit web1 site.yml
 | `--limit PATTERN` | Passed to `ansible-playbook --limit` |
 | `--apply` | Run for real. Without it, the run is `--check --diff`. |
 | `--tags LIST` | Run only selected Ansible tags. Comma-separated names: ASCII letters/digits/underscore first, then letters/digits/underscore/dot/hyphen; no spaces or empty items, at most 1024 characters. The exact list is audited in `/jobs` and `ferry.runs`. Omit for all tasks; requires service feature `run.tags`; the CLI also refuses if the service does not confirm the exact tags. This is client-asserted intent, not a security boundary; Ansible special tags such as `all` and `always` retain their usual meaning. |
+| `--skip-tags LIST` | Skip selected Ansible tags; same bounded comma-list validation as `--tags`. Requires `run.skip_tags` and exact service confirmation; can be combined with `--tags`. Audited as client-asserted intent, not authorization. |
 | `--reason TEXT` | Why the run is needed. Optional. Recorded in the audit, at most 256 characters. |
 | `--service URL` | The service's base URL. Default: `FERRY_SERVICE_URL`. |
 | `--token-command CMD` | Command that prints an identity JWT. Default: `FERRY_RUN_TOKEN_COMMAND`, else `bao read -field=token identity/oidc/token/ferry`. Parsed without a shell. |
@@ -87,7 +88,7 @@ identity token (by default the `bao` CLI, logged in).
    run.
 3. Generates a throwaway ed25519 key in a private temporary directory.
 4. Runs the token command and calls `POST /api/runs` with the inventory, limit, mode, commit,
-   playbook path, tags, reason and public key.
+   playbook path, tags, skip tags, reason and public key.
 5. Receives the certificate, the vault password, the inventory path and a lease.
 6. Runs `ansible-playbook` with a minimal environment: no inherited SSH agent, OpenBao token or
    Ansible configuration, a temporary `HOME`, a private SSH ControlPath, and a copy of your
@@ -243,7 +244,7 @@ carry:
 - `trigger: cli`
 - `subject` (the stable `sub`) and `display_name`
 - the run id, inventory, limit, mode and full commit
-- the exact client-asserted `tags` list (or null for all tasks)
+- the exact client-asserted `tags` and `skip_tags` lists (or null when omitted)
 - the client-asserted `playbook` path
 - the `reason`, if one was given
 - the certificate **serial**, so sshd's log lines can be matched to the run
@@ -285,6 +286,7 @@ All calls need `Authorization: Bearer <identity JWT>` and a JSON body.
 | `public_key` | An ed25519 SSH public key |
 | `limit` | Optional, at most 1024 characters |
 | `tags` | Optional string or null; the same validated list as `--tags`, preserved exactly in the audit |
+| `skip_tags` | Optional string or null; same validation as `tags`, preserved exactly and echoed in 201 |
 | `reason` | Optional. Stored with control characters removed, cut to 256 characters. Over 1024 characters is refused. |
 
 Answers 201 with `run_id`, `certificate`, `vault_password`, `inventory_path`, `ssh_user` and
@@ -358,3 +360,15 @@ authenticate the same entity with an OIDC login. The service does not change.
 Operator runs discover `/api/version` before git, identity or execution work. Discovery
 must be reachable (a legacy 404 is API 1 without features). Optional flags require their
 advertised capability. Use `ferry version --service URL` to diagnose skew; see [API](api.md).
+
+
+### Skipping operator tasks
+
+`ferry run -i staging --limit web-1 --skip-tags telemetry site.yml` keeps the usual check/diff
+first workflow while omitting a selected role. `ferry run -i staging --tags verify site.yml`
+remains the way to select verification tasks; `--tags` and `--skip-tags` may be combined.
+Each list is one argv value, never shell-expanded. Order and duplicates are preserved. If the
+service does not confirm the exact skip list, the CLI finishes failed, wipes its key, and never
+launches Ansible. Invalid skip lists log `skip_tags_invalid=true` without the invalid raw value.
+Skipping guard tasks can remove repository safeguards: this is operator intent, not a credential
+boundary, and Ansible special tags keep their usual semantics.

@@ -92,3 +92,16 @@ def test_unprintable_or_oversized_service_versions_fail_closed(monkeypatch, vers
     transport(monkeypatch, dict(api=2, version=version, features=['run.tags']))
     with pytest.raises(api.ContractError):
         api.ServiceContract('https://ferry.example.com').require('run.tags', 'upgrade')
+
+
+def test_skip_tags_requires_feature_before_execution(monkeypatch, capsys):
+    import ferry.operator as operator
+    transport(monkeypatch, dict(api=2, version='0.7.0', features=['run.tags']))
+    monkeypatch.setattr(operator, 'verified_sha', lambda *a: pytest.fail('execution started'))
+    assert cli.main(['run', 'site.yml', '--skip-tags', 'omitted']) == 1
+    assert 'lacks run.skip_tags; upgrade the service or drop --skip-tags' in capsys.readouterr().err
+
+
+def test_skip_tags_advertised_both_modes():
+    for mode in ('webhook', 'run-only'):
+        assert 'run.skip_tags' in api.advertised(SimpleNamespace(settings=SimpleNamespace(mode=mode)))['features']
