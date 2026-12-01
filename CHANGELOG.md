@@ -10,7 +10,7 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   the service before using the flag: it requires `run.skip_tags` (API 3) and an exact response
   echo. Skip lists record intent, not certificate restrictions.
 ### Security
-- **Operator limits fail closed before credentials** (PR pending): `ferry run --limit` shares plan
+- **Operator limits fail closed before credentials** (#108): `ferry run --limit` shares plan
   character checks and resolves the pinned local inventory before requesting a certificate.
   Empty matches refuse. Upgrade the service alongside the CLI for `run.limit_checked` (API 4).
   Resolved hosts are client-asserted audit intent, not certificate restrictions.
