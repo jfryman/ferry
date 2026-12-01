@@ -80,3 +80,10 @@ allowlists, switches, locks and signing remain on the existing Runs path, tested
 value and exact audit fields (`skip_tags`, or `skip_tags_invalid` without raw refused input).
 API 3 feature `run.skip_tags` plus a 201 echo gates execution. `/jobs` includes the asserted list;
 no certificate policy is implied. Both flags can be combined. See [API](../docs/api.md).
+
+## Checked limits
+`--limit` shares plan character validation and the shipped resolver; the CLI runs resolution
+against its pinned local inventory before key generation/identity/signing. API 4 feature
+`run.limit_checked` gates the flag and echoes client-asserted hosts. Private logs retain the list;
+`/jobs` adds only `limit_host_count`. No host match means no run starts. Inventory plugins execute
+locally without run credentials; the submitted inventory path must match trusted config before signing. See [API](../docs/api.md).

@@ -43,6 +43,8 @@ def problem(pattern: str | None) -> str | None:
     """Why `pattern` can't be a ferry limit, or None. Only the characters: Ansible checks the rest."""
     if pattern is None:
         return None
+    if not isinstance(pattern, str):
+        return "the limit must be a string"
     if not pattern:
         return "the limit is empty"
     if len(pattern) > MAX_LEN:
@@ -119,3 +121,12 @@ def resolve(runner, inventory_path: str, pattern: str, scope_patterns: list[str]
         return out
     out.run_limit = run_limit(scope_patterns, out.hosts, out.excluded)
     return out
+
+
+def validate_hosts(value):
+    """Bounded, client-asserted resolution; host identities stay out of /jobs."""
+    if (not isinstance(value, list) or not value or len(value) > 10000
+            or any(not isinstance(h, str) or len(h) > 256 or not _HOST.fullmatch(h) for h in value)
+            or value != sorted(set(value))):
+        raise ValueError('invalid resolved limit hosts')
+    return value

@@ -288,7 +288,7 @@ Commands:
 | `ferry serve` | none. Settings come from the environment. |
 | `ferry executor` | none. Settings come from the environment. |
 | `ferry switch [apply\|autoplan] [on\|off]` | `--reason TEXT`. With no arguments, shows the switches. |
-| `ferry run PLAYBOOK` | `-i`/`--inventory NAME`, `--limit PATTERN`, `--skip-tags LIST` (requires `run.skip_tags`; same validation as tags), `--tags LIST` (validated comma-separated tag names; see run.md), `--apply`, `--reason TEXT`, `--service URL`, `--token-command CMD`, `--insecure-http`, `--no-host-key-checking`. See [`ferry run`](run.md#usage). |
+| `ferry run PLAYBOOK` | `-i`/`--inventory NAME`, `--limit PATTERN` (validated and resolved before credentials; requires `run.limit_checked`), `--skip-tags LIST` (requires `run.skip_tags`; same validation as tags), `--tags LIST` (validated comma-separated tag names; see run.md), `--apply`, `--reason TEXT`, `--service URL`, `--token-command CMD`, `--insecure-http`, `--no-host-key-checking`. See [`ferry run`](run.md#usage). |
 
 Exit codes: `plan`, `apply`, `drift` and `policy` exit 1 when the result is not ok. `ferry run`
 returns Ansible's exit code, 1 for a refusal, and 130 when interrupted.

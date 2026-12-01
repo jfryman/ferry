@@ -2,8 +2,8 @@
 
 [Operator runs](run.md) · [Configuration](configuration.md)
 
-`GET /api/version` is unauthenticated and returns `{"api": 3, "version": "0.7.0",
-"features": ["run.skip_tags", "run.tags"]}`. Every `/api/` response, including errors, carries `Ferry-API: 3`.
+`GET /api/version` is unauthenticated and returns `{"api": 4, "version": "0.7.0",
+"features": ["run.limit_checked", "run.skip_tags", "run.tags"]}`. Every `/api/` response, including errors, carries `Ferry-API: 4`.
 The package version (a PEP 440 string, e.g. `0.6.0`, `0.6.0rc1`, `0.6.0.dev3`) and the API integer are independent; the CLI only checks that it is a short printable version string, never compares it. A service without this endpoint
 (404) is API 1 with no features; its package version is unknown.
 
@@ -12,6 +12,7 @@ The package version (a PEP 440 string, e.g. `0.6.0`, `0.6.0rc1`, `0.6.0.dev3`) a
 | 1 | 0.4.x–0.5.x | none advertised | 0.4.0 (base operator runs) |
 | 2 | 0.6.0+ | `run.tags`; `serve.run_only` in run-only mode | 0.6.0 for capability negotiation; 0.4.0 for base operator runs |
 | 3 | next release | API 2 features plus `run.skip_tags` | capability-aware CLI; skipping tags requires `run.skip_tags` |
+| 4 | next release | API 3 features plus `run.limit_checked` | capability-aware CLI; checked limits require `run.limit_checked` |
 
 Bump the API integer on **any request or response contract change**. New optional
 capabilities also add a stable feature name to the single `ferry.api.FEATURES` registry.
@@ -44,7 +45,7 @@ identity verification. Existing field validation and authorization still apply.
 
 | Endpoint | Accepted fields |
 | --- | --- |
-| `POST /api/runs` | `inventory`, `limit`, `mode`, `sha`, `reason`, `playbook`, `public_key`, `tags`, `skip_tags` |
+| `POST /api/runs` | `inventory`, `limit`, `mode`, `sha`, `reason`, `playbook`, `public_key`, `tags`, `skip_tags`, `limit_hosts`, `limit_inventory_path` |
 | `POST /api/runs/<id>/lease` | none (`{}`); this is the heartbeat |
 | `POST /api/runs/<id>/finish` | `ok`, `counts`, `changed_hosts` |
 | `GET /api/version` | no query fields |
@@ -58,3 +59,12 @@ The webhook is a code-host payload, not an operator `/api/` endpoint.
 API 3 adds optional `skip_tags` to starts and the exact `skip_tags` echo to the 201 response.
 The CLI requires `run.skip_tags` whenever `--skip-tags` is used and independently confirms the
 response before execution. The value follows `run.tags` validation and audit semantics.
+
+`run.limit_checked` confirms character validation and recording of client-resolved `limit_hosts`.
+The CLI resolves with the pinned local inventory before requesting credentials, requires this
+feature with `--limit`, and checks the 201 echo of `limit_hosts` and `inventory_path` before execution.
+`limit_hosts` is an optional sorted, unique list of 1–10000 bounded host names (256 characters each).
+It requires `limit` and `limit_inventory_path`; the service compares that path to trusted config
+before signing, refusing mismatches. Older clients may still omit it: resolution is client-asserted, not attestation.
+Full host lists stay in the private `ferry.runs` log; `/jobs` adds only `limit_host_count` alongside
+its existing `limit`. API 4 changes the start request and 201 response contracts, not package versions.

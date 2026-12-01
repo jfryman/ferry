@@ -105,3 +105,13 @@ def test_skip_tags_requires_feature_before_execution(monkeypatch, capsys):
 def test_skip_tags_advertised_both_modes():
     for mode in ('webhook', 'run-only'):
         assert 'run.skip_tags' in api.advertised(SimpleNamespace(settings=SimpleNamespace(mode=mode)))['features']
+
+
+def test_limit_requires_checked_feature_before_git(monkeypatch):
+    from types import SimpleNamespace
+    import ferry.operator as operator
+    transport(monkeypatch, dict(api=2, version='0.7.0', features=['run.tags']))
+    monkeypatch.setattr(operator, 'verified_sha', lambda *a: pytest.fail('git reached'))
+    with pytest.raises(operator.OperatorError, match='lacks run.limit_checked'):
+        operator.run(SimpleNamespace(repo='.', service='https://ferry.example.com',
+                                    insecure_http=False, limit='web-1'))

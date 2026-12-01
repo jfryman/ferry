@@ -61,7 +61,8 @@ class AnsibleRunner:
 
     def __init__(self, repo_dir: str | Path, busy_marker: str, ansible_playbook: str = "ansible-playbook",
                  env: dict[str, str] | None = None, timeout: float | None = None,
-                 echo: "Callable[[str], str | None] | None" = None):
+                 echo: "Callable[[str], str | None] | None" = None, inherit_env: bool = True):
+        self.inherit_env = inherit_env
         self.repo_dir = Path(repo_dir)
         self.busy_marker = busy_marker
         self.bin = ansible_playbook
@@ -106,7 +107,7 @@ class AnsibleRunner:
     def run(self, req: RunRequest) -> RunResult:
         with tempfile.TemporaryDirectory(prefix="ferry-") as tmp:
             events = Path(tmp) / "events.jsonl"
-            env = {k: v for k, v in os.environ.items() if k not in SERVICE_SECRET_ENV}
+            env = {k: v for k, v in os.environ.items() if k not in SERVICE_SECRET_ENV} if self.inherit_env else {}
             env.update(ferry_ansible_env(env, str(events)))
             env.update(self.job_env(req))
             proc = subprocess.Popen(

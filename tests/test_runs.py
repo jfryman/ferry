@@ -714,3 +714,39 @@ def test_tags_and_skip_tags_are_independent_and_optional(api):
     status, run = api.request()
     assert status == 201 and run['skip_tags'] is None
     assert api.svc.state.jobs()[0]['skip_tags'] is None
+
+
+@pytest.mark.parametrize('limit', ['', '@file', '{{value}}', 'web db', 'web"', 'web`', '<web', '-web', 'x'*257, ['web'], 7])
+def test_invalid_limit_never_mints_and_is_not_logged(api, caplog, limit):
+    caplog.set_level('INFO', logger='ferry.runs')
+    assert api.request(data={**api.payload, 'limit': limit})[0] == 400
+    api.bao.login.assert_not_called()
+    assert api.locks.count() == 0
+    line = audit_lines(caplog, 'refused')[0]
+    assert 'limit_invalid=true' in line and 'limit=' not in line
+
+
+@pytest.mark.parametrize('hosts', [[], 'web-1', ['bad host'], ['web-1', 'db'], [7]])
+def test_invalid_resolved_hosts_never_mint(api, hosts):
+    assert api.request(data={**api.payload, 'limit_hosts': hosts})[0] == 400
+    assert_not_minted(api)
+
+
+def test_checked_hosts_private_log_and_public_count(api, caplog):
+    caplog.set_level('INFO', logger='ferry.runs')
+    hosts = ['db', 'web-1']
+    status, run = api.request(data={**api.payload, 'limit_hosts': hosts,
+                                    'limit_inventory_path': 'inventories/homelab'})
+    assert status == 201 and run['limit_hosts'] == hosts
+    job = api.svc.state.jobs()[0]
+    assert job['limit_host_count'] == 2 and 'limit_hosts' not in job
+    assert 'limit_hosts=["db", "web-1"]' in audit_lines(caplog, 'issued')[0]
+    assert api.request(f"/api/runs/{run['run_id']}/finish", {'ok': True})[0] == 200
+    assert 'limit_hosts=["db", "web-1"]' in audit_lines(caplog, 'ok')[0]
+
+
+@pytest.mark.parametrize('path', [None, 'other-inventory'])
+def test_checked_limit_inventory_mismatch_never_mints(api, path):
+    assert api.request(data={**api.payload, 'limit_hosts': ['web-1'],
+                             'limit_inventory_path': path})[0] == 409
+    assert_not_minted(api)
