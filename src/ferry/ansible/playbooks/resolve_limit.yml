@@ -1,0 +1,14 @@
+---
+# Shipped with ferry. Resolves a `/ferry plan --limit` pattern, and the plan's scope, with Ansible's own
+# host-pattern parser (the inventory_hostnames lookup: the same matching as --limit) against the
+# change's inventory. Touches no host: one debug task on the controller, reported through ferry_events.
+- name: Ferry resolve limit
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: ferry_resolve_limit
+      ansible.builtin.debug:
+        msg:
+          limit: "{{ query('ansible.builtin.inventory_hostnames', ferry_limit) }}"
+          scope: "{{ query('ansible.builtin.inventory_hostnames', ferry_scope) }}"

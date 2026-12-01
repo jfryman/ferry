@@ -4,6 +4,16 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Added
+- **`/ferry plan --limit PATTERN`** (#102): plan a change without a host that is down on purpose,
+  for example `/ferry plan --limit 'all:!printer-2'`, instead of commenting it out of the inventory.
+  Ansible resolves the pattern against the change's inventory; one that matches no host is refused.
+  The plan comment shows the limit and lists the hosts it left out as `⏭️ excluded (limit)`, and
+  clean-ness counts only the planned hosts. `/ferry apply` takes no `--limit`: it applies with
+  exactly the plan's, and is refused with a note if you give one. A push drops back to every host,
+  and drift ignores limits. The CI driver takes `ferry plan --limit` (or `FERRY_LIMIT`). Nothing to
+  change on upgrade: existing plans stay valid.
+
 ## [0.6.0] - 2026-11-30
 
 ferry can now run operator jobs before a GitHub App exists (`FERRY_MODE=run-only`), run a

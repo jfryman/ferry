@@ -48,6 +48,8 @@ class RunResult:
     hosts: dict[str, HostResult] = field(default_factory=dict)
     changes: list[TaskChange] = field(default_factory=list)
     log_tail: str = ""
+    # msg of an ok result whose task ferry shipped and named `ferry_...` (limits.RESOLVE_TASK), by task.
+    values: dict[str, object] = field(default_factory=dict)
 
     @property
     def clean(self) -> bool:
@@ -95,9 +97,13 @@ def parse_events(lines, busy_marker: str, rc: int = 0, log_tail: str = "") -> Ru
             continue
         if ev.get("type") != "result":
             continue
-        h = host(ev["host"])
         status = ev["status"]
         msg = ev.get("msg")
+        task = str(ev.get("task") or "")
+        if status == "ok" and task.startswith("ferry_") and ev.get("host") == "localhost":
+            run.values[task] = msg  # ferry's own playbooks' answers; not a host result
+            continue
+        h = host(ev["host"])
         if isinstance(msg, (list, dict)):
             msg = json.dumps(msg)
         if status == "failed" and isinstance(msg, str) and msg.startswith(busy_marker):

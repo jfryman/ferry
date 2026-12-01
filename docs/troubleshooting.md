@@ -59,7 +59,16 @@ The lines that follow name the file and line. Either fix the playbook, or allow 
 
 **The plan is not clean**
 A host failed, was unreachable, or was blocked by a busy guard. Fix the cause and plan again. A
-plan that is not clean cannot be applied.
+plan that is not clean cannot be applied. If a host is down on purpose (switched off for service
+work), plan without it: `/ferry plan --limit 'all:!HOST'`. Don't comment it out of the inventory
+in the change. See [Limiting a plan](concepts.md#limiting-a-plan).
+
+**"the limit `...` matches no host" / "matches none of the hosts this change affects"**
+Ansible found no host for the pattern in that inventory, or none inside the change's scope.
+Check the host and group names (`ansible-inventory -i INV --graph`). Nothing ran.
+
+**"`/ferry apply` takes no `--limit`"**
+Apply always uses the latest plan's limit. Plan again with the limit you want.
 
 **The plan covers every host**
 Scope widened. A changed file matched no narrower rule, or a play uses a complex host pattern. Run
@@ -78,7 +87,8 @@ Rebase or merge the base branch into the change, then plan again. Apply will ref
 | "latest plan is N h old" | Plans expire after `apply.max_plan_age_hours`. Plan again. |
 | "ferry.yaml changed since the plan" | Plan again |
 | "scope differs from the plan's" | Plan again |
-| "latest plan was not clean" | Fix the failing hosts, plan again |
+| "latest plan was not clean" | Fix the failing hosts and plan again, or plan without a host that is down on purpose: `/ferry plan --limit 'all:!HOST'` |
+| "latest plan's limit can't be read" | Plan again |
 | "the lock was released with `/ferry unlock` ... re-run the plan" | Plan again |
 | "needs N approval(s) ..., has M" | Get an approval of the current head from someone with write access who did not contribute to the change |
 | "the approval from `X` doesn't count: `X` pushed or authored commits" | Get an approval from someone else |

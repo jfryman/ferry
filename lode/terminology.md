@@ -11,3 +11,4 @@
 - **Backend**: a `VCSBackend` implementation (GitLab, GitHub).
 - **Executor**: `ferry executor`, which runs the playbooks for `ferry serve` as another user or container.
 - **Plan rule**: plans run automatically only for authors and pushers with write access. Anyone else needs `/ferry plan`.
+- **Plan limit**: `/ferry plan --limit PATTERN` (#102). Ansible resolves the pattern; the marker keeps `user_limit` (the pattern) and `run_limit` (the exact `--limit` used). Apply uses `run_limit`, never a limit of its own. Hosts it leaves out are **excluded**, not unreachable.

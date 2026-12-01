@@ -6,7 +6,7 @@ and turned into a Job. The queue, the worker, the workspace and the engine are t
 Events (one project webhook, "Merge request events" + "Comments", with a secret token):
   Merge Request Hook  open / reopen / update with new commits / draft -> ready   plan (plan rule)
   Merge Request Hook  close / merge                                            release the MR's locks
-  Note Hook on an MR  "/ferry plan [inventory] [--sha C]"                       plan, if the author may
+  Note Hook on an MR  "/ferry plan [inventory] [--sha C] [--limit P]"           plan, if the author may
   Note Hook on an MR  "/ferry apply [inventory] [--sha C]"                      apply (the engine checks every gate)
 
 Notes are pinned to the MR head the commenter saw: the hook's merge_request.last_commit must still be
@@ -30,7 +30,7 @@ import json
 import logging
 
 from .service import Job, Service, _valid_id, parse_time
-from .webhook import classify_command
+from .webhook import classify_command, command_groups
 
 log = logging.getLogger("ferry.gitlab_service")
 
@@ -149,8 +149,12 @@ class GitLabService(Service):
     def _on_note_command(self, p: dict, m, delivery: str) -> tuple[int, str]:
         note = p["object_attributes"]
         user = (p.get("user") or {}).get("username", "")
-        action, inventory, named = m.group(1), m.group(2), m.group(3)
+        action, inventory, named, limit = command_groups(m)
         iid = int(p["merge_request"]["iid"])
+        bad_limit = self._limit_refusal(action, limit)
+        if bad_limit:  # before anything else: costs nothing, and says why
+            self.vcs.post_note(iid, bad_limit)
+            return 202, f"{action} refused: bad --limit"
         # Both commands need Developer access, checked here: a refused request never costs a checkout
         # or a credential (the engine checks again, along with every other apply gate).
         if not self.vcs.can_apply(user):
@@ -169,7 +173,7 @@ class GitLabService(Service):
         if sha is None:
             return 202, f"{action} refused: the head isn't the one commented on"
         return self._enqueue(Job(action, iid, sha, user, inventory, delivery, pinned=True,
-                                 comment_id=note["id"]))
+                                 comment_id=note["id"], limit=limit))
 
     def _head_since(self, number: int, sha: str) -> float | None:
         try:

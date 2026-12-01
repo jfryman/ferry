@@ -11,7 +11,7 @@
 Events:
   pull_request opened/reopened/synchronize/ready_for_review  plan, if the author may (plan rule)
   pull_request closed                                        release the PR's locks
-  issue_comment "/ferry plan [inventory] [--sha C]"           plan, if the commenter may
+  issue_comment "/ferry plan [inventory] [--sha C] [--limit P]"  plan, if the commenter may (#102: P narrows it)
   issue_comment "/ferry apply [inventory] [--sha C]"          apply (the engine checks every gate)
 
 Comment commands are pinned to the head the commenter saw: `--sha` names it; without it, ferry
@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import config as config_mod
-from . import render
+from . import limits as limits_mod, render
 from .credentials import OpenBao, job_credentials
 from .engine import Engine
 from .locks import LockStore, Lock
@@ -64,7 +64,7 @@ from .metrics import Metrics, reject_reason
 from .state import MemoryState
 from .vcs.base import Note
 from .vcs.github import GitHubBackend
-from .webhook import classify_command
+from .webhook import classify_command, command_groups
 from .galaxy import collections_path as galaxy_path
 from .workspace import CheckoutError, Workspace
 
@@ -167,6 +167,7 @@ class Job:
     delivery: str = ""
     pinned: bool = False  # from a comment: run exactly `sha`, and say so on the PR if it moved
     comment_id: int = 0  # the comment that asked for it, if any (ferry reacts to it, #89)
+    limit: str | None = None  # `/ferry plan --limit PATTERN` (#102), checked by limits.problem()
     base: str = ""  # automatic plans: the change's base branch, as the webhook said
     # The ack (#89): the comment posted when the job was queued, edited as it runs and replaced by its
     # first result. `id` is the job's row in the state file, `seq` its place in the queue.
@@ -560,9 +561,13 @@ class Service:
                                  comment_id=comment_id))
 
     def _on_command(self, p: dict, m, delivery: str) -> tuple[int, str]:
-        action, inventory, named = m.group(1), m.group(2), m.group(3)
+        action, inventory, named, limit = command_groups(m)
         number = p["issue"]["number"]
         user = p["comment"]["user"]["login"]
+        bad_limit = self._limit_refusal(action, limit)
+        if bad_limit:  # before anything else: costs nothing, and says why
+            self.vcs.post_note(number, bad_limit)
+            return 202, f"{action} refused: bad --limit"
         # Both commands need write access, checked here: a refused request never costs a checkout or
         # a credential (the engine checks again, along with every other apply gate).
         if not self.vcs.can_apply(user):
@@ -579,7 +584,21 @@ class Service:
         if sha is None:
             return 202, f"{action} refused: the head isn't the one commented on"
         return self._enqueue(Job(action, number, sha, user, inventory, delivery, pinned=True,
-                                 comment_id=p["comment"]["id"]))
+                                 comment_id=p["comment"]["id"], limit=limit))
+
+    def _limit_refusal(self, action: str, limit: str | None) -> str | None:
+        """What to say to a `--limit` ferry won't take (#102), or None. Apply applies exactly the plan's
+        limit; a plan's pattern must pass limits.problem() (Ansible checks the rest in the job)."""
+        if limit is None:
+            return None
+        if action != "plan":
+            return (f"`/ferry {action}` takes no `--limit`: it applies exactly the limit of the latest plan, "
+                    "which is what was reviewed. To change the limit, run `/ferry plan --limit PATTERN` "
+                    "again (or `/ferry plan` for every host).")
+        bad = limits_mod.problem(limit)
+        if bad:
+            return f"`/ferry plan` didn't run: {bad}. Got: {render.inline(limit[:120])}"
+        return None
 
     @staticmethod
     def _comment_key(kind: str, where, cid: int) -> str:
@@ -666,7 +685,7 @@ class Service:
         return job.action in COMMANDS and (job.pinned or not job.base or job.base in self._bases)
 
     def _ack_body(self, job: Job, state: str, note: str = "") -> str:
-        return render.ack_comment(job.action, job.inventory, job.sha, state, job.id or None, note)
+        return render.ack_comment(job.action, job.inventory, job.sha, state, job.id or None, note, limit=job.limit)
 
     def _open_ack(self, job: Job) -> None:
         """A row in the job history and the ack comment. Neither may stop the job: without an ack,
@@ -674,6 +693,7 @@ class Service:
         try:
             job.id = self.state.open_job({"action": job.action, "pr": job.pr, "sha": job.sha[:12] or None,
                                           "user": job.user or None, "inventory": job.inventory,
+                                          "limit": job.limit,
                                           "started": self.clock(), "trigger": "webhook"})
         except Exception:
             log.exception("couldn't record queued job %s for #%s", job.action, job.pr)
@@ -862,7 +882,7 @@ class Service:
             self.metrics.job_done(job.action, result["result"], finished - started, finished,
                                   trigger="schedule" if job.action == "drift" else "webhook")
             row = {"action": job.action, "pr": job.pr or None, "sha": job.sha[:12] or None,
-                   "user": job.user or None, "inventory": job.inventory,
+                   "user": job.user or None, "inventory": job.inventory, "limit": job.limit,
                    "result": result["result"], "started": started, "seconds": result["seconds"],
                    "trigger": "webhook" if job.action != "drift" else "schedule"}
             if job.id:  # opened when it was queued (#89)
@@ -1000,7 +1020,7 @@ class Service:
                     eng = self._engine(cfg, checkout, {**env, **creds}, job)
                     for inv in todo:
                         if job.action == "plan":
-                            out = eng.plan(job.pr, job.sha, job.user, inv)
+                            out = eng.plan(job.pr, job.sha, job.user, inv, limit=job.limit)
                             self._plan_status(job.sha, inv, out)
                         else:
                             self._status(job.sha, "apply", inv, "running", "running")

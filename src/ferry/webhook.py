@@ -22,13 +22,24 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from .vcs.gitlab import GitLabClient
 
-# /ferry plan|apply [inventory] [--sha COMMIT]: group 1 the action, 2 the inventory, 3 the commit.
-COMMAND_RE = re.compile(r"^\s*/(?:ferry\s+)?(plan|apply)(?:\s+(?:-i\s+|--inventory[ =])?([A-Za-z0-9_.-]+))?"
-                        r"(?:\s+--sha[ =]([0-9a-fA-F]{7,40}))?\s*$")
+# /ferry plan|apply [inventory] [--sha COMMIT] [--limit PATTERN] (#102; the options in either order):
+# group 1 the action, 2 the inventory, 3 the commit, 4 the limit as typed (limit_of() unquotes it).
+# The limit is any non-space run, quoted or not: limits.problem() decides what's allowed, so a bad one
+# gets a reason instead of the help text. Apply takes no limit; the services refuse one.
+_SHA_OPT = r"--sha[ =]([0-9a-fA-F]{7,40})"
+_LIMIT_OPT = r"--limit[ =]('[^'\s]*'|\"[^\"\s]*\"|[^\s'\"]+)"
+COMMAND_RE = re.compile(r"^\s*/(?:ferry\s+)?(plan|apply)(?:\s+(?:-i\s+|--inventory[ =])?(?!-)([A-Za-z0-9_.-]+))?"
+                        rf"(?:\s+{_SHA_OPT}(?:\s+{_LIMIT_OPT})?|\s+{_LIMIT_OPT}(?:\s+{_SHA_OPT})?)?\s*$")
 # /ferry unlock [inventory] (#30): group 1 the inventory.
 UNLOCK_RE = re.compile(r"^\s*/ferry\s+unlock(?:\s+(?:-i\s+|--inventory[ =])?([A-Za-z0-9_.-]+))?\s*$")
 HELP_RE = re.compile(r"^\s*/ferry(?:\s+(?:help|--help|-h))\s*$")
 FERRY_PREFIX_RE = re.compile(r"^/ferry(?:\s|$)")
+
+
+def command_groups(m) -> tuple[str, str | None, str | None, str | None]:
+    """(action, inventory, commit, limit) of a COMMAND_RE match; the limit without its quotes."""
+    from .limits import unquote
+    return m.group(1), m.group(2), m.group(3) or m.group(6), unquote(m.group(4) or m.group(5))
 
 
 def classify_command(text: str):
@@ -53,6 +64,7 @@ class Command:
     source_branch: str
     user: str
     inventory: str | None = None
+    limit: str | None = None
 
 
 def parse_note_event(payload: dict, bot_username: str) -> Command | None:
@@ -75,7 +87,10 @@ def parse_note_event(payload: dict, bot_username: str) -> Command | None:
         return None
     if mr.get("source_project_id") != mr.get("target_project_id"):
         return None  # fork MRs never get the inventory's credentials
-    return Command(m.group(1), int(mr["iid"]), mr["source_branch"], user, m.group(2))
+    action, inventory, _, limit = command_groups(m)
+    if limit is not None and action != "plan":
+        return None  # apply takes the plan's limit; the engine applies exactly what was planned
+    return Command(action, int(mr["iid"]), mr["source_branch"], user, inventory, limit)
 
 
 def verify_token(header_value: str | None, expected: str) -> bool:
@@ -86,6 +101,8 @@ def trigger_pipeline(client: GitLabClient, project: str, trigger_token: str, cmd
     variables = {"FERRY_ACTION": cmd.action, "FERRY_MR_IID": str(cmd.mr_iid), "FERRY_USER": cmd.user}
     if cmd.inventory:
         variables["FERRY_INVENTORY"] = cmd.inventory
+    if cmd.limit:
+        variables["FERRY_LIMIT"] = cmd.limit
     data = {"token": trigger_token, "ref": cmd.source_branch, "variables": variables}
     from urllib.parse import quote
 

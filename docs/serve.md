@@ -146,13 +146,14 @@ never answered.
 
 | Command | Does | Needs |
 |---|---|---|
-| `/ferry plan [inventory] [--sha COMMIT]` | Plan the change | Write access |
-| `/ferry apply [inventory] [--sha COMMIT]` | Apply, if every [apply gate](concepts.md#apply-gates) passes | Write access |
+| `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN]` | Plan the change, optionally [limited](concepts.md#limiting-a-plan) to an Ansible host pattern | Write access |
+| `/ferry apply [inventory] [--sha COMMIT]` | Apply, if every [apply gate](concepts.md#apply-gates) passes, with exactly the plan's limit | Write access |
 | `/ferry unlock [inventory]` | Release this change's lock (all of its locks without an inventory) | Write access |
 | `/ferry help` | List the commands | Nothing |
 
-The inventory can also be written `-i NAME` or `--inventory NAME`. Commands run only on open
-changes.
+The inventory can also be written `-i NAME` or `--inventory NAME`. `--limit` may be quoted
+(`--limit 'all:!printer-2'`) or written `--limit=PATTERN`; `/ferry apply --limit` is refused with a
+note, and so is a pattern that fails the character check. Commands run only on open changes.
 
 **A command runs the commit it was written about.** `/ferry plan` and `/ferry apply` are pinned to
 the head as of the comment's creation time. ferry knows when each head arrived from the signed

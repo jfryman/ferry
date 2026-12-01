@@ -1,6 +1,7 @@
 """Command line / GitLab CI driver.
 
-  ferry plan    [--inventory NAME]       MR pipeline: check+diff the affected hosts, comment the plan
+  ferry plan    [--inventory NAME] [--limit PATTERN]
+                                         MR pipeline: check+diff the affected hosts, comment the plan
   ferry apply   [--inventory NAME]       MR pipeline (manual job): apply if the plan is current
   ferry drift   [--inventory NAME]       main (scheduled): check mode on every host, write metrics
   ferry unlock  [--commit SHA]           main: release locks held by the MR(s) that merged SHA
@@ -552,6 +553,10 @@ def main(argv: list[str] | None = None) -> int:
         s.add_argument("--sha")
         s.add_argument("--user")
         s.add_argument("--summary", help="write a JSON summary here (CI artifact)")
+        if name == "plan":
+            s.add_argument("--limit", default=_env("FERRY_LIMIT") or None,
+                           help="Ansible host pattern that narrows the plan (default: FERRY_LIMIT); "
+                                "apply uses the plan's")
 
     s = sub.add_parser("drift")
     s.add_argument("--inventory")
@@ -659,7 +664,7 @@ def main(argv: list[str] | None = None) -> int:
 
     mr, sha, user = _mr_args(args)
     if args.cmd == "plan":
-        out = eng.plan(mr, sha, user, args.inventory)
+        out = eng.plan(mr, sha, user, args.inventory, limit=args.limit)
     else:
         out = eng.apply(mr, sha, user, args.inventory)
     _write_summary(args.summary, out)

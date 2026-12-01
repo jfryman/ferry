@@ -117,3 +117,10 @@ class FakeRunner:
         self.requests.append(req)
         lines, rc = self.queue.pop(0) if self.queue else ([ev_stats()], 0)
         return parse_events(lines, self.busy_marker, rc=rc)
+
+
+def resolve_run(limit_hosts, scope_hosts, rc=0):
+    """What ferry's resolve_limit.yml reports (#102): the hosts the pattern and the scope match."""
+    return ([ev_result("localhost", "ferry_resolve_limit", "ok",
+                       msg={"limit": list(limit_hosts), "scope": list(scope_hosts)}),
+             ev_stats(localhost=stats())], rc)
