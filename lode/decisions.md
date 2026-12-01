@@ -306,3 +306,12 @@ validation, one argv value, exact persisted list and service echo. API 3 `run.sk
 older services silently ignoring that intent. It is not authorization: operators can skip
 repository guards and certificates are unchanged. See [operator runs](operator-runs.md) and
 [API](../docs/api.md).
+
+## Operator limits resolve on the operator, before credentials
+James, 2026-12-01: routine runs narrow to a single host or small comma list, selecting a role and
+checking with diffs first. Reuse plan limit validation and its Ansible resolver on the clean,
+published operator checkout before signing, not inside the privileged service: inventories can
+execute code. API 4 `run.limit_checked` records/echoes the asserted hosts; mismatches never execute
+the target playbook. Full lists belong in private logs; jobs expose only the count and existing
+limit. Dynamic inventory is not frozen, and neither hosts nor check mode constrain certificates.
+See [operator runs](operator-runs.md) and [API](../docs/api.md).

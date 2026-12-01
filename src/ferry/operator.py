@@ -14,7 +14,8 @@ import urllib.parse
 import urllib.request
 
 from .run_tags import validate_tags
-from .runner import ferry_ansible_env
+from . import limits
+from .runner import ferry_ansible_env, AnsibleRunner
 from .results import parse_file
 from .sanitize import Redactor
 from . import config
@@ -63,6 +64,8 @@ def run(args):
         skip_tags = validate_tags(getattr(args, 'skip_tags', None))
     except ValueError as e:
         raise OperatorError(str(e)) from None
+    if limits.problem(getattr(args, 'limit', None)):
+        raise OperatorError("invalid --limit: " + limits.problem(getattr(args, 'limit', None)))
     repo = Path(args.repo).resolve()
     url = args.service.rstrip('/')
     parsed = urllib.parse.urlsplit(url)
@@ -138,6 +141,31 @@ def run(args):
         with tempfile.TemporaryDirectory(prefix='ferry-run-') as temp:
             tmp = Path(temp)
             os.chmod(tmp, 0o700)
+            resolved = None
+            selected_inventory = None
+            if args.limit is not None:
+                cfg = config.load(repo / 'ferry.yaml')
+                try:
+                    selected_inventory = cfg.inventory(args.inventory)
+                except KeyError:
+                    raise OperatorError('unknown inventory') from None
+                if not (repo / selected_inventory.path).resolve().is_relative_to(repo):
+                    raise OperatorError('inventory outside repository')
+                env = {k: os.environ[k] for k in ('PATH', 'LANG', 'LC_ALL') if k in os.environ}
+                (tmp / 'ansible.cfg').write_text('[defaults]\n')
+                env.update(HOME=str(tmp), ANSIBLE_CONFIG=str(tmp / 'ansible.cfg'))
+                runner = AnsibleRunner(repo, cfg.guard.busy_marker, env=env, inherit_env=False,
+                                       timeout=60, echo=lambda line: None)
+                resolved = limits.resolve(runner, selected_inventory.path, args.limit, None,
+                                          selected_inventory.name)
+                if resolved.refusal:
+                    if 'matches no host' in resolved.refusal:
+                        raise OperatorError('the limit matches no host in the selected inventory; nothing was run')
+                    raise OperatorError('could not resolve limit with Ansible; nothing was run')
+                try:
+                    limits.validate_hosts(resolved.hosts)
+                except ValueError:
+                    raise OperatorError('resolved limit exceeds supported host bounds; nothing was run') from None
             key = tmp / 'id_ed25519'
             try:
                 subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)],
@@ -151,14 +179,21 @@ def run(args):
             try:
                 payload = dict(inventory=args.inventory, limit=args.limit, tags=tags,
                     mode='apply' if args.apply else 'check', sha=sha, reason=getattr(args, 'reason', None), playbook=playbook.relative_to(repo).as_posix(), public_key=key.with_suffix('.pub').read_text())
+                if resolved is not None:
+                    payload["limit_hosts"] = resolved.hosts
+                    payload["limit_inventory_path"] = selected_inventory.path
+                    payload["inventory"] = selected_inventory.name
                 if skip_tags is not None:
                     payload['skip_tags'] = skip_tags
-                result = request('/api/runs', payload)
+                result = request("/api/runs", payload)
                 run_id = result['run_id']
                 if tags is not None and result.get('tags') != tags:
                     raise OperatorError('service did not record --tags (upgrade the service); not running')
                 if skip_tags is not None and result.get('skip_tags') != skip_tags:
                     raise OperatorError('service did not record --skip-tags (upgrade the service); not running')
+                if resolved is not None and (result.get('limit_hosts') != resolved.hosts
+                        or result.get('inventory_path') != selected_inventory.path):
+                    raise OperatorError('service did not confirm checked --limit; not running')
                 print(f'ferry run: {run_id} ({"apply" if args.apply else "check"})', flush=True)
                 (tmp / 'id_ed25519-cert.pub').write_text(result['certificate'])
                 vault = tmp / 'vault-password'

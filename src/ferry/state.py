@@ -24,7 +24,7 @@ HEAD_MAX_ROWS = 20_000
 JOB_HISTORY = 200
 # What the job history keeps: no error text or refusal reasons (they can name internal hosts and
 # paths, and the history is served unauthenticated); those are on the PR and in the service log.
-JOB_FIELDS = ("id", "action", "pr", "sha", "user", "inventory", "result", "started", "seconds", "trigger", "run_id", "subject", "limit", "mode", "certificate_serial", "counts", "display_name", "playbook", "reason", "tags", "skip_tags")
+JOB_FIELDS = ("id", "action", "pr", "sha", "user", "inventory", "result", "started", "seconds", "trigger", "run_id", "subject", "limit", "mode", "certificate_serial", "counts", "display_name", "playbook", "reason", "tags", "skip_tags", "limit_host_count")
 # A job opened when it was queued (#89) carries one of these results until it finishes. /jobs lists
 # finished jobs only; the ack comment's id is stored with the row and never served.
 UNFINISHED = ("queued", "running")
@@ -142,7 +142,8 @@ class SQLiteState(MemoryState):
             existing = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
             for col in JOB_FIELDS[9:]:
                 if col not in existing:
-                    db.execute(f'ALTER TABLE jobs ADD COLUMN "{col}" TEXT')
+                    kind = "INTEGER" if col == "limit_host_count" else "TEXT"
+                    db.execute(f'ALTER TABLE jobs ADD COLUMN "{col}" {kind}')
             if "ack" not in existing:
                 db.execute('ALTER TABLE jobs ADD COLUMN "ack" INTEGER')
 

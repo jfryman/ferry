@@ -11,7 +11,7 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
-from . import config
+from . import config, limits
 from .run_identity import IdentityVerifier, IdentityError
 from .run_tags import validate_tags
 from .workspace import Workspace
@@ -66,7 +66,7 @@ def audit_line(event, run, **extra):
     """One greppable audit log line per CLI run event: who, what inventory, what SHA, when."""
     fields = dict(run=run.get('run_id'), subject=run.get('subject'), name=run.get('display_name'),
                   inventory=run.get('inventory'), sha=run.get('sha'), mode=run.get('mode'),
-                  limit=run.get('limit'), tags=run.get('tags'), skip_tags=run.get('skip_tags'), playbook=run.get('playbook'), reason=run.get('reason'), **extra)
+                  limit=run.get('limit'), limit_hosts=run.get('limit_hosts'), tags=run.get('tags'), skip_tags=run.get('skip_tags'), playbook=run.get('playbook'), reason=run.get('reason'), **extra)
     log.info("cli run %s: %s", event, ' '.join(f'{k}={json.dumps(v)}' for k, v in fields.items() if v is not None))
 
 
@@ -139,7 +139,7 @@ class Runs:
             except ValueError:
                 raise RunError(400, 'bad json')
             fields = {
-                '/api/runs': {'inventory', 'limit', 'mode', 'sha', 'reason', 'playbook', 'public_key', 'tags', 'skip_tags'},
+                '/api/runs': {'inventory', 'limit', 'mode', 'sha', 'reason', 'playbook', 'public_key', 'tags', 'skip_tags', 'limit_hosts', 'limit_inventory_path'},
             }
             route = re.fullmatch(r'/api/runs/([a-f0-9]{32})/(lease|finish)', path)
             allowed = fields.get(path)
@@ -214,6 +214,9 @@ class Runs:
         name = claims.get(self.svc.settings.run_name_claim)
         run = dict(subject=claims['sub'], display_name=clean_text(name, 128) if isinstance(name, str) else None,
                    inventory=inv, sha=sha, mode=mode)
+        limit_invalid = limits.problem(data.get('limit')) is not None
+        if not limit_invalid:
+            run['limit'] = data.get('limit')
         tags_invalid = False
         try:
             run['tags'] = validate_tags(data.get('tags'))
@@ -225,6 +228,7 @@ class Runs:
         except ValueError:
             skip_tags_invalid = True
         audit_line('refused', run, status=err.status, error=err.text,
+                   **({'limit_invalid': True} if limit_invalid else {}),
                    **({'skip_tags_invalid': True} if skip_tags_invalid else {}),
                    **({'tags_invalid': True} if tags_invalid else {}))
         if path != '/api/runs':
@@ -247,8 +251,18 @@ class Runs:
             raise RunError(400, 'invalid reason')
         reason = clean_text(reason, 256, spaces=True) or None if reason else None
         limit = data.get('limit')
-        if limit is not None and (not isinstance(limit, str) or len(limit) > 1024 or any(ord(c)<32 for c in limit)):
+        if limits.problem(limit):
             raise RunError(400, 'invalid limit')
+        limit_hosts = data.get('limit_hosts')
+        if limit_hosts is not None:
+            try:
+                limits.validate_hosts(limit_hosts)
+            except ValueError:
+                raise RunError(400, 'invalid resolved limit hosts')
+            if limit is None:
+                raise RunError(400, 'resolved hosts require limit')
+        if limit_hosts is None and data.get('limit_inventory_path') is not None:
+            raise RunError(400, 'limit inventory requires resolved hosts')
         try:
             tags = validate_tags(data.get('tags'))
         except ValueError:
@@ -290,6 +304,8 @@ class Runs:
             inv = cfg.inventory(data.get('inventory'))
         except KeyError:
             raise RunError(400, 'unknown inventory')
+        if limit_hosts is not None and data.get('limit_inventory_path') != inv.path:
+            raise RunError(409, 'checked limit inventory does not match trusted config')
         allowed = cfg.apply_for(inv.name).run_allowed
         identities = {claims['sub'], *(g for g in claims.get('groups', []) if g)}
         if not identities.intersection(allowed):
@@ -304,7 +320,7 @@ class Runs:
         name = clean_text(name, 128) or claims['sub']
         holder = f"run:{rid} ({name}; sub={claims['sub']})"
         run = dict(run_id=rid, holder=holder, subject=claims['sub'], display_name=name, inventory=inv.name,
-                   limit=limit, tags=tags, skip_tags=skip_tags, mode=data['mode'], sha=data['sha'], playbook=playbook, reason=reason, state='pending', started=now,
+                   limit=limit, limit_hosts=limit_hosts, limit_host_count=len(limit_hosts) if limit_hosts else None, tags=tags, skip_tags=skip_tags, mode=data['mode'], sha=data['sha'], playbook=playbook, reason=reason, state='pending', started=now,
                    certificate_serial=None, certificate_expires_at=now + svc.settings.run_lease_seconds,
                    lease_expires_at=now + svc.settings.run_lease_seconds)
         # Same table/transaction as PR locks. Persist the initial lease atomically with acquire:
@@ -365,7 +381,7 @@ class Runs:
                     'trigger': 'cli', 'user': run['subject'], 'result': 'issued', 'seconds': 0})
                 audit_line('issued', run, serial=serial, certificate_expires_at=int(expires))
                 self.inflight.discard(rid)
-            return dict(run_id=rid, tags=run['tags'], skip_tags=run['skip_tags'], certificate=cert, vault_password=password,
+            return dict(run_id=rid, limit_hosts=limit_hosts, tags=run['tags'], skip_tags=run['skip_tags'], certificate=cert, vault_password=password,
                         lease_expires_at=run['lease_expires_at'], inventory_path=inv.path,
                         ssh_user=svc.settings.ssh_user)
         except BaseException:

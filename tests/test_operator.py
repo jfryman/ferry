@@ -70,6 +70,7 @@ def test_operator_redacts_both_streams_and_preserves_exit(tmp_path, monkeypatch,
     import ferry.operator as operator
     repo = repository(tmp_path)
     (repo/'ferry.yaml').write_text('inventories:\n  - name: demo\n    path: inventory\n')
+    (repo/'inventory').write_text('web-1\ndb\n')
     git(repo, 'add', '.')
     git(repo, 'commit', '-m', 'config')
     git(repo, 'push', 'origin', 'HEAD')
@@ -96,7 +97,7 @@ def test_operator_redacts_both_streams_and_preserves_exit(tmp_path, monkeypatch,
     class Opener:
         def open(self, request, **kw):
             if request.get_method() == "GET":
-                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags"]}'))
+                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags","run.limit_checked"]}'))
             requests.append(json.loads(request.data))
             return Response()
     monkeypatch.setattr(operator.urllib.request, 'build_opener', lambda *args: Opener())
@@ -121,6 +122,7 @@ def run_operator(tmp_path, monkeypatch, body, extra_bin=None, opener=None, **ove
     import ferry.operator as operator
     repo = repository(tmp_path)
     (repo/'ferry.yaml').write_text('inventories:\n  - name: demo\n    path: inventory\n')
+    (repo/'inventory').write_text('web-1\ndb\n')
     git(repo, 'add', '.')
     git(repo, 'commit', '-m', 'config')
     git(repo, 'push', 'origin', 'HEAD')
@@ -141,11 +143,11 @@ def run_operator(tmp_path, monkeypatch, body, extra_bin=None, opener=None, **ove
         def read(self, *args):
             return json.dumps(dict(run_id='a'*32, certificate='cert-test-only', vault_password='',
                 lease_expires_at=time.time()+300, inventory_path='inventory',
-                tags=overrides.get('tags'), skip_tags=overrides.get('skip_tags'))).encode()
+                tags=overrides.get('tags'), skip_tags=overrides.get('skip_tags'), limit_hosts=overrides.get('limit_hosts'))).encode()
     class Opener:
         def open(self, request, **kw):
             if request.get_method() == "GET":
-                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags"]}'))
+                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags","run.limit_checked"]}'))
             requests.append(json.loads(request.data))
             return Response()
     monkeypatch.setattr(operator.urllib.request, 'build_opener', lambda *args: opener or Opener())
@@ -210,7 +212,7 @@ def test_refusal_reason_reaches_the_operator(tmp_path, monkeypatch):
     class Refusing:
         def open(self, request, **kw):
             if request.get_method() == 'GET':
-                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags"]}'))
+                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags","run.limit_checked"]}'))
             raise http_error(409, 'application/json', b'{"error": "inventory locked"}')
     with pytest.raises(operator.OperatorError) as e:
         run_operator(tmp_path, monkeypatch, 'sys.exit(0)\n', opener=Refusing())
@@ -301,7 +303,7 @@ def test_unconfirmed_tags_finish_failed_without_ansible(tmp_path, monkeypatch, c
     class Opener:
         def open(self, request, **kw):
             if request.get_method() == 'GET':
-                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags"]}'))
+                return closing(BytesIO(b'{"api":2,"version":"0.5.0","features":["run.tags","run.skip_tags","run.limit_checked"]}'))
             requests.append((request.full_url, json.loads(request.data)))
             return Response()
     with pytest.raises(OperatorError, match='service did not record --tags'):
@@ -390,3 +392,105 @@ def test_skip_tags_real_ansible(tmp_path, monkeypatch, capsys, both):
 def test_omitted_skip_tags_not_sent_to_older_service(tmp_path, monkeypatch):
     rc, requests = run_operator(tmp_path, monkeypatch, 'sys.exit(0)\n')
     assert rc == 0 and 'skip_tags' not in requests[0]
+
+
+@pytest.mark.parametrize('limit', ['', '@file', '{{value}}', 'web db', 'web"', 'web`', '<web', '-web', 'x'*257, ['web'], 7])
+def test_invalid_limit_before_git_or_credentials(limit):
+    from types import SimpleNamespace
+    from ferry.operator import run
+    with pytest.raises(OperatorError, match='invalid --limit'):
+        run(SimpleNamespace(limit=limit))
+
+
+@pytest.mark.parametrize('pattern,hosts', [('web-1', ['web-1']), ('web-1,db', ['db', 'web-1'])])
+def test_checked_limit_request_and_argv(tmp_path, monkeypatch, capsys, pattern, hosts):
+    import ferry.operator as operator
+    from ferry.limits import Resolved
+    def resolve(runner, inventory, pattern, scope, name):
+        assert inventory == 'inventory' and name == 'demo'
+        assert not runner.inherit_env and Path(runner.env['ANSIBLE_CONFIG']).name == 'ansible.cfg'
+        assert 'ANSIBLE_PRIVATE_KEY_FILE' not in runner.env
+        return Resolved(pattern, hosts=hosts)
+    monkeypatch.setattr(operator.limits, 'resolve', resolve)
+    rc, requests = run_operator(tmp_path, monkeypatch, 'import json\nprint(json.dumps(sys.argv[1:]))\n',
+                                limit=pattern, limit_hosts=hosts)
+    import json
+    argv = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert rc == 0 and argv[argv.index('--limit')+1] == pattern
+    assert requests[0]['limit_hosts'] == hosts
+    assert requests[0]['limit_inventory_path'] == 'inventory'
+    assert requests[0]['inventory'] == 'demo'
+
+
+def test_zero_match_never_requests_credentials_or_launches_target(tmp_path, monkeypatch):
+    import ferry.operator as operator
+    from ferry.limits import Resolved
+    monkeypatch.setattr(operator.limits, 'resolve', lambda *a: Resolved('missing', refusal='matches no host'))
+    original = operator.subprocess.Popen
+    def launch(cmd, **kw):
+        assert cmd[0] not in ('ssh-keygen', 'printf', 'ansible-playbook')
+        return original(cmd, **kw)
+    monkeypatch.setattr(operator.subprocess, 'Popen', launch)
+    with pytest.raises(OperatorError, match='matches no host'):
+        run_operator(tmp_path, monkeypatch, 'sys.exit(99)\n', limit='missing')
+
+
+@pytest.mark.parametrize('pattern,expected', [('web-1', ['web-1']), ('web-1,db', ['db', 'web-1']), ('missing', [])])
+def test_operator_resolver_real_ansible(tmp_path, monkeypatch, pattern, expected):
+    import ferry.operator as operator
+    from ferry.runner import AnsibleRunner
+    (tmp_path/'inventory').write_text('web-1\ndb\n')
+    (tmp_path/'ansible.cfg').write_text('[defaults]\n')
+    runner = AnsibleRunner(tmp_path, 'BUSY', echo=lambda line: None, inherit_env=False,
+                           env={'PATH': __import__('os').environ['PATH'], 'HOME': str(tmp_path),
+                                'ANSIBLE_CONFIG': str(tmp_path/'ansible.cfg')})
+    res = operator.limits.resolve(runner, 'inventory', pattern, None, 'demo')
+    assert res.hosts == expected
+    assert bool(res.refusal) == (not expected)
+
+
+def test_zero_match_real_resolution_never_mints(tmp_path, monkeypatch):
+    import ferry.operator as operator
+    import shutil
+    real_ansible = shutil.which('ansible-playbook')
+    resolve = operator.limits.resolve
+    original = operator.subprocess.Popen
+    def launch(cmd, **kw):
+        assert cmd[0] not in ('ssh-keygen', 'printf', 'ansible-playbook')
+        if cmd[0] == real_ansible:
+            assert any(str(x).endswith('resolve_limit.yml') for x in cmd)
+        return original(cmd, **kw)
+    def real_resolve(runner, *args):
+        runner.bin = real_ansible
+        return resolve(runner, *args)
+    monkeypatch.setattr(operator.limits, 'resolve', real_resolve)
+    monkeypatch.setattr(operator.subprocess, 'Popen', launch)
+    with pytest.raises(OperatorError, match='matches no host'):
+        run_operator(tmp_path, monkeypatch, 'sys.exit(99)\n', limit='missing')
+
+
+@pytest.mark.parametrize('confirmation', [None, ['db']])
+def test_unconfirmed_checked_limit_cleans_up(tmp_path, monkeypatch, confirmation):
+    import json
+    import ferry.operator as operator
+    from ferry.limits import Resolved
+    monkeypatch.setattr(operator.limits, 'resolve', lambda *a: Resolved('web-1', hosts=['web-1']))
+    requests, keys = [], []
+    original = operator.subprocess.Popen
+    def launch(cmd, **kw):
+        assert cmd[0] != 'ansible-playbook'
+        if cmd[0] == 'ssh-keygen':
+            keys.append(Path(cmd[-1]))
+        return original(cmd, **kw)
+    monkeypatch.setattr(operator.subprocess, 'Popen', launch)
+    class Opener:
+        def open(self, request, **kw):
+            if request.get_method() == 'GET':
+                return closing(BytesIO(b'{"api":3,"version":"0.7.0","features":["run.limit_checked"]}'))
+            requests.append((request.full_url, json.loads(request.data)))
+            return closing(BytesIO(json.dumps(dict(run_id='a'*32, inventory_path='inventory',
+                                                   limit_hosts=confirmation)).encode()))
+    with pytest.raises(OperatorError, match='did not confirm checked --limit'):
+        run_operator(tmp_path, monkeypatch, 'sys.exit(99)\n', opener=Opener(), limit='web-1')
+    assert requests[-1][0].endswith('/finish') and requests[-1][1]['ok'] is False
+    assert keys and all(not key.exists() for key in keys)

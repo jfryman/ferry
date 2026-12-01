@@ -65,7 +65,7 @@ ferry run -i staging --service https://ferry.example.com --limit web1 site.yml
 |---|---|
 | `playbook` | Path to the playbook, inside the repository |
 | `-i`, `--inventory NAME` | Inventory name from `ferry.yaml`. Defaults to the first inventory. |
-| `--limit PATTERN` | Passed to `ansible-playbook --limit` |
+| `--limit PATTERN` | Ansible pattern, at most 256 characters; no limit files, templates, whitespace, quotes or leading `-`. Resolved locally before credentials; zero matches refuse. Requires `run.limit_checked`. |
 | `--apply` | Run for real. Without it, the run is `--check --diff`. |
 | `--tags LIST` | Run only selected Ansible tags. Comma-separated names: ASCII letters/digits/underscore first, then letters/digits/underscore/dot/hyphen; no spaces or empty items, at most 1024 characters. The exact list is audited in `/jobs` and `ferry.runs`. Omit for all tasks; requires service feature `run.tags`; the CLI also refuses if the service does not confirm the exact tags. This is client-asserted intent, not a security boundary; Ansible special tags such as `all` and `always` retain their usual meaning. |
 | `--skip-tags LIST` | Skip selected Ansible tags; same bounded comma-list validation as `--tags`. Requires `run.skip_tags` and exact service confirmation; can be combined with `--tags`. Audited as client-asserted intent, not authorization. |
@@ -284,7 +284,7 @@ All calls need `Authorization: Bearer <identity JWT>` and a JSON body.
 | `sha` | The full 40-character commit |
 | `playbook` | Repository-relative path, at most 512 characters |
 | `public_key` | An ed25519 SSH public key |
-| `limit` | Optional, at most 1024 characters |
+| `limit` | Optional Ansible pattern, at most 256 characters; same validation as plan limits |
 | `tags` | Optional string or null; the same validated list as `--tags`, preserved exactly in the audit |
 | `skip_tags` | Optional string or null; same validation as `tags`, preserved exactly and echoed in 201 |
 | `reason` | Optional. Stored with control characters removed, cut to 256 characters. Over 1024 characters is refused. |
@@ -372,3 +372,19 @@ service does not confirm the exact skip list, the CLI finishes failed, wipes its
 launches Ansible. Invalid skip lists log `skip_tags_invalid=true` without the invalid raw value.
 Skipping guard tasks can remove repository safeguards: this is operator intent, not a credential
 boundary, and Ansible special tags keep their usual semantics.
+
+
+### Checked operator limits
+
+For example, `ferry run -i staging --limit web-1,db --tags verify site.yml` first resolves the
+pattern with the shipped `resolve_limit.yml` playbook against the clean, published checkout's
+inventory. This controller-only Ansible step does not contact target hosts or request credentials.
+Inventory scripts/plugins still execute local repository code; use a dedicated operator account.
+Resolution uses a temporary HOME and minimal environment, with a 60-second timeout and no inherited
+Ansible config. Dynamic inventories needing credentials may fail closed: no run is started.
+The service compares the submitted inventory path with trusted config before signing and
+confirms the host list before target execution; mismatches finish
+failed and wipe the key. The actual playbook retains the original pattern and check/diff defaults.
+Dynamic inventory changes between resolution and execution remain possible: this is intent, not
+an authorization or immutable-host boundary. Logs keep the resolved list; `/jobs` keeps only a count.
+Invalid character refusals log `limit_invalid=true`, never the invalid raw value.
