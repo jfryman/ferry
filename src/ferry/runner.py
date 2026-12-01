@@ -23,7 +23,7 @@ PLAYBOOK_DIR = Path(__file__).parent / "ansible" / "playbooks"
 # Set by job_credentials: the per-job credentials directory. For the runner only, never ansible's.
 CREDS_DIR_ENV = "FERRY_CREDS_DIR"
 # The service's own secrets, if given as environment variables: never inherited by ansible.
-SERVICE_SECRET_ENV = ("FERRY_WEBHOOK_SECRET", "FERRY_GITLAB_TOKEN", "FERRY_GITHUB_TOKEN")
+SERVICE_SECRET_ENV = ("FERRY_WEBHOOK_SECRET", "FERRY_GITLAB_TOKEN", "FERRY_GITHUB_TOKEN", "FERRY_GITHUB_APP_KEY")
 
 
 @dataclass

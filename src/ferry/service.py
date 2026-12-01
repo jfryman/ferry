@@ -247,6 +247,7 @@ class Service:
     locks: LockStore
     workspace: Workspace
     secret: bytes
+    startup_secret_values: tuple[str, ...] = field(default=(), repr=False, kw_only=True)
     bao: OpenBao | None = None
     state: MemoryState = field(default_factory=MemoryState)  # seen deliveries; SQLiteState in serve
     metrics: Metrics = field(default_factory=Metrics)
@@ -857,8 +858,9 @@ class Service:
             if job.pinned:
                 self._report_not_run(job, f"{e}. Nothing ran against the hosts.")
         except Exception as e:  # report on the PR, keep the service up
-            result["error"] = f"{type(e).__name__}: {e}"
-            log.exception("job %s for #%s failed", job.action, job.pr)
+            red = self._job_red or Redactor(values=list(self.startup_secret_values))
+            result["error"] = red.text(f"{type(e).__name__}: {e}")
+            log.error("job %s for #%s failed: %s", job.action, job.pr, result["error"])
             for (sha, kind, inv) in list(self._running):
                 self._status(sha, kind, inv, "error", f"ferry couldn't finish the {kind}")
             if job.pr and job.action in ("plan", "apply"):
@@ -924,7 +926,7 @@ class Service:
         # The job's own credentials (OpenBao token, ...) live only in the per-job env, not os.environ:
         # redact their values too, in comments and in the echoed log. The vault password lives in a
         # file: its contents are masked as well (#24).
-        values = []
+        values = list(self.startup_secret_values)
         pw_file = env.get("ANSIBLE_VAULT_PASSWORD_FILE")
         if pw_file:
             try:
@@ -1089,7 +1091,7 @@ class Service:
     def _report_error(self, job: Job, error: str) -> None:
         # The job's own redactor (ferry.yaml patterns, its credentials and vault password), or, if the
         # job failed before it had one, the built-in patterns and the service's environment.
-        red = self._job_red or Redactor([], [], [])
+        red = self._job_red or Redactor(values=list(self.startup_secret_values))
         try:
             self._post_result(job, job.pr, f"### ferry {job.action}: error\n\nferry couldn't finish: "
                                        f"`{red.text(error)[:500]}`. Check the service log, then try "

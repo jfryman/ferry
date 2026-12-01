@@ -130,7 +130,7 @@ Each entry in `inventories`:
 | `FERRY_RUN_REPO_TOKEN_FILE` | required in run-only | Read-only Contents token file, re-read on each trusted-branch fetch |
 | `FERRY_VCS` | `gitlab` if `FERRY_GITLAB_URL` is set, else `github` | `github` or `gitlab`. The global `--vcs` flag overrides it. |
 | `FERRY_LOCK_DB` | required (the image sets `/var/lib/ferry/state/locks.db`) | The state file. Keep it on persistent storage. |
-| `FERRY_WEBHOOK_SECRET_FILE`, `FERRY_WEBHOOK_SECRET` | required in webhook mode | The webhook secret, from a file or the environment |
+| `FERRY_WEBHOOK_SECRET_FILE`, `FERRY_WEBHOOK_SECRET`, `FERRY_WEBHOOK_SECRET_OPENBAO` | one required in webhook mode | The webhook secret: file, inline or KV v2 startup source. Sources are exclusive. |
 | `FERRY_WORKDIR` | `/var/lib/ferry/work` | Checkouts and caches |
 | `FERRY_LISTEN` | `0.0.0.0:8080` | `host:port` to listen on |
 | `FERRY_DEFAULT_BRANCH` | GitHub: `main`. GitLab: the project's default branch. | The branch `ferry.yaml` is read from; explicitly required in run-only mode (set the actual default branch) |
@@ -147,7 +147,7 @@ Each entry in `inventories`:
 |---|---|---|
 | `FERRY_GITHUB_REPO` | required | `OWNER/NAME` of the config repository |
 | `FERRY_GITHUB_APP_ID` | required | The App's id |
-| `FERRY_GITHUB_APP_KEY_FILE` | required | The App's private key, PEM |
+| `FERRY_GITHUB_APP_KEY_FILE`, `FERRY_GITHUB_APP_KEY`, `FERRY_GITHUB_APP_KEY_OPENBAO` | one required | App PEM: file, inline or KV v2 startup source. Sources are exclusive. |
 | `FERRY_GITHUB_INSTALLATION_ID` | looked up | The installation id |
 | `FERRY_GITHUB_OWN_CHECKS` | empty | Comma-separated required check names that ferry's merge-rule gate ignores |
 | `GITHUB_API_URL` | `https://api.github.com` | For GitHub Enterprise Server |
@@ -159,7 +159,7 @@ Each entry in `inventories`:
 |---|---|---|
 | `FERRY_GITLAB_URL` | required | The GitLab base URL |
 | `FERRY_GITLAB_PROJECT` | required | `GROUP/NAME` or the numeric id |
-| `FERRY_GITLAB_TOKEN_FILE`, `FERRY_GITLAB_TOKEN` | required | A project access token. The file is re-read on use. |
+| `FERRY_GITLAB_TOKEN_FILE`, `FERRY_GITLAB_TOKEN`, `FERRY_GITLAB_TOKEN_OPENBAO` | one required | Project access token: file, inline or KV v2 startup source. File is re-read on use; KV rotation requires restart. Sources are exclusive. |
 | `FERRY_GITLAB_GIT_URL` | the project's `http_url_to_repo` | The git remote |
 
 ### Webhook intake
@@ -303,3 +303,21 @@ and [`ferry run`](run.md#the-run-api) for the run API.
 `ferry version [--service URL]` reports CLI and service versions, API and capabilities.
 The URL defaults to `FERRY_SERVICE_URL`. `GET /api/version` and the `Ferry-API` response
 header describe compatibility; unknown API request fields are refused. See [API](api.md).
+
+### Startup secrets from OpenBao
+
+| Variable | Meaning |
+|---|---|
+| `FERRY_GITHUB_APP_KEY_OPENBAO` | GitHub App PEM, `<kv-v2 data path>#<field>` |
+| `FERRY_WEBHOOK_SECRET_OPENBAO` | Webhook secret, same syntax |
+| `FERRY_GITLAB_TOKEN_OPENBAO` | GitLab token, same syntax |
+| `FERRY_GITHUB_APP_KEY` | Inline alternative to `FERRY_GITHUB_APP_KEY_FILE` |
+
+Exactly one of the inline, `_FILE`, or `_OPENBAO` sources may be set per secret.
+OpenBao sources require `FERRY_OPENBAO_ADDR` and `FERRY_OPENBAO_JWT_FILE` and use the existing
+CA/auth mount/auth role settings. Values are read at startup into memory only, with a workload
+login whose token is revoked after the read. **Restart ferry to rotate OpenBao secrets**;
+GitLab token files retain their existing per-request reread behavior. Transport/5xx failures
+use `FERRY_STARTUP_ATTEMPTS`; auth/permission and configuration failures are fatal.
+Memory-only values are included in service output/error redaction; upstream startup error bodies
+are withheld. Grant the workload role read access only to the required KV v2 data paths.
