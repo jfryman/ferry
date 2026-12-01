@@ -272,6 +272,19 @@ could drift from the reviewed default branch and keep authorizing stale inventor
 Startup checks the trusted config, and every run fetches it again; missing config fails closed.
 See [operator-runs.md](operator-runs.md#run-only-service) and [summary.md](summary.md).
 
+## Plan limits are resolved by Ansible, recorded as a run limit, and never given at apply
+#102, 2026-12-01: one host down on purpose made every MR plan unclean. `/ferry plan --limit PATTERN`
+narrows a plan; apply takes no limit. ferry checks only the characters (no `@` limit file, no
+templates, no spaces) and lets Ansible resolve the pattern and the scope in the runner
+(`ansible/playbooks/resolve_limit.yml`: one debug task on localhost with the `inventory_hostnames`
+lookup), because the inventory may be a plugin or script from the change and only the runner runs
+change code. Concatenating the user pattern onto the scope's `--limit` was rejected: Ansible applies
+`&` and `!` after every union in a pattern list, so `scope,&a,b` means something else than intended.
+ferry records `run_limit` instead: the scope's patterns with `!host` for each excluded host, or the
+remaining hosts by name, whichever is shorter. Apply passes exactly that string. Excluded hosts are
+shown, never counted as unreachable. A marker with a `user_limit` but no readable `run_limit` refuses.
+A durable "parked" host marker (#102 item 5) is left for a follow-up.
+
 ## API contracts and explicit optional capabilities
 James and Pip, 2026-11-30: deployed services can lag their CLI; silently ignoring a new request
 field can execute an operation the service never audited. API 2 adds public version discovery,

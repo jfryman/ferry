@@ -943,3 +943,34 @@ def test_a_failed_award_never_stops_the_job_on_gitlab(world):
     assert world.deliver("Note Hook", ev)[1] == "plan queued"
     [plan] = world.drain()
     assert plan["ok"]
+
+
+# ---- #102: /ferry plan --limit -------------------------------------------------------------------
+
+def test_plan_limit_end_to_end(repo, tmp_path):
+    from fakes import resolve_run
+    world = World(repo, tmp_path / "world", runs=(resolve_run(["ntp-1"], ["ntp-1", "printer-2"]), clean_run(),
+                                                  clean_run()))
+    assert world.deliver("Note Hook", world.note_event("/ferry plan --limit 'all:!printer-2'"))[1] == "plan queued"
+    [plan] = world.drain()
+    assert plan["ok"], plan
+    body = world.notes[-1]["body"]
+    assert "limited to `all:!printer-2`" in body and "| printer-2 | ⏭️ excluded (limit)" in body
+    assert world.runner.requests[1].limit == "ntp-1"
+    world.approved_by = [{"user": {"username": "alice"}, "approved_at": "2026-11-20T12:05:00Z"}]
+    world.deliver("Note Hook", world.note_event("/ferry apply", user="bob"))
+    [applied] = world.drain()
+    assert applied["ok"], applied
+    assert world.runner.requests[2].limit == "ntp-1" and not world.runner.requests[2].check
+
+
+def test_apply_with_a_limit_is_refused_at_the_webhook(world):
+    status, text = world.deliver("Note Hook", world.note_event("/ferry apply --limit x"))
+    assert (status, text) == (202, "apply refused: bad --limit") and world.svc.jobs.empty()
+    assert "takes no `--limit`" in world.notes[-1]["body"]
+
+
+def test_a_bad_limit_is_refused_at_the_webhook(world):
+    status, text = world.deliver("Note Hook", world.note_event("/ferry plan --limit '{{x}}'"))
+    assert text == "plan refused: bad --limit" and world.svc.jobs.empty()
+    assert "no templates" in world.notes[-1]["body"]

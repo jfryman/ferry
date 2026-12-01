@@ -14,7 +14,7 @@ from .scope import Scope
 MARKER_RE = re.compile(r"<!-- ferry:(plan|apply|lock|unlock) (\{.*?\}) -->", re.DOTALL)
 # The one marker ferry trusts: the whole last line of a comment (#24).
 LAST_LINE_MARKER_RE = re.compile(r"\A<!-- ferry:(plan|apply|lock|unlock) (\{[^\n]*\}) -->\Z")
-ICON = {"ok": "✅", "changed": "🟡", "failed": "❌", "unreachable": "📵", "blocked": "⏸️"}
+ICON = {"ok": "✅", "changed": "🟡", "failed": "❌", "unreachable": "📵", "blocked": "⏸️", "excluded": "⏭️"}
 
 # Characters that are markup in GitHub/GitLab markdown or HTML, as numeric entities. Applied to
 # PR- and host-controlled text outside code fences, so a task name can't close ferry's <details>,
@@ -89,17 +89,21 @@ def _fence(text: str, lang: str = "") -> str:
 _ORDER = {"failed": 0, "unreachable": 1, "blocked": 2, "changed": 3, "ok": 4}
 
 
-def _host_table(run: RunResult, budget: int = 1 << 30) -> str:
-    if not run.hosts:
+def _host_table(run: RunResult, budget: int = 1 << 30, excluded: list[str] | tuple[str, ...] = ()) -> str:
+    excluded = [e for e in excluded if e not in run.hosts]
+    if not run.hosts and not excluded:
         return "_No hosts matched._"
     rows = ["| host | state | changed | failed |", "|---|---|---|---|"]
     used = sum(len(r) + 1 for r in rows)
-    # Worst first, so a cut table still shows what went wrong.
-    names = sorted(run.hosts, key=lambda n: (_ORDER.get(run.hosts[n].state, 5), n))
+    # Worst first, so a cut table still shows what went wrong; hosts the limit left out last (#102).
+    names = sorted(run.hosts, key=lambda n: (_ORDER.get(run.hosts[n].state, 5), n)) + sorted(excluded)
     for i, name in enumerate(names):
-        h = run.hosts[name]
-        state = h.state + (f" ({inline(h.blocked)})" if h.blocked else "")
-        row = f"| {inline(name)} | {ICON.get(h.state, '')} {state} | {h.changed} | {h.failed} |"
+        if name in run.hosts:
+            h = run.hosts[name]
+            state = h.state + (f" ({inline(h.blocked)})" if h.blocked else "")
+            row = f"| {inline(name)} | {ICON.get(h.state, '')} {state} | {h.changed} | {h.failed} |"
+        else:
+            row = f"| {inline(name)} | {ICON['excluded']} excluded (limit) | – | – |"
         if used + len(row) + 1 > budget - 80:
             rest = len(names) - i
             rows.append(f"\n_{rest} more host(s) not listed (comment size limit)._")
@@ -145,7 +149,15 @@ def _changes(run: RunResult, red: Redactor, budget: int) -> str:
     return "\n".join(parts) if parts else "_No changes._"
 
 
-def _scope_block(scope: Scope, red: Redactor, budget: int = 1 << 30) -> str:
+def _limit_code(limit: str, red: Redactor) -> str:
+    """A `--limit` pattern (#102) for a comment: a code span when it passed limits.problem() (no
+    backtick, `<` or space can be in it) and the redactor leaves it alone, else escaped text."""
+    from .limits import code, problem
+    shown = red.text(limit)
+    return code(shown) if shown == limit and problem(limit) is None else inline(shown)
+
+
+def _scope_block(scope: Scope, red: Redactor, budget: int = 1 << 30, limit: str | None = None) -> str:
     lines, used = [], 0
     for i, (f, why) in enumerate(scope.reasons):
         line = f"- {inline(red.text(f))}: {inline(red.text(why))}"
@@ -157,6 +169,8 @@ def _scope_block(scope: Scope, red: Redactor, budget: int = 1 << 30) -> str:
     desc = inline(red.text(scope.describe()))
     if len(desc) > max(budget // 4, 200):
         desc = desc[: max(budget // 4, 200)] + " … (cut)"
+    if limit is not None:
+        desc += f", limited to {_limit_code(limit, red)}"
     return (
         f"**Scope:** {desc}\n\n<details><summary>why</summary>\n\n"
         + ("\n".join(lines) or "_no changed files_")
@@ -168,6 +182,7 @@ def plan_comment(
     inventory: str, sha: str, scope: Scope, run: RunResult | None, meta: dict, red: Redactor,
     max_chars: int, job_url: str = "", apply_how: str = "run the manual `ferry:apply` job in this MR's pipeline",
     warnings: list[str] | tuple[str, ...] = (), marker_key: bytes | None = None,
+    excluded: list[str] | tuple[str, ...] = (),
 ) -> str:
     head = f"### ferry plan: `{inventory}` @ `{sha[:8]}`"
     for w in warnings:
@@ -183,7 +198,8 @@ def plan_comment(
     # The whole comment stays under max_chars (#24): the scope list, the host table and the task
     # results each get a share of what's left, and say what they left out.
     room = max(max_chars - len(head) - len(tail) - 200, 2000)
-    scope_block = _scope_block(scope, red, budget=room // 5)
+    limit = meta.get("user_limit")
+    scope_block = _scope_block(scope, red, budget=room // 5, limit=limit if isinstance(limit, str) else None)
     room -= len(scope_block)
     if run is None:
         body = "Nothing to plan: no host is affected by this change."
@@ -191,8 +207,11 @@ def plan_comment(
         t = run.totals()
         verdict = "✅ plan is clean" if run.clean else "❌ plan is **not** clean (apply will be refused)"
         summary = (f"{verdict}: {t['changed']} host(s) would change, {t['ok']} unchanged, "
-                   f"{t['failed']} failed, {t['unreachable']} unreachable, {t['blocked']} blocked.")
-        table = _host_table(run, budget=room // 3)
+                   f"{t['failed']} failed, {t['unreachable']} unreachable, {t['blocked']} blocked")
+        excl = [e for e in excluded if e not in run.hosts]
+        summary += (f"; {len(excl)} excluded by the limit (not planned, and `/ferry apply` won't touch them)."
+                    if excl else ".")
+        table = _host_table(run, budget=room // 3, excluded=excl)
         body = summary + "\n\n" + table + "\n\n"
         extra = ""
         if run.rc not in (0, 2) and not run.hosts:
@@ -214,6 +233,8 @@ def apply_comment(inventory: str, sha: str, run: RunResult, meta: dict, red: Red
     t = run.totals()
     ok = run.clean
     head = f"### ferry apply: `{inventory}` @ `{sha[:8]}` {'✅ applied' if ok else '❌ apply had failures'}"
+    if isinstance(meta.get("user_limit"), str):
+        head += f"\n\nLimited to {_limit_code(meta['user_limit'], red)}, as planned."
     tail = ""
     if job_url:
         tail += f"\n\n[apply job]({job_url})"
@@ -238,7 +259,7 @@ _NAME_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,100}\Z")
 
 
 def ack_comment(action: str, inventory: str | None, sha: str, state: str, job_id: int | None,
-                note: str = "") -> str:
+                note: str = "", limit: str | None = None) -> str:
     """The comment ferry posts as soon as it queues a job and edits as the job goes (#89). It carries no
     marker: the result that replaces it does. `inventory` is a command-parsed name or None (all of
     them); `note` is ferry's own text."""
@@ -247,14 +268,21 @@ def ack_comment(action: str, inventory: str | None, sha: str, state: str, job_id
         what += f": `{inventory}`"
     if sha and re.fullmatch(r"[0-9a-fA-F]{7,64}", sha):
         what += f" @ `{sha[:8]}`"
+    if limit is not None:
+        from .limits import code, problem
+        if problem(limit) is None:
+            what += f" --limit {code(limit)}"
     job = f" (job {int(job_id)})" if job_id else ""
     return f"{_ACK_STATE.get(state, '')} {what} {state}{job}" + (f"\n\n{note}" if note else "")
 
 
 HELP = """### ferry commands
 
-- `/ferry plan [inventory] [--sha COMMIT]`: check-mode run of this change (needs write access).
-- `/ferry apply [inventory] [--sha COMMIT]`: apply the latest clean plan, once it's approved.
+- `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN]`: check-mode run of this change (needs
+  write access). `--limit` takes an Ansible host pattern, e.g. `--limit 'all:!HOST'` to leave out a
+  host that is down on purpose; the hosts it leaves out are listed as excluded.
+- `/ferry apply [inventory] [--sha COMMIT]`: apply the latest clean plan, once it's approved, with
+  exactly that plan's limit (to change the limit, plan again).
 - `/ferry unlock [inventory]`: release the inventory lock this change holds, so another change can
   plan. The plan on this change can't be applied after that: plan it again first.
 - `/ferry help`: this list.

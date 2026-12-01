@@ -65,6 +65,27 @@ A plan is **clean** when Ansible exited normally and no host failed, was unreach
 Ansible has no plan file, so apply re-runs the playbook live with the same `--limit`. The apply
 gates bound how far the hosts and the change can move in between.
 
+### Limiting a plan
+
+`/ferry plan --limit PATTERN` (or `ferry plan --limit` in CI) narrows a plan with an Ansible
+[host pattern](https://docs.ansible.com/ansible/latest/inventory_guide/intro_patterns.html), for
+example `all:!printer-2` when one host is down on purpose and would make every plan unclean.
+
+- **Ansible resolves the pattern**, in the job's runner (the executor under `ferry serve`), against
+  the change's inventory, after the plan has taken the lock. A pattern that matches no host, or none
+  of the hosts the change affects, is refused and nothing runs. ferry itself only checks the
+  characters: no `@` limit files, no templates, no spaces, at most 256 characters.
+- **The limit is applied on top of the [scope](#scope)**, never instead of it. The plan record keeps
+  the pattern and the exact `--limit` ferry built from it (the scope without the excluded hosts, or
+  the remaining hosts by name).
+- **Excluded hosts are listed** in the plan comment as `⏭️ excluded (limit)`, not as unreachable.
+  Clean-ness is judged over the hosts that were planned.
+- **`/ferry apply` takes no `--limit`.** It applies with exactly the plan's limit, because that is
+  what was reviewed. To change the limit, plan again.
+- **A push drops back to every host.** The automatic plan for the new head has no limit, and it is
+  the plan of record until someone plans that head with `--limit` again.
+- [Drift](#drift) runs ignore plan limits: they always check every host.
+
 Check mode is not a sandbox. A plan runs the change's own playbooks with real SSH access. See the
 [security model](security.md#a-plan-runs-the-changes-code).
 

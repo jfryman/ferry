@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import policy, render, scope as scope_mod
+from . import limits as limits_mod, policy, render, scope as scope_mod
 from .config import Config
 from .locks import LockStore, new_lock
 from .results import RunResult
@@ -171,9 +171,15 @@ class Engine:
     def policy_check(self) -> list[str]:
         return policy.check(self.repo, self.cfg.policy)
 
-    def plan(self, cr_id: int, sha: str, user: str, inventory: str | None = None) -> Outcome:
+    def plan(self, cr_id: int, sha: str, user: str, inventory: str | None = None,
+             limit: str | None = None) -> Outcome:
+        """Check-mode run of the change's scope. `limit` (#102, `/ferry plan --limit`): an Ansible
+        pattern that narrows it; the hosts it leaves out are listed as excluded, not run."""
         assert self.vcs is not None
         inv = self.cfg.inventory(inventory)
+        bad = limits_mod.problem(limit)
+        if bad:
+            return self._refuse("plan", cr_id, inv.name, sha, [bad])
         # A closed or merged MR never sends another close event, so a lock it took would never be
         # released, and nobody can merge what the plan is for: refuse, as for apply.
         cr = self.vcs.get_change_request(cr_id)
@@ -199,6 +205,8 @@ class Engine:
             "config": self.cfg.digest(),
             "at": self.clock(),
         }
+        if limit is not None:
+            meta["user_limit"] = limit
         if sc.empty:
             meta["clean"] = True
             body = render.plan_comment(inv.name, sha, sc, None, meta, self.red, self.cfg.max_comment_chars, self.job_url,
@@ -208,11 +216,21 @@ class Engine:
         conflict = self._lock_conflict(inv.name, cr_id, sha, user)
         if conflict:
             return self._refuse("plan", cr_id, inv.name, sha, [conflict])
-        run = self.runner.run(RunRequest(self.cfg.playbook, inv.path, sc.limit, check=True, diff=True))
+        run_limit, excluded = sc.limit, []
+        if limit is not None:
+            # After the lock: resolving runs Ansible on the change's inventory (in the runner).
+            res = limits_mod.resolve(self.runner, inv.path, limit,
+                                     None if sc.everything else sorted(sc.patterns), inv.name)
+            if res.refusal:
+                return self._refuse("plan", cr_id, inv.name, sha, [res.refusal])
+            run_limit, excluded = res.run_limit, res.excluded
+            meta["run_limit"] = run_limit
+        run = self.runner.run(RunRequest(self.cfg.playbook, inv.path, run_limit, check=True, diff=True))
         meta["clean"] = run.clean
         meta["counts"] = run.counts()
         body = render.plan_comment(inv.name, sha, sc, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
-                                   warnings=warnings, marker_key=self.marker_key, **self._apply_how())
+                                   warnings=warnings, marker_key=self.marker_key, excluded=excluded,
+                                   **self._apply_how())
         self._post(cr_id, body)
         return Outcome(run.clean, "plan", run=run, note_body=body, extra=meta)
 
@@ -300,7 +318,10 @@ class Engine:
             if plan.get("config") != self.cfg.digest():
                 reasons.append("ferry.yaml changed since the plan: re-run the plan")
             if rules.require_clean_plan and not plan.get("clean"):
-                reasons.append("latest plan was not clean (failed, unreachable or blocked hosts)")
+                reasons.append("latest plan was not clean (failed, unreachable or blocked hosts); if a host "
+                               "is down on purpose, plan without it: `/ferry plan --limit 'all:!HOST'`")
+            if "user_limit" in plan and not plan.get("noop") and not isinstance(plan.get("run_limit"), str):
+                reasons.append("latest plan's limit can't be read: re-run the plan")
             age_h = (self.clock() - float(plan.get("at", 0))) / 3600
             if age_h > rules.max_plan_age_hours:
                 reasons.append(f"latest plan is {age_h:.1f}h old (max {rules.max_plan_age_hours}h): re-run the plan")
@@ -354,9 +375,13 @@ class Engine:
         conflict = self._lock_conflict(inv.name, cr_id, sha, user)
         if conflict:
             return self._refuse("apply", cr_id, inv.name, sha, [conflict])
-        run = self.runner.run(RunRequest(self.cfg.playbook, inv.path, plan.get("limit"), check=False, diff=True))
+        # Exactly the plan's limit: the scope's, or the run limit a `/ferry plan --limit` recorded (#102).
+        run_limit = plan.get("run_limit") if "user_limit" in plan else plan.get("limit")
+        run = self.runner.run(RunRequest(self.cfg.playbook, inv.path, run_limit, check=False, diff=True))
         meta = {"v": 1, "inventory": inv.name, "sha": sha, "limit": plan.get("limit"), "ok": run.clean,
                 "at": self.clock(), "user": user, "counts": run.counts()}
+        if "user_limit" in plan:
+            meta["user_limit"], meta["run_limit"] = plan.get("user_limit"), run_limit
         body = render.apply_comment(inv.name, sha, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
                                     marker_key=self.marker_key)
         self._post(cr_id, body)

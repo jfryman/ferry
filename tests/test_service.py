@@ -1696,3 +1696,42 @@ def test_api_version_and_error_headers(http, world, mode):
             urllib.request.urlopen(http + path)
         assert error.value.code == status
         assert error.value.headers['Ferry-API'] == str(API)
+
+
+# ---- #102: /ferry plan --limit -------------------------------------------------------------------
+
+def limited_world(repo, tmp_path):
+    from fakes import resolve_run
+    return World(repo, tmp_path / "world", runs=(resolve_run(["ntp-1"], ["ntp-1", "printer-2"]), clean_run(),
+                                                  clean_run()))
+
+
+def test_plan_limit_end_to_end(repo, tmp_path):
+    world = limited_world(repo, tmp_path)
+    assert world.deliver("issue_comment", world.comment_event("/ferry plan --limit 'all:!printer-2'"))[1] == \
+        "plan queued"
+    assert "--limit `all:!printer-2`" in world.comments[-1]["body"]  # the ack says what was asked
+    [plan] = world.drain()
+    assert plan["ok"], plan
+    body = world.comments[-1]["body"]
+    assert "limited to `all:!printer-2`" in body and "| printer-2 | ⏭️ excluded (limit)" in body
+    assert world.runner.requests[1].limit == "ntp-1"
+    assert world.svc.state.jobs(5)[0]["limit"] == "all:!printer-2"
+    world.reviews.append({"user": {"login": "james"}, "state": "APPROVED", "commit_id": world.sha})
+    world.deliver("issue_comment", world.comment_event("/ferry apply"))
+    [applied] = world.drain()
+    assert applied["ok"], applied
+    assert world.runner.requests[2].limit == "ntp-1" and not world.runner.requests[2].check
+
+
+def test_apply_with_a_limit_is_refused_at_the_webhook(world):
+    status, text = world.deliver("issue_comment", world.comment_event("/ferry apply --limit 'all:!printer-2'"))
+    assert (status, text) == (202, "apply refused: bad --limit") and world.svc.jobs.empty()
+    assert "takes no `--limit`" in world.comments[-1]["body"]
+
+
+def test_a_bad_limit_is_refused_at_the_webhook_and_escaped(world):
+    status, text = world.deliver("issue_comment", world.comment_event("/ferry plan --limit @/etc/shadow"))
+    assert text == "plan refused: bad --limit" and world.svc.jobs.empty()
+    body = world.comments[-1]["body"]
+    assert "limit files" in body and "@/etc" not in body  # escaped: no mention, no link
