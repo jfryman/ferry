@@ -4,9 +4,23 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-01
+
+Explicit plan commands can select Ansible tasks with `--tags` / `--skip-tags`, and apply runs
+exactly the plan's selection. The service API stays at 5.
+
+**Upgrading:**
+- No config, env, API or state DB changes, and existing plans stay valid (no re-plan). Service and
+  CLI can be upgraded in either order; a 0.9.0 CLI keeps working against a 0.10.0 service.
+- **Upgrade every applier together.** The selection lives in the plan record, and only 0.10.0
+  reads it: a 0.9.0 service or GitLab CI driver applying a plan made with `--tags` would run the
+  whole playbook. Pin the CI driver to 0.10.0 when the service moves, and before rolling back to
+  0.9.0, make sure no open change's latest plan uses task selection (or re-plan it without).
+- Back up the state DB and don't restart while a job runs, as usual.
+
 ### Added
 
-- **Plan and apply only selected tasks:** `/ferry plan --tags LIST --skip-tags LIST` records the
+- **Plan and apply only selected tasks** (#114): `/ferry plan --tags LIST --skip-tags LIST` records the
   exact Ansible task selection; `/ferry apply` accepts neither option and uses the plan's lists.
   Both result comments disclose partial selection, and job history records it. GitLab CI supports
   the same plan flags and `FERRY_TAGS` / `FERRY_SKIP_TAGS`. Autoplan and drift still run the whole
@@ -362,7 +376,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/jfryman/ferry/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/jfryman/ferry/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/jfryman/ferry/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/jfryman/ferry/compare/v0.6.0...v0.7.0

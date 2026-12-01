@@ -7,10 +7,11 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.9.0; per-release detail in CHANGELOG.md)
+## State (0.10.0; per-release detail in CHANGELOG.md)
 
-- Unreleased: explicit PR plans support `--tags` / `--skip-tags`, preserved in the trusted
-  marker and reused by apply; autoplans and drift stay unfiltered. See
+- Explicit PR plans support `--tags` / `--skip-tags` (0.10.0, #114), preserved in the trusted
+  marker and reused by apply; autoplans and drift stay unfiltered. API stays 5. Only 0.10.0+
+  appliers read the selection: a 0.9.0 service/CI apply of a tagged plan runs the whole playbook. See
   [task selection](../docs/concepts.md#selecting-tasks-in-a-plan) and [decisions](decisions.md).
 
 - Startup secrets straight from OpenBao KV v2 (0.9.0, #111): `FERRY_*_OPENBAO=<path>#<field>`,
