@@ -338,7 +338,7 @@ def _build_service(vcs: str | None = None):
     secret = _service_secret("FERRY_WEBHOOK_SECRET_FILE", "FERRY_WEBHOOK_SECRET", "FERRY_WEBHOOK_SECRET_OPENBAO")
     token = _service_secret("FERRY_GITLAB_TOKEN_FILE", "FERRY_GITLAB_TOKEN", "FERRY_GITLAB_TOKEN_OPENBAO") if kind == "gitlab" else True
     key = _service_secret("FERRY_GITHUB_APP_KEY_FILE", "FERRY_GITHUB_APP_KEY", "FERRY_GITHUB_APP_KEY_OPENBAO") if kind == "github" else True
-    missing = [n for n, v in required.items() if not v] + ([] if secret else ["FERRY_WEBHOOK_SECRET(_FILE)"]) \
+    missing = [n for n, v in required.items() if not v] + ([] if secret else ["FERRY_WEBHOOK_SECRET(_FILE/_OPENBAO)"]) \
         + ([] if token else ["FERRY_GITLAB_TOKEN(_FILE/_OPENBAO)"]) \
         + ([] if key else ["FERRY_GITHUB_APP_KEY_FILE/_OPENBAO"])
     if missing:

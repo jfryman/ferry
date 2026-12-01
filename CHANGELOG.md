@@ -6,7 +6,7 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Added
 
-- **Load service secrets directly from OpenBao** (PR pending): exclusive `_OPENBAO` sources for App key, webhook secret and GitLab token. Restart to rotate; no API contract change.
+- **Load service secrets directly from OpenBao** (#111): exclusive `_OPENBAO` sources for App key, webhook secret and GitLab token. Restart to rotate; no API contract change.
 
 ## [0.8.0] - 2026-12-01
 
