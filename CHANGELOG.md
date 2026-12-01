@@ -5,7 +5,7 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 ## [Unreleased]
 
 ### Added
-- **Skip selected operator tasks with `ferry run --skip-tags`** (PR pending): a validated,
+- **Skip selected operator tasks with `ferry run --skip-tags`** (#109): a validated,
   audited comma-separated list, usable alongside `--tags` with check/diff or apply. Upgrade
   the service before using the flag: it requires `run.skip_tags` (API 3) and an exact response
   echo. Skip lists record intent, not certificate restrictions.
