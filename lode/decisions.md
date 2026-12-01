@@ -315,3 +315,10 @@ execute code. API 4 `run.limit_checked` records/echoes the asserted hosts; misma
 the target playbook. Full lists belong in private logs; jobs expose only the count and existing
 limit. Dynamic inventory is not frozen, and neither hosts nor check mode constrain certificates.
 See [operator runs](operator-runs.md) and [API](../docs/api.md).
+
+## Startup service secrets from OpenBao
+James, 2026-12-01: deployments should need no wrapper scripts or templated secret files.
+Use `_OPENBAO` beside existing `_FILE`/inline names, with exactly one source per secret.
+Read KV v2 once with the existing workload login; revoke immediately, retain values only in
+memory, restart for rotation. Startup retries transport/5xx only and suppresses upstream
+error bodies. This is service configuration, not an HTTP API contract change.

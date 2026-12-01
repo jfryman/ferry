@@ -4,6 +4,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Added
+
+- **Load service secrets directly from OpenBao** (PR pending): exclusive `_OPENBAO` sources for App key, webhook secret and GitLab token. Restart to rotate; no API contract change.
+
 ## [0.8.0] - 2026-12-01
 
 Operator runs (`ferry run`) can skip tagged tasks, and `--limit` is checked and resolved before any

@@ -432,3 +432,20 @@ remains powerful and cannot be revoked by finishing a lease. Never expose `/jobs
 publicly, and do not mount the read token on operator workstations. Run-only does not execute
 playbooks in the service; `ferry run` executes locally. Existing stale drift locks are retained,
 not silently released: verify old execution has stopped before migrating a state file.
+
+### Direct startup from OpenBao (no wrapper)
+
+Set these on the service and start `ferry serve` directly; no rendered secret files or
+login wrapper script is needed (keep the normal repository, App ID and state settings):
+
+```bash
+FERRY_OPENBAO_ADDR=https://bao.example.com
+FERRY_OPENBAO_JWT_FILE=/run/secrets/workload.jwt
+FERRY_GITHUB_APP_KEY_OPENBAO=secret/data/ferry#app_key
+FERRY_WEBHOOK_SECRET_OPENBAO=secret/data/ferry#webhook_secret
+# GitLab instead of the App: FERRY_GITLAB_TOKEN_OPENBAO=secret/data/ferry#gitlab_token
+```
+
+Do not also set the corresponding inline or `_FILE` source. These values stay in service
+memory, never on disk or in job environments. Restart to pick up rotated KV values.
+Use the separate executor to isolate playbooks from the service process and workload JWT.

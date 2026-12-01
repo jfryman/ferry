@@ -32,7 +32,9 @@ log = logging.getLogger("ferry.credentials")
 
 
 class CredentialError(RuntimeError):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 @dataclass
@@ -87,7 +89,7 @@ class OpenBao:
                 errors = json.loads(raw).get("errors", [])
             except ValueError:
                 errors = []
-            raise CredentialError(f"OpenBao {method} {path} -> {status}: {errors}")
+            raise CredentialError(f"OpenBao {method} {path} -> {status}: {errors}", status=status)
         return json.loads(raw) if raw else {}
 
     def login(self) -> str:
@@ -117,7 +119,7 @@ class OpenBao:
         try:
             self._call("POST", "auth/token/revoke-self", token)
         except CredentialError as e:
-            log.warning("couldn't revoke the job token (it expires on its own): %s", e)
+            log.warning("couldn't revoke the job token (it expires on its own)")
 
 
 @contextmanager

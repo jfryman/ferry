@@ -123,7 +123,7 @@ SERVE_HELP = """Run ferry as an Atlantis-style service. Settings come from the e
   FERRY_OPENBAO_ADDR / FERRY_OPENBAO_JWT_FILE  run-only: required signing workload settings
   FERRY_DEFAULT_BRANCH           run-only: required trusted branch (e.g. main)
   FERRY_VCS                      github or gitlab (or --vcs); unset: gitlab if FERRY_GITLAB_URL is set
-  FERRY_WEBHOOK_SECRET_FILE      file holding the webhook secret (or FERRY_WEBHOOK_SECRET)
+  FERRY_WEBHOOK_SECRET_FILE      webhook secret file (or FERRY_WEBHOOK_SECRET / _OPENBAO)
   FERRY_LOCK_DB                  state file on persistent storage (required): locks, seen deliveries,
                                  PR head arrival times, job history
   FERRY_JOB_HISTORY              200 (default): finished jobs kept for GET /jobs
@@ -140,7 +140,7 @@ SERVE_HELP = """Run ferry as an Atlantis-style service. Settings come from the e
   GitHub App:
   FERRY_GITHUB_REPO              OWNER/NAME of the config repo (required)
   FERRY_GITHUB_APP_ID            the App's id (required)
-  FERRY_GITHUB_APP_KEY_FILE      the App's private key, PEM (required)
+  FERRY_GITHUB_APP_KEY_FILE      App PEM file (or FERRY_GITHUB_APP_KEY / _OPENBAO)
   FERRY_GITHUB_INSTALLATION_ID   optional; looked up from the repo if unset
   GITHUB_API_URL / FERRY_GITHUB_GIT_URL   for GitHub Enterprise
 
@@ -150,6 +150,9 @@ SERVE_HELP = """Run ferry as an Atlantis-style service. Settings come from the e
   FERRY_GITLAB_TOKEN_FILE        project access token, Developer, scopes api + read_repository
                                  (or FERRY_GITLAB_TOKEN); the file is re-read, so it can be rotated
   FERRY_GITLAB_GIT_URL           optional; default the project's http_url_to_repo
+
+  FERRY_GITHUB_APP_KEY_OPENBAO / FERRY_WEBHOOK_SECRET_OPENBAO / FERRY_GITLAB_TOKEN_OPENBAO
+                                 startup secret: <kv-v2 data path>#<field>; restart to rotate
 
   OpenBao (optional; per-job token, SSH certificate and vault password):
   FERRY_OPENBAO_ADDR, FERRY_OPENBAO_JWT_FILE (workload identity), FERRY_OPENBAO_CA_CERT,
@@ -215,6 +218,43 @@ def _secret_file_or_env(file_var: str, env_var: str):
     return (lambda: value) if value else None
 
 
+def _service_secret(file_var: str, env_var: str, bao_var: str):
+    """One source; OpenBao values are startup snapshots held only in memory."""
+    sources = [name for name in (file_var, env_var, bao_var) if _env(name)]
+    if len(sources) > 1:
+        sys.exit("ferry serve: conflicting secret sources: " + ", ".join(sources))
+    if not _env(bao_var):
+        return _secret_file_or_env(file_var, env_var)
+    if not _env("FERRY_OPENBAO_ADDR") or not _env("FERRY_OPENBAO_JWT_FILE"):
+        sys.exit(f"ferry serve: {bao_var} requires FERRY_OPENBAO_ADDR and FERRY_OPENBAO_JWT_FILE")
+    path, sep, field = _env(bao_var).partition("#")
+    if not sep or not path or not field or "#" in field:
+        sys.exit(f"ferry serve: {bao_var} must be <kv-v2 data path>#<field>")
+    from .credentials import CredentialError
+    bao = _openbao()
+    token = None
+    try:
+        token = bao.login()
+        value = bao.read_field(token, path, field)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("empty or non-string secret")
+        value = value.strip()
+    except Exception as error:
+        # Never expose upstream bodies, values, paths or JWTs through startup logs/errors.
+        status = getattr(error, "status", None)
+        if _transient(error):
+            raise CredentialError("OpenBao startup secret temporarily unavailable", status=status or 503) from None
+        raise CredentialError(f"cannot load {bao_var} from OpenBao", status=status) from None
+    finally:
+        if token is not None:
+            try:
+                bao.revoke(token)
+            except Exception:
+                import logging
+                logging.getLogger("ferry.serve").warning("couldn't revoke startup token (it expires on its own)")
+    return lambda: value
+
+
 def _transient(e: BaseException) -> bool:
     """A startup failure worth retrying: the code host (or DNS) isn't reachable yet, or it answered 5xx."""
     import urllib.error
@@ -223,6 +263,9 @@ def _transient(e: BaseException) -> bool:
     from .vcs.gitlab import GitLabError
     from .vcs.github import GitHubError
 
+    from .credentials import CredentialError
+    if isinstance(e, CredentialError):
+        return e.status is not None and e.status >= 500
     if isinstance(e, WorkspaceTimeout):
         return True
     if isinstance(e, CheckoutError):
@@ -259,12 +302,22 @@ def build_service_with_retry(vcs: str | None = None, attempts: int | None = None
             if i == attempts or not _transient(e):
                 raise
             logging.getLogger("ferry.serve").warning("startup attempt %d/%d failed (%s); retrying in %.0fs",
-                                                     i, attempts, e, delay)
+                                                     i, attempts, type(e).__name__, delay)
             sleep(delay)
             delay = min(delay * 2, 30.0)
 
 
 def build_service(vcs: str | None = None):
+    # Code-host error bodies can echo a credential. Preserve classification, not the body.
+    from .vcs.gitlab import GitLabError
+    from .vcs.github import GitHubError
+    try:
+        return _build_service(vcs)
+    except (GitLabError, GitHubError) as error:
+        raise type(error)(error.status, "startup", "dependency", "upstream error body withheld") from None
+
+
+def _build_service(vcs: str | None = None):
     import logging
 
     from .service import Settings
@@ -280,12 +333,14 @@ def build_service(vcs: str | None = None):
     if kind not in ("gitlab", "github"):
         sys.exit(f"ferry serve: unknown FERRY_VCS {kind!r} (github or gitlab)")
     names = ("FERRY_GITLAB_URL", "FERRY_GITLAB_PROJECT") if kind == "gitlab" else \
-        ("FERRY_GITHUB_REPO", "FERRY_GITHUB_APP_ID", "FERRY_GITHUB_APP_KEY_FILE")
+        ("FERRY_GITHUB_REPO", "FERRY_GITHUB_APP_ID")
     required = {n: _env(n) for n in (*names, "FERRY_LOCK_DB")}
-    secret = _secret_file_or_env("FERRY_WEBHOOK_SECRET_FILE", "FERRY_WEBHOOK_SECRET")
-    token = _secret_file_or_env("FERRY_GITLAB_TOKEN_FILE", "FERRY_GITLAB_TOKEN") if kind == "gitlab" else True
+    secret = _service_secret("FERRY_WEBHOOK_SECRET_FILE", "FERRY_WEBHOOK_SECRET", "FERRY_WEBHOOK_SECRET_OPENBAO")
+    token = _service_secret("FERRY_GITLAB_TOKEN_FILE", "FERRY_GITLAB_TOKEN", "FERRY_GITLAB_TOKEN_OPENBAO") if kind == "gitlab" else True
+    key = _service_secret("FERRY_GITHUB_APP_KEY_FILE", "FERRY_GITHUB_APP_KEY", "FERRY_GITHUB_APP_KEY_OPENBAO") if kind == "github" else True
     missing = [n for n, v in required.items() if not v] + ([] if secret else ["FERRY_WEBHOOK_SECRET(_FILE)"]) \
-        + ([] if token else ["FERRY_GITLAB_TOKEN(_FILE)"])
+        + ([] if token else ["FERRY_GITLAB_TOKEN(_FILE/_OPENBAO)"]) \
+        + ([] if key else ["FERRY_GITHUB_APP_KEY_FILE/_OPENBAO"])
     if missing:
         sys.exit(f"ferry serve: missing {', '.join(missing)}")
     common = dict(run_name_claim=_env("FERRY_RUN_NAME_CLAIM", "name"), run_oidc_issuer=_env("FERRY_RUN_OIDC_ISSUER"),
@@ -317,7 +372,7 @@ def build_service(vcs: str | None = None):
 
     repo = required["FERRY_GITHUB_REPO"]
     api = _env("GITHUB_API_URL", GITHUB_API)
-    app = GitHubApp(required["FERRY_GITHUB_APP_ID"], Path(required["FERRY_GITHUB_APP_KEY_FILE"]).read_bytes(), api)
+    app = GitHubApp(required["FERRY_GITHUB_APP_ID"], key().encode(), api)
     installation = int(_env("FERRY_GITHUB_INSTALLATION_ID") or app.installation_id(repo))
     tokens = InstallationTokens(app, installation)
     vcs = GitHubBackend(GitHubClient(tokens, api_url=api), repo, bot_login=app.bot_login(),
@@ -332,6 +387,7 @@ def build_service(vcs: str | None = None):
         state=SQLiteState(required["FERRY_LOCK_DB"], job_history=int(_env("FERRY_JOB_HISTORY", "200"))),
         workspace=Workspace(workdir, f"{git_url}/{repo}.git", tokens, git_timeout=_git_timeout()),
         secret=secret().encode(),
+        startup_secret_values=(secret(), key()),
         bao=_openbao(),
         **_runner_factory(),
     )
@@ -347,7 +403,8 @@ def _build_run_only_service(vcs=None):
         "FERRY_GITHUB_APP_KEY_FILE", "FERRY_GITHUB_REPO", "FERRY_GITHUB_INSTALLATION_ID",
         "FERRY_GITHUB_GIT_URL", "FERRY_GITLAB_URL", "FERRY_GITLAB_TOKEN",
         "FERRY_GITLAB_TOKEN_FILE", "FERRY_GITLAB_PROJECT", "FERRY_GITLAB_GIT_URL",
-        "FERRY_EXECUTOR_SOCKET", "FERRY_VCS")
+        "FERRY_EXECUTOR_SOCKET", "FERRY_VCS", "FERRY_GITHUB_APP_KEY",
+        "FERRY_GITHUB_APP_KEY_OPENBAO", "FERRY_WEBHOOK_SECRET_OPENBAO", "FERRY_GITLAB_TOKEN_OPENBAO")
     conflicts = [name for name in webhook_settings if name in os.environ]
     if vcs is not None:
         conflicts.append("--vcs")
@@ -428,6 +485,7 @@ def _build_gitlab_service(required: dict, secret: str, token, common: dict, work
         workspace=Workspace(workdir, remote, token, change_ref="refs/merge-requests/{number}/head",
                             git_user="oauth2", git_timeout=_git_timeout()),
         secret=secret.encode(),
+        startup_secret_values=(secret, token()),
         bao=_openbao(),
         **_runner_factory(),
     )
