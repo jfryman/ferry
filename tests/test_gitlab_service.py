@@ -974,3 +974,21 @@ def test_a_bad_limit_is_refused_at_the_webhook(world):
     status, text = world.deliver("Note Hook", world.note_event("/ferry plan --limit '{{x}}'"))
     assert text == "plan refused: bad --limit" and world.svc.jobs.empty()
     assert "no templates" in world.notes[-1]["body"]
+
+
+@pytest.mark.parametrize("text", ["/ferry plan --tags=dns,,web", "/ferry plan --skip-tags 'a b'", "/ferry apply --tags=dns", "/ferry apply --skip-tags=telemetry"])
+def test_task_selection_refusals(world, text):
+    world.deliver("Note Hook", world.note_event(text))
+    assert world.svc.jobs.empty() and not world.runner.requests
+    assert "takes no" in world.notes[-1]["body"] or "didn't run" in world.notes[-1]["body"] or "didn't understand" in world.notes[-1]["body"]
+
+
+def test_tagged_plan_apply_and_audit(world):
+    world.deliver("Note Hook", world.note_event("/ferry plan --tags dns --skip-tags=telemetry"))
+    assert world.drain()[0]["ok"]
+    world.approved_by = [{"user": {"username": "alice"}, "approved_at": "2026-11-20T12:05:00Z"}]
+    world.deliver("Note Hook", world.note_event("/ferry apply", user="bob"))
+    assert world.drain()[0]["ok"]
+    assert all((r.tags, r.skip_tags) == ("dns", "telemetry") for r in world.runner.requests)
+    assert "Partial task selection" in world.notes[-1]["body"]
+    assert all(row["tags"] == "dns" and row["skip_tags"] == "telemetry" for row in world.svc.state.jobs(2))

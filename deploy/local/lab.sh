@@ -138,6 +138,19 @@ case "${1:-help}" in
             expect ack-edited "^### ferry plan: .lab." "$(last_comment)"
             expect ack-marker "<!-- ferry:plan " "$(last_comment | tail -1)"
             expect ack-reaction "eyes" "$(curl -s localhost:18999/_state | python3 -c 'import json,sys; print(json.load(sys.stdin).get("reactions", [])[-1:])')" ;;
+  tags)     # Native task selection through the executor, with unrelated real drift left alone.
+            comment james "/ferry plan --tags=motd --skip-tags vault" >/dev/null; wait_idle >/dev/null
+            expect tags-plan "Partial task selection.*tags: .motd.; skip-tags: .vault." "$(last_comment)"
+            expect tags-clean "plan is clean" "$(last_comment)"
+            expect tags-no-secret-task 'Write the motd' "$(last_comment)"
+            docker exec ferry-lab-target sh -c 'echo unrelated-drift > /etc/lab-secret'
+            curl -s -X POST localhost:18999/_approve -d '{"user":"james"}' >/dev/null
+            comment james "/ferry apply" >/dev/null; wait_idle >/dev/null
+            expect tags-apply "applied" "$(last_comment)"
+            expect tags-apply-selection "Partial task selection.*tags: .motd.; skip-tags: .vault." "$(last_comment)"
+            expect tags-unrelated-drift-untouched '^unrelated-drift$' "$(docker exec ferry-lab-target cat /etc/lab-secret)"
+            expect tags-selected-task-applied 'hello from the PR' "$(docker exec ferry-lab-target cat /etc/motd)"
+            expect tags-history 'motd.*vault' "$(curl -sf localhost:18080/jobs)" ;;
   limit)    # #102: /ferry plan --limit, resolved by Ansible in the executor; apply takes no --limit
             comment james "/ferry plan --limit 'nosuch'" >/dev/null; wait_idle >/dev/null
             expect limit-zero-match "matches no host in inventory .lab." "$(last_comment)"

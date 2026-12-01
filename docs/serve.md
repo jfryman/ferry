@@ -148,14 +148,19 @@ never answered.
 
 | Command | Does | Needs |
 |---|---|---|
-| `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN]` | Plan the change, optionally [limited](concepts.md#limiting-a-plan) to an Ansible host pattern | Write access |
-| `/ferry apply [inventory] [--sha COMMIT]` | Apply, if every [apply gate](concepts.md#apply-gates) passes, with exactly the plan's limit | Write access |
+| `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN] [--tags LIST] [--skip-tags LIST]` | Plan the change, optionally [limited](concepts.md#limiting-a-plan) to hosts and [selected tasks](concepts.md#selecting-tasks-in-a-plan) | Write access |
+| `/ferry apply [inventory] [--sha COMMIT]` | Apply, if every [apply gate](concepts.md#apply-gates) passes, with exactly the plan's limit, tags and skip-tags | Write access |
 | `/ferry unlock [inventory]` | Release this change's lock (all of its locks without an inventory) | Write access |
 | `/ferry help` | List the commands | Nothing |
 
 The inventory can also be written `-i NAME` or `--inventory NAME`. `--limit` may be quoted
 (`--limit 'all:!printer-2'`) or written `--limit=PATTERN`; `/ferry apply --limit` is refused with a
-note, and so is a pattern that fails the character check. Commands run only on open changes.
+note, and so is a pattern that fails the character check. `--tags LIST` / `--tags=LIST` and
+`--skip-tags LIST` / `--skip-tags=LIST` accept bounded comma-separated tag names, with the same
+validation as `ferry run`. Options may appear in any order after the inventory. Apply refuses
+`--tags` and `--skip-tags`: change task selection by planning again. Plan and apply comments
+show both selections; `/jobs` records them, without adding metric labels. Commands run only on
+open changes.
 
 **A command runs the commit it was written about.** `/ferry plan` and `/ferry apply` are pinned to
 the head as of the comment's creation time. ferry knows when each head arrived from the signed

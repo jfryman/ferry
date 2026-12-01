@@ -1,6 +1,6 @@
 """Command line / GitLab CI driver.
 
-  ferry plan    [--inventory NAME] [--limit PATTERN]
+  ferry plan    [--inventory NAME] [--limit PATTERN] [--tags LIST] [--skip-tags LIST]
                                          MR pipeline: check+diff the affected hosts, comment the plan
   ferry apply   [--inventory NAME]       MR pipeline (manual job): apply if the plan is current
   ferry drift   [--inventory NAME]       main (scheduled): check mode on every host, write metrics
@@ -616,6 +616,10 @@ def main(argv: list[str] | None = None) -> int:
             s.add_argument("--limit", default=_env("FERRY_LIMIT") or None,
                            help="Ansible host pattern that narrows the plan (default: FERRY_LIMIT); "
                                 "apply uses the plan's")
+            s.add_argument("--tags", default=_env("FERRY_TAGS") or None,
+                           help="Ansible task tags (default: FERRY_TAGS); apply uses the plan's")
+            s.add_argument("--skip-tags", default=_env("FERRY_SKIP_TAGS") or None,
+                           help="Ansible task tags to skip (default: FERRY_SKIP_TAGS); apply uses the plan's")
 
     s = sub.add_parser("drift")
     s.add_argument("--inventory")
@@ -724,7 +728,12 @@ def main(argv: list[str] | None = None) -> int:
 
     mr, sha, user = _mr_args(args)
     if args.cmd == "plan":
-        out = eng.plan(mr, sha, user, args.inventory, limit=args.limit)
+        # Push/MR automatic plans must not inherit global CI task selectors. Only explicit
+        # terminal/manual/triggered plans can narrow tasks (the listener uses trigger pipelines).
+        tags, skip_tags = args.tags, args.skip_tags
+        if _env("CI_PIPELINE_SOURCE") in ("push", "merge_request_event"):
+            tags = skip_tags = None
+        out = eng.plan(mr, sha, user, args.inventory, limit=args.limit, tags=tags, skip_tags=skip_tags)
     else:
         out = eng.apply(mr, sha, user, args.inventory)
     _write_summary(args.summary, out)

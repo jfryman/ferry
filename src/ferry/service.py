@@ -65,7 +65,7 @@ from .metrics import Metrics, reject_reason
 from .state import MemoryState
 from .vcs.base import Note
 from .vcs.github import GitHubBackend
-from .webhook import classify_command, command_groups
+from .webhook import classify_command, command_groups, command_options
 from .galaxy import collections_path as galaxy_path
 from .workspace import CheckoutError, Workspace
 
@@ -177,6 +177,8 @@ class Job:
     ack: int = 0
     ack_used: bool = False  # the ack now holds a result
     posted: bool = False  # a result went to a new comment
+    tags: str | None = None
+    skip_tags: str | None = None
 
 
 class _JobVCS:
@@ -563,8 +565,14 @@ class Service:
                                  comment_id=comment_id))
 
     def _on_command(self, p: dict, m, delivery: str) -> tuple[int, str]:
-        action, inventory, named, limit = command_groups(m)
         number = p["issue"]["number"]
+        action, inventory, named, limit = command_groups(m)
+        opts = command_options(m)
+        tags, skip_tags = opts.get("tags"), opts.get("skip-tags")
+        bad_tags = self._tags_refusal(action, tags, skip_tags)
+        if bad_tags:
+            self.vcs.post_note(number, bad_tags)
+            return 202, f"{action} refused: bad tags"
         user = p["comment"]["user"]["login"]
         bad_limit = self._limit_refusal(action, limit)
         if bad_limit:  # before anything else: costs nothing, and says why
@@ -586,7 +594,21 @@ class Service:
         if sha is None:
             return 202, f"{action} refused: the head isn't the one commented on"
         return self._enqueue(Job(action, number, sha, user, inventory, delivery, pinned=True,
-                                 comment_id=p["comment"]["id"], limit=limit))
+                                 comment_id=p["comment"]["id"], limit=limit, tags=tags, skip_tags=skip_tags))
+
+    def _tags_refusal(self, action, tags, skip_tags):
+        from .run_tags import validate_tags
+        for flag, value in (("--tags", tags), ("--skip-tags", skip_tags)):
+            if value is None:
+                continue
+            if action != "plan":
+                return (f"`/ferry {action}` takes no `{flag}`: it applies exactly the tags and skip-tags "
+                        "of the latest plan. To change task selection, run `/ferry plan` again.")
+            try:
+                validate_tags(value)
+            except ValueError as e:
+                return f"`/ferry plan` didn't run: invalid `{flag}`: {e}."
+        return None
 
     def _limit_refusal(self, action: str, limit: str | None) -> str | None:
         """What to say to a `--limit` ferry won't take (#102), or None. Apply applies exactly the plan's
@@ -687,7 +709,8 @@ class Service:
         return job.action in COMMANDS and (job.pinned or not job.base or job.base in self._bases)
 
     def _ack_body(self, job: Job, state: str, note: str = "") -> str:
-        return render.ack_comment(job.action, job.inventory, job.sha, state, job.id or None, note, limit=job.limit)
+        return render.ack_comment(job.action, job.inventory, job.sha, state, job.id or None, note,
+                                  limit=job.limit, tags=job.tags, skip_tags=job.skip_tags)
 
     def _open_ack(self, job: Job) -> None:
         """A row in the job history and the ack comment. Neither may stop the job: without an ack,
@@ -695,7 +718,7 @@ class Service:
         try:
             job.id = self.state.open_job({"action": job.action, "pr": job.pr, "sha": job.sha[:12] or None,
                                           "user": job.user or None, "inventory": job.inventory,
-                                          "limit": job.limit,
+                                          "limit": job.limit, "tags": job.tags, "skip_tags": job.skip_tags,
                                           "started": self.clock(), "trigger": "webhook"})
         except Exception:
             log.exception("couldn't record queued job %s for #%s", job.action, job.pr)
@@ -886,6 +909,7 @@ class Service:
                                   trigger="schedule" if job.action == "drift" else "webhook")
             row = {"action": job.action, "pr": job.pr or None, "sha": job.sha[:12] or None,
                    "user": job.user or None, "inventory": job.inventory, "limit": job.limit,
+                   "tags": job.tags, "skip_tags": job.skip_tags,
                    "result": result["result"], "started": started, "seconds": result["seconds"],
                    "trigger": "webhook" if job.action != "drift" else "schedule"}
             if job.id:  # opened when it was queued (#89)
@@ -967,6 +991,10 @@ class Service:
             log.exception("couldn't report on #%s", job.pr)
 
     def _plan_or_apply(self, job: Job) -> dict:
+        bad_tags = self._tags_refusal(job.action, job.tags, job.skip_tags)
+        if bad_tags:
+            self._report_not_run(job, bad_tags)
+            return {"ok": False, "reasons": [bad_tags]}
         cr = self.vcs.get_change_request(job.pr)
         if not cr.open:  # closed while queued: no checkout, no credentials, no lock
             raise NotOpen(f"the {self.noun} is {cr.state}")
@@ -990,6 +1018,8 @@ class Service:
             env = {**self._collections(checkout), **host_env}
             invs = [job.inventory] if job.inventory else [i.name for i in cfg.inventories]
             outcomes: dict = {}
+            selections: dict = {}
+            planned: dict = {}
             culprit, why = None, ""
             if job.action == "apply":
                 # Every apply gate first, without credentials: a refused apply (no approval, a stale
@@ -1002,7 +1032,11 @@ class Service:
                     out = pre.apply_precheck(job.pr, job.sha, job.user, None)
                     return {"ok": False, "inventories": {"*": {"ok": False, "reasons": out.reasons}}}
                 for inv in invs:
+                    plan = pre.latest_plan(job.pr, inv)
                     out = pre.apply_precheck(job.pr, job.sha, job.user, inv)
+                    if out is None:
+                        planned[inv] = plan
+                        selections[inv] = {k: plan.get(k) for k in ("tags", "skip_tags")}
                     if out is not None:
                         outcomes[inv] = {"ok": False, "reasons": out.reasons}
                         culprit, why = inv, "was refused"
@@ -1024,13 +1058,16 @@ class Service:
                     eng = self._engine(cfg, checkout, {**env, **creds}, job)
                     for inv in todo:
                         if job.action == "plan":
-                            out = eng.plan(job.pr, job.sha, job.user, inv, limit=job.limit)
+                            out = eng.plan(job.pr, job.sha, job.user, inv, limit=job.limit,
+                                           tags=job.tags, skip_tags=job.skip_tags)
                             self._plan_status(job.sha, inv, out)
                         else:
                             self._status(job.sha, "apply", inv, "running", "running")
-                            out = eng.apply(job.pr, job.sha, job.user, inv)
+                            out = eng.apply(job.pr, job.sha, job.user, inv, expected_plan=planned[inv])
                             self._apply_status(job.sha, inv, out, job.user)
-                        outcomes[inv] = {"ok": out.ok, "reasons": out.reasons}
+                        if out.extra:
+                            selections[inv] = {k: out.extra.get(k) for k in ("tags", "skip_tags")}
+                        outcomes[inv] = {"ok": out.ok, "reasons": out.reasons, **selections.get(inv, {})}
                         if job.action == "apply" and not out.ok:
                             culprit, why = inv, "didn't apply cleanly" if out.run is not None else "was refused"
                             break  # a half-applied staging doesn't go on to production (#27)
@@ -1043,6 +1080,9 @@ class Service:
                     f"### ferry apply: {names} not run\n\n`{culprit}` {why}, and ferry stops at the first "
                     f"inventory that doesn't apply. Nothing ran against {names}. Fix `{culprit}`, then apply "
                     "again, or name an inventory: " + ", ".join(f"`/ferry apply {i}`" for i in skipped) + "."))
+            if selections and all(s == next(iter(selections.values())) for s in selections.values()):
+                selection = next(iter(selections.values()))
+                job.tags, job.skip_tags = selection["tags"], selection["skip_tags"]
             return {"ok": all(o["ok"] for o in outcomes.values()),
                     "inventories": {inv: outcomes[inv] for inv in invs}}
         finally:

@@ -22,24 +22,34 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from .vcs.gitlab import GitLabClient
 
-# /ferry plan|apply [inventory] [--sha COMMIT] [--limit PATTERN] (#102; the options in either order):
-# group 1 the action, 2 the inventory, 3 the commit, 4 the limit as typed (limit_of() unquotes it).
-# The limit is any non-space run, quoted or not: limits.problem() decides what's allowed, so a bad one
-# gets a reason instead of the help text. Apply takes no limit; the services refuse one.
-_SHA_OPT = r"--sha[ =]([0-9a-fA-F]{7,40})"
-_LIMIT_OPT = r"--limit[ =]('[^'\s]*'|\"[^\"\s]*\"|[^\s'\"]+)"
+# Options may appear in any order. Keep raw values for validation/refusal by the services.
+_VALUE = r"('[^']*'|\"[^\"]*\"|[^\s'\"]+)"
 COMMAND_RE = re.compile(r"^\s*/(?:ferry\s+)?(plan|apply)(?:\s+(?:-i\s+|--inventory[ =])?(?!-)([A-Za-z0-9_.-]+))?"
-                        rf"(?:\s+{_SHA_OPT}(?:\s+{_LIMIT_OPT})?|\s+{_LIMIT_OPT}(?:\s+{_SHA_OPT})?)?\s*$")
+                        rf"((?:\s+--(?:sha|limit|tags|skip-tags)[ =]{_VALUE})*)\s*$")
 # /ferry unlock [inventory] (#30): group 1 the inventory.
 UNLOCK_RE = re.compile(r"^\s*/ferry\s+unlock(?:\s+(?:-i\s+|--inventory[ =])?([A-Za-z0-9_.-]+))?\s*$")
 HELP_RE = re.compile(r"^\s*/ferry(?:\s+(?:help|--help|-h))\s*$")
 FERRY_PREFIX_RE = re.compile(r"^/ferry(?:\s|$)")
 
 
-def command_groups(m) -> tuple[str, str | None, str | None, str | None]:
-    """(action, inventory, commit, limit) of a COMMAND_RE match; the limit without its quotes."""
+def command_options(m) -> dict:
+    """Unquoted options; duplicate options are syntax errors, not last-value-wins."""
     from .limits import unquote
-    return m.group(1), m.group(2), m.group(3) or m.group(6), unquote(m.group(4) or m.group(5))
+    return {name: unquote(value) for name, value in
+            re.findall(r"--(sha|limit|tags|skip-tags)[ =]" + _VALUE, m.group(3))}
+
+
+def command_groups(m) -> tuple[str, str | None, str | None, str | None]:
+    """Legacy action/inventory/commit/limit view, shared with the CI listener."""
+    opts = command_options(m)
+    return m.group(1), m.group(2), opts.get("sha"), opts.get("limit")
+
+
+def valid_command_options(m) -> bool:
+    names = re.findall(r"--(sha|limit|tags|skip-tags)[ =]", m.group(3))
+    sha = command_options(m).get("sha")
+    return (len(names) == len(set(names)) and
+            (sha is None or re.fullmatch(r"[0-9a-fA-F]{7,40}", sha) is not None))
 
 
 def classify_command(text: str):
@@ -53,6 +63,8 @@ def classify_command(text: str):
     for kind, rx in (("run", COMMAND_RE), ("unlock", UNLOCK_RE), ("help", HELP_RE)):
         m = rx.match(first)
         if m:
+            if kind == "run" and not valid_command_options(m):
+                return "bad", None
             return kind, (m if kind != "help" else None)
     return "bad", None
 
@@ -65,6 +77,8 @@ class Command:
     user: str
     inventory: str | None = None
     limit: str | None = None
+    tags: str | None = None
+    skip_tags: str | None = None
 
 
 def parse_note_event(payload: dict, bot_username: str) -> Command | None:
@@ -80,7 +94,7 @@ def parse_note_event(payload: dict, bot_username: str) -> Command | None:
     if not first:
         return None
     m = COMMAND_RE.match(first[0])
-    if not m:
+    if not m or not valid_command_options(m):
         return None
     mr = payload.get("merge_request") or {}
     if mr.get("state") != "opened":
@@ -88,9 +102,17 @@ def parse_note_event(payload: dict, bot_username: str) -> Command | None:
     if mr.get("source_project_id") != mr.get("target_project_id"):
         return None  # fork MRs never get the inventory's credentials
     action, inventory, _, limit = command_groups(m)
-    if limit is not None and action != "plan":
+    opts = command_options(m)
+    tags, skip_tags = opts.get("tags"), opts.get("skip-tags")
+    from .run_tags import validate_tags
+    try:
+        validate_tags(tags)
+        validate_tags(skip_tags)
+    except ValueError:
+        return None
+    if any(v is not None for v in (limit, tags, skip_tags)) and action != "plan":
         return None  # apply takes the plan's limit; the engine applies exactly what was planned
-    return Command(action, int(mr["iid"]), mr["source_branch"], user, inventory, limit)
+    return Command(action, int(mr["iid"]), mr["source_branch"], user, inventory, limit, tags, skip_tags)
 
 
 def verify_token(header_value: str | None, expected: str) -> bool:
@@ -103,6 +125,9 @@ def trigger_pipeline(client: GitLabClient, project: str, trigger_token: str, cmd
         variables["FERRY_INVENTORY"] = cmd.inventory
     if cmd.limit:
         variables["FERRY_LIMIT"] = cmd.limit
+    for name, value in (("FERRY_TAGS", cmd.tags), ("FERRY_SKIP_TAGS", cmd.skip_tags)):
+        if value is not None:
+            variables[name] = value
     data = {"token": trigger_token, "ref": cmd.source_branch, "variables": variables}
     from urllib.parse import quote
 

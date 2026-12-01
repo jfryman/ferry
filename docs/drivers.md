@@ -124,9 +124,12 @@ Notes:
 GitLab CI cannot start a job from a comment. The module `ferry.webhook` holds the pieces for a
 small listener that turns a `/ferry plan` or `/ferry apply` note into a pipeline trigger with
 `FERRY_ACTION`, `FERRY_MR_IID` and `FERRY_USER` (and `FERRY_INVENTORY` when one is named, and
-`FERRY_LIMIT` for `/ferry plan --limit`; an apply with `--limit` is not triggered). The
+`FERRY_LIMIT` for `/ferry plan --limit`, and `FERRY_TAGS` / `FERRY_SKIP_TAGS` for task selection;
+an apply with any of these options is not triggered). The
 triggered pipeline runs `ferry <action>`, and the engine checks every gate as usual. ferry trusts
-`FERRY_USER` only in pipelines whose source is `trigger`.
+`FERRY_USER` only in pipelines whose source is `trigger`. Task selectors are ignored in
+`push` and `merge_request_event` pipelines so automatic plans always cover the whole playbook;
+use comment-triggered or manual plans to narrow tasks.
 
 There is no CLI entry point for this listener. If you want comment commands, `ferry serve` is the
 supported way.

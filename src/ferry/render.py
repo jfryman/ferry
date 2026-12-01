@@ -178,13 +178,31 @@ def _scope_block(scope: Scope, red: Redactor, budget: int = 1 << 30, limit: str 
     )
 
 
+def _tags_code(value: str, red: Redactor) -> str:
+    from .run_tags import validate_tags
+    shown = red.text(value)
+    try:
+        validate_tags(value)
+    except ValueError:
+        return inline(shown)
+    return f"`{shown}`" if shown == value else inline(shown)
+
+
+def task_selection(meta: dict, red: Redactor) -> str:
+    if not any(meta.get(k) is not None for k in ("tags", "skip_tags")):
+        return ""
+    tags = _tags_code(meta["tags"], red) if meta.get("tags") is not None else "all (default)"
+    skip = _tags_code(meta["skip_tags"], red) if meta.get("skip_tags") is not None else "none"
+    return f"\n\n**Partial task selection:** tags: {tags}; skip-tags: {skip}. Apply uses exactly this selection."
+
+
 def plan_comment(
     inventory: str, sha: str, scope: Scope, run: RunResult | None, meta: dict, red: Redactor,
     max_chars: int, job_url: str = "", apply_how: str = "run the manual `ferry:apply` job in this MR's pipeline",
     warnings: list[str] | tuple[str, ...] = (), marker_key: bytes | None = None,
     excluded: list[str] | tuple[str, ...] = (),
 ) -> str:
-    head = f"### ferry plan: `{inventory}` @ `{sha[:8]}`"
+    head = f"### ferry plan: `{inventory}` @ `{sha[:8]}`" + task_selection(meta, red)
     for w in warnings:
         head += f"\n\n> ⚠️ {neutralize(red.text(w))}"
     foot = (
@@ -233,6 +251,7 @@ def apply_comment(inventory: str, sha: str, run: RunResult, meta: dict, red: Red
     t = run.totals()
     ok = run.clean
     head = f"### ferry apply: `{inventory}` @ `{sha[:8]}` {'✅ applied' if ok else '❌ apply had failures'}"
+    head += task_selection(meta, red)
     if isinstance(meta.get("user_limit"), str):
         head += f"\n\nLimited to {_limit_code(meta['user_limit'], red)}, as planned."
     tail = ""
@@ -259,7 +278,8 @@ _NAME_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,100}\Z")
 
 
 def ack_comment(action: str, inventory: str | None, sha: str, state: str, job_id: int | None,
-                note: str = "", limit: str | None = None) -> str:
+                note: str = "", limit: str | None = None,
+                tags: str | None = None, skip_tags: str | None = None) -> str:
     """The comment ferry posts as soon as it queues a job and edits as the job goes (#89). It carries no
     marker: the result that replaces it does. `inventory` is a command-parsed name or None (all of
     them); `note` is ferry's own text."""
@@ -272,17 +292,27 @@ def ack_comment(action: str, inventory: str | None, sha: str, state: str, job_id
         from .limits import code, problem
         if problem(limit) is None:
             what += f" --limit {code(limit)}"
+    for flag, value in (("--tags", tags), ("--skip-tags", skip_tags)):
+        if value is not None:
+            from .run_tags import validate_tags
+            try:
+                validate_tags(value)
+                shown = f"`{value}`"
+            except ValueError:
+                shown = inline(value)
+            what += f" {flag} {shown}"
     job = f" (job {int(job_id)})" if job_id else ""
     return f"{_ACK_STATE.get(state, '')} {what} {state}{job}" + (f"\n\n{note}" if note else "")
 
 
 HELP = """### ferry commands
 
-- `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN]`: check-mode run of this change (needs
+- `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN] [--tags LIST] [--skip-tags LIST]`: check-mode run of this change (needs
   write access). `--limit` takes an Ansible host pattern, e.g. `--limit 'all:!HOST'` to leave out a
   host that is down on purpose; the hosts it leaves out are listed as excluded.
+  `--tags` selects tasks; `--skip-tags` skips tasks (comma-separated tag names).
 - `/ferry apply [inventory] [--sha COMMIT]`: apply the latest clean plan, once it's approved, with
-  exactly that plan's limit (to change the limit, plan again).
+  exactly that plan's limit, tags and skip-tags (to change selection, plan again).
 - `/ferry unlock [inventory]`: release the inventory lock this change holds, so another change can
   plan. The plan on this change can't be applied after that: plan it again first.
 - `/ferry help`: this list.

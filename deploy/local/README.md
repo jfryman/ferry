@@ -101,6 +101,7 @@ Each `lab.sh` command delivers what GitHub would, then waits for ferry's job and
 6. **`lab.sh close`**: the lock is released (`lab.sh locks` returns `[]`).
 7. **`lab.sh replay`**: re-sends the last delivery's exact signed body under a new `X-GitHub-Delivery`. ferry answers `duplicate delivery`, because it remembers body digests, not only ids. `curl -s localhost:18080/metrics` shows `ferry_webhook_rejected_total{reason="duplicate"} 1` next to the job counters, and `curl -s localhost:18080/jobs` shows the job history.
 8. **`lab.sh limit`**: `/ferry plan --limit` (#102), resolved by Ansible in the executor. A pattern that matches no host is refused; `--limit 'all:!nosuch'` gives a clean plan that shows the limit and records `run_limit`; `/ferry apply --limit` is refused. Checked Dec 1.
+9. **`lab.sh tags`**: tagged plan/apply through the executor; unrelated vault-task drift stays untouched.
 
 ## Finding from the first run (fixed in this PR)
 

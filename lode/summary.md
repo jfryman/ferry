@@ -9,6 +9,10 @@ from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook ser
 
 ## State (0.9.0; per-release detail in CHANGELOG.md)
 
+- Unreleased: explicit PR plans support `--tags` / `--skip-tags`, preserved in the trusted
+  marker and reused by apply; autoplans and drift stay unfiltered. See
+  [task selection](../docs/concepts.md#selecting-tasks-in-a-plan) and [decisions](decisions.md).
+
 - Startup secrets straight from OpenBao KV v2 (0.9.0, #111): `FERRY_*_OPENBAO=<path>#<field>`,
   exclusive with `_FILE`/inline; read once at startup, restart to rotate. Repository-managed SSH
   host pins (0.9.0, #112): `ssh.known_hosts` in default-branch ferry.yaml; API 5 `run.known_hosts`.

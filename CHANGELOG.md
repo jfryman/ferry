@@ -4,6 +4,14 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Added
+
+- **Plan and apply only selected tasks:** `/ferry plan --tags LIST --skip-tags LIST` records the
+  exact Ansible task selection; `/ferry apply` accepts neither option and uses the plan's lists.
+  Both result comments disclose partial selection, and job history records it. GitLab CI supports
+  the same plan flags and `FERRY_TAGS` / `FERRY_SKIP_TAGS`. Autoplan and drift still run the whole
+  playbook. No configuration, API, state migration or re-plan is required for existing plans.
+
 ## [0.9.0] - 2026-12-01
 
 The service can read its own startup secrets from OpenBao KV, and SSH host pins can live in the

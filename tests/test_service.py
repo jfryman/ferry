@@ -1735,3 +1735,50 @@ def test_a_bad_limit_is_refused_at_the_webhook_and_escaped(world):
     assert text == "plan refused: bad --limit" and world.svc.jobs.empty()
     body = world.comments[-1]["body"]
     assert "limit files" in body and "@/etc" not in body  # escaped: no mention, no link
+
+
+@pytest.mark.parametrize("option", ["--tags dns,,web", "--skip-tags=bad!", "--tags=''", "--tags 'a b'", "--tags " + "a" * 1025])
+def test_invalid_task_selection_refused_before_credentials(world, monkeypatch, option):
+    minted = count_credentials(monkeypatch)
+    assert world.deliver("issue_comment", world.comment_event("/ferry plan " + option))[1] == "plan refused: bad tags"
+    assert world.svc.jobs.empty() and not minted and not world.runner.requests
+    assert "comma-separated" in world.comments[-1]["body"]
+
+
+@pytest.mark.parametrize("flag", ["--tags", "--skip-tags"])
+def test_apply_refuses_task_selection(world, flag):
+    assert world.deliver("issue_comment", world.comment_event(f"/ferry apply {flag}=dns"))[1] == "apply refused: bad tags"
+    assert world.svc.jobs.empty() and f"takes no `{flag}`" in world.comments[-1]["body"]
+
+
+def test_tagged_plan_apply_audit(world):
+    world.deliver("issue_comment", world.comment_event("/ferry plan --tags=dns --skip-tags telemetry"))
+    assert "--tags `dns`" in world.comments[-1]["body"]
+    assert world.drain()[0]["ok"]
+    world.reviews.append({"user": {"login": "james"}, "state": "APPROVED", "commit_id": world.sha})
+    world.deliver("issue_comment", world.comment_event("/ferry apply"))
+    assert world.drain()[0]["ok"]
+    assert all((r.tags, r.skip_tags) == ("dns", "telemetry") for r in world.runner.requests)
+    for row in world.svc.state.jobs(2):
+        assert (row["tags"], row["skip_tags"]) == ("dns", "telemetry")
+    assert "Partial task selection" in world.comments[-1]["body"]
+
+
+def test_changed_tag_selection_after_credentials_refuses(world, monkeypatch):
+    from contextlib import contextmanager
+    from ferry import render
+    world.deliver("issue_comment", world.comment_event("/ferry plan --tags=dns"))
+    assert world.drain()[0]["ok"]
+    world.reviews.append({"user": {"login": "james"}, "state": "APPROVED", "commit_id": world.sha})
+    @contextmanager
+    def credentials(*args, **kwargs):
+        key = world.svc.marker_key()
+        meta = render.trusted_marker(world.comments[-2]["body"], key)[1]
+        meta["tags"] = "web"
+        world.svc.vcs.post_note(1, render.marker("plan", meta, key))
+        yield {}
+    monkeypatch.setattr("ferry.service.job_credentials", credentials)
+    world.deliver("issue_comment", world.comment_event("/ferry apply"))
+    [out] = world.drain()
+    assert not out["ok"] and len(world.runner.requests) == 1
+    assert any("plan changed" in c["body"] for c in world.comments)
