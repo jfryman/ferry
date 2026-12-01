@@ -138,6 +138,14 @@ case "${1:-help}" in
             expect ack-edited "^### ferry plan: .lab." "$(last_comment)"
             expect ack-marker "<!-- ferry:plan " "$(last_comment | tail -1)"
             expect ack-reaction "eyes" "$(curl -s localhost:18999/_state | python3 -c 'import json,sys; print(json.load(sys.stdin).get("reactions", [])[-1:])')" ;;
+  limit)    # #102: /ferry plan --limit, resolved by Ansible in the executor; apply takes no --limit
+            comment james "/ferry plan --limit 'nosuch'" >/dev/null; wait_idle >/dev/null
+            expect limit-zero-match "matches no host in inventory .lab." "$(last_comment)"
+            comment james "/ferry plan --limit 'all:!nosuch'" >/dev/null; wait_idle >/dev/null
+            expect limit-shown "limited to .all:!nosuch." "$(last_comment)"
+            expect limit-clean "plan is clean" "$(last_comment)"
+            expect limit-marker '"run_limit": "target"' "$(last_comment | tail -1)"
+            expect limit-apply-refused "takes no .--limit." "$(comment james "/ferry apply --limit 'all'" >/dev/null; last_comment)" ;;
   security) # every security scenario, in an order that leaves the PR usable
             for s in closed-plan base-branch diverged replay-comment pusher-approval commit-status; do "$0" "$s"; done ;;
   comments) curl -s localhost:18999/_state | python3 -c "$(printf '%s\n' 'import json, sys' \
