@@ -4,8 +4,14 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-01
+
+A host that is down on purpose no longer blocks every change: `/ferry plan --limit 'all:!HOST'`
+plans without it, and `/ferry apply` applies exactly that plan. **Upgrading:** nothing to change.
+Existing plans stay valid, and the service's API is unchanged (still API 2).
+
 ### Added
-- **`/ferry plan --limit PATTERN`** (#102): plan a change without a host that is down on purpose,
+- **`/ferry plan --limit PATTERN`** (#102, #103): plan a change without a host that is down on purpose,
   for example `/ferry plan --limit 'all:!printer-2'`, instead of commenting it out of the inventory.
   Ansible resolves the pattern against the change's inventory; one that matches no host is refused.
   The plan comment shows the limit and lists the hosts it left out as `⏭️ excluded (limit)`, and
@@ -299,7 +305,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/jfryman/ferry/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/jfryman/ferry/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/jfryman/ferry/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/jfryman/ferry/compare/v0.4.1...v0.4.2
