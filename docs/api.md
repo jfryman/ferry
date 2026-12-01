@@ -2,7 +2,7 @@
 
 [Operator runs](run.md) · [Configuration](configuration.md)
 
-`GET /api/version` is unauthenticated and returns `{"api": 4, "version": "0.7.0",
+`GET /api/version` is unauthenticated and returns `{"api": 4, "version": "0.8.0",
 "features": ["run.limit_checked", "run.skip_tags", "run.tags"]}`. Every `/api/` response, including errors, carries `Ferry-API: 4`.
 The package version (a PEP 440 string, e.g. `0.6.0`, `0.6.0rc1`, `0.6.0.dev3`) and the API integer are independent; the CLI only checks that it is a short printable version string, never compares it. A service without this endpoint
 (404) is API 1 with no features; its package version is unknown.
@@ -11,8 +11,8 @@ The package version (a PEP 440 string, e.g. `0.6.0`, `0.6.0rc1`, `0.6.0.dev3`) a
 | --- | --- | --- | --- |
 | 1 | 0.4.x–0.5.x | none advertised | 0.4.0 (base operator runs) |
 | 2 | 0.6.0+ | `run.tags`; `serve.run_only` in run-only mode | 0.6.0 for capability negotiation; 0.4.0 for base operator runs |
-| 3 | next release | API 2 features plus `run.skip_tags` | capability-aware CLI; skipping tags requires `run.skip_tags` |
-| 4 | next release | API 3 features plus `run.limit_checked` | capability-aware CLI; checked limits require `run.limit_checked` |
+| 3 | (no release; folded into 0.8.0) | API 2 features plus `run.skip_tags` | capability-aware CLI; skipping tags requires `run.skip_tags` |
+| 4 | 0.8.0+ | API 3 features plus `run.limit_checked` | capability-aware CLI; checked limits require `run.limit_checked` |
 
 Bump the API integer on **any request or response contract change**. New optional
 capabilities also add a stable feature name to the single `ferry.api.FEATURES` registry.

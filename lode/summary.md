@@ -7,7 +7,11 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.7.0; per-release detail in CHANGELOG.md)
+## State (0.8.0; per-release detail in CHANGELOG.md)
+
+- `ferry run --skip-tags` (0.8.0, #109) and checked `ferry run --limit` (0.8.0, #108): the CLI
+  validates and resolves the limit against the pinned local inventory before any credentials;
+  service API 4 (`run.skip_tags`, `run.limit_checked`). Upgrade the service before the CLI.
 
 - MR plans can be narrowed: `/ferry plan --limit PATTERN` (0.7.0, #102). Ansible resolves the
   pattern in the runner; the marker records `run_limit` and apply uses exactly that. See
