@@ -4,6 +4,16 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-01
+
+Operator runs (`ferry run`) can skip tagged tasks, and `--limit` is checked and resolved before any
+credentials are issued. The service API goes from 2 to 4 (API 3 was never released on its own).
+**Upgrading:** upgrade the service first. An older CLI keeps working against it, but a 0.8.0 CLI
+refuses `ferry run --limit` or `--skip-tags` against a service below API 4 (it asks you to upgrade
+the service or drop the flag), before requesting any credentials. On start the service adds two
+columns (`skip_tags`, `limit_host_count`) to the SQLite `jobs` table; back up the state DB first.
+Webhook plans/applies and existing plans are unchanged.
+
 ### Added
 - **Skip selected operator tasks with `ferry run --skip-tags`** (#109): a validated,
   audited comma-separated list, usable alongside `--tags` with check/diff or apply. Upgrade
@@ -317,7 +327,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/jfryman/ferry/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/jfryman/ferry/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/jfryman/ferry/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/jfryman/ferry/compare/v0.4.2...v0.5.0
