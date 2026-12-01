@@ -9,6 +9,7 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   audited comma-separated list, usable alongside `--tags` with check/diff or apply. Upgrade
   the service before using the flag: it requires `run.skip_tags` (API 3) and an exact response
   echo. Skip lists record intent, not certificate restrictions.
+
 ### Security
 - **Operator limits fail closed before credentials** (#108): `ferry run --limit` shares plan
   character checks and resolves the pinned local inventory before requesting a certificate.
