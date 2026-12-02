@@ -4,9 +4,23 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-02
+
+Fixes commit statuses that a refused apply left running on GitLab, which held the MR pipeline and
+merge-when-pipeline-succeeds, and stops an inventory whose plan matched no hosts from blocking
+anything. The service API stays at 5.
+
+**Upgrading:**
+- No config, env, API, plan marker or state DB changes; service and CLI in either order, and
+  rolling back to 0.10.0 is safe. Only the service changes behaviour (statuses, bare-apply skip).
+- Statuses an older ferry left `running` stay so until the next plan or apply of that head sets them
+  again; an open change planned by 0.10.0 gets `nothing to apply` for a no-host inventory on its next
+  plan (a bare apply already skips it).
+- Back up the state DB and don't restart while a job runs, as usual.
+
 ### Fixed
 
-- **A refused or unrun apply no longer leaves its commit status pending or running** (#117). GitLab
+- **A refused or unrun apply no longer leaves its commit status pending or running** (#117, #118). GitLab
   refuses running -> pending, so a refused `/ferry apply` left `ferry/apply: <inventory>` running,
   which held the MR pipeline and merge-when-pipeline-succeeds. A refusal now fails the status with
   the comment's reason (`refused: ...`); inventories a bare apply didn't reach are `not run`
@@ -387,7 +401,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.10.1...HEAD
+[0.10.1]: https://github.com/jfryman/ferry/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/jfryman/ferry/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/jfryman/ferry/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/jfryman/ferry/compare/v0.7.0...v0.8.0
