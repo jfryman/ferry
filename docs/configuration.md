@@ -102,7 +102,7 @@ Each entry in `inventories`:
 | `require_clean_plan` | `true` | Refuse to apply when the plan had failed, unreachable or blocked hosts |
 | `max_plan_age_hours` | `24` | A plan older than this must be re-run |
 | `require_up_to_date` | `true` | Refuse to apply a change that is behind its base branch |
-| `require_inventory` | `false` | With several inventories, refuse a bare apply. Each inventory must be named. |
+| `require_inventory` | `false` | With several inventories, refuse a bare apply. Each inventory must be named. Not needed for an inventory whose plan matched no hosts: a bare apply skips it. |
 | `run_allowed` | `[]` | Subjects or groups that may use [`ferry run`](run.md#authorization) on an inventory. Empty refuses all. |
 
 ### `scope`

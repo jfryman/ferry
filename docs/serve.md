@@ -334,8 +334,18 @@ inventory:
 
 | Status | pending | success | failure |
 |---|---|---|---|
-| `ferry/plan: <inventory>` | Queued or running | The plan is clean, or no host is affected | Not clean, refused, or not run |
-| `ferry/apply: <inventory>` | Planned and not applied yet, queued, running, or not applied | Applied, or nothing to apply | The apply had failures |
+| `ferry/plan: <inventory>` | Queued or running | The plan is clean, no host is affected, or no host matched | Not clean, refused, or not run |
+| `ferry/apply: <inventory>` | Planned and not applied yet, queued, or running | Applied, or nothing to apply | The apply had failures, was refused (`refused: <reason>`), or didn't run (`not run: ...`, `canceled` on GitLab) |
+
+An apply that ends without applying never leaves its status pending or running. A refused apply
+fails its status with the same reason as the comment, and inventories a bare apply didn't reach
+are `not run`. Apply again once the reason is fixed: the next apply sets the status again.
+
+**Nothing to apply.** An inventory whose plan matched no hosts (no host in the change's scope,
+or an inventory with no hosts at all) gets `success: nothing to apply` when it is planned, and a bare
+`/ferry apply` skips it instead of checking its apply rules. It is skipped only if that plan is of the
+head being applied and of the current `ferry.yaml`; otherwise it is checked as usual. Named
+(`/ferry apply <inventory>`), it is always checked.
 
 The `queued` status needs to know the inventories, so it starts after the first job has read
 `ferry.yaml` (or when the command names one).

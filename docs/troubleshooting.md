@@ -100,6 +100,7 @@ Rebase or merge the base branch into the change, then plan again. Apply will ref
 | "MR is not mergeable (ci_still_running)" or "(ci_must_pass)" | The pipeline must pass first |
 | "this MR is N commit(s) behind `X`" | Rebase or merge the base, then plan again |
 | "name the inventory to apply (apply.require_inventory)" | `/ferry apply <inventory>` |
+| `ferry/apply: <inventory>` failed with "refused: ..." | The apply was refused for that reason. Fix it and apply again; the status is set again. |
 | "applies are disabled on this ferry: ..." | The apply switch is off. See [Operations](operations.md#freeze-applies). |
 | A message naming a GitHub rule, check or App permission | See [Backends](backends.md#branch-protection-and-rulesets). If it names a missing App permission, grant it. |
 

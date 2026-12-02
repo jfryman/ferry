@@ -170,7 +170,9 @@ gates run twice: once before any credential is minted, and again with the creden
 **Several inventories**
 
 A bare apply (no inventory named) applies each inventory in `ferry.yaml` order and stops at the
-first one that is refused or does not apply cleanly. The rest are reported as not run. With
+first one that is refused or does not apply cleanly. The rest are reported as not run. An inventory
+whose plan of this head matched no hosts has nothing to apply: a bare apply skips it, so an empty
+or stricter inventory doesn't hold up the others. With
 `apply.require_inventory: true`, a bare apply is refused and each inventory must be named. An
 inventory can override `allowed_users`, `min_approvals` and `run_allowed` for itself. See the
 [configuration reference](configuration.md#inventories).

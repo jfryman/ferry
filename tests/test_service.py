@@ -1298,14 +1298,16 @@ def test_a_failed_plan_and_a_failed_apply_fail_their_statuses(world):
     assert states(posted, "ferry/apply: homelab")[-1][0] == "failure"
 
 
-def test_a_refused_apply_leaves_the_apply_status_pending(world):
+def test_a_refused_apply_ends_its_status_with_the_reason(world):
+    """#117: a refused apply is terminal, with the comment's reason; never left pending or running."""
     posted = record_statuses(world)
     world.deliver("pull_request", world.pr_event())
     world.drain()
     world.deliver("issue_comment", world.comment_event("/ferry apply"))  # no approval: refused
-    world.drain()
-    assert [s for s, _ in states(posted, "ferry/apply: homelab")] == ["pending"] * 4
-    assert states(posted, "ferry/apply: homelab")[-1] == ("pending", "not applied")
+    [refused] = world.drain()
+    reason = refused["inventories"]["homelab"]["reasons"][0]
+    assert "refused" in world.comments[-1]["body"] and reason in world.comments[-1]["body"]
+    assert states(posted, "ferry/apply: homelab")[-1] == ("failure", f"refused: {reason}"[:140])
 
 
 def test_a_noop_plan_marks_apply_done(world):
@@ -1782,3 +1784,89 @@ def test_changed_tag_selection_after_credentials_refuses(world, monkeypatch):
     [out] = world.drain()
     assert not out["ok"] and len(world.runner.requests) == 1
     assert any("plan changed" in c["body"] for c in world.comments)
+
+
+# ---- #117: refused and no-host applies never leave a status pending ---------------------------------
+
+def empty_run():
+    """A plan whose inventory has no host the playbook matches."""
+    return ([ev_stats()], 0)
+
+
+def fleet_world(repo, tmp_path, fleet_extra="", runs=()):
+    """`fleet` (no hosts, stricter apply rules) comes first, then `homelab`, as in infra/ansible."""
+    (repo / "inventories/fleet").mkdir(parents=True, exist_ok=True)
+    (repo / "inventories/fleet/hosts.yml").write_text("all: {hosts: {}}\n")
+    (repo / "ferry.yaml").write_text(
+        "inventories:\n"
+        "  - {name: fleet, path: inventories/fleet, apply: {allowed_users: [ops-lead]" + fleet_extra + "}}\n"
+        "  - {name: homelab, path: inventories/homelab}\n"
+        "policy:\n  check_mode_false_allow: ['roles/printer_guard/**']\n"
+        "apply:\n  max_plan_age_hours: 24\n")
+    w = World(repo, tmp_path / "w", runs=runs)
+    w.gh.routes[("GET", f"{R}/pulls/1/files")] = [{"filename": "roles/chrony/tasks/main.yml"}]
+    return w
+
+
+def test_a_plan_that_matched_no_hosts_needs_no_apply(repo, tmp_path):
+    w = fleet_world(repo, tmp_path, runs=(empty_run(), clean_run()))
+    posted = record_statuses(w)
+    w.deliver("issue_comment", w.comment_event("/ferry plan"))
+    [plan] = w.drain()
+    assert plan["ok"], plan
+    assert states(posted, "ferry/apply: fleet") == [("success", "nothing to apply")]
+    assert states(posted, "ferry/apply: homelab")[-1] == ("pending", "planned; not applied yet")
+
+
+def test_a_bare_apply_skips_an_inventory_whose_plan_matched_no_hosts(repo, tmp_path, monkeypatch):
+    w = fleet_world(repo, tmp_path, runs=(empty_run(), clean_run(), clean_run()))
+    posted = record_statuses(w)
+    w.deliver("issue_comment", w.comment_event("/ferry plan"))
+    w.drain()
+    w.reviews.append({"user": {"login": "james"}, "state": "APPROVED", "commit_id": w.sha})
+    w.deliver("issue_comment", w.comment_event("/ferry apply"))  # james isn't in fleet's allowed_users
+    [applied] = w.drain()
+    assert applied["ok"], applied
+    assert len(w.runner.requests) == 3  # two plans and the homelab apply: nothing ran for fleet
+    assert applied["inventories"]["fleet"] == {"ok": True, "reasons": ["nothing to apply: its plan matched no hosts"]}
+    assert states(posted, "ferry/apply: fleet")[-1] == ("success", "nothing to apply")
+    assert states(posted, "ferry/apply: homelab")[-1] == ("success", "applied by james")
+    assert not any("refused" in c["body"] for c in w.comments)
+
+
+def test_a_named_apply_leaves_no_other_status_pending(repo, tmp_path):
+    w = fleet_world(repo, tmp_path, runs=(empty_run(), clean_run(), clean_run()))
+    posted = record_statuses(w)
+    w.deliver("issue_comment", w.comment_event("/ferry plan"))
+    w.drain()
+    w.reviews.append({"user": {"login": "james"}, "state": "APPROVED", "commit_id": w.sha})
+    w.deliver("issue_comment", w.comment_event("/ferry apply homelab"))
+    [applied] = w.drain()
+    assert applied["ok"], applied
+    for inv in ("fleet", "homelab"):
+        assert states(posted, f"ferry/apply: {inv}")[-1][0] == "success"
+
+
+def test_a_refused_first_inventory_ends_every_status(repo, tmp_path):
+    w = two_inventory_world(repo, tmp_path, runs=(clean_run(), clean_run()))
+    posted = record_statuses(w)
+    w.deliver("issue_comment", w.comment_event("/ferry plan prod"))
+    w.drain()  # homelab has no plan: refused; prod doesn't run
+    w.reviews.append({"user": {"login": "james"}, "state": "APPROVED", "commit_id": w.sha})
+    w.deliver("issue_comment", w.comment_event("/ferry apply"))
+    w.drain()
+    assert states(posted, "ferry/apply: homelab")[-1] == ("failure", "refused: no ferry plan on this MR yet")
+    assert states(posted, "ferry/apply: prod")[-1] == ("failure", "not run: `homelab` was refused")
+
+
+def test_require_inventory_ends_the_statuses_of_a_bare_apply(repo, tmp_path):
+    w = two_inventory_world(repo, tmp_path, apply_extra="  require_inventory: true\n",
+                            runs=(clean_run(), clean_run()))
+    posted = record_statuses(w)
+    w.deliver("issue_comment", w.comment_event("/ferry plan"))
+    w.drain()
+    w.deliver("issue_comment", w.comment_event("/ferry apply"))
+    w.drain()
+    for inv in ("homelab", "prod"):
+        state, why = states(posted, f"ferry/apply: {inv}")[-1]
+        assert state == "failure" and why.startswith("refused: name the inventory to apply"), (state, why)
