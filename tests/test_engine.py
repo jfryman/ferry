@@ -559,3 +559,20 @@ def test_require_inventory_refuses_a_bare_apply_with_several_inventories(repo):
     out = Engine(cfg, repo, runner, vcs, MemoryLocks(), Redactor([], [], [], environ={}), Clock()).apply(1, SHA, "james")
     assert not out.ok and runner.requests == []
     assert any("`homelab`, `prod`" in r for r in out.reasons)
+
+
+# ---- #117: a plan that matched no hosts leaves nothing to apply ------------------------------------
+
+def test_nothing_to_apply_needs_a_clean_no_host_plan_of_this_head_and_config():
+    from ferry.engine import nothing_to_apply
+    base = {"sha": SHA, "config": "d", "clean": True, "counts": {"changed_tasks": 0, "failed_tasks": 0, "hosts": 0}}
+    assert nothing_to_apply(base, SHA, "d")
+    assert nothing_to_apply({"sha": SHA, "config": "d", "clean": True, "noop": True}, SHA, "d")
+    assert not nothing_to_apply(None, SHA, "d")
+    assert not nothing_to_apply({**base, "sha": "0" * 40}, SHA, "d")  # an older head
+    assert not nothing_to_apply({**base, "config": "e"}, SHA, "d")  # ferry.yaml changed since
+    assert not nothing_to_apply({**base, "clean": False}, SHA, "d")
+    assert not nothing_to_apply({**base, "counts": {"hosts": 1}}, SHA, "d")
+    assert not nothing_to_apply({**base, "counts": "0"}, SHA, "d")
+    assert not nothing_to_apply({**base, "counts": {"hosts": True}}, SHA, "d")
+    assert not nothing_to_apply({k: v for k, v in base.items() if k != "counts"}, SHA, "d")

@@ -56,7 +56,7 @@ from . import config as config_mod
 from . import limits as limits_mod, render
 from .credentials import OpenBao, job_credentials
 from .ssh import known_hosts, host_key_env
-from .engine import Engine
+from .engine import Engine, matched_no_hosts, nothing_to_apply
 from .locks import LockStore, Lock
 from .runner import AnsibleRunner
 from .sanitize import Redactor
@@ -406,6 +406,9 @@ class Service:
         if out.ok and out.extra.get("noop"):
             self._status(sha, "plan", inv, "success", "no host is affected")
             self._status(sha, "apply", inv, "success", "nothing to apply")
+        elif out.ok and matched_no_hosts(out.extra or {}):  # #117: an empty inventory blocks nothing
+            self._status(sha, "plan", inv, "success", "no host matched")
+            self._status(sha, "apply", inv, "success", "nothing to apply")
         elif out.ok:
             self._status(sha, "plan", inv, "success", "plan is clean")
             self._status(sha, "apply", inv, "pending", "planned; not applied yet")
@@ -418,7 +421,12 @@ class Service:
         elif out.run is not None:
             self._status(sha, "apply", inv, "failure", "apply had failures")
         else:
-            self._status(sha, "apply", inv, "pending", "planned; not applied yet")
+            self._refused_status(sha, inv, out.reasons)
+
+    def _refused_status(self, sha: str, inv: str, reasons: list[str]) -> None:
+        """A refused apply ends its status, with the comment's reason (#117). Never back to pending:
+        GitLab refuses running -> pending, and a status left running holds the MR's pipeline."""
+        self._status(sha, "apply", inv, "failure", f"refused: {reasons[0]}" if reasons else "refused")
 
     def render_metrics(self) -> str:
         try:
@@ -891,8 +899,8 @@ class Service:
                 self._report_error(job, result["error"])
         # Statuses this job set to running that nothing resolved (it stopped before that inventory).
         for (sha, kind, inv) in list(self._running):
-            if kind == "apply":
-                self._status(sha, kind, inv, "pending", "not applied")
+            if kind == "apply":  # terminal: GitLab won't take running -> pending (#117)
+                self._status(sha, kind, inv, "canceled", "not applied")
             else:
                 self._status(sha, kind, inv, "failure", "not run")
         finished = self.clock()
@@ -1030,18 +1038,26 @@ class Service:
                 bare = pre.bare_apply_reason(job.inventory)
                 if bare:  # apply.require_inventory (#27): nothing runs, not even the first one
                     out = pre.apply_precheck(job.pr, job.sha, job.user, None)
+                    for inv in invs:
+                        self._refused_status(job.sha, inv, out.reasons)
                     return {"ok": False, "inventories": {"*": {"ok": False, "reasons": out.reasons}}}
                 for inv in invs:
                     plan = pre.latest_plan(job.pr, inv)
+                    if not job.inventory and nothing_to_apply(plan, job.sha, cfg.digest()):
+                        # #117: a bare apply skips what has nothing to apply; named, it's checked as ever
+                        outcomes[inv] = {"ok": True, "reasons": ["nothing to apply: its plan matched no hosts"]}
+                        self._status(job.sha, "apply", inv, "success", "nothing to apply")
+                        continue
                     out = pre.apply_precheck(job.pr, job.sha, job.user, inv)
                     if out is None:
                         planned[inv] = plan
                         selections[inv] = {k: plan.get(k) for k in ("tags", "skip_tags")}
                     if out is not None:
                         outcomes[inv] = {"ok": False, "reasons": out.reasons}
+                        self._refused_status(job.sha, inv, out.reasons)
                         culprit, why = inv, "was refused"
                         break  # in order: what comes after a refused inventory doesn't run (#27)
-            todo = invs[: invs.index(culprit)] if culprit else list(invs)
+            todo = [i for i in (invs[: invs.index(culprit)] if culprit else invs) if i not in outcomes]
             if todo and job.action == "plan":
                 # Plans also must acquire before credentials: a CLI holder is never a PR to query.
                 pre = Engine(cfg, checkout, _NoRunner(), self.vcs, self.locks, clock=self.clock)
@@ -1074,6 +1090,8 @@ class Service:
             skipped = [inv for inv in invs if inv not in outcomes]
             for inv in skipped:
                 outcomes[inv] = {"ok": False, "reasons": [f"not run: `{culprit}` {why}"]}
+                if job.action == "apply":
+                    self._status(job.sha, "apply", inv, "canceled", f"not run: `{culprit}` {why}")
             if skipped:
                 names = ", ".join(f"`{i}`" for i in skipped)
                 self._post_result(job, job.pr, (

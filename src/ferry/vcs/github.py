@@ -274,7 +274,7 @@ class GitHubBackend:
 
     def set_status(self, sha: str, name: str, state: str, description: str, url: str | None = None) -> None:
         """A commit status (needs the App's "Commit statuses: write"). GitHub has no "running"."""
-        data = {"state": {"running": "pending"}.get(state, state), "context": name,
+        data = {"state": {"running": "pending", "canceled": "failure"}.get(state, state), "context": name,
                 "description": description[:140]}
         if url:
             data["target_url"] = url

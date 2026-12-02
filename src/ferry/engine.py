@@ -472,6 +472,25 @@ class Engine:
         return Outcome(ok, "drift", run=run, extra={"drifted": drifted, "hosts": summary, "report_rc": report_rc})
 
 
+def matched_no_hosts(plan: dict) -> bool:
+    """A clean plan whose run matched no host at all (an empty inventory, or none in the scope),
+    or one with no host in scope (noop): applying it would run against nothing (#117)."""
+    if not plan.get("clean"):
+        return False
+    if plan.get("noop"):
+        return True
+    counts = plan.get("counts")
+    hosts = counts.get("hosts") if isinstance(counts, dict) else None
+    return type(hosts) is int and hosts == 0
+
+
+def nothing_to_apply(plan: dict | None, sha: str, config_digest: str) -> bool:
+    """True if the latest plan is of this head and this ferry.yaml and matched no hosts: a bare apply
+    skips that inventory instead of checking (and refusing) it (#117). Anything older is checked."""
+    return (isinstance(plan, dict) and plan.get("sha") == sha and plan.get("config") == config_digest
+            and matched_no_hosts(plan))
+
+
 def drift_textfile(inventory: str, sha: str, now: float, changed: int, failed: int) -> str:
     lab = f'inventory="{inventory}"'
     return "\n".join([

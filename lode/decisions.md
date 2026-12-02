@@ -352,3 +352,20 @@ too, otherwise an old service could silently omit policy. Upgrade service before
 CLIs cannot enforce these pins. Adding the config schema invalidates old plan digests.
 See [configuration](../docs/configuration.md#ssh), [API](../docs/api.md), and
 [operator runs](operator-runs.md).
+
+## A finished apply never leaves its status pending; no-host plans have nothing to apply (#117)
+
+Pip/James, 2026-12-02: GitLab refuses a running -> pending transition, and ferry treated that 400
+as harmless, so a refused apply's "pending: not applied" never landed and `ferry/apply: <inv>`
+stayed `running`. The MR pipeline then never finished and merge-when-pipeline-succeeds never
+fired. Every apply that ends without applying now ends its status terminal: a refusal is `failure`
+with `refused: <the comment's first reason>`; inventories a bare apply didn't reach, and any
+leftover running status, are `canceled` (GitLab) / `failure` (GitHub, which has no canceled)
+with `not run: ...`. A later apply sets the status again (GitLab starts a new one after a
+terminal state). A clean plan that matched no hosts (`counts.hosts == 0`, as well as `noop`)
+sets apply `success: nothing to apply` at plan time, and a bare apply skips that inventory without
+checking its rules, but only when the plan is of the applied head and current ferry.yaml
+digest; anything else, and a named apply, is checked as before. The inventory still gets an
+apply status (success) so a required-status setup naming it keeps working.
+`apply.require_inventory` is no longer needed to work around an empty inventory. Service-only:
+no plan marker or API change, so older appliers are unaffected.

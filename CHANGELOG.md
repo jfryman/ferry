@@ -4,6 +4,17 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Fixed
+
+- **A refused or unrun apply no longer leaves its commit status pending or running** (#117). GitLab
+  refuses running -> pending, so a refused `/ferry apply` left `ferry/apply: <inventory>` running,
+  which held the MR pipeline and merge-when-pipeline-succeeds. A refusal now fails the status with
+  the comment's reason (`refused: ...`); inventories a bare apply didn't reach are `not run`
+  (`canceled` on GitLab, `failure` on GitHub).
+- **An inventory whose plan matched no hosts no longer blocks anything** (#117): its apply status is
+  `success: nothing to apply` at plan time, and a bare apply skips it instead of checking (and
+  refusing) its apply rules. Only a plan of the applied head and current `ferry.yaml` is skipped.
+
 ## [0.10.0] - 2026-12-01
 
 Explicit plan commands can select Ansible tasks with `--tags` / `--skip-tags`, and apply runs
