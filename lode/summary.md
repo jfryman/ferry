@@ -7,7 +7,11 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.10.0; per-release detail in CHANGELOG.md)
+## State (0.10.1; per-release detail in CHANGELOG.md)
+
+- 0.10.1 (#117): an apply that ends without applying ends its commit status (refused: failure with
+  the reason; not run: canceled), never pending/running; a clean plan that matched no hosts sets apply
+  `success: nothing to apply`, and a bare apply skips it. See [decisions](decisions.md).
 
 - Explicit PR plans support `--tags` / `--skip-tags` (0.10.0, #114), preserved in the trusted
   marker and reused by apply; autoplans and drift stay unfiltered. API stays 5. Only 0.10.0+
