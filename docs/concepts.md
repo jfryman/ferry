@@ -243,9 +243,11 @@ plan says "no hosts" and its apply status is `nothing to apply`. If they reach a
 host, the plan covers every host as before. If Ansible can't resolve them (a broken inventory, a
 templated pattern), the plan covers every host and says so.
 
-A change that affects no host gets a plan comment that says so, and applies as a no-op. The CI
-driver takes no lock for it; `ferry serve` takes the inventory lock before scoping, so the change
-holds it until it merges or closes (#123).
+A change that affects no host gets a plan comment that says so, and applies as a no-op. It takes no
+lock and waits on nobody's: `ferry serve` takes an inventory's lock before credentials only when the
+plan reaches a host there (it resolves play patterns first, which needs no credential). A no-host
+plan gives back a lock its change held from an earlier plan. If a later push reaches hosts, that plan
+takes the lock as usual (#123).
 
 To see what a set of files maps to:
 

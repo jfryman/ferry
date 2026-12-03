@@ -4,10 +4,15 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
-### Documentation
+### Fixed
 
-- 0.10.2's "takes no lock" for a no-host plan holds for the CI driver only: `ferry serve` takes the
-  inventory lock before scoping, so the change holds it until it merges or closes (#123).
+- **A no-host plan no longer holds the inventory lock under `ferry serve`** (#123). serve took every
+  inventory's lock before scoping, so a change that reached no host in an inventory (`fleet` on a
+  base-role change since 0.10.2) held it until it merged or closed, and other changes' plans there
+  were refused "locked by". serve now takes the lock before credentials only for an inventory the plan
+  reaches; it resolves play patterns (#120) first, without credentials, and the plan reuses that
+  resolution. A no-host plan takes no lock, isn't refused by another change's lock, and gives back a
+  lock its change held. A plan that reaches hosts locks as before, and apply still needs a current plan.
 
 ## [0.10.2] - 2026-12-03
 
