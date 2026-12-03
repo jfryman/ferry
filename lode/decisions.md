@@ -25,6 +25,15 @@ swap in a DB-backed LockStore.
 Changed files map to hosts/groups (host_vars, group_vars, roles via play graph + meta deps +
 include_role, imported playbooks). Anything unknown, `group_vars/all`, complex host patterns
 (`&`, `!`, globs, templates) widen to every host. Docs/CI/tests are ignored.
+#120 (2026-12-03): when every "everything" comes from plays and at least one play pattern is
+complex, `Scope.narrow` keeps the play patterns (plus plain groups/hosts). The plan resolves each on
+its own with Ansible (`limits.resolve_hosts`, resolve_limit.yml, `ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED`
+so a broken inventory can't read as empty) before the lock. No host -> noop plan (`resolved_empty`,
+`narrow` in the marker), no lock, `nothing to apply`. Any host -> unchanged: every host, no limit.
+Rejected: a static grammar in ferry (inventories can be plugins/scripts; only Ansible knows), and
+joining patterns into one `--limit` (Ansible applies `&`/`!` after every union). Apply compares the
+static scope; a `resolved_empty` plan counts as noop only for the same `narrow`. `everything`/`limit`
+stay static so apply needs no runner. Narrowing a non-empty result to named hosts is a follow-up.
 
 ## Busy marker, not a ferry-specific guard
 ferry doesn't know about printers. A task failing with `FERRY_HOST_BUSY: <reason>` marks the host

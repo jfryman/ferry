@@ -4,6 +4,15 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Fixed
+
+- **Change scoping honours host-pattern exclusions** (#120). A role used by a play on
+  `all:!puppet_era` planned every inventory as "all hosts", so an inventory whose hosts are all
+  `puppet_era` needed an apply (and its approver) for nothing. The plan now resolves such play
+  patterns with Ansible against its inventory; when they match no host, the plan says "no hosts",
+  takes no lock and the apply status is `nothing to apply`. A change that reaches any host there is
+  planned exactly as before.
+
 ## [0.10.1] - 2026-12-02
 
 Fixes commit statuses that a refused apply left running on GitLab, which held the MR pipeline and

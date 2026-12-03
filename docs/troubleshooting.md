@@ -73,6 +73,8 @@ Apply always uses the latest plan's limit. Plan again with the limit you want.
 **The plan covers every host**
 Scope widened. A changed file matched no narrower rule, or a play uses a complex host pattern. Run
 `ferry scope FILE...` locally to see which file caused it. See [Scope](concepts.md#scope).
+A complex pattern that matches no host in an inventory leaves that inventory out of scope ("no
+hosts"); a plan warning that ferry couldn't resolve the patterns means Ansible failed on the inventory.
 
 **The plan warns that the change is behind its base**
 Rebase or merge the base branch into the change, then plan again. Apply will refuse until then.
