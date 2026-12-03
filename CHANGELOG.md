@@ -4,6 +4,18 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-03
+
+A change that reaches no host in an inventory no longer holds that inventory's lock under `ferry serve`.
+The service API stays at 5.
+
+**Upgrading:**
+- No config, env, API, marker or state DB changes. Service and CLI in either order. Rolling back to 0.10.2
+  is safe (a no-host plan holds the lock again until its change merges or closes).
+- A lock an open change took under 0.10.2 for a no-host plan stays until that change is planned again,
+  merges or closes (or `/ferry unlock`).
+- Back up the state DB and don't restart while a job runs, as usual.
+
 ### Fixed
 
 - **A no-host plan no longer holds the inventory lock under `ferry serve`** (#123). serve took every
