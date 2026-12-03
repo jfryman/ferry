@@ -2,7 +2,7 @@
 
 [Operator runs](run.md) · [Configuration](configuration.md)
 
-`GET /api/version` is unauthenticated and returns `{"api": 5, "version": "0.10.1",
+`GET /api/version` is unauthenticated and returns `{"api": 5, "version": "0.10.2",
 "features": ["run.known_hosts", "run.limit_checked", "run.skip_tags", "run.tags"]}`. Every `/api/` response, including errors, carries `Ferry-API: 5`.
 The package version (a PEP 440 string, e.g. `0.6.0`, `0.6.0rc1`, `0.6.0.dev3`) and the API integer are independent; the CLI only checks that it is a short printable version string, never compares it. A service without this endpoint
 (404) is API 1 with no features; its package version is unknown.

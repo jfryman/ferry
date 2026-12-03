@@ -4,6 +4,19 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-03
+
+Change scoping honours host-pattern exclusions, so an inventory a change can't reach no longer needs
+an apply. The service API stays at 5.
+
+**Upgrading:**
+- No config, env, API or state DB changes. Service and CLI in either order.
+- Plan markers gain `resolved_empty` and `narrow` on a plan whose play patterns matched no host. Rolling
+  back to 0.10.1 is safe: 0.10.1 still skips such an inventory on a bare apply, and refuses a named apply
+  of it ("scope differs"), so re-plan after a rollback.
+- An open change planned by 0.10.1 keeps its old plan until it is planned again.
+- Back up the state DB and don't restart while a job runs, as usual.
+
 ### Fixed
 
 - **Change scoping honours host-pattern exclusions** (#120). A role used by a play on
@@ -410,7 +423,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.10.1...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.10.2...HEAD
+[0.10.2]: https://github.com/jfryman/ferry/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/jfryman/ferry/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/jfryman/ferry/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/jfryman/ferry/compare/v0.8.0...v0.9.0
