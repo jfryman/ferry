@@ -7,7 +7,11 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.10.2; per-release detail in CHANGELOG.md)
+## State (0.10.3; per-release detail in CHANGELOG.md)
+
+- 0.10.3 (#123): `ferry serve` takes an inventory's lock before credentials only where the plan reaches a
+  host; a no-host plan takes none, isn't refused by another change's lock, and gives back its own. See
+  [decisions](decisions.md).
 
 - 0.10.2 (#120): a play host pattern with exclusions/intersections (`all:!puppet_era`) is resolved by
   Ansible against each inventory at plan time; an inventory it reaches no host in is out of scope
