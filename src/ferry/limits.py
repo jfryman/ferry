@@ -123,6 +123,41 @@ def resolve(runner, inventory_path: str, pattern: str, scope_patterns: list[str]
     return out
 
 
+MAX_PATTERNS = 8
+
+
+def resolve_hosts(runner, inventory_path: str, patterns: list[str]) -> list[str] | None:
+    """#120: the hosts a change's plays reach in an inventory: each pattern (a play's `hosts`, a
+    group, a host) resolved on its own by Ansible's parser, in `runner`, then the union. Each on its
+    own because Ansible applies `&` and `!` after every union in a pattern list. None when it can't
+    tell (a pattern ferry won't pass on, too many, or Ansible failed): the caller plans every host."""
+    if not patterns or len(patterns) > MAX_PATTERNS or any(problem(p) is not None for p in patterns):
+        return None
+    hosts: set[str] = set()
+    for i in range(0, len(patterns), 2):  # resolve_limit.yml takes two patterns per run
+        first, second = patterns[i], patterns[min(i + 1, len(patterns) - 1)]
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            json.dump({"ferry_limit": first, "ferry_scope": second}, fh)
+            vars_file = fh.name
+        try:
+            # An inventory source Ansible can't parse is only a warning by default, and then no
+            # pattern matches: that must fail here, not read as "no host affected".
+            run = runner.run(RunRequest(str(RESOLVE_PLAYBOOK), inventory_path, None, check=True, diff=False,
+                                        extra_vars_file=vars_file,
+                                        extra_env={"ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED": "True"}))
+        finally:
+            Path(vars_file).unlink(missing_ok=True)
+        value = run.values.get(RESOLVE_TASK)
+        if run.rc != 0 or not isinstance(value, dict):
+            return None
+        for key in ("limit", "scope"):
+            found = value.get(key) or []
+            if not isinstance(found, list):
+                return None
+            hosts |= {str(h) for h in found}
+    return sorted(hosts)
+
+
 def validate_hosts(value):
     """Bounded, client-asserted resolution; host identities stay out of /jobs."""
     if (not isinstance(value, list) or not value or len(value) > 10000

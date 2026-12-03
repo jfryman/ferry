@@ -10,7 +10,10 @@ Rules, in order (first match wins per file):
   anything else (inventory file, ansible.cfg, requirements, ferry.yaml, plugins, unknown) -> everything
 
 Over-approximation is the safe direction: a play with a complex host pattern (`a:&b`, `!c`)
-widens to everything rather than risk planning less than will be applied.
+widens to everything rather than risk planning less than will be applied. When every "everything"
+comes from plays' host patterns, though, `Scope.narrow` keeps those patterns (and the plain ones):
+the plan resolves them with Ansible against its inventory (#120), and an inventory where they match
+no host is out of scope. `everything` and `limit` stay static: apply re-checks them without a runner.
 """
 
 from __future__ import annotations
@@ -36,10 +39,15 @@ class Scope:
     everything: bool = False
     patterns: set[str] = field(default_factory=set)
     reasons: list[tuple[str, str]] = field(default_factory=list)
+    # #120: with everything, the Ansible patterns that still bound it (play host patterns, groups,
+    # hosts), each resolved on its own; None when something really means every host.
+    narrow: list[str] | None = None
+    # Set by the plan: narrow resolved to no host in this inventory.
+    resolved_empty: bool = False
 
     @property
     def empty(self) -> bool:
-        return not self.everything and not self.patterns
+        return self.resolved_empty or (not self.everything and not self.patterns)
 
     @property
     def limit(self) -> str | None:
@@ -49,6 +57,8 @@ class Scope:
         return ":".join(sorted(self.patterns))
 
     def describe(self) -> str:
+        if self.resolved_empty:
+            return "no hosts (the changed plays' host patterns match no host in this inventory)"
         if self.everything:
             return "all hosts"
         if self.empty:
@@ -88,6 +98,13 @@ def _roles_in_tasks(tasks) -> set[str]:
     return found
 
 
+def _pattern(hosts) -> str:
+    """Play hosts as one Ansible pattern (a list's items are one pattern list: `,`-joined)."""
+    if isinstance(hosts, list):
+        return ",".join(str(h) for h in hosts)
+    return str(hosts)
+
+
 def _simple_pattern(hosts) -> list[str] | None:
     """Play hosts -> plain names, or None when the pattern needs set algebra."""
     if isinstance(hosts, list):
@@ -104,6 +121,11 @@ class Play:
     file: str
     hosts: list[str] | None  # None: complex pattern -> everything
     roles: set[str]
+    pattern: str = "all"  # the play's hosts, as written
+
+    @property
+    def targets(self) -> str:
+        return "targets all" if self.pattern == "all" else f"targets {self.pattern}"
 
 
 class RepoGraph:
@@ -133,7 +155,8 @@ class RepoGraph:
             roles = {r for r in (_role_name(e) for e in play.get("roles", []) or []) if r}
             for k in ("tasks", "pre_tasks", "post_tasks", "handlers"):
                 roles |= _roles_in_tasks(play.get(k))
-            self.plays.append(Play(key, _simple_pattern(play.get("hosts", "all")), roles))
+            hosts = play.get("hosts", "all")
+            self.plays.append(Play(key, _simple_pattern(hosts), roles, _pattern(hosts)))
 
     def _role_deps(self) -> dict[str, set[str]]:
         deps: dict[str, set[str]] = {}
@@ -186,9 +209,19 @@ def compute(
     inv_dir = inv if (repo / inv).is_dir() else str(PurePosixPath(inv).parent)
     vars_roots = [f"{inv_dir}/host_vars/", "host_vars/"], [f"{inv_dir}/group_vars/", "group_vars/"]
 
-    def everything(reason: str, f: str):
+    play_patterns: set[str] = set()
+    narrowable = True  # False once something means every host whatever the plays say
+    complex_play = False  # resolving only helps when a play's pattern can exclude hosts
+
+    def everything(reason: str, f: str, play: Play | None = None):
+        nonlocal narrowable, complex_play
         scope.everything = True
         scope.reasons.append((f, reason))
+        if play is None or "{{" in play.pattern or "{%" in play.pattern:
+            narrowable = False
+        else:
+            play_patterns.add(play.pattern)
+            complex_play = complex_play or play.hosts is None
 
     for f in sorted(set(changed_files)):
         if any(fnmatch.fnmatch(f, g) for g in ignore):
@@ -218,7 +251,7 @@ def compute(
                 continue
             for p in plays:
                 if p.hosts is None or "all" in p.hosts:
-                    everything(f"role {role} (play in {p.file} targets all)", f)
+                    everything(f"role {role} (play in {p.file} {p.targets})", f, p)
                 else:
                     scope.patterns.update(p.hosts)
                     scope.reasons.append((f, f"role {role} -> {', '.join(p.hosts)}"))
@@ -229,7 +262,7 @@ def compute(
         if f in graph.playbook_files:
             for p in (p for p in graph.plays if p.file == f):
                 if p.hosts is None or "all" in p.hosts:
-                    everything(f"playbook {f} targets all", f)
+                    everything(f"playbook {f} {p.targets}", f, p)
                 else:
                     scope.patterns.update(p.hosts)
                     scope.reasons.append((f, f"playbook -> {', '.join(p.hosts)}"))
@@ -237,5 +270,7 @@ def compute(
         everything("not a known host/group/role file", f)
 
     if scope.everything:
+        if narrowable and complex_play:
+            scope.narrow = sorted(play_patterns | scope.patterns)
         scope.patterns.clear()
     return scope

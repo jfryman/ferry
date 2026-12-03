@@ -202,6 +202,15 @@ class Engine:
         sc = self.scope_for(files, inv.name)
         behind, behind_why = self.divergence(cr)
         warnings = [behind_why + "; ferry will refuse to apply it until then"] if behind_why else []
+        if sc.everything and sc.narrow:
+            # #120: the plays' host patterns, resolved by Ansible against this inventory. Before the
+            # lock: an inventory they don't reach is out of scope and must not wait on anyone.
+            hosts = limits_mod.resolve_hosts(self.runner, inv.path, sc.narrow)
+            if hosts is None:
+                warnings.append("ferry couldn't resolve the changed plays' host patterns with Ansible, "
+                                "so it planned every host")
+            elif not hosts:
+                sc.resolved_empty = True
         meta = {
             "v": 1,
             "inventory": inv.name,
@@ -217,6 +226,8 @@ class Engine:
                 meta[key] = value
         if limit is not None:
             meta["user_limit"] = limit
+        if sc.resolved_empty:
+            meta["resolved_empty"], meta["narrow"] = True, sc.narrow
         if sc.empty:
             meta["clean"] = True
             body = render.plan_comment(inv.name, sha, sc, None, meta, self.red, self.cfg.max_comment_chars, self.job_url,
@@ -354,7 +365,10 @@ class Engine:
         if plan is not None and not reasons:
             # Recompute scope at this SHA: it must be exactly what was planned.
             sc = self.scope_for(self.vcs.changed_files(cr_id), inventory)
-            if sc.limit != plan.get("limit") or sc.empty != bool(plan.get("noop")):
+            # #120: a plan whose play patterns matched no host here is a noop for this same scope only
+            noop = sc.empty or (bool(plan.get("resolved_empty")) and sc.narrow is not None
+                                and sc.narrow == plan.get("narrow"))
+            if sc.limit != plan.get("limit") or noop != bool(plan.get("noop")):
                 reasons.append("scope differs from the plan's: re-run the plan")
         return reasons, plan
 
