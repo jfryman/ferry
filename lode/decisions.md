@@ -29,7 +29,7 @@ include_role, imported playbooks). Anything unknown, `group_vars/all`, complex h
 complex, `Scope.narrow` keeps the play patterns (plus plain groups/hosts). The plan resolves each on
 its own with Ansible (`limits.resolve_hosts`, resolve_limit.yml, `ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED`
 so a broken inventory can't read as empty) before the lock. No host -> noop plan (`resolved_empty`,
-`narrow` in the marker), no lock, `nothing to apply`. Any host -> unchanged: every host, no limit.
+`narrow` in the marker), no lock in the engine (serve pre-locks before scoping: #123), `nothing to apply`. Any host -> unchanged: every host, no limit.
 Rejected: a static grammar in ferry (inventories can be plugins/scripts; only Ansible knows), and
 joining patterns into one `--limit` (Ansible applies `&`/`!` after every union). Apply compares the
 static scope; a `resolved_empty` plan counts as noop only for the same `narrow`. `everything`/`limit`

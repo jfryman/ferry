@@ -239,12 +239,13 @@ widens to every host instead of risking a plan that covers less than the apply.
 The plan then asks Ansible which hosts those patterns reach in its inventory (each pattern on its
 own, with Ansible's own parser, in the runner). If they reach none, the inventory is out of scope:
 for example a base play on `all:!puppet_era` and an inventory whose hosts are all `puppet_era`. The
-plan says "no hosts" and takes no lock, and its apply status is `nothing to apply`. If they reach any
+plan says "no hosts" and its apply status is `nothing to apply`. If they reach any
 host, the plan covers every host as before. If Ansible can't resolve them (a broken inventory, a
 templated pattern), the plan covers every host and says so.
 
-A change that affects no host gets a plan comment that says so. It takes no lock and applies as a
-no-op.
+A change that affects no host gets a plan comment that says so, and applies as a no-op. The CI
+driver takes no lock for it; `ferry serve` takes the inventory lock before scoping, so the change
+holds it until it merges or closes (#123).
 
 To see what a set of files maps to:
 

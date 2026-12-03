@@ -4,6 +4,11 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Documentation
+
+- 0.10.2's "takes no lock" for a no-host plan holds for the CI driver only: `ferry serve` takes the
+  inventory lock before scoping, so the change holds it until it merges or closes (#123).
+
 ## [0.10.2] - 2026-12-03
 
 Change scoping honours host-pattern exclusions, so an inventory a change can't reach no longer needs
