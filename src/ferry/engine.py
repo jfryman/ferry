@@ -148,6 +148,21 @@ class Engine:
                 return None
         return f"inventory `{inventory}` is locked by !{held.holder} (since {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(held.since))}); merge or close it first"
 
+    def reaches_hosts(self, cr_id: int, inventory: str,
+                      files: list[str] | None = None) -> tuple[bool, tuple | None]:
+        """#123: whether a plan of cr_id could reach a host in `inventory`, so needs its lock; and the
+        resolution done to tell, as (patterns, hosts) for `plan(resolved=...)`. Uses `self.runner`
+        only for play host patterns (#120). When it can't tell, it says yes: the lock is the safe side."""
+        assert self.vcs is not None
+        inv = self.cfg.inventory(inventory)
+        sc = self.scope_for(self.vcs.changed_files(cr_id) if files is None else files, inv.name)
+        if sc.empty:
+            return False, None
+        if sc.everything and sc.narrow:
+            hosts = limits_mod.resolve_hosts(self.runner, inv.path, sc.narrow)
+            return hosts != [], (tuple(sc.narrow), hosts)
+        return True, None
+
     def latest_plan(self, cr_id: int, inventory: str) -> dict | None:
         """Newest plan marker posted by ferry's own account (markers from anyone else are ignored),
         or None if there is none, or a `/ferry unlock` came after it (#30)."""
@@ -173,9 +188,10 @@ class Engine:
 
     def plan(self, cr_id: int, sha: str, user: str, inventory: str | None = None,
              limit: str | None = None, tags: str | None = None,
-             skip_tags: str | None = None) -> Outcome:
+             skip_tags: str | None = None, resolved: tuple | None = None) -> Outcome:
         """Check-mode run of the change's scope. `limit` (#102, `/ferry plan --limit`): an Ansible
-        pattern that narrows it; the hosts it leaves out are listed as excluded, not run."""
+        pattern that narrows it; the hosts it leaves out are listed as excluded, not run.
+        `resolved`: (patterns, hosts) from `reaches_hosts`, used when the patterns are still these."""
         assert self.vcs is not None
         inv = self.cfg.inventory(inventory)
         from .run_tags import validate_tags
@@ -205,7 +221,10 @@ class Engine:
         if sc.everything and sc.narrow:
             # #120: the plays' host patterns, resolved by Ansible against this inventory. Before the
             # lock: an inventory they don't reach is out of scope and must not wait on anyone.
-            hosts = limits_mod.resolve_hosts(self.runner, inv.path, sc.narrow)
+            if resolved is not None and tuple(resolved[0]) == tuple(sc.narrow):
+                hosts = resolved[1]
+            else:
+                hosts = limits_mod.resolve_hosts(self.runner, inv.path, sc.narrow)
             if hosts is None:
                 warnings.append("ferry couldn't resolve the changed plays' host patterns with Ansible, "
                                 "so it planned every host")
@@ -233,6 +252,11 @@ class Engine:
             body = render.plan_comment(inv.name, sha, sc, None, meta, self.red, self.cfg.max_comment_chars, self.job_url,
                                        warnings=warnings, marker_key=self.marker_key, **self._apply_how())
             self._post(cr_id, body)
+            if self.locks is not None:
+                # #123: a plan that reaches no host here needs no lock. Give back one this MR holds
+                # (serve's, taken before scoping, or an earlier plan's), never anyone else's. A later
+                # push that reaches hosts plans again and takes the lock then.
+                self.locks.release(inv.name, cr_id)
             return Outcome(True, "plan", note_body=body, extra=meta)
         conflict = self._lock_conflict(inv.name, cr_id, sha, user)
         if conflict:

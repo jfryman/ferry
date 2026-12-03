@@ -1026,6 +1026,7 @@ class Service:
             env = {**self._collections(checkout), **host_env}
             invs = [job.inventory] if job.inventory else [i.name for i in cfg.inventories]
             outcomes: dict = {}
+            resolved: dict = {}
             selections: dict = {}
             planned: dict = {}
             culprit, why = None, ""
@@ -1060,8 +1061,16 @@ class Service:
             todo = [i for i in (invs[: invs.index(culprit)] if culprit else invs) if i not in outcomes]
             if todo and job.action == "plan":
                 # Plans also must acquire before credentials: a CLI holder is never a PR to query.
+                # Only where the plan reaches a host (#123): a no-host plan takes no lock and waits
+                # on nobody's. Telling may resolve play patterns (#120), which needs no credential.
                 pre = Engine(cfg, checkout, _NoRunner(), self.vcs, self.locks, clock=self.clock)
+                files = self.vcs.changed_files(job.pr)
                 for inv in todo:
+                    if pre.scope_for(files, inv).narrow and isinstance(pre.runner, _NoRunner):
+                        pre.runner = self._runner(cfg, checkout, env, self._redactor(cfg, env))  # no credentials
+                    reaches, resolved[inv] = pre.reaches_hosts(job.pr, inv, files)
+                    if not reaches:
+                        continue
                     reason = pre._lock_conflict(inv, job.pr, job.sha, job.user)
                     if reason:
                         self._report_not_run(job, reason)
@@ -1075,7 +1084,7 @@ class Service:
                     for inv in todo:
                         if job.action == "plan":
                             out = eng.plan(job.pr, job.sha, job.user, inv, limit=job.limit,
-                                           tags=job.tags, skip_tags=job.skip_tags)
+                                           tags=job.tags, skip_tags=job.skip_tags, resolved=resolved.get(inv))
                             self._plan_status(job.sha, inv, out)
                         else:
                             self._status(job.sha, "apply", inv, "running", "running")

@@ -29,11 +29,19 @@ include_role, imported playbooks). Anything unknown, `group_vars/all`, complex h
 complex, `Scope.narrow` keeps the play patterns (plus plain groups/hosts). The plan resolves each on
 its own with Ansible (`limits.resolve_hosts`, resolve_limit.yml, `ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED`
 so a broken inventory can't read as empty) before the lock. No host -> noop plan (`resolved_empty`,
-`narrow` in the marker), no lock in the engine (serve pre-locks before scoping: #123), `nothing to apply`. Any host -> unchanged: every host, no limit.
+`narrow` in the marker), no lock (#123, below), `nothing to apply`. Any host -> unchanged: every host, no limit.
 Rejected: a static grammar in ferry (inventories can be plugins/scripts; only Ansible knows), and
 joining patterns into one `--limit` (Ansible applies `&`/`!` after every union). Apply compares the
 static scope; a `resolved_empty` plan counts as noop only for the same `narrow`. `everything`/`limit`
 stay static so apply needs no runner. Narrowing a non-empty result to named hosts is a follow-up.
+
+#123 (2026-12-03): serve's pre-credential lock is taken only for an inventory the plan reaches
+(`Engine.reaches_hosts`: static scope; a `narrow` scope is resolved there with a credential-less
+runner, and `plan(resolved=...)` reuses it when the patterns still match). Can't tell -> lock (safe
+side). A noop plan releases the lock if *its own* change holds it (pre-lock or an earlier plan), never
+another's. Invariant kept: a plan that reaches hosts takes the lock in `plan` regardless of serve, and
+apply needs a current non-noop plan plus the lock. Rejected: keep the pre-lock and release after the
+plan (a no-host plan would still be refused by another change's lock, and block others mid-job).
 
 ## Busy marker, not a ferry-specific guard
 ferry doesn't know about printers. A task failing with `FERRY_HOST_BUSY: <reason>` marks the host
