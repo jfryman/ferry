@@ -7,7 +7,7 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 ### Added
 
 - **Fewer human round trips on GitLab**, three `apply` switches in `ferry.yaml`, all off by default
-  (#PR). See docs/concepts.md "Fewer round trips".
+  (#127). See docs/concepts.md "Fewer round trips".
   - `apply.auto_pass_unchanged` (also per inventory): a clean, whole-change plan of the current head
     that reached hosts and changed nothing sets `ferry/apply: <inventory>` to success ("no changes,
     nothing to apply (auto)") and a bare apply skips it. Not for plans with `--limit`/`--tags`/
