@@ -328,25 +328,30 @@ class GitLabBackend:
             h.update(json.dumps([head, _HUNK.sub("@@", text)]).encode())
         return (patch_id, h.hexdigest())
 
-    def rebase(self, cr: ChangeRequest, timeout: float = 120.0, sleep=time.sleep, clock=time.monotonic) -> str:
+    def rebase(self, cr: ChangeRequest, timeout: float = 90.0, sleep=time.sleep, clock=time.monotonic) -> str:
         """GitLab's own rebase of the MR (PUT .../rebase, the Rebase button): the server rebases the
         source branch as it is on the server, so nothing ferry hasn't seen is ever overwritten, and
         ferry never force-pushes. Returns the new head; raises RebaseFailed (a conflict: GitLab's
-        message), or GitLabError (no permission)."""
-        self.client.request("PUT", f"{self._p}/merge_requests/{cr.id}/rebase")
+        message; or no new head in time), or GitLabError (no permission).
+
+        GitLab clears `rebase_in_progress` before the MR's `sha` catches up with the rebased branch
+        (that happens in the push's own refresh), so this waits for the head to move, not for the flag.
+        A `merge_error` counts only if it is new: one left from an earlier failure says nothing."""
+        mr_path = f"{self._p}/merge_requests/{cr.id}"
+        before = (self.client.request("GET", mr_path) or {}).get("merge_error")
+        self.client.request("PUT", f"{mr_path}/rebase")
         deadline = clock() + timeout
         while True:
-            mr = self.client.request("GET", f"{self._p}/merge_requests/{cr.id}",
-                                     {"include_rebase_in_progress": "true"}) or {}
-            if not mr.get("rebase_in_progress"):
-                break
+            mr = self.client.request("GET", mr_path, {"include_rebase_in_progress": "true"}) or {}
+            new, busy, err = mr.get("sha") or "", mr.get("rebase_in_progress"), mr.get("merge_error")
+            if new and new != cr.head_sha and not busy:
+                return new
+            if not busy and err and err != before:
+                raise RebaseFailed(str(err))
             if clock() > deadline:
-                raise RebaseFailed("GitLab's rebase didn't finish in time")
+                raise RebaseFailed(str(err) if not busy and err else
+                                   "GitLab's rebase didn't produce a new head in time")
             sleep(1.0)
-        new = mr.get("sha") or ""
-        if new and new != cr.head_sha:
-            return new
-        raise RebaseFailed(str(mr.get("merge_error") or "GitLab's rebase left the head where it was"))
 
     def _resets_approvals_on_push(self) -> bool:
         try:

@@ -249,16 +249,48 @@ def test_auto_rebase_is_off_by_default(repo, tmp_path):
     assert not r["ok"] and w.rebase_calls == [] and any("rebase or merge" in x for x in reasons)
 
 
-def test_the_backend_waits_for_gitlabs_rebase_and_returns_the_new_head():
+def _rebase_backend(states):
     g = FakeGitLab()
-    states = iter([{"sha": "a" * 40, "rebase_in_progress": True}, {"sha": "b" * 40, "rebase_in_progress": False}])
+    states = iter(states)
     g.routes[("PUT", "/projects/acme%2Fansible/merge_requests/1/rebase")] = {"rebase_in_progress": True}
     g.routes[("GET", "/projects/acme%2Fansible/merge_requests/1")] = lambda u, d: (200, next(states))
-    vcs = GitLabBackend(GitLabClient(API, "tok", transport=g), "acme/ansible")
     from ferry.vcs.base import ChangeRequest
     cr = ChangeRequest(id=1, head_sha="a" * 40, source_branch="f", target_branch="main", author="bob", state="opened")
-    assert vcs.rebase(cr, sleep=lambda s: None) == "b" * 40
+    return g, GitLabBackend(GitLabClient(API, "tok", transport=g), "acme/ansible"), cr
+
+
+def test_the_backend_waits_for_the_head_to_move_not_just_the_flag():
+    # live GitLab 18.6 (infra MR, 2026-12-05): rebase_in_progress cleared while `sha` was still the old head
+    A, B = "a" * 40, "b" * 40
+    g, vcs, cr = _rebase_backend([{"sha": A, "merge_error": None},  # before the PUT
+                                  {"sha": A, "rebase_in_progress": True},
+                                  {"sha": A, "rebase_in_progress": False},
+                                  {"sha": A, "rebase_in_progress": False},
+                                  {"sha": B, "rebase_in_progress": False}])
+    assert vcs.rebase(cr, sleep=lambda s: None) == B
     assert ("PUT", f"{API}/projects/acme%2Fansible/merge_requests/1/rebase", None) in g.calls
+
+
+def test_a_new_merge_error_is_a_failed_rebase_and_an_old_one_is_not():
+    from ferry.vcs.gitlab import RebaseFailed
+    A, B = "a" * 40, "b" * 40
+    _, vcs, cr = _rebase_backend([{"sha": A, "merge_error": None},
+                                  {"sha": A, "rebase_in_progress": False, "merge_error": "Rebase failed: conflict"}])
+    with pytest.raises(RebaseFailed, match="conflict"):
+        vcs.rebase(cr, sleep=lambda s: None)
+    _, vcs, cr = _rebase_backend([{"sha": A, "merge_error": "old failure"},
+                                  {"sha": A, "rebase_in_progress": False, "merge_error": "old failure"},
+                                  {"sha": B, "rebase_in_progress": False, "merge_error": "old failure"}])
+    assert vcs.rebase(cr, sleep=lambda s: None) == B
+
+
+def test_no_new_head_in_time_is_a_failed_rebase():
+    from ferry.vcs.gitlab import RebaseFailed
+    A = "a" * 40
+    t = iter(range(0, 1000, 50))
+    _, vcs, cr = _rebase_backend([{"sha": A}] + [{"sha": A, "rebase_in_progress": False}] * 50)
+    with pytest.raises(RebaseFailed, match="in time"):
+        vcs.rebase(cr, sleep=lambda s: None, clock=lambda: next(t))
 
 
 # ---- C: apply.keep_approval_on_same_diff --------------------------------------------------------
