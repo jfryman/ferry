@@ -4,6 +4,13 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Fixed
+
+- **`apply.auto_rebase` waits for the new head** (#PR). GitLab clears `rebase_in_progress` before the
+  MR's `sha` catches up with the rebased branch, so 0.11.0 took a successful rebase for a failed one: the
+  job then failed its checkout ("the PR moved on") instead of posting the rebase comment (the push still
+  re-planned). ferry now waits up to 90 s for the head to move, and counts a `merge_error` only if it is new.
+
 ## [0.11.0] - 2026-12-04
 
 Three opt-in `apply` switches that take people out of steps where they add nothing on GitLab: an
