@@ -7,7 +7,7 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.11.0; per-release detail in CHANGELOG.md)
+## State (0.11.1; per-release detail in CHANGELOG.md)
 
 - Fewer round trips (0.11.0): `apply.auto_pass_unchanged` (0-change whole-change plan of the head →
   `ferry/apply` success "no changes, nothing to apply (auto)", bare apply skips it),
