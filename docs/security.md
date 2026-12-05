@@ -105,6 +105,17 @@ Use the CI driver for single-owner repositories. For a team, run `ferry serve`.
   review's commit. GitLab does not record one, so ferry compares the approval time with the time
   the head arrived, and counts nothing if it cannot tell
   ([#61](https://github.com/jfryman/ferry/issues/61) confirms the behaviour after a rebase).
+  `apply.keep_approval_on_same_diff` (GitLab, off by default) relaxes this for one case only: an
+  earlier head whose diff is identical, by GitLab's patch-id **and** a verbatim fingerprint of every
+  file diff (whitespace counts). What was approved is then exactly what the change adds; only the
+  base under it moved, and the base's own changes went through their own review. Any doubt (a diff
+  GitLab doesn't send in full, an unreadable version) counts nothing.
+- `apply.auto_rebase` (GitLab) uses GitLab's rebase API: the server rebases what it has, ferry
+  never pushes, so it can't overwrite commits it hasn't seen. A rebase is a push: the new head is
+  planned again and every apply gate applies to it.
+- `apply.auto_pass_unchanged` never runs anything: it marks an inventory's apply status green when
+  a whole-change, clean plan of the current head changed nothing. Applying a plan that changes
+  something still needs every gate above.
 - Approvals count only from users who could apply themselves, and never from ferry's own account.
   On a public repository, anyone can leave an approving review.
 - Approvals from anyone who authored, committed or pushed part of the change do not count

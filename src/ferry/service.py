@@ -56,7 +56,7 @@ from . import config as config_mod
 from . import limits as limits_mod, render
 from .credentials import OpenBao, job_credentials
 from .ssh import known_hosts, host_key_env
-from .engine import Engine, matched_no_hosts, nothing_to_apply
+from .engine import Engine, matched_no_hosts, nothing_to_apply, unchanged
 from .locks import LockStore, Lock
 from .runner import AnsibleRunner
 from .sanitize import Redactor
@@ -122,6 +122,9 @@ def parse_allow_commands(value: str | None) -> tuple:
 def _valid_id(value) -> bool:
     """A code host object id: a positive int (JSON true is not one)."""
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+AUTO_PASS = "no changes, nothing to apply (auto)"  # apply.auto_pass_unchanged
 
 
 def job_result(result: dict) -> str:
@@ -402,7 +405,7 @@ class Service:
             else:
                 log.warning("couldn't post commit status ferry/%s: %s (%s)", kind, inv, type(e).__name__)
 
-    def _plan_status(self, sha: str, inv: str, out) -> None:
+    def _plan_status(self, sha: str, inv: str, out, rules=None, pr: int = 0) -> None:
         if out.ok and out.extra.get("noop"):
             self._status(sha, "plan", inv, "success", "no host is affected")
             self._status(sha, "apply", inv, "success", "nothing to apply")
@@ -411,9 +414,61 @@ class Service:
             self._status(sha, "apply", inv, "success", "nothing to apply")
         elif out.ok:
             self._status(sha, "plan", inv, "success", "plan is clean")
-            self._status(sha, "apply", inv, "pending", "planned; not applied yet")
+            if (rules is not None and rules.auto_pass_unchanged and unchanged(out.extra or {})
+                    and self._still_head(pr, sha)):
+                # apply.auto_pass_unchanged: check mode changed nothing on any host it reached
+                self._status(sha, "apply", inv, "success", AUTO_PASS)
+            else:
+                self._status(sha, "apply", inv, "pending", "planned; not applied yet")
         else:
             self._status(sha, "plan", inv, "failure", "plan is not clean" if out.run is not None else "plan refused")
+
+    def _still_head(self, pr: int, sha: str) -> bool:
+        """Whether sha is still the change's head (a plan of an older head is never auto-passed).
+        Unreadable: False."""
+        try:
+            return bool(pr) and self.vcs.get_change_request(pr).head_sha == sha
+        except Exception as e:
+            log.info("couldn't read #%s's head (%s); not auto-passing", pr, type(e).__name__)
+            return False
+
+    def _auto_rebase(self, cfg, cr, job: Job) -> dict | None:
+        """apply.auto_rebase: a change behind its base is rebased by the code host (GitLab's rebase:
+        no force-push, so nothing ferry hasn't seen is overwritten) instead of planned or refused there.
+        The rebase's push event plans the new head. None: not rebased (up to date, unknown, a conflict,
+        no permission, a backend without rebase); the usual path then warns (plan) or refuses (apply)."""
+        rebase = getattr(self.vcs, "rebase", None)
+        if not cfg.apply.auto_rebase or rebase is None or cr.draft or cr.has_conflicts:
+            return None
+        try:
+            behind = self.vcs.behind_by(cr)
+        except Exception:
+            return None  # the engine says it couldn't tell, and refuses the apply
+        if not isinstance(behind, int) or behind <= 0:
+            return None
+        try:
+            new = rebase(cr)
+        except Exception as e:
+            log.info("#%s: rebase onto %s not done (%s: %s)", cr.id, cr.target_branch, type(e).__name__, e)
+            return None
+        for (sha, kind, inv) in list(self._running):
+            self._status(sha, kind, inv, "canceled", f"rebased onto {cr.target_branch}"[:140])
+        auto = self.switches()["autoplan"]
+        then = ("ferry plans the new head now" if auto else
+                "automatic plans are off: comment `/ferry plan` to plan the new head")
+        if job.action == "apply":
+            then += ("; your `/ferry apply` didn't run: apply again once the new plan is in "
+                     "(an approval of the same diff still counts where `apply.keep_approval_on_same_diff` is on)")
+        self._post_result(job, job.pr, (
+            f"### ferry: rebased onto `{cr.target_branch}`\n\nThis {self.noun} was {behind} commit(s) behind "
+            f"`{cr.target_branch}`, so ferry rebased it with the code host's own rebase (no force-push) "
+            f"instead of {'refusing the apply' if job.action == 'apply' else 'planning a stale branch'}: "
+            f"`{cr.head_sha[:12]}` → `{new[:12]}`. {then[0].upper() + then[1:]}."))
+        self.metrics.inc("ferry_rebases_total")
+        why = f"rebased onto `{cr.target_branch}` (now `{new[:12]}`); apply again once it is planned"
+        if job.action == "apply":
+            return {"ok": False, "rebased": new[:12], "inventories": {"*": {"ok": False, "reasons": [why]}}}
+        return {"ok": False, "skipped": True, "rebased": new[:12], "error": why}
 
     def _apply_status(self, sha: str, inv: str, out, user: str) -> None:
         if out.ok:
@@ -1021,6 +1076,9 @@ class Service:
         why = Engine(cfg, main_dir, _NoRunner(), default_branch=self.settings.default_branch).base_reason(cr)
         if why:
             raise NotHandled(why.replace("MR", self.noun))
+        rebased = self._auto_rebase(cfg, cr, job)
+        if rebased is not None:
+            return rebased
         checkout = self.workspace.pull_request(job.pr, job.sha)
         try:
             env = {**self._collections(checkout), **host_env}
@@ -1044,10 +1102,15 @@ class Service:
                     return {"ok": False, "inventories": {"*": {"ok": False, "reasons": out.reasons}}}
                 for inv in invs:
                     plan = pre.latest_plan(job.pr, inv)
-                    if not job.inventory and nothing_to_apply(plan, job.sha, cfg.digest()):
+                    auto = cfg.apply_for(inv).auto_pass_unchanged
+                    if not job.inventory and nothing_to_apply(plan, job.sha, cfg.digest(), auto):
                         # #117: a bare apply skips what has nothing to apply; named, it's checked as ever
-                        outcomes[inv] = {"ok": True, "reasons": ["nothing to apply: its plan matched no hosts"]}
-                        self._status(job.sha, "apply", inv, "success", "nothing to apply")
+                        if matched_no_hosts(plan):
+                            outcomes[inv] = {"ok": True, "reasons": ["nothing to apply: its plan matched no hosts"]}
+                            self._status(job.sha, "apply", inv, "success", "nothing to apply")
+                        else:  # apply.auto_pass_unchanged
+                            outcomes[inv] = {"ok": True, "reasons": ["nothing to apply: its plan changed nothing"]}
+                            self._status(job.sha, "apply", inv, "success", AUTO_PASS)
                         continue
                     out = pre.apply_precheck(job.pr, job.sha, job.user, inv)
                     if out is None:
@@ -1085,7 +1148,7 @@ class Service:
                         if job.action == "plan":
                             out = eng.plan(job.pr, job.sha, job.user, inv, limit=job.limit,
                                            tags=job.tags, skip_tags=job.skip_tags, resolved=resolved.get(inv))
-                            self._plan_status(job.sha, inv, out)
+                            self._plan_status(job.sha, inv, out, cfg.apply_for(inv), job.pr)
                         else:
                             self._status(job.sha, "apply", inv, "running", "running")
                             out = eng.apply(job.pr, job.sha, job.user, inv, expected_plan=planned[inv])

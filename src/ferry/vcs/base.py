@@ -73,7 +73,12 @@ class VCSBackend(Protocol):
 
     def changed_files(self, cr_id: int) -> list[str]: ...
 
-    def approvers(self, cr_id: int) -> list[str]: ...
+    def approvers(self, cr_id: int, same_diff: bool = False) -> list[str]:
+        """Who approved cr's current head. same_diff (apply.keep_approval_on_same_diff): also an
+        approval of an earlier head whose diff is the same (a pure rebase), where the backend can tell
+        (GitLab); a backend that can't ignores it. Optional: `rebase(cr) -> new head sha` (GitLab),
+        used by apply.auto_rebase."""
+        ...
 
     def list_notes(self, cr_id: int) -> list[Note]: ...
 

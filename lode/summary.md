@@ -7,7 +7,13 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.10.3; per-release detail in CHANGELOG.md)
+## State (0.11.0; per-release detail in CHANGELOG.md)
+
+- Fewer round trips (0.11.0): `apply.auto_pass_unchanged` (0-change whole-change plan of the head →
+  `ferry/apply` success "no changes, nothing to apply (auto)", bare apply skips it),
+  `apply.auto_rebase` (GitLab rebase API instead of "N commit(s) behind" refusals; the push re-plans),
+  `apply.keep_approval_on_same_diff` (approval survives a rebase with an identical diff). All off by
+  default; safety argument in decisions.md "Fewer round trips".
 
 - 0.10.3 (#123): `ferry serve` takes an inventory's lock before credentials only where the plan reaches a
   host; a no-host plan takes none, isn't refused by another change's lock, and gives back its own. See

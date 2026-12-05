@@ -4,6 +4,21 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Added
+
+- **Fewer human round trips on GitLab**, three `apply` switches in `ferry.yaml`, all off by default
+  (#PR). See docs/concepts.md "Fewer round trips".
+  - `apply.auto_pass_unchanged` (also per inventory): a clean, whole-change plan of the current head
+    that reached hosts and changed nothing sets `ferry/apply: <inventory>` to success ("no changes,
+    nothing to apply (auto)") and a bare apply skips it. Not for plans with `--limit`/`--tags`/
+    `--skip-tags`, failed or unreachable hosts, a head behind its base, or a head that moved on.
+  - `apply.auto_rebase`: a change behind its base is rebased with GitLab's rebase API (never a
+    force-push) instead of planned stale or refused; one comment, and the push plans the new head.
+    A conflict falls back to the usual refusal.
+  - `apply.keep_approval_on_same_diff`: an approval survives a rebase that leaves the diff unchanged
+    (GitLab's patch-id and a verbatim per-file fingerprint both match); any diff change needs a fresh one.
+  - Metric `ferry_rebases_total`. Plan markers record `behind` when the head was behind its base.
+
 ## [0.10.3] - 2026-12-03
 
 A change that reaches no host in an inventory no longer holds that inventory's lock under `ferry serve`.

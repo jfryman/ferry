@@ -16,7 +16,7 @@ import yaml
 
 
 # What an inventory may override from the top-level `apply` (#27): who may apply it, how many approvals.
-INVENTORY_APPLY_KEYS = ("allowed_users", "min_approvals", "run_allowed")
+INVENTORY_APPLY_KEYS = ("allowed_users", "min_approvals", "run_allowed", "auto_pass_unchanged")
 
 
 @dataclass
@@ -85,6 +85,16 @@ class ApplyConfig:
     require_up_to_date: bool = True
     # With several inventories, a bare apply (no inventory named) is refused: name each one.
     require_inventory: bool = False
+    # A clean, whole-change plan of the MR head that changes nothing (0 changed tasks, every host
+    # reached, no --limit/--tags, not behind the base) sets this inventory's `ferry/apply` status to
+    # success by itself, and a bare apply skips it: there is nothing to apply. Off: a person applies it.
+    auto_pass_unchanged: bool = False
+    # An MR behind its base is rebased by ferry with the code host's own rebase (never a force-push)
+    # when the rebase is conflict-free, instead of refused; the new head is planned again. GitLab only.
+    auto_rebase: bool = False
+    # An approval of an earlier head still counts when the MR's diff against its base is unchanged
+    # since then (a pure rebase); any change to the diff needs a fresh approval. GitLab only.
+    keep_approval_on_same_diff: bool = False
 
 
 @dataclass
@@ -189,6 +199,8 @@ def _check_inventory_apply(inv: InventoryConfig) -> None:
     allowed = inv.apply.get("run_allowed", [])
     if not isinstance(allowed, list) or not all(isinstance(x, str) and x for x in allowed):
         raise ValueError(f"{where}: run_allowed must be a list of subjects/groups")
+    if not isinstance(inv.apply.get("auto_pass_unchanged", False), bool):
+        raise ValueError(f"{where}: auto_pass_unchanged must be true or false")
     n = inv.apply.get("min_approvals", 0)
     if not isinstance(n, int) or isinstance(n, bool) or n < 0:
         raise ValueError(f"{where}: min_approvals must be a whole number >= 0")
@@ -221,6 +233,9 @@ def load(path: str | Path) -> Config:
     if not isinstance(cfg.apply.run_allowed, list) or not all(
             isinstance(x, str) and x for x in cfg.apply.run_allowed):
         raise ValueError("ferry.yaml: apply.run_allowed must be a list of subjects/groups")
+    for key in ("auto_pass_unchanged", "auto_rebase", "keep_approval_on_same_diff"):
+        if not isinstance(getattr(cfg.apply, key), bool):
+            raise ValueError(f"ferry.yaml: apply.{key} must be true or false")
     if not isinstance(cfg.base_branches, list) or not all(isinstance(b, str) and b for b in cfg.base_branches):
         raise ValueError("ferry.yaml: base_branches must be a list of branch names")
     return cfg
