@@ -4,9 +4,14 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-05
+
+A fix for `apply.auto_rebase` on GitLab. The service API stays at 5. No config, env, API, marker or state
+DB changes; service and CLI in either order; rolling back to 0.11.0 is safe.
+
 ### Fixed
 
-- **`apply.auto_rebase` waits for the new head** (#PR). GitLab clears `rebase_in_progress` before the
+- **`apply.auto_rebase` waits for the new head** (#129). GitLab clears `rebase_in_progress` before the
   MR's `sha` catches up with the rebased branch, so 0.11.0 took a successful rebase for a failed one: the
   job then failed its checkout ("the PR moved on") instead of posting the rebase comment (the push still
   re-planned). ferry now waits up to 90 s for the head to move, and counts a `merge_error` only if it is new.
@@ -482,7 +487,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.11.1...HEAD
+[0.11.1]: https://github.com/jfryman/ferry/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/jfryman/ferry/compare/v0.10.3...v0.11.0
 [0.10.3]: https://github.com/jfryman/ferry/compare/v0.10.2...v0.10.3
 [0.10.2]: https://github.com/jfryman/ferry/compare/v0.10.1...v0.10.2
