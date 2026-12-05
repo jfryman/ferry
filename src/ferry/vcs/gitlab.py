@@ -8,8 +8,11 @@ needs its own token (FERRY_GITLAB_TOKEN). `token` may be a callable returning th
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,6 +22,12 @@ from typing import Callable
 from .base import ChangeRequest, Note
 
 log = logging.getLogger("ferry.gitlab")
+
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@.*$", re.M)
+
+
+class RebaseFailed(Exception):
+    """GitLab's rebase didn't happen: a conflict (GitLab's own message), no permission, or a timeout."""
 
 # detailed_merge_status values that mean "this MR could not be merged as it stands".
 # unchecked / checking / preparing mean GitLab hasn't worked it out yet: refuse and let the user
@@ -213,7 +222,7 @@ class GitLabBackend:
                     files.add(d[key])
         return sorted(files)
 
-    def approvers(self, cr_id: int) -> list[str]:
+    def approvers(self, cr_id: int, same_diff: bool = False) -> list[str]:
         """Users who approved the MR's current head.
 
         GitLab doesn't record which commit an approval was for. With `approved_at` (newer GitLab),
@@ -221,6 +230,10 @@ class GitLabBackend:
         the MR diff version whose head_commit_sha is the MR's sha). Without it, approvals count only
         if the project resets approvals on push (then any remaining approval is for the head);
         otherwise none count, because an approval of an older commit would look the same.
+
+        same_diff (apply.keep_approval_on_same_diff): an older approval also counts when the diff
+        version that was the head when it was given has the same diff as the current head's version
+        (`same_diff_versions`): a pure rebase. Needs `approved_at`; anything unreadable counts none.
         """
         sha = self.client.request("GET", f"{self._p}/merge_requests/{cr_id}")["sha"]
         data = self.client.request("GET", f"{self._p}/merge_requests/{cr_id}/approvals") or {}
@@ -228,11 +241,26 @@ class GitLabBackend:
         if not approved:
             return []
         if all(a.get("approved_at") for a in approved):
-            since = self._head_arrived(cr_id, sha)
-            if since is None:
+            versions = self._versions(cr_id)
+            current = self._newest(v for v in versions if v.get("head_commit_sha") == sha)
+            if current is None:
                 log.warning("!%s: no diff version for head %s; not counting approvals", cr_id, sha[:8])
                 return []
-            return sorted(a["user"]["username"] for a in approved if _ts(a["approved_at"]) >= since)
+            since = _ts(current["created_at"])
+            out = {a["user"]["username"] for a in approved if _ts(a["approved_at"]) >= since}
+            if same_diff:
+                cache: dict = {}
+                for a in approved:
+                    name = a["user"]["username"]
+                    if name in out:
+                        continue
+                    at = _ts(a["approved_at"])
+                    then = self._newest(v for v in versions if _ts(v["created_at"]) <= at)
+                    if then is not None and self.same_diff_versions(cr_id, then, current, cache):
+                        log.info("!%s: %s's approval of %s counts for %s: same diff", cr_id, name,
+                                 str(then.get("head_commit_sha"))[:8], sha[:8])
+                        out.add(name)
+            return sorted(out)
         if self._resets_approvals_on_push():
             return sorted(a["user"]["username"] for a in approved)
         log.warning("!%s: GitLab doesn't say when approvals were given and the project keeps approvals "
@@ -247,9 +275,78 @@ class GitLabBackend:
 
     def _head_arrived(self, cr_id: int, sha: str) -> datetime | None:
         """When `sha` last became the MR's head (newest diff version with that head)."""
-        times = [_ts(v["created_at"]) for v in self.client.paged(f"{self._p}/merge_requests/{cr_id}/versions")
-                 if v.get("head_commit_sha") == sha and v.get("created_at")]
-        return max(times) if times else None
+        v = self._newest(v for v in self._versions(cr_id) if v.get("head_commit_sha") == sha)
+        return _ts(v["created_at"]) if v else None
+
+    def _versions(self, cr_id: int) -> list[dict]:
+        return [v for v in self.client.paged(f"{self._p}/merge_requests/{cr_id}/versions") if v.get("created_at")]
+
+    @staticmethod
+    def _newest(versions) -> dict | None:
+        best = None
+        for v in versions:
+            if best is None or _ts(v["created_at"]) > _ts(best["created_at"]):
+                best = v
+        return best
+
+    def same_diff_versions(self, cr_id: int, a: dict, b: dict, cache: dict | None = None) -> bool:
+        """Whether two MR diff versions change exactly the same thing: GitLab's patch_id_sha (git
+        patch-id) agrees AND ferry's own verbatim fingerprint agrees (patch-id ignores whitespace, which
+        matters in YAML). Only line numbers in hunk headers may differ. Fails closed: a version not
+        fully collected, a diff GitLab didn't send (too large, collapsed, binary, empty), or an error."""
+        if a.get("head_commit_sha") == b.get("head_commit_sha"):
+            return True
+        cache = {} if cache is None else cache
+        try:
+            fa, fb = (self._fingerprint(cr_id, v, cache) for v in (a, b))
+        except Exception as e:  # unreadable: no approval carries over
+            log.warning("!%s: couldn't compare diff versions (%s); not keeping approvals", cr_id, type(e).__name__)
+            return False
+        return fa is not None and fa == fb
+
+    def _fingerprint(self, cr_id: int, version: dict, cache: dict) -> tuple | None:
+        vid = version.get("id")
+        if vid not in cache:
+            cache[vid] = self._compute_fingerprint(cr_id, vid)
+        return cache[vid]
+
+    def _compute_fingerprint(self, cr_id: int, vid) -> tuple | None:
+        if not isinstance(vid, int):
+            return None
+        v = self.client.request("GET", f"{self._p}/merge_requests/{cr_id}/versions/{vid}") or {}
+        patch_id = v.get("patch_id_sha")
+        diffs = v.get("diffs")
+        if v.get("state") != "collected" or not patch_id or not isinstance(diffs, list) or not diffs:
+            return None
+        h = hashlib.sha256()
+        for d in sorted(diffs, key=lambda d: (str(d.get("old_path")), str(d.get("new_path")))):
+            text = d.get("diff")
+            if d.get("too_large") or d.get("collapsed") or not isinstance(text, str) or not text:
+                return None
+            head = [str(d.get(k)) for k in ("old_path", "new_path", "a_mode", "b_mode",
+                                             "new_file", "renamed_file", "deleted_file")]
+            h.update(json.dumps([head, _HUNK.sub("@@", text)]).encode())
+        return (patch_id, h.hexdigest())
+
+    def rebase(self, cr: ChangeRequest, timeout: float = 120.0, sleep=time.sleep, clock=time.monotonic) -> str:
+        """GitLab's own rebase of the MR (PUT .../rebase, the Rebase button): the server rebases the
+        source branch as it is on the server, so nothing ferry hasn't seen is ever overwritten, and
+        ferry never force-pushes. Returns the new head; raises RebaseFailed (a conflict: GitLab's
+        message), or GitLabError (no permission)."""
+        self.client.request("PUT", f"{self._p}/merge_requests/{cr.id}/rebase")
+        deadline = clock() + timeout
+        while True:
+            mr = self.client.request("GET", f"{self._p}/merge_requests/{cr.id}",
+                                     {"include_rebase_in_progress": "true"}) or {}
+            if not mr.get("rebase_in_progress"):
+                break
+            if clock() > deadline:
+                raise RebaseFailed("GitLab's rebase didn't finish in time")
+            sleep(1.0)
+        new = mr.get("sha") or ""
+        if new and new != cr.head_sha:
+            return new
+        raise RebaseFailed(str(mr.get("merge_error") or "GitLab's rebase left the head where it was"))
 
     def _resets_approvals_on_push(self) -> bool:
         try:

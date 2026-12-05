@@ -21,6 +21,7 @@ HELP = {
     "ferry_jobs_total": ("counter", "Jobs finished, by action and result (ok, failed, refused, skipped, error)."),
     "ferry_job_duration_seconds": ("histogram", "How long finished jobs took, by action."),
     "ferry_jobs_queued_total": ("counter", "Jobs queued from webhooks and the drift schedule, by action."),
+    "ferry_rebases_total": ("counter", "Changes ferry rebased onto their base (apply.auto_rebase)."),
     "ferry_webhook_rejected_total": ("counter", "Webhook deliveries refused, by reason."),
     "ferry_last_job_timestamp_seconds": ("gauge", "When the last job of each action finished."),
     "ferry_queue_depth": ("gauge", "Jobs waiting for the worker."),

@@ -149,7 +149,8 @@ gates run twice: once before any credential is minted, and again with the creden
 **Approvals**
 
 - At least `apply.min_approvals` approvals count (1 by default).
-- An approval counts only if it is for the current head.
+- An approval counts only if it is for the current head, or, with
+  `apply.keep_approval_on_same_diff` (GitLab), for an earlier head with exactly the same diff.
 - It counts only from someone who could apply the change themselves: write access on GitHub,
   Developer or higher on GitLab. On a public repository anyone can leave an approving review.
 - ferry's own account never counts.
@@ -174,8 +175,38 @@ first one that is refused or does not apply cleanly. The rest are reported as no
 whose plan of this head matched no hosts has nothing to apply: a bare apply skips it, so an empty
 or stricter inventory doesn't hold up the others. With
 `apply.require_inventory: true`, a bare apply is refused and each inventory must be named. An
-inventory can override `allowed_users`, `min_approvals` and `run_allowed` for itself. See the
+inventory can override `allowed_users`, `min_approvals`, `run_allowed` and `auto_pass_unchanged`
+for itself. See the
 [configuration reference](configuration.md#inventories).
+
+## Fewer round trips
+
+Three `apply` switches, all off by default, take people out of steps where they add nothing. None
+of them lets anything change a host that wasn't approved on that exact diff.
+
+- **`auto_pass_unchanged`**: a plan that changes nothing has nothing to apply. When the newest plan
+  of the head is clean, covers the whole change (no `--limit`, `--tags` or `--skip-tags`), reached
+  at least one host, reported 0 changed and 0 failed tasks, and the head was neither behind its base
+  nor moved on while it ran, ferry sets `ferry/apply: <inventory>` to success ("no changes, nothing
+  to apply (auto)") and a bare `/ferry apply` skips that inventory. Nothing runs. A named
+  `/ferry apply <inventory>` is checked as ever. Check mode is a prediction: a task that can't run
+  in check mode is not applied either, as with any plan that isn't applied; drift on the default
+  branch is where that shows.
+- **`auto_rebase`** (GitLab): when a plan or apply finds the change behind its base, ferry asks
+  GitLab to rebase it (`PUT /merge_requests/:iid/rebase`, the Rebase button). GitLab rebases the
+  branch as it is on the server, so a commit ferry hasn't seen is never overwritten, and ferry
+  never pushes. ferry posts one comment and stops that job; the rebase's push event plans the new
+  head. An apply that triggered it must be run again once the new plan is in. A conflict, a draft,
+  missing permission or a timeout leaves the change as it was, with the usual warning or refusal.
+- **`keep_approval_on_same_diff`** (GitLab): GitLab doesn't record which commit an approval was
+  for, so ferry counts one only if it was given after the head arrived. With this switch, an older
+  approval also counts when the diff version that was the head at the time has the same diff as
+  the current head: GitLab's `patch_id_sha` agrees and ferry's own fingerprint of every file diff
+  (paths, modes, and the diff text verbatim, hunk line numbers removed) agrees. Patch-id ignores
+  whitespace; the fingerprint doesn't, because whitespace is meaning in YAML. A diff GitLab
+  doesn't send in full (too large, collapsed, binary) or can't be read means no approval carries
+  over. The base the change lands on may differ: what it adds is the base branch's own merged
+  changes.
 
 ## Locks
 

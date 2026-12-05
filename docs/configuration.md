@@ -90,7 +90,7 @@ Each entry in `inventories`:
 |---|---|
 | `name` | The inventory's name, used in commands, locks and statuses |
 | `path` | Directory or file relative to the repository root, passed to `ansible-playbook -i` |
-| `apply` | Optional overrides for this inventory. Only `allowed_users`, `min_approvals` and `run_allowed` can be set here. |
+| `apply` | Optional overrides for this inventory. Only `allowed_users`, `min_approvals`, `run_allowed` and `auto_pass_unchanged` can be set here. |
 
 ### `apply`
 
@@ -104,6 +104,9 @@ Each entry in `inventories`:
 | `require_up_to_date` | `true` | Refuse to apply a change that is behind its base branch |
 | `require_inventory` | `false` | With several inventories, refuse a bare apply. Each inventory must be named. Not needed for an inventory whose plan matched no hosts: a bare apply skips it. |
 | `run_allowed` | `[]` | Subjects or groups that may use [`ferry run`](run.md#authorization) on an inventory. Empty refuses all. |
+| `auto_pass_unchanged` | `false` | A clean plan of the head that changes nothing sets `ferry/apply: <inventory>` to success by itself ("no changes, nothing to apply (auto)"), and a bare apply skips it. Only a whole-change plan (no `--limit`, `--tags` or `--skip-tags`) that reached at least one host, with 0 changed and 0 failed tasks, of a head that is still the head and not behind its base. See [Fewer round trips](concepts.md#fewer-round-trips). |
+| `auto_rebase` | `false` | GitLab: a change behind its base is rebased with GitLab's rebase API (no force-push) instead of being refused or planned stale; the new head is planned again by its push event. A conflicting rebase falls back to the usual refusal. Top level only. |
+| `keep_approval_on_same_diff` | `false` | GitLab: an approval of an earlier head still counts when the change's diff is unchanged since (a pure rebase): GitLab's patch-id and ferry's verbatim diff fingerprint must both match. Any change to the diff needs a fresh approval. Top level only. |
 
 ### `scope`
 

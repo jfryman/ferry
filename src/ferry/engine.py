@@ -245,6 +245,8 @@ class Engine:
                 meta[key] = value
         if limit is not None:
             meta["user_limit"] = limit
+        if behind != 0:  # behind the base, or unknown: never auto-passed (apply.auto_pass_unchanged)
+            meta["behind"] = behind
         if sc.resolved_empty:
             meta["resolved_empty"], meta["narrow"] = True, sc.narrow
         if sc.empty:
@@ -325,7 +327,11 @@ class Engine:
                                + (f", HTTP {status}" if status else "") + "), so no approval counts; try again")
                 contributors = None
         approvers, excluded = [], []
-        for a in self.vcs.approvers(cr_id):
+        # apply.keep_approval_on_same_diff: an approval of an earlier head with the same diff (a pure
+        # rebase) counts too. The backend decides "same diff" and fails closed when it can't tell.
+        found = (self.vcs.approvers(cr_id, same_diff=True) if rules.keep_approval_on_same_diff
+                 else self.vcs.approvers(cr_id))
+        for a in found:
             if a == bot or not self.vcs.can_apply(a):
                 continue
             if not solo and (a == cr.author or contributors is None or a.lower() in contributors):
@@ -522,11 +528,28 @@ def matched_no_hosts(plan: dict) -> bool:
     return type(hosts) is int and hosts == 0
 
 
-def nothing_to_apply(plan: dict | None, sha: str, config_digest: str) -> bool:
-    """True if the latest plan is of this head and this ferry.yaml and matched no hosts: a bare apply
-    skips that inventory instead of checking (and refusing) it (#117). Anything older is checked."""
+def unchanged(plan: dict) -> bool:
+    """apply.auto_pass_unchanged: a clean check-mode run of the whole change (no --limit, --tags or
+    --skip-tags) that reached at least one host, changed nothing and failed nothing, of a head that
+    wasn't behind its base (or unknown). Applying it would change nothing on any host."""
+    if not plan.get("clean") or plan.get("noop"):
+        return False
+    if any(k in plan for k in ("user_limit", "run_limit", "tags", "skip_tags", "behind")):
+        return False
+    counts = plan.get("counts")
+    if not isinstance(counts, dict):
+        return False
+    hosts, changed, failed = (counts.get(k) for k in ("hosts", "changed_tasks", "failed_tasks"))
+    return (all(type(n) is int for n in (hosts, changed, failed))
+            and hosts > 0 and changed == 0 and failed == 0)
+
+
+def nothing_to_apply(plan: dict | None, sha: str, config_digest: str, auto_pass_unchanged: bool = False) -> bool:
+    """True if the latest plan is of this head and this ferry.yaml and matched no hosts (#117), or, with
+    apply.auto_pass_unchanged, changed nothing (`unchanged`): a bare apply skips that inventory instead
+    of checking (and refusing) it. Anything older is checked."""
     return (isinstance(plan, dict) and plan.get("sha") == sha and plan.get("config") == config_digest
-            and matched_no_hosts(plan))
+            and (matched_no_hosts(plan) or (auto_pass_unchanged and unchanged(plan))))
 
 
 def drift_textfile(inventory: str, sha: str, now: float, changed: int, failed: int) -> str:

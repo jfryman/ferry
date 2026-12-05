@@ -288,8 +288,9 @@ class GitHubBackend:
                     files.add(f[key])
         return sorted(files)
 
-    def approvers(self, cr_id: int) -> list[str]:
-        """Users whose latest decisive review approves the PR's current head.
+    def approvers(self, cr_id: int, same_diff: bool = False) -> list[str]:
+        """Users whose latest decisive review approves the PR's current head. (`same_diff` is GitLab
+        only: on GitHub an approval of another commit never counts.)
 
         A COMMENTED review doesn't change a user's decision (as on GitHub). An approval of an older
         commit doesn't count: the change it approved isn't the one being applied.

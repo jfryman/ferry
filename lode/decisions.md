@@ -386,3 +386,27 @@ digest; anything else, and a named apply, is checked as before. The inventory st
 apply status (success) so a required-status setup naming it keeps working.
 `apply.require_inventory` is no longer needed to work around an empty inventory. Service-only:
 no plan marker or API change, so older appliers are unaffected.
+
+## Fewer round trips: auto-pass unchanged, auto-rebase, same-diff approvals (2026-12-04)
+Three `apply` switches, off by default (a public tool keeps its old behaviour), on for the homelab
+repo. Asked for because 0-change applies, "N commits behind" refusals and rebases that dropped an
+approval each cost the maintainer a round trip per MR.
+- `auto_pass_unchanged` (per inventory too): set in `Service._plan_status`, never in the engine. Only a
+  whole-change plan (no user limit/tags: those don't cover the change), clean, `hosts > 0`, 0 changed and
+  0 failed tasks, marker without `behind` (the engine records it when nonzero or unknown), and the MR
+  head re-read live after the plan. A bare apply skips it via `nothing_to_apply(..., auto)`; a named
+  apply is checked as ever. Nothing runs, so nothing changes a host without an approval. Known gap,
+  accepted: check mode is a prediction; a task that can't run in check mode isn't applied either
+  (same as any unapplied plan; drift on main shows it).
+- `auto_rebase` (GitLab `rebase()` only; GitHub has no backend method, so nothing happens there): in
+  `_plan_or_apply` after the base check, before checkout and credentials. Server-side rebase, never a
+  push from ferry, so commits ferry hasn't seen can't be lost. The job ends with one comment (it replaces
+  the ack); the rebase's MR update hook (oldrev, user = ferry's bot, a Developer) plans the new head. An
+  apply that triggered it is not continued: the new plan may differ, so a person applies again. Any
+  failure (conflict, draft, has_conflicts, 403, timeout) falls through to the old warning/refusal.
+- `keep_approval_on_same_diff` (GitLab): `approvers(same_diff=True)` maps each older approval to the diff
+  version that was the head at `approved_at`, and counts it if that version and the head's version have
+  equal GitLab `patch_id_sha` AND equal ferry fingerprint (paths, modes, flags, diff text verbatim with
+  only hunk-header line numbers removed). Both, because patch-id ignores whitespace and YAML doesn't.
+  Fails closed on anything not fully sent. GitLab CE keeps approvals across pushes, so no project
+  setting is needed. The contributor rule still applies to who approved.
