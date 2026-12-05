@@ -4,6 +4,21 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-04
+
+Three opt-in `apply` switches that take people out of steps where they add nothing on GitLab: an
+unchanged plan passes its apply status, a change behind its base is rebased by GitLab, and an approval
+survives a rebase that leaves the diff alone. The service API stays at 5.
+
+**Upgrading:**
+- New `apply` keys (`auto_pass_unchanged`, `auto_rebase`, `keep_approval_on_same_diff`), all `false` by
+  default: nothing changes until `ferry.yaml` turns one on. The config digest covers parsed defaults, so
+  plans made before the upgrade are refused at apply: re-plan.
+- No env, API or state DB changes. Markers may carry `behind`. Rolling back to 0.10.3 is safe once the
+  switches are off again (0.10.3 refuses unknown `apply` keys in `ferry.yaml`).
+- `auto_rebase` needs ferry's token to be able to push to the source branch (Developer on an unprotected
+  branch): GitLab's rebase runs as that user.
+
 ### Added
 
 - **Fewer human round trips on GitLab**, three `apply` switches in `ferry.yaml`, all off by default
@@ -460,7 +475,9 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.10.2...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/jfryman/ferry/compare/v0.10.3...v0.11.0
+[0.10.3]: https://github.com/jfryman/ferry/compare/v0.10.2...v0.10.3
 [0.10.2]: https://github.com/jfryman/ferry/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/jfryman/ferry/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/jfryman/ferry/compare/v0.9.0...v0.10.0
