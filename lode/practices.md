@@ -59,3 +59,4 @@ Semver. A new feature or env var is a minor bump; fixes only are a patch.
 - Pushes with `GITHUB_TOKEN` (`permissions: packages: write`). Every action is pinned by full commit
   SHA, with the version in a comment. Bump them deliberately.
 - The service and `ferry executor` are the same image; only the command and the user differ.
+- Secret scan: `.github/workflows/gitleaks.yml` (port of infra/ci-templates `templates/gitleaks.yml`) fails a PR or push to main on new secrets, values redacted. False positives get a described `[[allowlists]]` entry in `.gitleaks.toml` (never a line number); a real secret gets removed and rotated.
