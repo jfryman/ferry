@@ -1,0 +1,19 @@
+# gitleaks config: read by .github/workflows/gitleaks.yml and local scans/hooks.
+# Exceptions: one described [[allowlists]] entry per reviewed false positive, matching the text
+# (regex/stopword/path), never a line number. Never allowlist a real secret: remove + rotate it.
+# How: infra/ci-templates lode/gitleaks.md (gitlab.int.fryman.io)
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "2026-12-06 pip (gitleaks_coverage): tests/ use fake GitLab PATs (401 on gitlab.int.fryman.io; commit 923a8a06, triaged in secrets_triage 2026-12-05)."
+targetRules = ["gitlab-pat"]
+paths = ['''^tests/''']
+
+[[allowlists]]
+condition = "AND"
+description = "2026-12-06 pip (gitleaks_coverage): deploy/local/README.md shows the local lab's MOTD output ('vaulted secret: ...'), a throwaway lab value (secrets_triage 2026-12-05)."
+targetRules = ["generic-api-key"]
+paths = ['''^deploy/local/README\.md$''']
+regexTarget = "line"
+regexes = ['''vaulted secret:''']
