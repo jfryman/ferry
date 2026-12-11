@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator
 
+from . import tracing
+
 Transport = Callable[[str, str, dict, bytes | None], tuple[int, bytes]]
 log = logging.getLogger("ferry.credentials")
 
@@ -133,42 +135,52 @@ def job_credentials(bao: OpenBao | None, ssh_user: str | None = None,
     os.chmod(tmp, 0o700)
     token = None
     try:
-        token = bao.login()
-        key = tmp / "id_ed25519"
-        proc = subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-C", "ferry-job", "-f", str(key)],
-                              capture_output=True, text=True)
-        if proc.returncode != 0:
-            raise CredentialError(f"ssh-keygen failed: {proc.stderr.strip()}")
-        cert = bao.sign_ssh_key(token, (tmp / "id_ed25519.pub").read_text())
-        (tmp / "id_ed25519-cert.pub").write_text(cert.strip() + "\n")
-        env = {
-            # For the runner: the executor gets these files' contents (executor.py).
-            "FERRY_CREDS_DIR": str(tmp),
-            # ssh finds id_ed25519-cert.pub next to the key on its own.
-            "ANSIBLE_PRIVATE_KEY_FILE": str(key),
-            "ANSIBLE_SSH_ARGS": "-o IdentitiesOnly=yes -o ControlMaster=auto -o ControlPersist=30s",
-            # Connection sharing stays inside this job: with ansible's default ~/.ansible/cp, the next
-            # job would reuse this job's still-open master connection, i.e. run under this job's
-            # certificate after its credentials were gone (found in the local lab, Nov 23).
-            "ANSIBLE_SSH_CONTROL_PATH_DIR": str(tmp / "cp"),
-        }
-        if bao.s.playbook_token:
-            # For lookups (community.hashi_vault reads these).
-            env.update({"VAULT_ADDR": bao.s.addr, "VAULT_TOKEN": token,
-                        "ANSIBLE_HASHI_VAULT_ADDR": bao.s.addr, "ANSIBLE_HASHI_VAULT_TOKEN": token})
-            if bao.s.ca_cert:
-                env["VAULT_CACERT"] = bao.s.ca_cert
-                env["ANSIBLE_HASHI_VAULT_CA_CERT"] = bao.s.ca_cert
-        if ssh_user:
-            env["ANSIBLE_REMOTE_USER"] = ssh_user
-        if bao.s.vault_password_path:
-            pw = tmp / "vault-password"
-            pw.write_text(bao.read_field(token, bao.s.vault_password_path, bao.s.vault_password_field))
-            os.chmod(pw, 0o600)
-            env["ANSIBLE_VAULT_PASSWORD_FILE"] = str(pw)
-        if not bao.s.playbook_token:
-            bao.revoke(token)  # everything is fetched: no playbook ever runs while it's valid
-            token = None
+        with tracing.span("ferry.credentials", {"ferry.openbao.auth_role": bao.s.auth_role,
+                                                "ferry.ssh.role": bao.s.ssh_role,
+                                                "ferry.ssh.ttl": bao.s.ssh_ttl or "role default",
+                                                "ferry.playbook_lookups": bool(bao.s.playbook_token)}):
+            with tracing.span("ferry.credentials.openbao_login",
+                              {"ferry.openbao.auth_mount": bao.s.auth_mount, "ferry.openbao.auth_role": bao.s.auth_role}):
+                token = bao.login()
+            key = tmp / "id_ed25519"
+            proc = subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-C", "ferry-job", "-f", str(key)],
+                                  capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise CredentialError(f"ssh-keygen failed: {proc.stderr.strip()}")
+            with tracing.span("ferry.credentials.ssh_sign",
+                              {"ferry.ssh.mount": bao.s.ssh_mount, "ferry.ssh.role": bao.s.ssh_role,
+                               "ferry.ssh.ttl": bao.s.ssh_ttl or "role default"}):
+                cert = bao.sign_ssh_key(token, (tmp / "id_ed25519.pub").read_text())
+            (tmp / "id_ed25519-cert.pub").write_text(cert.strip() + "\n")
+            env = {
+                # For the runner: the executor gets these files' contents (executor.py).
+                "FERRY_CREDS_DIR": str(tmp),
+                # ssh finds id_ed25519-cert.pub next to the key on its own.
+                "ANSIBLE_PRIVATE_KEY_FILE": str(key),
+                "ANSIBLE_SSH_ARGS": "-o IdentitiesOnly=yes -o ControlMaster=auto -o ControlPersist=30s",
+                # Connection sharing stays inside this job: with ansible's default ~/.ansible/cp, the next
+                # job would reuse this job's still-open master connection, i.e. run under this job's
+                # certificate after its credentials were gone (found in the local lab, Nov 23).
+                "ANSIBLE_SSH_CONTROL_PATH_DIR": str(tmp / "cp"),
+            }
+            if bao.s.playbook_token:
+                # For lookups (community.hashi_vault reads these).
+                env.update({"VAULT_ADDR": bao.s.addr, "VAULT_TOKEN": token,
+                            "ANSIBLE_HASHI_VAULT_ADDR": bao.s.addr, "ANSIBLE_HASHI_VAULT_TOKEN": token})
+                if bao.s.ca_cert:
+                    env["VAULT_CACERT"] = bao.s.ca_cert
+                    env["ANSIBLE_HASHI_VAULT_CA_CERT"] = bao.s.ca_cert
+            if ssh_user:
+                env["ANSIBLE_REMOTE_USER"] = ssh_user
+            if bao.s.vault_password_path:
+                pw = tmp / "vault-password"
+                with tracing.span("ferry.credentials.vault_file"):
+                    pw.write_text(bao.read_field(token, bao.s.vault_password_path, bao.s.vault_password_field))
+                os.chmod(pw, 0o600)
+                env["ANSIBLE_VAULT_PASSWORD_FILE"] = str(pw)
+            if not bao.s.playbook_token:
+                bao.revoke(token)  # everything is fetched: no playbook ever runs while it's valid
+                token = None
         yield env
     finally:
         if token:

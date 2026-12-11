@@ -410,3 +410,21 @@ approval each cost the maintainer a round trip per MR.
   only hunk-header line numbers removed). Both, because patch-id ignores whitespace and YAML doesn't.
   Fails closed on anything not fully sent. GitLab CE keeps approvals across pushes, so no project
   setting is needed. The contributor rule still applies to who approved.
+
+## Job traces from the events file, not from inside Ansible (2026-12-11, #134)
+OpenTelemetry traces for `ferry serve`, to see where a job's time goes. `ferry/tracing.py`; off
+unless `OTEL_EXPORTER_OTLP_(TRACES_)ENDPOINT` is set; `ferry[tracing]` extra (the image has it).
+- Play/task spans are rebuilt in the service from `t` stamps the `ferry_events` callback writes (new
+  `play`/`task` start lines; `results.RunResult.timeline` keeps timing only, never msg/diff/args). The
+  callback runs in `ansible-playbook`, often in the executor container, which has no collector access and
+  needn't have OpenTelemetry; the events file already crosses the socket. `TRACEPARENT` is still set for
+  ansible (in the request env, so over the socket too) so community.general.opentelemetry can join.
+- Root `ferry.job` starts at webhook arrival (`Service.receive` stamps a thread-local; `_enqueue` copies it
+  to `Job.received_ns`/`queued_ns`); `ferry.intake` and `ferry.queue_wait` are explicit-time spans.
+- Span helpers are no-ops without a tracer: no OTel import on the hot path. Exceptions record type only;
+  `_clean` drops secret-shaped attribute names (tests assert the credentials spans' attribute set).
+- Trace id goes in `/jobs.trace_id` and a `<sub>trace …</sub>` comment footer, outside the signed marker:
+  digests and markers don't change.
+- No exemplars on `ferry_job_duration_seconds`: `/metrics` is hand-written classic text format, which has
+  no exemplar syntax; adding OpenMetrics negotiation was out of scope.
+- The CLI driver (GitLab CI) doesn't set up tracing; only `serve` does.

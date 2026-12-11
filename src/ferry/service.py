@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import config as config_mod
-from . import limits as limits_mod, render
+from . import limits as limits_mod, render, tracing
 from .credentials import OpenBao, job_credentials
 from .ssh import known_hosts, host_key_env
 from .engine import Engine, matched_no_hosts, nothing_to_apply, unchanged
@@ -182,6 +182,9 @@ class Job:
     posted: bool = False  # a result went to a new comment
     tags: str | None = None
     skip_tags: str | None = None
+    # For the job's trace (#134), in epoch ns: when its webhook arrived and when it was queued.
+    received_ns: int = 0
+    queued_ns: int = 0
 
 
 class _JobVCS:
@@ -283,6 +286,7 @@ class Service:
         # before it: `_fence[pr]` is the last such seq, and those jobs post new comments too. That
         # keeps "the newest plan or unlock comment" the one that ran last.
         self._enqueue_mutex = threading.Lock()
+        self._intake = threading.local()  # when the delivery being handled arrived (tracing, #134)
         self._seq = 0
         self._fence: dict[int, int] = {}
         self._inventories: tuple = ()  # from the last ferry.yaml a job loaded: for "queued" statuses
@@ -314,7 +318,11 @@ class Service:
 
     def receive(self, headers, body: bytes) -> tuple[int, str]:
         """The HTTP entry point: handle the delivery, and count it if it was refused."""
-        status, text = self.handle_request(headers, body)
+        self._intake.t = tracing.now_ns()  # the job's trace starts here (#134)
+        try:
+            status, text = self.handle_request(headers, body)
+        finally:
+            self._intake.t = None
         self.count_reject(status, text)
         return status, text
 
@@ -395,7 +403,9 @@ class Service:
         if not self.settings.commit_status or self._status_off or not sha:
             return
         try:
-            self.vcs.set_status(sha, f"ferry/{kind}: {inv}", state, description)
+            with tracing.span("ferry.status", {"ferry.status.kind": kind, "ferry.inventory": inv,
+                                               "ferry.status.state": state}):
+                self.vcs.set_status(sha, f"ferry/{kind}: {inv}", state, description)
         except Exception as e:
             code = getattr(e, "status", None)
             if code in (401, 403, 404):
@@ -746,6 +756,8 @@ class Service:
                 return 503, "queue full, try again later"
             self._seq += 1
             job.seq = self._seq
+            job.received_ns = getattr(self._intake, "t", None) or 0
+            job.queued_ns = tracing.now_ns()
             if self._acked(job):
                 self._open_ack(job)
             self.jobs.put_nowait(job)  # not full, and only this section puts
@@ -904,6 +916,26 @@ class Service:
     # ---- worker (slow path: one job at a time) --------------------------------------------------
 
     def run_job(self, job: Job) -> dict:
+        """One job, as one trace (#134): `ferry.job`, from the webhook's arrival when there was one."""
+        started_ns = tracing.now_ns()
+        attrs = {"ferry.action": job.action, "ferry.repo": self.settings.repo, "ferry.vcs": self.vcs_kind,
+                 "ferry.change": job.pr or None, "ferry.sha": job.sha or None, "ferry.inventory": job.inventory,
+                 "ferry.trigger": "schedule" if job.action == "drift" else "webhook",
+                 "ferry.pinned": job.pinned, "ferry.limit_set": job.limit is not None}
+        with tracing.span("ferry.job", attrs, start_ns=job.received_ns or job.queued_ns or None) as root:
+            if job.received_ns and job.queued_ns:
+                tracing.timed("ferry.intake", job.received_ns, job.queued_ns)
+            if job.queued_ns:
+                tracing.timed("ferry.queue_wait", job.queued_ns, started_ns)
+            result = self._run_job(job)
+            root.set_attributes({"ferry.result": result.get("result"), "ferry.seconds": result.get("seconds")})
+            if result.get("result") == "error":
+                root.error("job error")
+            return result
+
+    vcs_kind = "github"
+
+    def _run_job(self, job: Job) -> dict:
         if self.runs:
             self.runs.expire()
         self.recover_drift()
@@ -974,7 +1006,8 @@ class Service:
                    "user": job.user or None, "inventory": job.inventory, "limit": job.limit,
                    "tags": job.tags, "skip_tags": job.skip_tags,
                    "result": result["result"], "started": started, "seconds": result["seconds"],
-                   "trigger": "webhook" if job.action != "drift" else "schedule"}
+                   "trigger": "webhook" if job.action != "drift" else "schedule",
+                   "trace_id": tracing.trace_id()}
             if job.id:  # opened when it was queued (#89)
                 self.state.update_job(job.id, {**row, "ack": job.ack or None})
             else:
@@ -1066,7 +1099,8 @@ class Service:
             if head != job.sha:
                 raise HeadMoved(f"the {self.noun} head moved from `{job.sha[:12]}` to `{head[:12]}` "
                                 f"after the `/ferry {job.action}` comment")
-        main_dir, _ = self.workspace.main(self.settings.default_branch)
+        with tracing.span("ferry.checkout", {"ferry.checkout.ref": "default_branch"}):
+            main_dir, _ = self.workspace.main(self.settings.default_branch)
         cfg = config_mod.load(main_dir / "ferry.yaml")  # from the default branch, never the PR
         host_env = host_key_env(known_hosts(cfg, main_dir)[0])
         self._redactor(cfg, {})  # the error report masks ferry.yaml's patterns from here on
@@ -1079,7 +1113,8 @@ class Service:
         rebased = self._auto_rebase(cfg, cr, job)
         if rebased is not None:
             return rebased
-        checkout = self.workspace.pull_request(job.pr, job.sha)
+        with tracing.span("ferry.checkout", {"ferry.checkout.ref": "change"}):
+            checkout = self.workspace.pull_request(job.pr, job.sha)
         try:
             env = {**self._collections(checkout), **host_env}
             invs = [job.inventory] if job.inventory else [i.name for i in cfg.inventories]
@@ -1195,7 +1230,8 @@ class Service:
         self.recover_drift()
         if self.settings.executor_socket and self._drift_recovery_pending:
             return {"ok": True, "skipped": "waiting for executor idle recovery"}
-        main_dir, sha = self.workspace.main(self.settings.default_branch)
+        with tracing.span("ferry.checkout", {"ferry.checkout.ref": "default_branch"}):
+            main_dir, sha = self.workspace.main(self.settings.default_branch)
         cfg = config_mod.load(main_dir / "ferry.yaml")
         self._learn(cfg)
         host_env = host_key_env(known_hosts(cfg, main_dir)[0])
@@ -1359,6 +1395,7 @@ class BoundedHTTPServer(ThreadingHTTPServer):
 
 
 def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
+    tracing.setup()  # #134: only with an OTLP endpoint in the OTEL_* environment
     if service.settings.mode == "webhook":
         service.recover_acks()  # before the worker: jobs the last run left queued or running (#89)
     stop = threading.Event()
@@ -1385,3 +1422,4 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
         stop.set()
         service.jobs.put(None)
         httpd.server_close()
+        tracing.shutdown()

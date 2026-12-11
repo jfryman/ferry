@@ -4,6 +4,17 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Added
+
+- **Job traces** (#134). Root span `ferry.job` (action, repository, change, head commit, inventory,
+  trigger, result) with children for intake, queue wait, checkout, scope, limit, lock, credentials
+  (role, mount and TTL only), `ansible.run`, result parsing, comments and commit statuses. Plays and
+  tasks become `ansible.play <name>` / `ansible.task <name>` spans with host and changed/failed counts,
+  built from the events file, so the executor needs nothing new. `TRACEPARENT` is set for
+  `ansible-playbook`, over the executor socket too. The trace id is in `/jobs` (`trace_id`) and at the
+  foot of plan and apply comments. Exceptions are recorded by type only; secret-shaped attribute names
+  are dropped. See [docs/operations.md](docs/operations.md#traces).
+
 ## [0.11.1] - 2026-12-05
 
 A fix for `apply.auto_rebase` on GitLab. The service API stays at 5. No config, env, API, marker or state

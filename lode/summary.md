@@ -60,7 +60,9 @@ from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook ser
   when each PR head arrived (pins comments to the head they were about), and the job history.
 - Intake hardening: stale-event window, replay dedupe, a 1 MiB body cap and socket timeouts. Apply
   gates run before credentials.
-- Observability: `/metrics` (Prometheus, fixed label sets), `/jobs` (bounded history), `/healthz`.
+- Observability: `/metrics` (Prometheus, fixed label sets), `/jobs` (bounded history, `trace_id`), `/healthz`,
+  and OpenTelemetry job traces when `OTEL_EXPORTER_OTLP_ENDPOINT` is set (`tracing.py`, #134; see
+  decisions.md and docs/operations.md#traces).
 - Distribution: wheel on tags (GitLab CI, project PyPI registry); container image
   `ghcr.io/jfryman/ferry` (GitHub Actions, linux/amd64 + linux/arm64). The service and the executor
   are the same image with a different command. See practices.md for the release steps.
@@ -75,6 +77,7 @@ flowchart LR
     SVC --> WS["workspace.py<br/>exact-SHA checkouts"]
     SVC --> ST["state.py<br/>deliveries, heads, jobs"]
     SVC --> M["metrics.py<br/>/metrics"]
+    SVC --> TR["tracing.py<br/>OTLP job traces"]
     SVC --> RN["runs.py, run_identity.py<br/>operator run API"]
     E --> VCS["VCSBackend<br/>vcs/github.py, vcs/gitlab.py"]
     E --> L["LockStore<br/>locks.py: SQLite, GitLab tags, memory"]

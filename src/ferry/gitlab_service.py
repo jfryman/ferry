@@ -55,6 +55,7 @@ def _became_ready(changes: dict) -> bool:
 
 class GitLabService(Service):
     noun = "MR"
+    vcs_kind = "gitlab"
     access = "Developer access"
 
     def handle_request(self, headers, body: bytes) -> tuple[int, str]:

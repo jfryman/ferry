@@ -50,6 +50,9 @@ class RunResult:
     log_tail: str = ""
     # msg of an ok result whose task ferry shipped and named `ferry_...` (limits.RESOLVE_TASK), by task.
     values: dict[str, object] = field(default_factory=dict)
+    # Timing only, for trace spans (tracing.ansible_spans): play/task starts, each result's task,
+    # host, status and time, and the end. Never msg, diff or arguments.
+    timeline: list[dict] = field(default_factory=list)
 
     @property
     def clean(self) -> bool:
@@ -86,6 +89,14 @@ def parse_events(lines, busy_marker: str, rc: int = 0, log_tail: str = "") -> Ru
         if not line:
             continue
         ev = json.loads(line)
+        kind = ev.get("type")
+        if kind in ("play", "task"):
+            run.timeline.append({k: ev.get(k) for k in ("type", "t", "play", "task", "action", "role", "handler")})
+            continue
+        if kind == "result":
+            run.timeline.append({k: ev.get(k) for k in ("type", "t", "task", "host", "status")})
+        elif kind == "stats":
+            run.timeline.append({"type": "stats", "t": ev.get("t")})
         if ev.get("type") == "stats":
             for name, s in ev.get("hosts", {}).items():
                 h = host(name)

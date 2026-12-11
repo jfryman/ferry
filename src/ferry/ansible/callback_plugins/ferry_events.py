@@ -4,6 +4,9 @@
 # Ansible hands callbacks a clean copy of each result: for no_log tasks that copy is already
 # censored (no diff, no output). We additionally drop diff/msg whenever the result says it was
 # censored, so a no_log task can only ever show up as "changed".
+#
+# Every line carries `t` (epoch seconds), and play and task starts are their own lines: the service
+# turns them into trace spans (ferry/tracing.py). Task arguments are never written.
 from __future__ import annotations
 
 DOCUMENTATION = """
@@ -17,6 +20,7 @@ DOCUMENTATION = """
 
 import json
 import os
+import time
 
 from ansible.plugins.callback import CallbackBase
 
@@ -67,11 +71,24 @@ class CallbackModule(CallbackBase):
     def _emit(self, event):
         if self._fh is None:
             return
+        event.setdefault("t", time.time())
         self._fh.write(json.dumps(event, default=str, sort_keys=True) + "\n")
         self._fh.flush()
 
     def v2_playbook_on_play_start(self, play):
         self._play = play.get_name()
+        self._emit({"type": "play", "play": self._play})
+
+    def _task_start(self, task, handler):
+        role = task._role.get_name() if getattr(task, "_role", None) is not None else None
+        self._emit({"type": "task", "play": self._play, "task": task.get_name(),
+                    "action": getattr(task, "action", None), "role": role, "handler": handler})
+
+    def v2_playbook_on_task_start(self, task, is_conditional):
+        self._task_start(task, False)
+
+    def v2_playbook_on_handler_task_start(self, task):
+        self._task_start(task, True)
 
     def _result(self, result, status, **extra):
         res = _res(result)

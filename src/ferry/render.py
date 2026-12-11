@@ -196,11 +196,18 @@ def task_selection(meta: dict, red: Redactor) -> str:
     return f"\n\n**Partial task selection:** tags: {tags}; skip-tags: {skip}. Apply uses exactly this selection."
 
 
+def _trace_line(trace_id: str | None) -> str:
+    """The comment footer's trace id (#134): ferry's OpenTelemetry trace of the job, when tracing is on."""
+    if not trace_id or not all(c in "0123456789abcdef" for c in trace_id):
+        return ""
+    return f"\n\n<sub>trace `{trace_id}`</sub>"
+
+
 def plan_comment(
     inventory: str, sha: str, scope: Scope, run: RunResult | None, meta: dict, red: Redactor,
     max_chars: int, job_url: str = "", apply_how: str = "run the manual `ferry:apply` job in this MR's pipeline",
     warnings: list[str] | tuple[str, ...] = (), marker_key: bytes | None = None,
-    excluded: list[str] | tuple[str, ...] = (),
+    excluded: list[str] | tuple[str, ...] = (), trace_id: str | None = None,
 ) -> str:
     head = f"### ferry plan: `{inventory}` @ `{sha[:8]}`" + task_selection(meta, red)
     for w in warnings:
@@ -212,6 +219,7 @@ def plan_comment(
     )
     if job_url:
         foot += f" [plan job]({job_url})"
+    foot += _trace_line(trace_id)
     tail = foot + "\n\n" + marker("plan", meta, marker_key)
     # The whole comment stays under max_chars (#24): the scope list, the host table and the task
     # results each get a share of what's left, and say what they left out.
@@ -247,7 +255,7 @@ def _bounded(text: str, tail: str, max_chars: int) -> str:
 
 
 def apply_comment(inventory: str, sha: str, run: RunResult, meta: dict, red: Redactor, max_chars: int,
-                  job_url: str = "", marker_key: bytes | None = None) -> str:
+                  job_url: str = "", marker_key: bytes | None = None, trace_id: str | None = None) -> str:
     t = run.totals()
     ok = run.clean
     head = f"### ferry apply: `{inventory}` @ `{sha[:8]}` {'✅ applied' if ok else '❌ apply had failures'}"
@@ -258,6 +266,7 @@ def apply_comment(inventory: str, sha: str, run: RunResult, meta: dict, red: Red
     if job_url:
         tail += f"\n\n[apply job]({job_url})"
     tail += "\n\nThe inventory lock stays with this MR until it is merged or closed."
+    tail += _trace_line(trace_id)
     tail += f"\n\n{marker('apply', meta, marker_key)}"
     room = max(max_chars - len(head) - len(tail) - 200, 2000)
     summary = (f"{t['changed']} host(s) changed, {t['ok']} unchanged, {t['failed']} failed, "

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Protocol
 
+from . import tracing
 from .results import RunResult, parse_file
 
 PLUGIN_DIR = Path(__file__).parent / "ansible" / "callback_plugins"
@@ -148,4 +149,5 @@ class AnsibleRunner:
             if timed_out.is_set():
                 tail.append(f"\nferry: killed after {self.timeout:.0f}s (job timeout)\n")
                 rc = rc if rc else -signal.SIGKILL
-            return parse_file(events, self.busy_marker, rc=rc, log_tail="".join(tail))
+            with tracing.span("ferry.results.parse"):
+                return parse_file(events, self.busy_marker, rc=rc, log_tail="".join(tail))
