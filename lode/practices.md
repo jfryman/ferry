@@ -44,11 +44,12 @@ Semver. A new feature or env var is a minor bump; fixes only are a patch.
 6. The wheel: a GitLab CI pipeline (`.gitlab-ci.yml`) publishes it to its project's PyPI registry
    when the same tag reaches that copy of the repo. Consumers pin the version and install it with
    `--no-deps` from that registry only, because of the name clash with a public `ferry` package.
-7. Keep that GitLab copy identical to GitHub: after anything lands on `main` or a tag is pushed,
-   push the same `main` and tag there. Never push branches only to the copy: a push mirror on it
-   would publish them here.
-   That push mirror (with its host keys) and its deploy key here are managed in the maintainer's
-   infra Terraform (`gitlab-projects` root), not in either UI. Change them there.
+7. The GitLab copy follows GitHub automatically: `.github/workflows/gitlab-mirror.yml` pushes `main`
+   on every push to `main`, and each `vX.Y.Z` tag when it is pushed (the copy's CI builds the wheel
+   from the tag). It never force-pushes, so a red run means the copy's `main` diverged: fix it by
+   hand, then re-run. Its URL and token (repo variable `GITLAB_MIRROR_URL`, secret
+   `GITLAB_MIRROR_TOKEN`) are managed in the maintainer's infra Terraform (`gitlab-projects` root),
+   not in either UI. Never push branches or commits to the copy directly.
 
 ## Image CI (`.github/workflows/image.yml`)
 
