@@ -47,6 +47,8 @@ Semver. A new feature or env var is a minor bump; fixes only are a patch.
 7. Keep that GitLab copy identical to GitHub: after anything lands on `main` or a tag is pushed,
    push the same `main` and tag there. Never push branches only to the copy: a push mirror on it
    would publish them here.
+   That push mirror (with its host keys) and its deploy key here are managed in the maintainer's
+   infra Terraform (`gitlab-projects` root), not in either UI. Change them there.
 
 ## Image CI (`.github/workflows/image.yml`)
 
