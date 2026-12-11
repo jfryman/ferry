@@ -4,9 +4,22 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-11
+
+OpenTelemetry traces for `ferry serve`: one trace per job, from the webhook to the comment, with a span
+per Ansible play and task. Off unless an OTLP endpoint is configured. The service API stays at 5.
+
+**Upgrading:**
+- New optional extra `ferry[tracing]` (the container image has it). New env: the standard `OTEL_*`
+  variables; nothing changes until `OTEL_EXPORTER_OTLP_ENDPOINT` (or `..._TRACES_ENDPOINT`) is set.
+- The state DB gains a `trace_id` column in `jobs` (added at startup; older versions ignore it). Rolling
+  back to 0.11.1 is safe.
+- `ferry_events` lines carry `t` and the file has `play`/`task` start lines; older readers skip them.
+  Markers and plan digests are unchanged: no re-plan needed.
+
 ### Added
 
-- **Job traces** (#134). Root span `ferry.job` (action, repository, change, head commit, inventory,
+- **Job traces** (#134, #138). Root span `ferry.job` (action, repository, change, head commit, inventory,
   trigger, result) with children for intake, queue wait, checkout, scope, limit, lock, credentials
   (role, mount and TTL only), `ansible.run`, result parsing, comments and commit statuses. Plays and
   tasks become `ansible.play <name>` / `ansible.task <name>` spans with host and changed/failed counts,
@@ -498,7 +511,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/jfryman/ferry/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/jfryman/ferry/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/jfryman/ferry/compare/v0.10.3...v0.11.0
 [0.10.3]: https://github.com/jfryman/ferry/compare/v0.10.2...v0.10.3
