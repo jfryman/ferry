@@ -41,12 +41,14 @@ Semver. A new feature or env var is a minor bump; fixes only are a patch.
 4. `gh release create vX.Y.Z --title "ferry X.Y.Z" --notes-file <the changelog section>`.
 5. Verify the image: `docker manifest inspect ghcr.io/jfryman/ferry:vX.Y.Z` lists linux/amd64
    and linux/arm64, and `docker pull` works anonymously.
-6. The wheel: a GitLab CI pipeline (`.gitlab-ci.yml`) publishes it to its project's PyPI registry
-   when the same tag reaches that copy of the repo. Consumers pin the version and install it with
-   `--no-deps` from that registry only, because of the name clash with a public `ferry` package.
-7. Keep that GitLab copy identical to GitHub: after anything lands on `main` or a tag is pushed,
-   push the same `main` and tag there. Never push branches only to the copy: a push mirror on it
-   would publish them here.
+6. The wheel: publishing the release (step 4) runs `release-assets`
+   (`.github/workflows/release-assets.yml`). It builds the wheel and sdist from the tag, checks the
+   version, and attaches them with `SHA256SUMS` to the release. Check that the release lists
+   `ferry-X.Y.Z-py3-none-any.whl`. Consumers install that URL pinned by its sha256
+   (`pip install --no-deps --require-hashes`), never from PyPI: an unrelated `ferry` lives there.
+   Assets are never replaced. For a release without assets, run the workflow by hand with its tag.
+7. The maintainer's internal GitLab copy is a read-only clone that follows `main` and tags on its
+   own schedule. Never push to it.
 
 ## Image CI (`.github/workflows/image.yml`)
 
