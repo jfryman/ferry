@@ -944,7 +944,8 @@ class Service:
         self._job_red = None
         self._running = {}
         if self._acked(job):
-            self._start_ack(job)
+            with tracing.span("ferry.ack", {"ferry.ack.state": "running"}):
+                self._start_ack(job)
         try:
             off = self._disabled(job.action) if job.action in COMMANDS else None
             if job.action == "plan" and not job.pinned and not self.switches()["autoplan"]:
@@ -994,7 +995,8 @@ class Service:
         result["seconds"] = round(finished - started, 1)
         result["result"] = job_result(result)
         try:
-            self._close_ack(job, result)
+            with tracing.span("ferry.ack", {"ferry.ack.state": "done"}):
+                self._close_ack(job, result)
         except Exception:  # an ack never fails a job
             log.exception("couldn't close the ack of job %s for #%s", job.action, job.pr)
         self.last_job = result
@@ -1091,7 +1093,8 @@ class Service:
         if bad_tags:
             self._report_not_run(job, bad_tags)
             return {"ok": False, "reasons": [bad_tags]}
-        cr = self.vcs.get_change_request(job.pr)
+        with tracing.span("ferry.change_lookup"):
+            cr = self.vcs.get_change_request(job.pr)
         if not cr.open:  # closed while queued: no checkout, no credentials, no lock
             raise NotOpen(f"the {self.noun} is {cr.state}")
         if job.pinned:
@@ -1147,7 +1150,8 @@ class Service:
                             outcomes[inv] = {"ok": True, "reasons": ["nothing to apply: its plan changed nothing"]}
                             self._status(job.sha, "apply", inv, "success", AUTO_PASS)
                         continue
-                    out = pre.apply_precheck(job.pr, job.sha, job.user, inv)
+                    with tracing.span("ferry.apply_checks", {"ferry.inventory": inv}):
+                        out = pre.apply_precheck(job.pr, job.sha, job.user, inv)
                     if out is None:
                         planned[inv] = plan
                         selections[inv] = {k: plan.get(k) for k in ("tags", "skip_tags")}
@@ -1162,11 +1166,14 @@ class Service:
                 # Only where the plan reaches a host (#123): a no-host plan takes no lock and waits
                 # on nobody's. Telling may resolve play patterns (#120), which needs no credential.
                 pre = Engine(cfg, checkout, _NoRunner(), self.vcs, self.locks, clock=self.clock)
-                files = self.vcs.changed_files(job.pr)
+                with tracing.span("ferry.changed_files"):
+                    files = self.vcs.changed_files(job.pr)
                 for inv in todo:
-                    if pre.scope_for(files, inv).narrow and isinstance(pre.runner, _NoRunner):
-                        pre.runner = self._runner(cfg, checkout, env, self._redactor(cfg, env))  # no credentials
-                    reaches, resolved[inv] = pre.reaches_hosts(job.pr, inv, files)
+                    with tracing.span("ferry.reach", {"ferry.inventory": inv}) as reach_span:
+                        if pre.scope_for(files, inv).narrow and isinstance(pre.runner, _NoRunner):
+                            pre.runner = self._runner(cfg, checkout, env, self._redactor(cfg, env))  # no credentials
+                        reaches, resolved[inv] = pre.reaches_hosts(job.pr, inv, files)
+                        reach_span.set_attribute("ferry.reach.hosts", bool(reaches))
                     if not reaches:
                         continue
                     reason = pre._lock_conflict(inv, job.pr, job.sha, job.user)
@@ -1218,13 +1225,14 @@ class Service:
         st = self.settings
         if st.galaxy == "skip" or not (checkout / "requirements.yml").is_file():
             return {}
-        if st.executor_socket:
-            from .executor import install_collections
-            path = install_collections(st.executor_socket, checkout, timeout=st.galaxy_timeout_seconds,
-                                       server=st.galaxy_server, max_age_days=st.collections_max_age_days)
-            return {"ANSIBLE_COLLECTIONS_PATH": galaxy_path(path)}
-        return self.workspace.collections(checkout, timeout=st.galaxy_timeout_seconds, server=st.galaxy_server,
-                                          max_age_days=st.collections_max_age_days)
+        with tracing.span("ferry.collections", {"ferry.collections.where": "executor" if st.executor_socket else "local"}):
+            if st.executor_socket:
+                from .executor import install_collections
+                path = install_collections(st.executor_socket, checkout, timeout=st.galaxy_timeout_seconds,
+                                           server=st.galaxy_server, max_age_days=st.collections_max_age_days)
+                return {"ANSIBLE_COLLECTIONS_PATH": galaxy_path(path)}
+            return self.workspace.collections(checkout, timeout=st.galaxy_timeout_seconds, server=st.galaxy_server,
+                                              max_age_days=st.collections_max_age_days)
 
     def _drift(self) -> dict:
         self.recover_drift()

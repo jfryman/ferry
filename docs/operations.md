@@ -197,7 +197,12 @@ action, repository, change number, head commit, inventory, trigger and result. U
 |---|---|
 | `ferry.intake` | Webhook arrival to queued: signature, dedupe, decision, the ack comment |
 | `ferry.queue_wait` | Queued to picked up by the worker |
+| `ferry.ack` | Editing the queued comment to "running", and replacing it with the result |
+| `ferry.change_lookup` | Reading the change from the code host (open? head moved?) |
 | `ferry.checkout` | `ferry.checkout.ref`: `default_branch` (ferry.yaml) or `change` (the exact commit) |
+| `ferry.collections` | Installing the checkout's `requirements.yml` collections (`ferry.collections.where`: executor or local) |
+| `ferry.changed_files`, `ferry.reach` | Plans: the change's files, and whether it reaches a host per inventory (before the lock) |
+| `ferry.apply_checks` | Applies: every gate per inventory, before credentials |
 | `ferry.scope`, `ferry.limit` | Changed files to hosts; resolving `--limit` |
 | `ferry.lock` | Taking the inventory lock; `ferry.lock.conflict` |
 | `ferry.credentials` | OpenBao login, SSH certificate, vault password file. Attributes: auth role and mount, SSH role, mount and TTL. Never a token, key, certificate or path. |

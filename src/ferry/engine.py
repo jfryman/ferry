@@ -264,7 +264,8 @@ class Engine:
         if sc.empty:
             meta["clean"] = True
             body = render.plan_comment(inv.name, sha, sc, None, meta, self.red, self.cfg.max_comment_chars, self.job_url,
-                                       warnings=warnings, marker_key=self.marker_key, **self._apply_how())
+                                       warnings=warnings, marker_key=self.marker_key, trace_id=tracing.trace_id(),
+                                       **self._apply_how())
             self._post(cr_id, body)
             if self.locks is not None:
                 # #123: a plan that reaches no host here needs no lock. Give back one this MR holds
