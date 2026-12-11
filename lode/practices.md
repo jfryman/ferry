@@ -47,8 +47,9 @@ Semver. A new feature or env var is a minor bump; fixes only are a patch.
    `ferry-X.Y.Z-py3-none-any.whl`. Consumers install that URL pinned by its sha256
    (`pip install --no-deps --require-hashes`), never from PyPI: an unrelated `ferry` lives there.
    Assets are never replaced. For a release without assets, run the workflow by hand with its tag.
-7. The maintainer's internal GitLab copy is a read-only clone that follows `main` and tags on its
-   own schedule. Never push to it.
+7. The maintainer's internal GitLab copy is a read-only clone. It pulls `main` and tags from here on its
+   own schedule so the maintainer's lode reader (lode-runner) can read this lode without leaving his
+   network. Never push to it: a diverged copy is reset to GitHub.
 
 ## Image CI (`.github/workflows/image.yml`)
 
