@@ -13,7 +13,9 @@ dependencies = ["PyYAML>=6.0.4"]
 
 [project.optional-dependencies]
 service = ["cryptography>=50.0.2"]
-test = ["pytest>=9.2.0", "cryptography>=50.0.2"]
+tracing = ["opentelemetry-sdk>=1.46.1", "opentelemetry-exporter-otlp-proto-http>=1.46.1"]
+test = ["pytest>=9.2.0", "cryptography>=50.0.2", "opentelemetry-sdk>=1.46.1",
+        "opentelemetry-exporter-otlp-proto-http>=1.46.1"]
 
 [project.scripts]
 ferry = "ferry.cli:main"

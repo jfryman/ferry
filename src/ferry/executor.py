@@ -49,6 +49,7 @@ from pathlib import Path, PurePosixPath
 from typing import Iterator
 
 from . import galaxy as galaxy_mod
+from . import tracing
 from .results import RunResult, parse_file
 from .runner import CREDS_DIR_ENV, AnsibleRunner, RunRequest, ferry_ansible_env
 
@@ -125,7 +126,8 @@ class ExecutorRunner(AnsibleRunner):
         with tempfile.TemporaryDirectory(prefix="ferry-") as tmp:
             events = Path(tmp) / "events.jsonl"
             events.write_bytes(base64.b64decode(final.get("events") or ""))
-            return parse_file(events, self.busy_marker, rc=int(final["rc"]), log_tail="".join(tail))
+            with tracing.span("ferry.results.parse"):
+                return parse_file(events, self.busy_marker, rc=int(final["rc"]), log_tail="".join(tail))
 
 
 def install_collections(socket_path: str, checkout, timeout: float = galaxy_mod.DEFAULT_TIMEOUT,

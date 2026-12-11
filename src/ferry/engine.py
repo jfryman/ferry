@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import limits as limits_mod, policy, render, scope as scope_mod
+from . import limits as limits_mod, policy, render, scope as scope_mod, tracing
 from .config import Config
 from .locks import LockStore, new_lock
 from .results import RunResult
@@ -80,7 +80,8 @@ class Engine:
 
     def _post(self, cr_id: int, body: str) -> None:
         if self.vcs is not None:
-            self.vcs.post_note(cr_id, body)
+            with tracing.span("ferry.comment", {"ferry.comment.chars": len(body)}):
+                self.vcs.post_note(cr_id, body)
 
     def _refuse(self, action: str, cr_id: int, inventory: str, sha: str, reasons: list[str]) -> Outcome:
         body = render.refusal_comment(action, inventory, sha, reasons, self.red)
@@ -116,6 +117,14 @@ class Engine:
 
     def _lock_conflict(self, inventory: str, cr_id: int, sha: str, user: str) -> str | None:
         """Take (or confirm) the inventory lock for cr_id. Returns a reason string on conflict."""
+        if self.locks is None:
+            return None
+        with tracing.span("ferry.lock", {"ferry.inventory": inventory}) as sp:
+            reason = self._take_lock(inventory, cr_id, sha, user)
+            sp.set_attribute("ferry.lock.conflict", reason is not None)
+            return reason
+
+    def _take_lock(self, inventory: str, cr_id: int, sha: str, user: str) -> str | None:
         if self.locks is None:
             return None
         lock = new_lock(inventory, cr_id, sha, user)
@@ -214,22 +223,25 @@ class Engine:
         violations = self.policy_check()
         if violations:
             return self._refuse("plan", cr_id, inv.name, sha, ["policy check failed:"] + violations)
-        files = self.vcs.changed_files(cr_id)
-        sc = self.scope_for(files, inv.name)
-        behind, behind_why = self.divergence(cr)
-        warnings = [behind_why + "; ferry will refuse to apply it until then"] if behind_why else []
-        if sc.everything and sc.narrow:
-            # #120: the plays' host patterns, resolved by Ansible against this inventory. Before the
-            # lock: an inventory they don't reach is out of scope and must not wait on anyone.
-            if resolved is not None and tuple(resolved[0]) == tuple(sc.narrow):
-                hosts = resolved[1]
-            else:
-                hosts = limits_mod.resolve_hosts(self.runner, inv.path, sc.narrow)
-            if hosts is None:
-                warnings.append("ferry couldn't resolve the changed plays' host patterns with Ansible, "
-                                "so it planned every host")
-            elif not hosts:
-                sc.resolved_empty = True
+        with tracing.span("ferry.scope", {"ferry.inventory": inv.name}) as scope_span:
+            files = self.vcs.changed_files(cr_id)
+            sc = self.scope_for(files, inv.name)
+            behind, behind_why = self.divergence(cr)
+            warnings = [behind_why + "; ferry will refuse to apply it until then"] if behind_why else []
+            if sc.everything and sc.narrow:
+                # #120: the plays' host patterns, resolved by Ansible against this inventory. Before the
+                # lock: an inventory they don't reach is out of scope and must not wait on anyone.
+                if resolved is not None and tuple(resolved[0]) == tuple(sc.narrow):
+                    hosts = resolved[1]
+                else:
+                    hosts = limits_mod.resolve_hosts(self.runner, inv.path, sc.narrow)
+                if hosts is None:
+                    warnings.append("ferry couldn't resolve the changed plays' host patterns with Ansible, "
+                                    "so it planned every host")
+                elif not hosts:
+                    sc.resolved_empty = True
+            scope_span.set_attributes({"ferry.scope.everything": bool(sc.everything), "ferry.scope.empty": bool(sc.empty),
+                                       "ferry.changed_files": len(files)})
         meta = {
             "v": 1,
             "inventory": inv.name,
@@ -266,19 +278,21 @@ class Engine:
         run_limit, excluded = sc.limit, []
         if limit is not None:
             # After the lock: resolving runs Ansible on the change's inventory (in the runner).
-            res = limits_mod.resolve(self.runner, inv.path, limit,
-                                     None if sc.everything else sorted(sc.patterns), inv.name)
+            with tracing.span("ferry.limit", {"ferry.inventory": inv.name}) as limit_span:
+                res = limits_mod.resolve(self.runner, inv.path, limit,
+                                         None if sc.everything else sorted(sc.patterns), inv.name)
+                limit_span.set_attribute("ferry.limit.refused", bool(res.refusal))
             if res.refusal:
                 return self._refuse("plan", cr_id, inv.name, sha, [res.refusal])
             run_limit, excluded = res.run_limit, res.excluded
             meta["run_limit"] = run_limit
-        run = self.runner.run(RunRequest(self.cfg.playbook, inv.path, run_limit, check=True, diff=True,
-                                         tags=tags, skip_tags=skip_tags))
+        run = tracing.run(self.runner, RunRequest(self.cfg.playbook, inv.path, run_limit, check=True, diff=True,
+                                                  tags=tags, skip_tags=skip_tags), redact=self.red.text)
         meta["clean"] = run.clean
         meta["counts"] = run.counts()
         body = render.plan_comment(inv.name, sha, sc, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
                                    warnings=warnings, marker_key=self.marker_key, excluded=excluded,
-                                   **self._apply_how())
+                                   trace_id=tracing.trace_id(), **self._apply_how())
         self._post(cr_id, body)
         return Outcome(run.clean, "plan", run=run, note_body=body, extra=meta)
 
@@ -442,8 +456,9 @@ class Engine:
             return self._refuse("apply", cr_id, inv.name, sha, [conflict])
         # Exactly the plan's limit: the scope's, or the run limit a `/ferry plan --limit` recorded (#102).
         run_limit = plan.get("run_limit") if "user_limit" in plan else plan.get("limit")
-        run = self.runner.run(RunRequest(self.cfg.playbook, inv.path, run_limit, check=False, diff=True,
-                                         tags=plan.get("tags"), skip_tags=plan.get("skip_tags")))
+        run = tracing.run(self.runner, RunRequest(self.cfg.playbook, inv.path, run_limit, check=False, diff=True,
+                                                  tags=plan.get("tags"), skip_tags=plan.get("skip_tags")),
+                          redact=self.red.text)
         meta = {"v": 1, "inventory": inv.name, "sha": sha, "limit": plan.get("limit"), "ok": run.clean,
                 "at": self.clock(), "user": user, "counts": run.counts()}
         for key in ("tags", "skip_tags"):
@@ -452,7 +467,7 @@ class Engine:
         if "user_limit" in plan:
             meta["user_limit"], meta["run_limit"] = plan.get("user_limit"), run_limit
         body = render.apply_comment(inv.name, sha, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
-                                    marker_key=self.marker_key)
+                                    marker_key=self.marker_key, trace_id=tracing.trace_id())
         self._post(cr_id, body)
         return Outcome(run.clean, "apply", run=run, note_body=body, extra=meta)
 
@@ -474,7 +489,8 @@ class Engine:
         """Check-mode run over every host at `sha` (main). Writes per-host metrics to each host's
         textfile collector (via ferry's drift_report playbook) and a combined .prom/.json locally."""
         inv = self.cfg.inventory(inventory)
-        run = self.runner.run(RunRequest(self.cfg.playbook, inv.path, None, check=True, diff=True))
+        run = tracing.run(self.runner, RunRequest(self.cfg.playbook, inv.path, None, check=True, diff=True),
+                          redact=self.red.text)
         now = self.clock()
         metrics = {}
         report_hosts = []

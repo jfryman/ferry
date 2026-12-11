@@ -66,7 +66,9 @@ worker thread runs the jobs in order.
 ## Container image
 
 `ghcr.io/jfryman/ferry` is built for linux/amd64 and linux/arm64, with SBOM and provenance
-attestations. It contains ferry, ansible-core, git and ssh. Collections are installed at run time.
+attestations. It contains ferry, ansible-core, git and ssh, and the OpenTelemetry exporter (off until
+`OTEL_EXPORTER_OTLP_ENDPOINT` is set: [traces](operations.md#traces)). Collections are installed at
+run time.
 
 | Tag | Built from |
 |---|---|

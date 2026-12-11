@@ -168,6 +168,57 @@ credentials never appear in `/metrics`.
 Per-host drift metrics are separate. ferry writes them on the managed hosts for node_exporter. See
 [Drift](concepts.md#drift).
 
+`ferry_job_duration_seconds` has no exemplars: `/metrics` is the classic Prometheus text format,
+which can't carry them. To go from a slow job to its trace, use the trace id in `/jobs` or on the
+change (below).
+
+## Traces
+
+`ferry serve` sends an OpenTelemetry trace for every job when an OTLP endpoint is configured. It's
+off otherwise, and costs nothing.
+
+- Install: the container image includes it; for a pip install, `pip install 'ferry[tracing]'`.
+  With an endpoint set but the packages missing, ferry logs a warning and runs without traces.
+- Configure with the standard OpenTelemetry environment:
+
+| Variable | Meaning |
+|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Collector base URL, e.g. `http://collector:4318` (ferry appends `/v1/traces`). Turns tracing on. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Full traces URL, used as is. Also turns tracing on. |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` (default) or `grpc` (needs `opentelemetry-exporter-otlp-proto-grpc`). |
+| `OTEL_SERVICE_NAME` | Default `ferry`. |
+| `OTEL_RESOURCE_ATTRIBUTES` | Extra resource attributes, e.g. `deployment.environment=prod`. |
+| `OTEL_SDK_DISABLED=true`, `OTEL_TRACES_EXPORTER=none` | Off, even with an endpoint. |
+
+One trace per job. The root span `ferry.job` starts when the webhook arrived and carries the
+action, repository, change number, head commit, inventory, trigger and result. Under it:
+
+| Span | What it times |
+|---|---|
+| `ferry.intake` | Webhook arrival to queued: signature, dedupe, decision, the ack comment |
+| `ferry.queue_wait` | Queued to picked up by the worker |
+| `ferry.checkout` | `ferry.checkout.ref`: `default_branch` (ferry.yaml) or `change` (the exact commit) |
+| `ferry.scope`, `ferry.limit` | Changed files to hosts; resolving `--limit` |
+| `ferry.lock` | Taking the inventory lock; `ferry.lock.conflict` |
+| `ferry.credentials` | OpenBao login, SSH certificate, vault password file. Attributes: auth role and mount, SSH role, mount and TTL. Never a token, key, certificate or path. |
+| `ansible.run` | `ansible-playbook`; host totals and exit code |
+| `ansible.play <name>`, `ansible.task <name>` | Under `ansible.run`: per play and task, host count and changed, failed, ignored, unreachable, skipped and ok counts. Never arguments, results, messages or diffs. |
+| `ferry.results.parse` | Reading the events file |
+| `ferry.comment`, `ferry.status` | Posting to the change |
+
+Play and task spans come from the times in the `ferry_events` file, which comes back from the
+executor, so the executor needs no OpenTelemetry or collector access. ferry also sets
+`TRACEPARENT` in `ansible-playbook`'s environment, so an Ansible OpenTelemetry callback you enable
+yourself joins the same trace.
+
+To find a job's trace: the trace id is in `/jobs` (`trace_id`) and at the foot of ferry's plan and
+apply comments. In Grafana Tempo, `{ resource.service.name = "ferry" }` lists them all;
+`{ resource.service.name = "ferry" && span.ferry.change = 42 }` finds one change's jobs.
+
+Span attributes are a fixed set. Exceptions are recorded by type only, because their text can name
+hosts and paths. Attribute names that look like secrets (token, password, secret, jwt, private
+key) are dropped before export.
+
 ## Alerts
 
 Starting points:
@@ -199,7 +250,7 @@ curl -s 'http://ferry:8080/jobs?limit=20'
 ```
 
 Returns the newest finished jobs as JSON: action, change number, short commit, user, inventory,
-result, start time, duration and trigger. Operator runs add the subject, display name, run id,
+result, start time, duration, trigger and `trace_id` (when [tracing](#traces) is on). Operator runs add the subject, display name, run id,
 mode, limit, playbook, reason and certificate serial. See [`ferry run`](run.md#audit).
 
 The history is bounded (`FERRY_JOB_HISTORY`, default 200) and holds no error text or refusal

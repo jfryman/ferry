@@ -10,7 +10,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 COPY . /src
-RUN pip install --no-cache-dir "/src[service]" "ansible-core~=2.20.0" \
+RUN pip install --no-cache-dir "/src[service,tracing]" "ansible-core~=2.20.0" \
  && rm -rf /src
 
 # Not root: ferry needs no local privileges. It logs in to hosts with a per-job SSH certificate.
