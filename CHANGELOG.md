@@ -4,12 +4,17 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-11
+
+Traces cover the whole job. The service API stays at 5. No config, env, API, marker or state DB changes;
+rolling back to 0.12.0 is safe.
+
 ### Fixed
 
 - **Traces cover the whole job** (#134). A first real trace had an 80-second hole: installing the
   checkout's collections. New spans: `ferry.collections`, `ferry.ack`, `ferry.change_lookup`,
-  `ferry.changed_files`, `ferry.reach` and `ferry.apply_checks`. A plan that reaches no host now carries
-  the trace id footer too.
+  `ferry.changed_files`, `ferry.reach` and `ferry.apply_checks` (#141). A plan that reaches no host now
+  carries the trace id footer too.
 
 ## [0.12.0] - 2026-12-11
 
@@ -518,7 +523,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.12.1...HEAD
+[0.12.1]: https://github.com/jfryman/ferry/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/jfryman/ferry/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/jfryman/ferry/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/jfryman/ferry/compare/v0.10.3...v0.11.0
