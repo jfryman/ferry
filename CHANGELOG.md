@@ -4,6 +4,13 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Fixed
+
+- **Traces cover the whole job** (#134). A first real trace had an 80-second hole: installing the
+  checkout's collections. New spans: `ferry.collections`, `ferry.ack`, `ferry.change_lookup`,
+  `ferry.changed_files`, `ferry.reach` and `ferry.apply_checks`. A plan that reaches no host now carries
+  the trace id footer too.
+
 ## [0.12.0] - 2026-12-11
 
 OpenTelemetry traces for `ferry serve`: one trace per job, from the webhook to the comment, with a span

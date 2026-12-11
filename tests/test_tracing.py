@@ -263,3 +263,34 @@ def test_real_ansible_run_gives_play_and_task_spans(tmp_path, spans):
     dump = json.dumps([dict(s.attributes) for s in finished]) + json.dumps(res.timeline)
     assert "TOPSECRET" not in dump
     assert os.path.exists(tmp_path / "x-a.txt")
+
+
+def test_a_no_host_plan_has_the_trace_footer_too(repo, spans):
+    from fakes import FakeRunner, FakeVCS
+    from ferry import config
+    from ferry.engine import Engine
+    from ferry.locks import MemoryLocks
+    cfg = config.load(repo / "ferry.yaml")
+    vcs = FakeVCS()
+    vcs.add_cr(1, "c" * 40, files=["README.md"])
+    with tracing.span("ferry.job") as job:
+        out = Engine(cfg, repo, FakeRunner(), vcs, MemoryLocks()).plan(1, "c" * 40, "pip")
+        tid = tracing.trace_id()
+    assert out.ok and "Nothing to plan" in vcs.notes[1][-1].body
+    assert f"trace `{tid}`" in vcs.notes[1][-1].body
+
+
+def test_ack_lookup_reach_and_collections_have_spans(world, spans, tmp_path, monkeypatch):
+    deliver(world, "pull_request", world.pr_event())
+    world.drain()
+    named = by_name(spans.get_finished_spans())
+    [job] = named["ferry.job"]
+    assert {"ferry.change_lookup", "ferry.changed_files", "ferry.reach"} <= {
+        s.name for s in children(spans.get_finished_spans(), job)}
+    # Collections: only when the checkout has a requirements.yml.
+    (tmp_path / "requirements.yml").write_text("collections: []\n")
+    monkeypatch.setattr(world.svc.workspace, "collections", lambda checkout, **kw: {})
+    spans.clear()
+    with tracing.span("ferry.job"):
+        world.svc._collections(tmp_path)
+    assert [s.attributes["ferry.collections.where"] for s in by_name(spans.get_finished_spans())["ferry.collections"]] == ["local"]
