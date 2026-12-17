@@ -14,6 +14,8 @@ from pathlib import Path, PurePosixPath
 
 import yaml
 
+from .sshkeys import sensitive_globs
+
 
 # What an inventory may override from the top-level `apply` (#27): who may apply it, how many approvals.
 INVENTORY_APPLY_KEYS = ("allowed_users", "min_approvals", "run_allowed", "auto_pass_unchanged")
@@ -61,7 +63,7 @@ class RedactConfig:
             "*.pem",
             "*/.vault-token",
             "*/id_rsa*",
-            "*/id_ed25519*",
+            *sensitive_globs(),  # every SSH key type ferry can generate (sshkeys.py)
             "*/ssh_host_*_key",
         ]
     )

@@ -3,7 +3,8 @@
 Each plan/apply/drift job:
   1. logs in to OpenBao with the service's workload identity (a JWT, e.g. Nomad's), getting a token
      that lives no longer than the job needs;
-  2. generates a throwaway ed25519 SSH key and has OpenBao's SSH CA sign it (a short certificate);
+  2. generates a throwaway SSH key of the configured type (sshkeys.py) and has OpenBao's SSH CA sign
+     it (a short certificate);
   3. optionally fetches the ansible-vault password into a 0600 file;
 and hands ansible the matching environment. Everything sits in a temporary directory removed when
 the job ends, so nothing outlives the job.
@@ -23,11 +24,12 @@ import tempfile
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
 
 from . import tracing
+from .sshkeys import KeyType, keygen_command, parse_key_types
 
 Transport = Callable[[str, str, dict, bytes | None], tuple[int, bytes]]
 log = logging.getLogger("ferry.credentials")
@@ -58,6 +60,9 @@ class OpenBaoSettings:
     # Off by default: that token can sign more SSH certificates until it expires, so without it the
     # token is revoked as soon as the job's credentials are fetched, before any playbook runs.
     playbook_token: bool = False
+    # SSH key types the CA's roles sign, preferred first (FERRY_OPENBAO_SSH_KEY_TYPES): the service's
+    # jobs use the first; `ferry run` may use any of them. Default: ed25519 only.
+    ssh_key_types: tuple[KeyType, ...] = field(default_factory=lambda: parse_key_types(None))
 
 
 def urllib_transport_for(ca_cert: str | None) -> Transport:
@@ -142,20 +147,21 @@ def job_credentials(bao: OpenBao | None, ssh_user: str | None = None,
             with tracing.span("ferry.credentials.openbao_login",
                               {"ferry.openbao.auth_mount": bao.s.auth_mount, "ferry.openbao.auth_role": bao.s.auth_role}):
                 token = bao.login()
-            key = tmp / "id_ed25519"
-            proc = subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-C", "ferry-job", "-f", str(key)],
+            key_type = bao.s.ssh_key_types[0]
+            key = tmp / key_type.file_name
+            proc = subprocess.run(keygen_command(key_type, str(key), keygen, comment="ferry-job"),
                                   capture_output=True, text=True)
             if proc.returncode != 0:
                 raise CredentialError(f"ssh-keygen failed: {proc.stderr.strip()}")
             with tracing.span("ferry.credentials.ssh_sign",
                               {"ferry.ssh.mount": bao.s.ssh_mount, "ferry.ssh.role": bao.s.ssh_role,
                                "ferry.ssh.ttl": bao.s.ssh_ttl or "role default"}):
-                cert = bao.sign_ssh_key(token, (tmp / "id_ed25519.pub").read_text())
-            (tmp / "id_ed25519-cert.pub").write_text(cert.strip() + "\n")
+                cert = bao.sign_ssh_key(token, key.with_name(key.name + ".pub").read_text())
+            key.with_name(key.name + "-cert.pub").write_text(cert.strip() + "\n")
             env = {
                 # For the runner: the executor gets these files' contents (executor.py).
                 "FERRY_CREDS_DIR": str(tmp),
-                # ssh finds id_ed25519-cert.pub next to the key on its own.
+                # ssh finds <key>-cert.pub next to the key on its own.
                 "ANSIBLE_PRIVATE_KEY_FILE": str(key),
                 "ANSIBLE_SSH_ARGS": "-o IdentitiesOnly=yes -o ControlMaster=auto -o ControlPersist=30s",
                 # Connection sharing stays inside this job: with ansible's default ~/.ansible/cp, the next

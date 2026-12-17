@@ -14,8 +14,9 @@ from unittest.mock import Mock
 
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 
+from ferry import sshkeys
 from ferry import config
 from ferry.engine import Engine
 from ferry.locks import new_lock
@@ -64,14 +65,17 @@ def signer():
     return SimpleNamespace(token=token, jwks=jwks)
 
 
-def certificate(expires, serial=42):
+def certificate(expires, serial=42, algorithm=None):
     """Minimal binary OpenSSH certificate fields consumed by certificate_details, not a mock parser."""
+    key_type = algorithm or sshkeys.KEY_TYPES['ed25519']
     def string(value):
         return struct.pack('>I', len(value)) + value
-    blob = (string(b'ssh-ed25519-cert-v01@openssh.com') + string(b'nonce') + string(b'k'*32) +
+    key_fields = {'ed25519': [b'k'*32], 'ecdsa-p384': [b'nistp384', b'\x04' + b'k'*96]}[key_type.name]
+    blob = (string(key_type.certificate_algorithm.encode()) + string(b'nonce') +
+            b''.join(string(field) for field in key_fields) +
             struct.pack('>QI', serial, 1) + string(b'test-role') + string(string(b'root')) +
             struct.pack('>QQ', int(NOW-1), int(expires)))
-    return 'ssh-ed25519-cert-v01@openssh.com ' + base64.b64encode(blob).decode()
+    return key_type.certificate_algorithm + ' ' + base64.b64encode(blob).decode()
 
 
 @pytest.fixture(params=["webhook", "run-only"])
@@ -108,7 +112,8 @@ def api(request, repo, tmp_path, monkeypatch, signer):
     world.main = Mock(return_value=(trusted, world.sha))
     monkeypatch.setattr(Workspace, 'main', world.main)
     world.bao = Mock()
-    world.bao.s = SimpleNamespace(vault_password_path='secret/example', vault_password_field='password')
+    world.bao.s = SimpleNamespace(vault_password_path='secret/example', vault_password_field='password',
+                                  ssh_key_types=sshkeys.parse_key_types(None))
     world.bao.login.return_value = 'test-only-bao-token'
     world.bao.sign_ssh_key.return_value = certificate(NOW+180)
     world.bao.read_field.return_value = 'test-only-vault-password'
@@ -532,6 +537,21 @@ def test_empty_group_never_matches(api, where):
     status, _ = api.request(token=token)
     assert status == 403
     assert_not_minted(api)
+
+
+def test_cli_key_type_follows_the_service_configuration(api):
+    """Configured for P-384: an ed25519 key is refused by name before OpenBao; a P-384 key is signed."""
+    p384 = sshkeys.KEY_TYPES['ecdsa-p384']
+    api.bao.s.ssh_key_types = (p384,)
+    status, body = api.request()  # the fixture's key is ed25519
+    assert status == 400 and body['error'] == ('invalid public key: SSH key type ed25519 is not accepted here; '
+                                               'accepted: ecdsa-p384')
+    api.bao.sign_ssh_key.assert_not_called()
+    pub = ec.generate_private_key(ec.SECP384R1()).public_key().public_bytes(
+        serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+    p384_cert = certificate(NOW + 180, algorithm=p384)
+    api.bao.sign_ssh_key.return_value = p384_cert
+    assert api.request(data={**api.payload, 'public_key': pub})[0] == 201
 
 
 def test_cli_certificate_requests_short_ttl(api):

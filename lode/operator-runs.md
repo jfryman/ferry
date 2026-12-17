@@ -19,7 +19,7 @@
   `/jobs` correlates sshd serial with subject, run ID, full SHA, inventory, limit and mode.
 - Lease/finish require the same verified subject. A run ID isn't authorization. Credentials are
   returned once to the starting caller, never retained in SQLite.
-- Operator CLI refuses dirty/unpublished code, generates a private temporary ed25519 key, renews
+- Operator CLI refuses dirty/unpublished code, generates a private temporary key of the type the service advertises (`ssh_key_types`; ed25519 for older services), renews
   leases, kills Ansible on lease failure and finishes/wipes in finally and SIGINT/SIGTERM.
 - A local playbook can read everything its OS user can. Minimal env/temp HOME are not a sandbox.
   Dedicated operator containers/accounts are the recommended boundary; no inherited API tokens.

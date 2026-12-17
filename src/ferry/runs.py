@@ -1,47 +1,31 @@
 """Service-owned operator leases. SQLite holds metadata only, never credentials or identity tokens."""
-import base64
 import json
 import logging
 import re
 import sqlite3
-import struct
 import threading
 import unicodedata
 import uuid
 from contextlib import closing
 from pathlib import Path
 
-from . import config, limits
+from . import config, limits, sshkeys
 from .run_identity import IdentityVerifier, IdentityError
 from .run_tags import validate_tags
 from .workspace import Workspace
 
 
-def certificate_details(cert):
+# Upper bound on a public key line from `ferry run`. Room for post-quantum keys, which run to
+# a few kilobytes (ed25519 and ECDSA lines are under 300 characters).
+MAX_PUBLIC_KEY_CHARS = 16384
+
+
+def certificate_details(cert, accepted=None):
     """Read the signed OpenSSH cert's serial and validity (not a configured TTL guess)."""
-    blob = base64.b64decode(cert.split()[1], validate=True)
-    pos = 0
-    def string():
-        nonlocal pos
-        n = struct.unpack_from('>I', blob, pos)[0]
-        pos += 4
-        value = blob[pos:pos+n]
-        if len(value) != n:
-            raise ValueError('truncated certificate')
-        pos += n
-        return value
-    if string() != b'ssh-ed25519-cert-v01@openssh.com':
-        raise ValueError('not an ed25519 certificate')
-    string()  # nonce
-    string()  # public key
-    serial, kind = struct.unpack_from('>QI', blob, pos)
-    pos += 12
-    string()  # key id (role-controlled, never overridden)
-    string()  # principals
-    start, end = struct.unpack_from('>QQ', blob, pos)
-    if kind != 1:
+    details = sshkeys.read_certificate(cert, accepted or sshkeys.parse_key_types(None))
+    if details.kind != 1:
         raise ValueError('not a user certificate')
-    return str(serial), end
+    return str(details.serial), details.valid_before
 
 
 def duration_seconds(value):
@@ -271,15 +255,17 @@ class Runs:
             skip_tags = validate_tags(data.get('skip_tags'))
         except ValueError:
             raise RunError(400, 'invalid skip_tags')
-        # Validate before locking or calling OpenBao. Only throwaway ed25519 public keys accepted.
-        try:
-            from cryptography.hazmat.primitives.serialization import load_ssh_public_key
-            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-            pub = data['public_key']
-            if not isinstance(pub, str) or len(pub) > 1024 or not isinstance(load_ssh_public_key(pub.encode()), Ed25519PublicKey):
-                raise ValueError()
-        except Exception:
+        # Validate before locking or calling OpenBao: only a throwaway key of a type the CA signs
+        # (FERRY_OPENBAO_SSH_KEY_TYPES). The error names only registered types, never client text.
+        pub = data['public_key']
+        if not isinstance(pub, str) or len(pub) > MAX_PUBLIC_KEY_CHARS:
             raise RunError(400, 'invalid public key')
+        # No OpenBao means no signing at all (503 below); check the key against the default meanwhile.
+        accepted = svc.bao.s.ssh_key_types if svc.bao is not None else sshkeys.parse_key_types(None)
+        try:
+            sshkeys.read_public_key(pub, accepted)
+        except ValueError as error:
+            raise RunError(400, f'invalid public key: {error}')
         off = svc._disabled('apply')
         if off:
             raise RunError(403, 'CLI runs disabled while applies are disabled: check/apply is client-chosen')
@@ -357,7 +343,7 @@ class Runs:
             # principal are set in OpenBao separately from the service's role.
             cert = svc.bao.sign_ssh_key(token, pub, ttl=ttl, role=svc.settings.run_ssh_role,
                                         principal=svc.settings.run_ssh_principal)
-            serial, expires = certificate_details(cert)
+            serial, expires = certificate_details(cert, svc.bao.s.ssh_key_types)
             if expires <= svc.clock():
                 raise ValueError('certificate expired')
             if expires > svc.clock() + duration_seconds(ttl) + 60:
