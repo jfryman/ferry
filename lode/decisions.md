@@ -428,3 +428,17 @@ unless `OTEL_EXPORTER_OTLP_(TRACES_)ENDPOINT` is set; `ferry[tracing]` extra (th
 - No exemplars on `ferry_job_duration_seconds`: `/metrics` is hand-written classic text format, which has
   no exemplar syntax; adding OpenMetrics negotiation was out of scope.
 - The CLI driver (GitLab CI) doesn't set up tracing; only `serve` does.
+
+## SSH key types are configuration, in one registry (2026-12-17)
+Key types change with the CAs that sign them (ed25519, then ECDSA P-384 for one deployment, a
+post-quantum type later), so no code path names an algorithm.
+- `ferry/sshkeys.py` `KEY_TYPES` is the only description of a type: ssh-keygen arguments, file name,
+  public key algorithm and wire fields. Public keys and certificates are parsed from the OpenSSH wire
+  format with those field checks, not with `cryptography`'s key loaders, which won't know future types.
+- Selection is runtime config: `FERRY_OPENBAO_SSH_KEY_TYPES`, preferred first. Jobs use the first;
+  the run API accepts any listed type; `/api/version` advertises the list (`run.ssh_key_types`, API 6)
+  and `ferry run` generates the first it knows.
+- Default `ed25519` keeps pre-0.13 behaviour exactly; a CLI facing an older service uses ed25519.
+- Not configurable on purpose: defining new types in config. ssh-keygen arguments from config would
+  be a command-injection surface, and a new type needs code-level tests against real OpenSSH anyway.
+

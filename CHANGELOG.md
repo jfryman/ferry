@@ -4,13 +4,25 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+Service API 6. No ferry.yaml, marker or state DB changes. With no new setting, behaviour is
+unchanged (ed25519); rolling back to 0.12.1 is safe while `FERRY_OPENBAO_SSH_KEY_TYPES` is unset.
+
+### Added
+
+- **SSH key types are configuration** (#144). `FERRY_OPENBAO_SSH_KEY_TYPES` lists the types the SSH
+  CA's role signs, preferred first: `ed25519` (default), `ecdsa-p256`, `ecdsa-p384`, `ecdsa-p521`.
+  Service jobs generate the first; the run API accepts any listed type and names the accepted ones
+  when it refuses a key; `GET /api/version` advertises the list (`run.ssh_key_types`,
+  `ssh_key_types`) and `ferry run` generates the first type it knows (ed25519 against an older
+  service). Listing two types lets a CA migrate without an outage (docs/serve.md, "SSH key types").
+- Every key type is described once, in `ferry/sshkeys.py`; public keys and certificates are checked
+  from the OpenSSH wire format, so a future (e.g. post-quantum) type is one registry entry.
+
 ### Changed
 
-- **SSH job keys are ECDSA P-384** (breaking for SSH CAs that only sign ed25519). The service and
-  `ferry run` generate `ssh-keygen -t ecdsa -b 384` keys (`id_ecdsa`), the run API accepts only an
-  `ecdsa-sha2-nistp384` public key, and certificates are parsed as `ecdsa-sha2-nistp384-cert-v01`.
-  The SSH CA role must allow `ecdsa` 384 (`allowed_user_key_lengths`); the local lab now sets that up
-  with a P-384 CA. `sensitive_paths` adds `*/id_ecdsa*`. Upgrade the CA role and ferry together.
+- `redact.sensitive_paths` defaults include every registered key file (`*/id_ecdsa*` is new). This
+  changes the config digest, so plans made before the upgrade must be re-planned before apply.
+- The run API's public key size limit is 16 KiB (was 1 KiB), with room for post-quantum keys.
 
 ## [0.12.1] - 2026-12-11
 

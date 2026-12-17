@@ -22,8 +22,8 @@ class FakeBao:
         if path == "ssh-client-signer/sign/ferry":
             if self.fail_sign:
                 return 400, b'{"errors": ["root is not a valid value for valid_principals"]}'
-            assert headers["X-Vault-Token"] == "s.job" and data["public_key"].startswith("ecdsa-sha2-nistp384 ")
-            return 200, b'{"data": {"signed_key": "ecdsa-sha2-nistp384-cert-v01@openssh.com AAAAcert"}}'
+            assert headers["X-Vault-Token"] == "s.job" and data["public_key"].startswith("ssh-ed25519 ")
+            return 200, b'{"data": {"signed_key": "ssh-ed25519-cert-v01@openssh.com AAAAcert"}}'
         if path == "infra/data/ansible/vault-password":
             return 200, b'{"data": {"data": {"password": "hunter2"}}}'
         if path == "auth/token/revoke-self":
@@ -45,7 +45,7 @@ def test_job_gets_a_signed_key_token_and_vault_password_then_everything_goes(set
         key = env["ANSIBLE_PRIVATE_KEY_FILE"]
         tmp = os.path.dirname(key)
         assert stat.S_IMODE(os.stat(tmp).st_mode) == 0o700
-        assert open(key + "-cert.pub").read().startswith("ecdsa-sha2-nistp384-cert-v01@openssh.com")
+        assert open(key + "-cert.pub").read().startswith("ssh-ed25519-cert-v01@openssh.com")
         assert open(env["ANSIBLE_VAULT_PASSWORD_FILE"]).read() == "hunter2"
         assert stat.S_IMODE(os.stat(env["ANSIBLE_VAULT_PASSWORD_FILE"]).st_mode) == 0o600
         # The playbook gets no OpenBao token: it's revoked before the job's playbooks run.

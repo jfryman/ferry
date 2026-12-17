@@ -2,8 +2,12 @@
 
 [Operator runs](run.md) · [Configuration](configuration.md)
 
-`GET /api/version` is unauthenticated and returns `{"api": 5, "version": "0.10.3",
-"features": ["run.known_hosts", "run.limit_checked", "run.skip_tags", "run.tags"]}`. Every `/api/` response, including errors, carries `Ferry-API: 5`.
+`GET /api/version` is unauthenticated and returns `{"api": 6, "version": "0.13.0",
+"features": ["run.known_hosts", "run.limit_checked", "run.skip_tags", "run.ssh_key_types", "run.tags"],
+"ssh_key_types": ["ecdsa-p384", "ed25519"]}`. Every `/api/` response, including errors, carries `Ferry-API: 6`.
+`ssh_key_types` is present only with `run.ssh_key_types` (a service with OpenBao configured): the
+SSH key types its CA signs, preferred first (`FERRY_OPENBAO_SSH_KEY_TYPES`). `ferry run` generates
+the first one it knows; without the feature it generates ed25519, the only type older services accept.
 The package version (a PEP 440 string, e.g. `0.6.0`, `0.6.0rc1`, `0.6.0.dev3`) and the API integer are independent; the CLI only checks that it is a short printable version string, never compares it. A service without this endpoint
 (404) is API 1 with no features; its package version is unknown.
 
@@ -14,6 +18,7 @@ The package version (a PEP 440 string, e.g. `0.6.0`, `0.6.0rc1`, `0.6.0.dev3`) a
 | 3 | (no release; folded into 0.8.0) | API 2 features plus `run.skip_tags` | capability-aware CLI; skipping tags requires `run.skip_tags` |
 | 4 | 0.8.0+ | API 3 features plus `run.limit_checked` | capability-aware CLI; checked limits require `run.limit_checked` |
 | 5 | 0.9.0+ | API 4 features plus `run.known_hosts` | New CLI requires `run.known_hosts` for every operator run; upgrade service first |
+| 6 | 0.13.0+ | API 5 features plus `run.ssh_key_types` (and the `ssh_key_types` field) | Any API 5 CLI; a CLI from 0.13.0 generates the advertised key type, older ones ed25519 |
 
 Bump the API integer on **any request or response contract change**. New optional
 capabilities also add a stable feature name to the single `ferry.api.FEATURES` registry.

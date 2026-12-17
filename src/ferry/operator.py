@@ -20,7 +20,8 @@ from .runner import ferry_ansible_env, AnsibleRunner
 from .results import parse_file
 from .sanitize import Redactor
 from . import config
-from .api import check_requirements, ContractError
+from .api import check_requirements, ssh_key_type, ContractError
+from .sshkeys import keygen_command
 
 
 class OperatorError(RuntimeError):
@@ -75,7 +76,8 @@ def run(args):
     if parsed.scheme != 'https' and parsed.hostname not in ('localhost', '127.0.0.1', '::1') and not args.insecure_http:
         raise OperatorError('HTTPS required (local lab: --insecure-http)')
     try:
-        check_requirements('run', args)
+        contract = check_requirements('run', args)
+        key_type = ssh_key_type(contract)
     except ContractError as error:
         raise OperatorError(str(error)) from None
     sha = verified_sha(repo)
@@ -167,9 +169,9 @@ def run(args):
                     limits.validate_hosts(resolved.hosts)
                 except ValueError:
                     raise OperatorError('resolved limit exceeds supported host bounds; nothing was run') from None
-            key = tmp / 'id_ecdsa'
+            key = tmp / key_type.file_name
             try:
-                subprocess.run(['ssh-keygen', '-q', '-t', 'ecdsa', '-b', '384', '-N', '', '-f', str(key)],
+                subprocess.run(keygen_command(key_type, str(key)),
                                check=True, capture_output=True, text=True, timeout=30)
             except (OSError, subprocess.SubprocessError) as e:
                 # (#68) e.g. "No user exists for uid ...": ssh needs a passwd entry for this uid too.
@@ -207,7 +209,7 @@ def run(args):
                     if getattr(args, 'no_host_key_checking', False):
                         raise OperatorError('--no-host-key-checking conflicts with configured ssh.known_hosts')
                 print(f'ferry run: {run_id} ({"apply" if args.apply else "check"})', flush=True)
-                (tmp / 'id_ecdsa-cert.pub').write_text(result['certificate'])
+                key.with_name(key.name + '-cert.pub').write_text(result['certificate'])
                 vault = tmp / 'vault-password'
                 vault.write_text(result['vault_password'])
                 os.chmod(vault, 0o600)

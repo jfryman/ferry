@@ -162,6 +162,10 @@ SERVE_HELP = """Run ferry as an Atlantis-style service. Settings come from the e
   FERRY_OPENBAO_VAULT_PASSWORD_PATH (kv-v2 data path) and _FIELD (password),
   FERRY_OPENBAO_SSH_TTL (e.g. 20m; default: the role's ttl), FERRY_OPENBAO_SSH_PRINCIPAL
   (valid_principals to request; default: the role's default_user)
+  FERRY_OPENBAO_SSH_KEY_TYPES    SSH key types the CA signs, preferred first, e.g. ecdsa-p384 or
+                                 ecdsa-p384,ed25519 during a CA migration (default: ed25519). Jobs
+                                 use the first; `ferry run` is told the list. Known types:
+                                 the registry in src/ferry/sshkeys.py
   FERRY_GALAXY                   install (default) or skip: ansible-galaxy on the change's
                                  requirements.yml (in the executor when there is one); skip for
                                  images that ship their collections (requirements.yml isn't read)
@@ -207,7 +211,18 @@ def _openbao():
         ssh_ttl=_env("FERRY_OPENBAO_SSH_TTL"),
         ssh_principal=_env("FERRY_OPENBAO_SSH_PRINCIPAL"),
         playbook_token=_env("FERRY_OPENBAO_PLAYBOOK_TOKEN", "") in ("1", "true", "yes"),
+        ssh_key_types=_ssh_key_types(),
     ))
+
+
+def _ssh_key_types():
+    """FERRY_OPENBAO_SSH_KEY_TYPES -> key types; a typo stops startup instead of failing every job."""
+    from .sshkeys import parse_key_types
+
+    try:
+        return parse_key_types(_env("FERRY_OPENBAO_SSH_KEY_TYPES"))
+    except ValueError as error:
+        sys.exit(f"ferry serve: FERRY_OPENBAO_SSH_KEY_TYPES: {error}")
 
 
 def _secret_file_or_env(file_var: str, env_var: str):

@@ -519,3 +519,31 @@ print('pinned host CA verified')
         assert rc == 0
         assert 'pinned host CA verified' in capsys.readouterr().out
         assert requests[-1]['ok'] is True
+
+
+def test_run_generates_the_key_type_the_service_advertises(tmp_path, monkeypatch):
+    """A service configured for P-384 gets a P-384 key from `ferry run`; the cert sits next to it."""
+    import json
+    import time
+    seen = {}
+
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def read(self, *args):
+            return json.dumps(dict(run_id='a'*32, certificate='cert-test-only', vault_password='',
+                lease_expires_at=time.time()+300, known_hosts=None, inventory_path='inventory')).encode()
+
+    class Opener:
+        def open(self, request, **kw):
+            if request.get_method() == "GET":
+                return closing(BytesIO(json.dumps(dict(api=6, version='0.13.0', features=[
+                    'run.known_hosts', 'run.ssh_key_types'], ssh_key_types=['ecdsa-p384', 'ed25519'])).encode()))
+            data = json.loads(request.data)
+            seen.setdefault('public_key', data.get('public_key'))
+            return Response()
+
+    body = 'print(os.environ.get("ANSIBLE_PRIVATE_KEY_FILE", "")); sys.exit(0)\n'
+    code, _ = run_operator(tmp_path, monkeypatch, body, opener=Opener())
+    assert code == 0
+    assert seen['public_key'].startswith('ecdsa-sha2-nistp384 ')

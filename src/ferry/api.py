@@ -8,12 +8,14 @@ from functools import cached_property
 
 from . import __version__
 
-API = 5
+API = 6
 # The sole advertised-feature registry: capability -> service predicate.
 FEATURES = {
     'run.known_hosts': lambda service: True,
     'run.limit_checked': lambda service: True,
     'run.skip_tags': lambda service: True,
+    # The response carries ssh_key_types: what `ferry run` should generate, preferred first.
+    'run.ssh_key_types': lambda service: getattr(service, 'bao', None) is not None,
     'run.tags': lambda service: True,
     'serve.run_only': lambda service: service.settings.mode == 'run-only',
 }
@@ -31,8 +33,12 @@ class ContractError(RuntimeError):
 
 
 def advertised(service):
-    return dict(api=API, version=__version__,
+    info = dict(api=API, version=__version__,
                 features=sorted(name for name, enabled in FEATURES.items() if enabled(service)))
+    if 'run.ssh_key_types' in info['features']:
+        # Registered names only (sshkeys.py), so this never echoes configuration text.
+        info['ssh_key_types'] = [key_type.name for key_type in service.bao.s.ssh_key_types]
+    return info
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -79,3 +85,16 @@ def check_requirements(command, args):
         if cmd == command and (attribute is None or getattr(args, attribute, None) is not None):
             contract.require(feature, remedy)
     return contract
+
+
+def ssh_key_type(contract):
+    """`ferry run`: the SSH key type the service's CA signs (ed25519 for services that don't say)."""
+    from .sshkeys import choose_advertised
+
+    advertised_types = None
+    if 'run.ssh_key_types' in contract.info['features']:
+        advertised_types = contract.info.get('ssh_key_types')
+    try:
+        return choose_advertised(advertised_types)
+    except ValueError as error:
+        raise ContractError(str(error)) from None

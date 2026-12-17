@@ -221,7 +221,7 @@ Set `FERRY_OPENBAO_ADDR` and `FERRY_OPENBAO_JWT_FILE` to give each job its own c
 
 1. The service logs in to OpenBao with its workload identity token (a JWT from Nomad, Kubernetes or
    another issuer).
-2. It generates a throwaway ECDSA P-384 key and has OpenBao's SSH CA sign it.
+2. It generates a throwaway SSH key of the configured type and has OpenBao's SSH CA sign it.
 3. It reads the ansible-vault password, if `FERRY_OPENBAO_VAULT_PASSWORD_PATH` is set.
 4. It revokes its OpenBao token. This happens before any playbook runs.
 5. When the job ends, the credential directory is removed.
@@ -233,6 +233,7 @@ Things to set deliberately:
 - `FERRY_OPENBAO_SSH_TTL`: the certificate lifetime. A certificate outlives its job, because
   revoking the token does not revoke the certificate. Keep it short.
 - `FERRY_OPENBAO_SSH_PRINCIPAL`: the principal to request. Keep it narrow.
+- `FERRY_OPENBAO_SSH_KEY_TYPES`: the SSH key types your CA signs (below).
 - `FERRY_JOB_TIMEOUT_MINUTES`: kills a run after this long. Keep it below the certificate TTL, or
   a long apply fails on new connections halfway.
 - `FERRY_OPENBAO_PLAYBOOK_TOKEN=1`: keeps the token alive and passes it to playbooks as
@@ -245,6 +246,31 @@ token.
 
 The apply gates run before any credential is minted, so a refused apply costs no OpenBao login and
 no certificate.
+
+
+### SSH key types
+
+The key ferry generates has to be a type the SSH CA's role signs, so it is configuration, not code.
+`FERRY_OPENBAO_SSH_KEY_TYPES` is a comma-separated list, preferred first (default `ed25519`, which is
+what ferry always used):
+
+- The service generates the **first** type for its own plan/apply/drift jobs.
+- `GET /api/version` advertises the list, and `ferry run` generates the first type it knows.
+- The run API accepts **any** listed type from `ferry run` and refuses others by name before
+  calling OpenBao.
+
+Known types: `ed25519`, `ecdsa-p256`, `ecdsa-p384`, `ecdsa-p521`. They are described in one place,
+`src/ferry/sshkeys.py` (`KEY_TYPES`); a new type, such as a post-quantum one once OpenSSH and
+OpenBao sign it, is one entry there plus its tests.
+
+Moving a CA to a new type without an outage:
+
+1. Let the CA role sign both types (OpenBao: `allowed_user_key_lengths` lists both).
+2. Set `FERRY_OPENBAO_SSH_KEY_TYPES=<new>,<old>` and restart ferry. Jobs switch to the new type;
+   operators' older `ferry run` (which doesn't read the list) still works with ed25519 if that is
+   the old type.
+3. Once hosts trust the new CA key and operators have upgraded, set it to `<new>` alone, then drop
+   the old type from the CA role.
 
 ## The executor
 

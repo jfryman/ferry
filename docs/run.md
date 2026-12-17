@@ -86,7 +86,8 @@ identity token (by default the `bao` CLI, logged in).
 1. Refuses a dirty tree, untracked files included.
 2. Fetches `origin` and refuses if `HEAD` is not on an `origin` branch. Only published commits
    run.
-3. Generates a throwaway ECDSA P-384 key in a private temporary directory.
+3. Generates a throwaway SSH key of the type the service advertises (`ssh_key_types`; ed25519
+   for services that don't advertise one) in a private temporary directory.
 4. Runs the token command and calls `POST /api/runs` with the inventory, limit, mode, commit,
    playbook path, tags, skip tags, reason and public key.
 5. Receives the certificate, the vault password, the inventory path and a lease.
@@ -283,7 +284,7 @@ All calls need `Authorization: Bearer <identity JWT>` and a JSON body.
 | `mode` | `check` or `apply` |
 | `sha` | The full 40-character commit |
 | `playbook` | Repository-relative path, at most 512 characters |
-| `public_key` | An ECDSA P-384 SSH public key (`ecdsa-sha2-nistp384`) |
+| `public_key` | An SSH public key of a type the service accepts (`FERRY_OPENBAO_SSH_KEY_TYPES`, advertised as `ssh_key_types`) |
 | `limit` | Optional Ansible pattern, at most 256 characters; same validation as plan limits |
 | `tags` | Optional string or null; the same validated list as `--tags`, preserved exactly in the audit |
 | `skip_tags` | Optional string or null; same validation as `tags`, preserved exactly and echoed in 201 |

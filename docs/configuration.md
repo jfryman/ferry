@@ -221,6 +221,7 @@ Per-job credentials are enabled by setting `FERRY_OPENBAO_ADDR`.
 | `FERRY_OPENBAO_SSH_ROLE` | `ferry` | The SSH signing role |
 | `FERRY_OPENBAO_SSH_TTL` | the role's `ttl` | Certificate TTL to request, for example `20m` |
 | `FERRY_OPENBAO_SSH_PRINCIPAL` | the role's `default_user` | `valid_principals` to request |
+| `FERRY_OPENBAO_SSH_KEY_TYPES` | `ed25519` | SSH key types the CA's roles sign, comma-separated, preferred first: `ed25519`, `ecdsa-p256`, `ecdsa-p384`, `ecdsa-p521`. Jobs generate the first; `ferry run` is told the list and any listed type is accepted from it. See [SSH key types](serve.md#ssh-key-types) |
 | `FERRY_OPENBAO_VAULT_PASSWORD_PATH` | unset | kv-v2 data path of the ansible-vault password |
 | `FERRY_OPENBAO_VAULT_PASSWORD_FIELD` | `password` | The field at that path |
 | `FERRY_OPENBAO_PLAYBOOK_TOKEN` | off | `1` gives playbooks the job's token as `VAULT_TOKEN` |

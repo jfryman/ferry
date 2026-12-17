@@ -84,10 +84,10 @@ def executor(tmp_path):
 def job_creds(tmp_path) -> dict:
     creds = tmp_path / "creds"
     creds.mkdir()
-    (creds / "id_ecdsa").write_text("PRIVATE KEY\n")
-    (creds / "id_ecdsa-cert.pub").write_text("CERT\n")
+    (creds / "id_ed25519").write_text("PRIVATE KEY\n")
+    (creds / "id_ed25519-cert.pub").write_text("CERT\n")
     (creds / "vault-password").write_text("vault-pass\n")
-    return {"FERRY_CREDS_DIR": str(creds), "ANSIBLE_PRIVATE_KEY_FILE": str(creds / "id_ecdsa"),
+    return {"FERRY_CREDS_DIR": str(creds), "ANSIBLE_PRIVATE_KEY_FILE": str(creds / "id_ed25519"),
             "ANSIBLE_VAULT_PASSWORD_FILE": str(creds / "vault-password"),
             "ANSIBLE_SSH_CONTROL_PATH_DIR": str(creds / "cp"), "ANSIBLE_REMOTE_USER": "root"}
 
@@ -106,9 +106,9 @@ def test_request_carries_only_the_job(tmp_path, monkeypatch):
     r = ExecutorRunner("/nonexistent.sock", tmp_path, "BUSY", env=creds)
     msg = r.request(RunRequest("site.yml", "inv", extra_vars_file=str(vars_file)))
     assert not set(SERVICE_SECRETS) & set(msg["env"]) and "FERRY_CREDS_DIR" not in msg["env"]
-    assert msg["env"]["ANSIBLE_PRIVATE_KEY_FILE"] == f"{JOB}/creds/id_ecdsa"
+    assert msg["env"]["ANSIBLE_PRIVATE_KEY_FILE"] == f"{JOB}/creds/id_ed25519"
     assert msg["env"]["ANSIBLE_SSH_CONTROL_PATH_DIR"] == f"{JOB}/creds/cp"
-    assert sorted(msg["files"]) == ["creds/id_ecdsa", "creds/id_ecdsa-cert.pub", "creds/vault-password",
+    assert sorted(msg["files"]) == ["creds/id_ed25519", "creds/id_ed25519-cert.pub", "creds/vault-password",
                                     "extra-vars.json"]
     assert f"@{JOB}/extra-vars.json" in msg["args"] and str(tmp_path) not in json.dumps(msg["env"])
 
