@@ -4,7 +4,9 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
-Service API 6. No ferry.yaml, marker or state DB changes. With no new setting, behaviour is
+## [0.13.0] - 2026-12-17
+
+Service API 6 (was 5). No ferry.yaml, marker or state DB changes. With no new setting, behaviour is
 unchanged (ed25519); rolling back to 0.12.1 is safe while `FERRY_OPENBAO_SSH_KEY_TYPES` is unset.
 
 ### Added
@@ -17,6 +19,9 @@ unchanged (ed25519); rolling back to 0.12.1 is safe while `FERRY_OPENBAO_SSH_KEY
   service). Listing two types lets a CA migrate without an outage (docs/serve.md, "SSH key types").
 - Every key type is described once, in `ferry/sshkeys.py`; public keys and certificates are checked
   from the OpenSSH wire format, so a future (e.g. post-quantum) type is one registry entry.
+- **Release assets** (#143). Publishing a GitHub Release runs `release-assets`, which builds the
+  wheel and sdist from the tag and attaches them with `SHA256SUMS`. Install the wheel from the
+  release URL pinned by its sha256 (`pip install --no-deps --require-hashes`), not from PyPI.
 
 ### Changed
 
@@ -543,7 +548,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.12.1...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/jfryman/ferry/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/jfryman/ferry/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/jfryman/ferry/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/jfryman/ferry/compare/v0.11.0...v0.11.1
