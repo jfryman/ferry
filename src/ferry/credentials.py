@@ -3,7 +3,7 @@
 Each plan/apply/drift job:
   1. logs in to OpenBao with the service's workload identity (a JWT, e.g. Nomad's), getting a token
      that lives no longer than the job needs;
-  2. generates a throwaway ed25519 SSH key and has OpenBao's SSH CA sign it (a short certificate);
+  2. generates a throwaway ECDSA P-384 SSH key and has OpenBao's SSH CA sign it (a short certificate);
   3. optionally fetches the ansible-vault password into a 0600 file;
 and hands ansible the matching environment. Everything sits in a temporary directory removed when
 the job ends, so nothing outlives the job.
@@ -142,20 +142,20 @@ def job_credentials(bao: OpenBao | None, ssh_user: str | None = None,
             with tracing.span("ferry.credentials.openbao_login",
                               {"ferry.openbao.auth_mount": bao.s.auth_mount, "ferry.openbao.auth_role": bao.s.auth_role}):
                 token = bao.login()
-            key = tmp / "id_ed25519"
-            proc = subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-C", "ferry-job", "-f", str(key)],
+            key = tmp / "id_ecdsa"
+            proc = subprocess.run([keygen, "-q", "-t", "ecdsa", "-b", "384", "-N", "", "-C", "ferry-job", "-f", str(key)],
                                   capture_output=True, text=True)
             if proc.returncode != 0:
                 raise CredentialError(f"ssh-keygen failed: {proc.stderr.strip()}")
             with tracing.span("ferry.credentials.ssh_sign",
                               {"ferry.ssh.mount": bao.s.ssh_mount, "ferry.ssh.role": bao.s.ssh_role,
                                "ferry.ssh.ttl": bao.s.ssh_ttl or "role default"}):
-                cert = bao.sign_ssh_key(token, (tmp / "id_ed25519.pub").read_text())
-            (tmp / "id_ed25519-cert.pub").write_text(cert.strip() + "\n")
+                cert = bao.sign_ssh_key(token, (tmp / "id_ecdsa.pub").read_text())
+            (tmp / "id_ecdsa-cert.pub").write_text(cert.strip() + "\n")
             env = {
                 # For the runner: the executor gets these files' contents (executor.py).
                 "FERRY_CREDS_DIR": str(tmp),
-                # ssh finds id_ed25519-cert.pub next to the key on its own.
+                # ssh finds id_ecdsa-cert.pub next to the key on its own.
                 "ANSIBLE_PRIVATE_KEY_FILE": str(key),
                 "ANSIBLE_SSH_ARGS": "-o IdentitiesOnly=yes -o ControlMaster=auto -o ControlPersist=30s",
                 # Connection sharing stays inside this job: with ansible's default ~/.ansible/cp, the next

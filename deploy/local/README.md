@@ -85,11 +85,11 @@ Each `lab.sh` command delivers what GitHub would, then waits for ferry's job and
 1. **`lab.sh open`**: `pull_request.opened` by `pip`.
    - ferry verifies the HMAC and sees `pip` has write access, so it queues a plan.
    - The job fetches `main`, reads `ferry.yaml` from there, and fetches the PR at its exact head SHA.
-   - It logs in to OpenBao with the JWT, generates a throwaway ed25519 key, gets a certificate (principal `ferry`, 30 minutes), and reads the vault password.
+   - It logs in to OpenBao with the JWT, generates a throwaway ECDSA P-384 key, gets a certificate (principal `ferry`, 30 minutes), and reads the vault password.
    - It runs `ansible-playbook --check --diff --limit target` over SSH as root, posts the plan comment as `ferry-lab[bot]`, and takes the lock.
    - **Check:** `lab.sh comments`, `lab.sh sshlog`, `lab.sh locks`.
      ```
-     Accepted publickey for root ... ED25519-CERT ... ID jwt-nomad-global:default:ferry:ferry:ferry:openbao (serial ...)
+     Accepted publickey for root ... ECDSA-CERT ... ID jwt-nomad-global:default:ferry:ferry:ferry:openbao (serial ...)
      [('lab', 1, 'e39bc779...', 'pip', 1795475332.5)]
      ```
 2. **`lab.sh apply`**: `/ferry apply` from `james`. It's refused: `needs 1 approval(s) from someone other than the author, has 0`.
@@ -122,7 +122,7 @@ The playbooks run in a separate container, `ferry-lab-executor`: user `ferry-run
 
 - **Certificate limits:**
   ```bash
-  ssh-keygen -q -t ed25519 -N '' -f /tmp/k
+  ssh-keygen -q -t ecdsa -b 384 -N '' -f /tmp/k
   docker exec -i -e BAO_ADDR=http://127.0.0.1:8200 -e BAO_TOKEN=lab ferry-lab-bao \
     bao write ssh-client-signer/sign/ferry public_key=- valid_principals=root < /tmp/k.pub
   # * root is not a valid value for valid_principals
@@ -210,7 +210,7 @@ no data; forcing the write uses PUT, not the endpoint's GET. The lab therefore e
 the supported `--token-command` rather than relying on a write-based default.
 
 API clients send `Authorization: Bearer <identity-token>` and JSON to `POST /api/runs`:
-`{inventory: "lab", limit: "target", mode: "check", sha: "<remote-commit>", public_key: "ssh-ed25519 ..."}`.
+`{inventory: "lab", limit: "target", mode: "check", sha: "<remote-commit>", public_key: "ecdsa-sha2-nistp384 ..."}`.
 A successful response includes `run_id`, `certificate`, `vault_password`, `lease_expires_at`.
 The same subject renews at `POST /api/runs/{run_id}/lease` and releases at
 `POST /api/runs/{run_id}/finish` with `{ok, counts, changed_hosts}`. Never print the response's

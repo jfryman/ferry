@@ -144,7 +144,7 @@ Each entry in `inventories`:
 |---|---|---|
 | `patterns` | `[]` | Extra regexes whose matches are masked in anything ferry posts |
 | `env_vars` | `[]` | Environment variables whose exact values are masked |
-| `sensitive_paths` | `/etc/shadow*`, `/etc/gshadow*`, `*.key`, `*.pem`, `*/.vault-token`, `*/id_rsa*`, `*/id_ed25519*`, `*/ssh_host_*_key` | Diffs of files matching these globs are never shown |
+| `sensitive_paths` | `/etc/shadow*`, `/etc/gshadow*`, `*.key`, `*.pem`, `*/.vault-token`, `*/id_rsa*`, `*/id_ecdsa*`, `*/id_ed25519*`, `*/ssh_host_*_key` | Diffs of files matching these globs are never shown |
 
 ## `ferry serve`
 

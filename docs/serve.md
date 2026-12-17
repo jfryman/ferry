@@ -221,7 +221,7 @@ Set `FERRY_OPENBAO_ADDR` and `FERRY_OPENBAO_JWT_FILE` to give each job its own c
 
 1. The service logs in to OpenBao with its workload identity token (a JWT from Nomad, Kubernetes or
    another issuer).
-2. It generates a throwaway ed25519 key and has OpenBao's SSH CA sign it.
+2. It generates a throwaway ECDSA P-384 key and has OpenBao's SSH CA sign it.
 3. It reads the ansible-vault password, if `FERRY_OPENBAO_VAULT_PASSWORD_PATH` is set.
 4. It revokes its OpenBao token. This happens before any playbook runs.
 5. When the job ends, the credential directory is removed.

@@ -61,6 +61,7 @@ class RedactConfig:
             "*.pem",
             "*/.vault-token",
             "*/id_rsa*",
+            "*/id_ecdsa*",
             "*/id_ed25519*",
             "*/ssh_host_*_key",
         ]

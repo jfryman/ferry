@@ -4,6 +4,14 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Changed
+
+- **SSH job keys are ECDSA P-384** (breaking for SSH CAs that only sign ed25519). The service and
+  `ferry run` generate `ssh-keygen -t ecdsa -b 384` keys (`id_ecdsa`), the run API accepts only an
+  `ecdsa-sha2-nistp384` public key, and certificates are parsed as `ecdsa-sha2-nistp384-cert-v01`.
+  The SSH CA role must allow `ecdsa` 384 (`allowed_user_key_lengths`); the local lab now sets that up
+  with a P-384 CA. `sensitive_paths` adds `*/id_ecdsa*`. Upgrade the CA role and ferry together.
+
 ## [0.12.1] - 2026-12-11
 
 Traces cover the whole job. The service API stays at 5. No config, env, API, marker or state DB changes;

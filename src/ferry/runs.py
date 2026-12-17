@@ -30,10 +30,12 @@ def certificate_details(cert):
             raise ValueError('truncated certificate')
         pos += n
         return value
-    if string() != b'ssh-ed25519-cert-v01@openssh.com':
-        raise ValueError('not an ed25519 certificate')
+    if string() != b'ecdsa-sha2-nistp384-cert-v01@openssh.com':
+        raise ValueError('not an ECDSA P-384 certificate')
     string()  # nonce
-    string()  # public key
+    if string() != b'nistp384':  # curve name
+        raise ValueError('not an ECDSA P-384 certificate')
+    string()  # public key (curve point)
     serial, kind = struct.unpack_from('>QI', blob, pos)
     pos += 12
     string()  # key id (role-controlled, never overridden)
@@ -271,12 +273,15 @@ class Runs:
             skip_tags = validate_tags(data.get('skip_tags'))
         except ValueError:
             raise RunError(400, 'invalid skip_tags')
-        # Validate before locking or calling OpenBao. Only throwaway ed25519 public keys accepted.
+        # Validate before locking or calling OpenBao. Only throwaway ECDSA P-384 public keys accepted.
         try:
             from cryptography.hazmat.primitives.serialization import load_ssh_public_key
-            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+            from cryptography.hazmat.primitives.asymmetric import ec
             pub = data['public_key']
-            if not isinstance(pub, str) or len(pub) > 1024 or not isinstance(load_ssh_public_key(pub.encode()), Ed25519PublicKey):
+            if not isinstance(pub, str) or len(pub) > 1024:
+                raise ValueError()
+            key = load_ssh_public_key(pub.encode())
+            if not isinstance(key, ec.EllipticCurvePublicKey) or not isinstance(key.curve, ec.SECP384R1):
                 raise ValueError()
         except Exception:
             raise RunError(400, 'invalid public key')

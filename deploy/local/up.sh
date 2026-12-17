@@ -36,12 +36,12 @@ for _ in $(seq 1 30); do bao status >/dev/null 2>&1 && break; sleep 1; done
 
 # = what production OpenBao config sets up: mount, CA, role "ferry", policy ssh-sign-ferry.
 bao secrets enable -path=ssh-client-signer ssh >/dev/null
-bao write ssh-client-signer/config/ca generate_signing_key=true key_type=ed25519 >/dev/null
+bao write ssh-client-signer/config/ca generate_signing_key=true key_type=ec key_bits=384 >/dev/null
 bao write ssh-client-signer/roles/ferry - >/dev/null <<'JSON'
 {"key_type": "ca", "allow_user_certificates": true, "allow_host_certificates": false,
  "allowed_users": "ferry", "default_user": "ferry",
  "allowed_extensions": "permit-pty", "default_extensions": {"permit-pty": ""},
- "allowed_user_key_lengths": {"ed25519": [0]}, "key_id_format": "{{token_display_name}}",
+ "allowed_user_key_lengths": {"ecdsa": [384]}, "key_id_format": "{{token_display_name}}",
  "ttl": "30m", "max_ttl": "1h"}
 JSON
 bao policy write ssh-sign-ferry - >/dev/null <<'HCL'

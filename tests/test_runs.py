@@ -14,7 +14,7 @@ from unittest.mock import Mock
 
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 
 from ferry import config
 from ferry.engine import Engine
@@ -68,10 +68,11 @@ def certificate(expires, serial=42):
     """Minimal binary OpenSSH certificate fields consumed by certificate_details, not a mock parser."""
     def string(value):
         return struct.pack('>I', len(value)) + value
-    blob = (string(b'ssh-ed25519-cert-v01@openssh.com') + string(b'nonce') + string(b'k'*32) +
+    blob = (string(b'ecdsa-sha2-nistp384-cert-v01@openssh.com') + string(b'nonce') +
+            string(b'nistp384') + string(b'\x04' + b'k'*96) +
             struct.pack('>QI', serial, 1) + string(b'test-role') + string(string(b'root')) +
             struct.pack('>QQ', int(NOW-1), int(expires)))
-    return 'ssh-ed25519-cert-v01@openssh.com ' + base64.b64encode(blob).decode()
+    return 'ecdsa-sha2-nistp384-cert-v01@openssh.com ' + base64.b64encode(blob).decode()
 
 
 @pytest.fixture(params=["webhook", "run-only"])
@@ -113,7 +114,7 @@ def api(request, repo, tmp_path, monkeypatch, signer):
     world.bao.sign_ssh_key.return_value = certificate(NOW+180)
     world.bao.read_field.return_value = 'test-only-vault-password'
     world.svc.bao = world.bao
-    pub = ed25519.Ed25519PrivateKey.generate().public_key().public_bytes(
+    pub = ec.generate_private_key(ec.SECP384R1()).public_key().public_bytes(
         serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
     world.payload = dict(playbook='site.yml', mode='apply', inventory='homelab', sha=world.sha, public_key=pub, limit='example-host')
     world.token = signer.token
@@ -532,6 +533,18 @@ def test_empty_group_never_matches(api, where):
     status, _ = api.request(token=token)
     assert status == 403
     assert_not_minted(api)
+
+
+@pytest.mark.parametrize("make_key", [
+    lambda: ed25519.Ed25519PrivateKey.generate(),
+    lambda: ec.generate_private_key(ec.SECP256R1()),
+], ids=["ed25519", "p256"])
+def test_cli_public_key_must_be_p384(api, make_key):
+    """Only ECDSA P-384 keys are accepted; anything else is refused before OpenBao is called."""
+    pub = make_key().public_key().public_bytes(
+        serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+    assert api.request(data={**api.payload, 'public_key': pub}) == (400, {'error': 'invalid public key'})
+    api.bao.sign_ssh_key.assert_not_called()
 
 
 def test_cli_certificate_requests_short_ttl(api):
