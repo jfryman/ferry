@@ -4,6 +4,12 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Changed
+
+- Docs: upgrades go to a separate development instance first (own config repo, identity, state and
+  host), proven with a plan and an apply there, then to production (docs/operations.md "Upgrade",
+  lode/practices.md "Releasing").
+
 ## [0.15.0] - 2026-12-18
 
 ### Added
