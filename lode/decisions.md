@@ -481,3 +481,12 @@ a head ferry.yaml whose digest equals the default branch's counts as ignored ("o
 (report) changed"). Judged on the parsed config, so comments/formatting-only edits pass too; any other
 key, or a head file that doesn't load, keeps "everything". The CLI driver loads ferry.yaml from the head,
 so it has no base to compare and keeps the old rule.
+
+## Plain patterns that match no host in an inventory are a no-op plan (#151, 2026-12-18)
+#120 resolves play patterns with Ansible before planning; plain-pattern scopes (`--limit macos_build`)
+were run as-is, and an inventory without that group made ansible-playbook stop with "leaves us with no
+hosts to target", rc != 0, no host: a failed plan that blocked the MR (infra config repo: a macOS role
+MR failed its `fleet` plan). Resolving every plain pattern up front would cost an extra Ansible run on
+every plan; instead the plan reads that exact message, with no host run and no `--limit` of the user's,
+as resolved-empty: noop, `narrow` = the patterns, lock released, and apply's scope check accepts it
+for the same patterns. Any other early failure stays a failed plan.

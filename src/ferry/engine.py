@@ -43,6 +43,10 @@ def inline_reason(reason) -> str:
     return inline(str(reason))[:80]
 
 
+# What ansible-playbook prints when the --limit leaves no host in the inventory (ansible-core 2.x).
+NO_HOSTS_MARK = "leaves us with no hosts to target"
+
+
 class Engine:
     def __init__(
         self,
@@ -324,17 +328,7 @@ class Engine:
         if sc.resolved_empty:
             meta["resolved_empty"], meta["narrow"] = True, sc.narrow
         if sc.empty:
-            meta["clean"] = True
-            body = render.plan_comment(inv.name, sha, sc, None, meta, self.red, self.cfg.max_comment_chars, self.job_url,
-                                       warnings=warnings, marker_key=self.marker_key, trace_id=tracing.trace_id(),
-                                       **self._apply_how())
-            self._post(cr_id, body)
-            if self.locks is not None:
-                # #123: a plan that reaches no host here needs no lock. Give back one this MR holds
-                # (serve's, taken before scoping, or an earlier plan's), never anyone else's. A later
-                # push that reaches hosts plans again and takes the lock then.
-                self.locks.release(inv.name, cr_id)
-            return Outcome(True, "plan", note_body=body, extra=meta)
+            return self._noop_plan(cr_id, inv.name, sha, sc, meta, warnings)
         conflict = self._lock_conflict(inv.name, cr_id, sha, user)
         if conflict:
             return self._refuse("plan", cr_id, inv.name, sha, [conflict])
@@ -351,6 +345,14 @@ class Engine:
             meta["run_limit"] = run_limit
         run = tracing.run(self.runner, RunRequest(self.cfg.playbook, inv.path, run_limit, check=True, diff=True,
                                                   tags=tags, skip_tags=skip_tags), redact=self.red.text)
+        if (limit is None and not sc.everything and sc.patterns and not run.hosts
+                and NO_HOSTS_MARK in (run.log_tail or "")):
+            # #151: the scope's plain patterns (groups/hosts from roles or vars) match no host in this
+            # inventory, e.g. a role for one inventory's group planned against another inventory.
+            # Ansible refuses to run; that is "nothing to plan here", not a failed plan.
+            sc.resolved_empty = True
+            meta["noop"], meta["resolved_empty"], meta["narrow"] = True, True, sorted(sc.patterns)
+            return self._noop_plan(cr_id, inv.name, sha, sc, meta, warnings)
         meta["clean"] = run.clean
         meta["counts"] = run.counts()
         body = render.plan_comment(inv.name, sha, sc, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
@@ -359,6 +361,19 @@ class Engine:
                                    **self._report("plan", cr, inv.name, sha, sc, run))
         self._post(cr_id, body)
         return Outcome(run.clean, "plan", run=run, note_body=body, extra=meta)
+
+    def _noop_plan(self, cr_id: int, inventory: str, sha: str, sc, meta: dict, warnings: list[str]) -> Outcome:
+        meta["clean"] = True
+        body = render.plan_comment(inventory, sha, sc, None, meta, self.red, self.cfg.max_comment_chars, self.job_url,
+                                   warnings=warnings, marker_key=self.marker_key, trace_id=tracing.trace_id(),
+                                   **self._apply_how())
+        self._post(cr_id, body)
+        if self.locks is not None:
+            # #123: a plan that reaches no host here needs no lock. Give back one this MR holds
+            # (serve's, taken before scoping, or an earlier plan's), never anyone else's. A later
+            # push that reaches hosts plans again and takes the lock then.
+            self.locks.release(inventory, cr_id)
+        return Outcome(True, "plan", note_body=body, extra=meta)
 
     def apply_checks(self, cr_id: int, sha: str, user: str, inventory: str) -> tuple[list[str], dict | None]:
         assert self.vcs is not None
@@ -474,8 +489,9 @@ class Engine:
             # Recompute scope at this SHA: it must be exactly what was planned.
             sc = self.scope_for(self.vcs.changed_files(cr_id), inventory)
             # #120: a plan whose play patterns matched no host here is a noop for this same scope only
-            noop = sc.empty or (bool(plan.get("resolved_empty")) and sc.narrow is not None
-                                and sc.narrow == plan.get("narrow"))
+            bound = sc.narrow if sc.everything else (sorted(sc.patterns) or None)
+            noop = sc.empty or (bool(plan.get("resolved_empty")) and bound is not None
+                                and bound == plan.get("narrow"))
             if sc.limit != plan.get("limit") or noop != bool(plan.get("noop")):
                 reasons.append("scope differs from the plan's: re-run the plan")
         return reasons, plan

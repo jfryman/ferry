@@ -4,6 +4,16 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.14.3] - 2026-12-18
+
+### Fixed
+
+- A plan whose scope is plain patterns (a role's play group, host_vars, group_vars) that match no host
+  in an inventory is a no-op there ("no hosts (macos_build match no host in this inventory)"), not a
+  failed plan: ansible-playbook's "leaves us with no hosts to target" before any host ran is read as
+  nothing to plan. The plan takes no lock, and apply says nothing to apply. Any other early failure
+  is still a failed plan (#151).
+
 ## [0.14.2] - 2026-12-18
 
 ### Fixed
@@ -595,7 +605,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.14.2...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.14.3...HEAD
+[0.14.3]: https://github.com/jfryman/ferry/compare/v0.14.2...v0.14.3
 [0.14.2]: https://github.com/jfryman/ferry/compare/v0.14.1...v0.14.2
 [0.14.1]: https://github.com/jfryman/ferry/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/jfryman/ferry/compare/v0.13.0...v0.14.0
