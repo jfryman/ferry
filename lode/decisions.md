@@ -472,3 +472,12 @@ same `RunResult`; `render.plan_comment/apply_comment` keep their signatures and 
 - The comment budget fits every change's line first, then adds drill-down diffs smallest first; a
   diff over 40 lines lives only in the full report. Summaries are HTML: ferry's bold/code become
   `<b>`/`<code>`, and only safe-charset names are ever put in code spans.
+
+## A report-only ferry.yaml change doesn't widen scope (#150, 2026-12-18)
+`report` is display-only and already outside `Config.digest()`, but any ferry.yaml change still planned
+every host, so adding `report.classes` needed a whole-site apply. Now, when the engine's cfg is the
+default branch's (`config_from_default_branch`, set by `ferry serve` where repo = the change's head),
+a head ferry.yaml whose digest equals the default branch's counts as ignored ("only display settings
+(report) changed"). Judged on the parsed config, so comments/formatting-only edits pass too; any other
+key, or a head file that doesn't load, keeps "everything". The CLI driver loads ferry.yaml from the head,
+so it has no base to compare and keeps the old rule.
