@@ -490,3 +490,29 @@ MR failed its `fleet` plan). Resolving every plain pattern up front would cost a
 every plan; instead the plan reads that exact message, with no host run and no `--limit` of the user's,
 as resolved-empty: noop, `narrow` = the patterns, lock released, and apply's scope check accepts it
 for the same patterns. Any other early failure stays a failed plan.
+
+## Audit pages are records ferry serves, not reports a code host hosts (#152, 2026-12-18)
+
+James (2026-12-18): the report should be an audit page served from ferry, a permanent link with an
+audit trail, holding the roll-up and then the full output of changes.
+
+- **Store:** a second SQLite file (`FERRY_AUDIT_DB`) next to the lock DB, not the lock DB itself: the
+  lock DB is operational state (people delete and restore it); the audit file only grows. One row
+  per run, zlib-compressed canonical JSON. No object store: the deployments already back up the
+  state volume, and SQLite needs nothing new.
+- **What is stored:** data, not HTML. The page is rendered on every view, so renderer fixes reach
+  old records and the hash stays over the facts. Everything is redacted before storing, with the
+  comment's rules (sensitive-path diffs hidden in diffs, events *and* the raw stdout).
+- **Immutability:** insert-only API, a duplicate id refused, SQLite triggers abort UPDATE/DELETE,
+  no write route. Tamper evidence: sha256 over the canonical bytes (served as-is as `record.json`),
+  a seal (HMAC of `id:sha256` under a key derived from the webhook secret) and the id + hash in the
+  comment's signed marker. A page whose bytes or seal don't match says so and answers 409.
+- **Ids:** ULIDs, not the trace id: tracing is optional and a trace can hold several runs (two
+  inventories).
+- **Access:** ferry trusts a forward-auth proxy's user (and groups) header rather than running its
+  own OIDC login: the homelab already has authentik forward auth, and oauth2-proxy covers GitHub
+  org SSO / any OIDC at work. `FERRY_AUDIT_PORT` puts the pages on their own listener so only the
+  proxy can reach the header-trusting code.
+- **Mirrors stay:** the GitHub check run / GitLab upload full report is still published when
+  `report.publish` is on; the comment links the audit page first.
+- **CI driver:** records nothing (no service to serve pages from).

@@ -222,6 +222,20 @@ Each entry in `inventories`:
 | `FERRY_DISABLE_AUTOPLAN` | off | `1` plans only on `/ferry plan`, never on push |
 | `FERRY_SWITCH_DIR` | the directory of `FERRY_LOCK_DB` | Where the `disable-apply` and `disable-autoplan` switch files live |
 
+### Audit pages
+
+Every plan and apply recorded as a permanent page, linked from the comment. See [audit pages](audit.md).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FERRY_AUDIT_DB` | unset (off) | Append-only SQLite file for audit records, on persistent storage |
+| `FERRY_AUDIT_URL` | required with `FERRY_AUDIT_DB` | Base URL comments link to: `<url>/runs/<id>` |
+| `FERRY_AUDIT_PORT` | `0` | Serve `/runs` only on this port; `0`: on the main port |
+| `FERRY_AUDIT_AUTH` | `header` | `header`: require the login proxy's user header; `off`: no check (local use only) |
+| `FERRY_AUDIT_USER_HEADER` | `x-authentik-username` | The proxy's user header (oauth2-proxy: `x-forwarded-user`) |
+| `FERRY_AUDIT_GROUPS_HEADER` | `x-authentik-groups` | The proxy's groups header (oauth2-proxy: `x-forwarded-groups`) |
+| `FERRY_AUDIT_GROUPS` | none | Comma-separated; the groups header must name one |
+
 ### OpenBao
 
 Per-job credentials are enabled by setting `FERRY_OPENBAO_ADDR`.

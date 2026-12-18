@@ -243,6 +243,15 @@ class Settings:
     run_cert_ttl: str = "15m"  # CLI certificates only; the role's max_ttl still caps it
     run_ssh_role: str | None = None       # CLI certificates' signing role; None: the service's role
     run_ssh_principal: str | None = None  # CLI certificates' principal; None: the service's
+    # Audit pages (#152): every plan/apply stored in an append-only SQLite file and served at
+    # <audit_url>/runs/<id>. Off unless audit_db is set; audit_url is then required (the comment's link).
+    audit_db: str | None = None
+    audit_url: str | None = None
+    audit_port: int = 0  # 0: on the main listener; else only on this port (put the auth proxy in front of it)
+    audit_auth: str = "header"  # header: trust a forward-auth proxy's user header; off: no check
+    audit_user_header: str = "x-authentik-username"
+    audit_groups_header: str = "x-authentik-groups"
+    audit_groups: tuple = ()  # with header auth: the groups header must name one of these
 
 
 @dataclass
@@ -291,6 +300,20 @@ class Service:
         self._fence: dict[int, int] = {}
         self._inventories: tuple = ()  # from the last ferry.yaml a job loaded: for "queued" statuses
         self._bases: frozenset = frozenset({self.settings.default_branch})  # and the bases it handles
+        self.audit = None  # audit.AuditSink (#152)
+        self.audit_auth = None
+        self.setup_audit()
+
+    def setup_audit(self) -> None:
+        """#152: the audit store and access rule, from the settings (off without audit_db)."""
+        if self.settings.audit_db:
+            from . import audit as audit_mod
+            if not self.settings.audit_url:
+                raise ValueError("FERRY_AUDIT_DB needs FERRY_AUDIT_URL (the base URL the comment links to)")
+            self.audit_auth = audit_mod.parse_auth(self.settings.audit_auth, self.settings.audit_user_header,
+                                                   self.settings.audit_groups_header, ",".join(self.settings.audit_groups))
+            store = audit_mod.AuditStore(self.settings.audit_db, key=self.audit_key())
+            self.audit = audit_mod.AuditSink(store, self.settings.audit_url, self.settings.repo)
 
     def recover_drift(self):
         """One recovery per service lifetime, never reap this process's own live drift.
@@ -313,6 +336,10 @@ class Service:
         """Signs ferry's plan/apply markers: derived from the webhook secret, which only the service
         (and the code host) holds, never a PR or a playbook."""
         return hmac.new(self.secret, b"ferry plan marker v1", hashlib.sha256).digest()
+
+    def audit_key(self) -> bytes:
+        """Seals audit records (#152): derived from the webhook secret, like the marker key."""
+        return hmac.new(self.secret, b"ferry audit seal v1", hashlib.sha256).digest()
 
     # ---- webhook (fast path: decide and enqueue) ------------------------------------------------
 
@@ -1076,7 +1103,7 @@ class Service:
         return Engine(cfg, checkout, self._runner(cfg, checkout, env, red), vcs, self.locks, red,
                       clock=self.clock, config_from_default_branch=True, apply_how="comment `/ferry apply` once the PR is approved",
                       default_branch=self.settings.default_branch, marker_key=self.marker_key(),
-                      pushers=self.state.pushers)
+                      pushers=self.state.pushers, audit=self.audit)
 
     def _report_moved(self, job: Job, why: str) -> None:
         self._report_not_run(job, f"{why}. Nothing ran against the hosts. Read the new commits, then "
@@ -1296,6 +1323,95 @@ class Service:
             self._enqueue(Job("drift"))
 
 
+def _audit_get(handler, service: Service, path: str, query: dict) -> None:
+    """GET /runs, /runs/<id>, /runs/<id>/{record.json,events.jsonl,output.txt} (#152). Read-only:
+    there is no route that changes or removes a record."""
+    from . import audit as audit_mod
+    ok, who = service.audit_auth.check(handler.headers)
+    if not ok:
+        return handler._send(401 if who == "sign-in required" else 403, who)
+    base = service.audit.base_path
+    if path in ("/runs", "/runs/"):
+        repo = (query.get("repo") or [None])[0] or None
+        raw = (query.get("change") or query.get("pr") or query.get("mr") or [""])[0]
+        try:
+            change = int(raw) if raw else None
+        except ValueError:
+            return handler._send(400, "bad change number")
+        rows = service.audit.store.list(repo, change)
+        return handler._send_bytes(200, audit_mod.render_index(rows, repo, change, base).encode(), "text/html; charset=utf-8")
+    m = re.fullmatch(r"/runs/([0-9A-Z]{26})(?:/(record\.json|events\.jsonl|output\.txt))?", path)
+    stored = service.audit.store.get(m.group(1)) if m else None
+    if stored is None:
+        return handler._send(404, "not found")
+    log.info("audit %s read by %s", stored.id, who)
+    part = m.group(2)
+    if part == "record.json":
+        return handler._send_bytes(200, stored.data, "application/json", {"Digest": "sha-256=" + stored.sha256})
+    if part in ("events.jsonl", "output.txt"):
+        try:
+            rec = stored.record()
+        except ValueError:
+            return handler._send(500, "record unreadable")
+        text = rec.get("events" if part == "events.jsonl" else "log") or ""
+        name = f"ferry-{rec.get('action', 'run')}-{stored.id}-{part}"
+        return handler._send_bytes(200, text.encode(), "text/plain; charset=utf-8",
+                                   {"Content-Disposition": f'inline; filename="{name}"'})
+    page = audit_mod.render_run(stored, base)
+    handler._send_bytes(200 if stored.intact else 409, page.encode(), "text/html; charset=utf-8")
+
+
+def make_audit_handler(service: Service):
+    """The audit pages' own listener (FERRY_AUDIT_PORT): /runs only, plus /healthz."""
+
+    class AuditHandler(BaseHTTPRequestHandler):
+        server_version = "ferry"
+        timeout = service.settings.request_timeout_seconds
+        _send = _send_text
+        _send_bytes = _send_raw
+
+        def do_GET(self):
+            url = urllib.parse.urlsplit(self.path)
+            if url.path == "/healthz":
+                return self._send(200, "ok")
+            if url.path == "/runs" or url.path.startswith("/runs/"):
+                return _audit_get(self, service, url.path, urllib.parse.parse_qs(url.query))
+            self._send(404, "not found")
+
+        def log_message(self, fmt, *args):
+            log.info("%s %s", self.address_string(), fmt % args)
+
+    return AuditHandler
+
+
+_AUDIT_HEADERS = {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
+                                             "form-action 'none'; frame-ancestors 'none'",
+                  "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+                  "Cache-Control": "private, no-store", "X-Robots-Tag": "noindex"}
+
+
+def _send_raw(self, status: int, data: bytes, ctype: str, extra: dict | None = None) -> None:
+    self.send_response(status)
+    self.send_header("Content-Type", ctype)
+    self.send_header("Content-Length", str(len(data)))
+    for k, v in {**_AUDIT_HEADERS, **(extra or {})}.items():
+        self.send_header(k, v)
+    self.end_headers()
+    self.wfile.write(data)
+
+
+def _send_text(self, status: int, text: str, ctype: str = "text/plain") -> None:
+    data = (text + "\n").encode()
+    self.send_response(status)
+    self.send_header("Content-Type", ctype)
+    self.send_header("Content-Length", str(len(data)))
+    if urllib.parse.urlsplit(self.path).path.startswith("/api/"):
+        from .api import API
+        self.send_header("Ferry-API", str(API))
+    self.end_headers()
+    self.wfile.write(data)
+
+
 def make_handler(service: Service, max_body: int | None = None):
     max_body = max_body or service.settings.max_body_bytes
 
@@ -1304,16 +1420,8 @@ def make_handler(service: Service, max_body: int | None = None):
         # Socket timeout for every read and write: a client that stalls (slowloris) is dropped.
         timeout = service.settings.request_timeout_seconds
 
-        def _send(self, status: int, text: str, ctype: str = "text/plain") -> None:
-            data = (text + "\n").encode()
-            self.send_response(status)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data)))
-            if urllib.parse.urlsplit(self.path).path.startswith("/api/"):
-                from .api import API
-                self.send_header("Ferry-API", str(API))
-            self.end_headers()
-            self.wfile.write(data)
+        _send = _send_text
+        _send_bytes = _send_raw
 
         def do_GET(self):
             url = urllib.parse.urlsplit(self.path)
@@ -1339,6 +1447,8 @@ def make_handler(service: Service, max_body: int | None = None):
                 except ValueError:
                     return self._send(400, "bad limit")
                 self._send(200, json.dumps({"jobs": service.state.jobs(limit)}), "application/json")
+            elif (path == "/runs" or path.startswith("/runs/")) and service.audit and not service.settings.audit_port:
+                _audit_get(self, service, path, query)
             else:
                 self._send(404, "not found")
 
@@ -1425,6 +1535,11 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
                     log.error('run lease cleanup unavailable')
     threading.Thread(target=expire_runs, daemon=True, name='ferry-leases').start()
     httpd = BoundedHTTPServer((host, port), make_handler(service), service.settings.max_connections)
+    if service.audit and service.settings.audit_port:
+        audit_httpd = BoundedHTTPServer((host, service.settings.audit_port), make_audit_handler(service),
+                                        service.settings.max_connections)
+        threading.Thread(target=audit_httpd.serve_forever, daemon=True, name="ferry-audit").start()
+        log.info("ferry audit pages on %s:%s", host, service.settings.audit_port)
     log.info("ferry service for %s listening on %s:%s", service.settings.repo, host, port)
     try:
         httpd.serve_forever()

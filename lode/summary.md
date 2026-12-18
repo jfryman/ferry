@@ -7,7 +7,12 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.14.3; per-release detail in CHANGELOG.md)
+## State (0.15.0; per-release detail in CHANGELOG.md)
+
+- Audit pages (0.15.0, #152): `FERRY_AUDIT_DB` + `FERRY_AUDIT_URL` → every serve plan/apply stored
+  insert-only (sha256 + seal + id/hash in the signed marker) and served at `/runs/<ULID>` (header,
+  roll-up, full output, raw events/stdout); `/runs?repo=&pr=` trail; forward-auth header access,
+  optional own port. [docs/audit.md](../docs/audit.md), [decisions](decisions.md).
 
 - Change-first report (0.14.0, #146/#147): plan/apply comments by change with class coverage,
   Unexpected first (failed, outside expected classes, not from this change, divergent, gaps), cohorts,

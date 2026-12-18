@@ -94,6 +94,7 @@ class ExecutorRunner(AnsibleRunner):
     def run(self, req: RunRequest) -> RunResult:
         msg = self.request(req)
         tail: list[str] = []
+        full: list[str] = []
         final: dict = {}
 
         def lines(conn) -> Iterator[str]:
@@ -118,16 +119,18 @@ class ExecutorRunner(AnsibleRunner):
                 except OSError as e:
                     raise ExecutorError(f"can't reach the executor at {self.socket_path}: {e}") from e
             conn.sendall(json.dumps(msg).encode() + b"\n")
-            self._collect(lines(conn), tail)
+            self._collect(lines(conn), tail, full)
         if "error" in final or "rc" not in final:
             raise ExecutorError(f"executor: {final.get('error', 'connection closed mid-job')}")
         if final.get("timed_out"):
             tail.append(f"\nferry: killed after {self.timeout:.0f}s (job timeout)\n")
+            full.append(tail[-1])
         with tempfile.TemporaryDirectory(prefix="ferry-") as tmp:
             events = Path(tmp) / "events.jsonl"
             events.write_bytes(base64.b64decode(final.get("events") or ""))
             with tracing.span("ferry.results.parse"):
-                return parse_file(events, self.busy_marker, rc=int(final["rc"]), log_tail="".join(tail))
+                return parse_file(events, self.busy_marker, rc=int(final["rc"]), log_tail="".join(tail),
+                                  log="".join(full))
 
 
 def install_collections(socket_path: str, checkout, timeout: float = galaxy_mod.DEFAULT_TIMEOUT,

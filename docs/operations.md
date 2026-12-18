@@ -123,6 +123,10 @@ commands on existing pull requests are refused until a new push arrives or the c
 
 Back it up with the volume. Run one service per file.
 
+`FERRY_AUDIT_DB` ([audit pages](audit.md)) is a second SQLite file, usually on the same volume.
+Losing it loses the audit trail (the comment links then answer 404), nothing else. Back it up with
+the volume too; ferry never prunes it.
+
 ## Rotate secrets
 
 | Secret | How |

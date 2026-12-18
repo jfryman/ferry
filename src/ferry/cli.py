@@ -179,6 +179,16 @@ SERVE_HELP = """Run ferry as an Atlantis-style service. Settings come from the e
   FERRY_ALLOW_COMMANDS           plan,apply (default): comment commands this ferry takes; `plan`
                                  alone makes it plan-only
   FERRY_DISABLE_AUTOPLAN         1: plan only on `/ferry plan`, never on push
+  FERRY_AUDIT_DB                 audit pages (#152): append-only SQLite file for every plan/apply's
+                                 record (on persistent storage; unset: no audit pages)
+  FERRY_AUDIT_URL                base URL comments link to: <url>/runs/<id> (required with FERRY_AUDIT_DB)
+  FERRY_AUDIT_PORT               serve /runs only on this port (default 0: the main port); put the
+                                 auth proxy in front of it and let nothing else reach it
+  FERRY_AUDIT_AUTH               header (default): a forward-auth proxy's user header is required;
+                                 off: no check (local use only)
+  FERRY_AUDIT_USER_HEADER        default x-authentik-username (oauth2-proxy: x-forwarded-user)
+  FERRY_AUDIT_GROUPS_HEADER      default x-authentik-groups (oauth2-proxy: x-forwarded-groups)
+  FERRY_AUDIT_GROUPS             comma-separated: the groups header must name one of these
   FERRY_SWITCH_DIR               where `disable-apply` / `disable-autoplan` switch files live
                                  (default: FERRY_LOCK_DB's directory); see `ferry switch --help`
   FERRY_JOB_TIMEOUT_MINUTES      kill a plan/apply/drift run after this long (0: no limit); keep it
@@ -375,7 +385,8 @@ def _build_service(vcs: str | None = None):
                   executor_socket=_env("FERRY_EXECUTOR_SOCKET"),
                   allow_commands=_allow_commands(), disable_autoplan=_env("FERRY_DISABLE_AUTOPLAN") in ("1", "true", "yes"),
                   switch_dir=_switch_dir(),
-                  commit_status=_env("FERRY_COMMIT_STATUS") in ("1", "true", "yes"))
+                  commit_status=_env("FERRY_COMMIT_STATUS") in ("1", "true", "yes"),
+                  **_audit_settings())
     if common["galaxy"] not in ("install", "skip"):
         sys.exit("ferry serve: FERRY_GALAXY must be install or skip")
     workdir = _env("FERRY_WORKDIR", "/var/lib/ferry/work")
@@ -505,6 +516,28 @@ def _build_gitlab_service(required: dict, secret: str, token, common: dict, work
         bao=_openbao(),
         **_runner_factory(),
     )
+
+
+def _audit_settings() -> dict:
+    """FERRY_AUDIT_* (#152): audit pages. Off without FERRY_AUDIT_DB."""
+    db = _env("FERRY_AUDIT_DB")
+    if not db:
+        return {}
+    try:
+        port = int(_env("FERRY_AUDIT_PORT", "0"))
+    except ValueError:
+        sys.exit("ferry serve: FERRY_AUDIT_PORT must be a port number")
+    from .audit import parse_auth
+    try:
+        auth = parse_auth(_env("FERRY_AUDIT_AUTH"), _env("FERRY_AUDIT_USER_HEADER"),
+                          _env("FERRY_AUDIT_GROUPS_HEADER"), _env("FERRY_AUDIT_GROUPS"))
+    except ValueError as e:
+        sys.exit(f"ferry serve: {e}")
+    if not _env("FERRY_AUDIT_URL"):
+        sys.exit("ferry serve: FERRY_AUDIT_DB needs FERRY_AUDIT_URL (the base URL comments link to)")
+    return dict(audit_db=db, audit_url=_env("FERRY_AUDIT_URL"), audit_port=port, audit_auth=auth.mode,
+                audit_user_header=auth.user_header, audit_groups_header=auth.groups_header,
+                audit_groups=auth.groups)
 
 
 def _allow_commands() -> tuple:

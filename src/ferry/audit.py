@@ -1,0 +1,589 @@
+"""Audit records (#152): every plan and apply `ferry serve` runs gets a permanent, immutable page.
+
+A record is one JSON document: the header (repo, change, commit, inventory, limit, who, when, result,
+trace id, ferry version), the roll-up (the change-first full report), every task result of every
+host with its full diff, and the raw output (the ferry_events JSON lines and ansible-playbook's
+stdout). Everything in it is redacted the way comments are: credential values and patterns masked,
+diffs of sensitive paths hidden, no_log results without details.
+
+Integrity: the record's canonical bytes (sorted-key compact JSON, UTF-8) have a sha256. The store
+keeps the hash and an HMAC of `id:sha256` under the service's marker key; the comment's signed
+marker carries the id and hash too. The page recomputes the hash on every read, so a changed row
+shows as such, and `/runs/<id>/record.json` serves the exact bytes the hash is of.
+
+Immutability: the store only inserts. A second record with the same id is refused, and SQLite
+triggers abort any UPDATE or DELETE on the table. There is no endpoint that changes a record.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import html
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import quote, urlencode, urlsplit
+
+from .results import diff_paths, render_diff
+from .sanitize import MASK, Redactor
+
+RECORD_VERSION = 1
+
+# ---- run ids: ULIDs ----------------------------------------------------------------------------
+
+_CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+RUN_ID_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
+
+
+def new_run_id(now: float | None = None) -> str:
+    """A ULID: 48 bits of milliseconds, 80 random bits; sorts by time, never reused in practice."""
+    ms = int((time.time() if now is None else now) * 1000) & ((1 << 48) - 1)
+    n = (ms << 80) | int.from_bytes(os.urandom(10), "big")
+    return "".join(_CROCKFORD[(n >> (5 * i)) & 31] for i in reversed(range(26)))
+
+
+# ---- building a record -------------------------------------------------------------------------
+
+_SENSITIVE_HIDDEN = "(sensitive path, diff hidden)"
+
+
+def _diff_parts(diffs, target: str | None, red: Redactor) -> list[str]:
+    parts = []
+    for d in diffs or []:
+        if not isinstance(d, dict):
+            continue
+        paths = diff_paths(d) + ([target] if target else [])
+        if any(red.sensitive_path(p) for p in paths):
+            shown = ", ".join(dict.fromkeys(p for p in paths if "/.ansible/tmp/" not in p))
+            parts.append(f"{red.text(shown)}: {MASK} {_SENSITIVE_HIDDEN}")
+            continue
+        text = render_diff(d, target)
+        if text:
+            parts.append(red.text(text))
+    return parts
+
+
+def _sanitized_event(ev: dict, red: Redactor) -> dict:
+    """An event as stored: diffs of sensitive paths replaced, no_log results without msg/diff, then
+    every string redacted (credential values, patterns)."""
+    ev = dict(ev)
+    if ev.get("type") == "result":
+        if ev.get("no_log"):
+            ev.pop("diff", None)
+            ev["msg"] = None
+        elif isinstance(ev.get("diff"), list):
+            target = ev.get("target") if isinstance(ev.get("target"), str) else None
+            kept = []
+            for d in ev["diff"]:
+                paths = (diff_paths(d) if isinstance(d, dict) else []) + ([target] if target else [])
+                if any(red.sensitive_path(p) for p in paths):
+                    kept.append({"hidden": f"{', '.join(dict.fromkeys(paths))} {_SENSITIVE_HIDDEN}"})
+                else:
+                    kept.append(d)
+            ev["diff"] = kept
+    text = red.text(json.dumps(ev, sort_keys=True, ensure_ascii=False)) or "{}"
+    try:
+        return json.loads(text)
+    except ValueError:  # a redaction pattern cut through the JSON: keep the masked text, not the event
+        return {"type": ev.get("type"), "redacted": text}
+
+
+_DIFF_START = re.compile(r"^--- before(?:: (.*))?$")
+_DIFF_AFTER = re.compile(r"^\+\+\+ after(?:: (.*))?$")
+_DIFF_BODY = re.compile(r"^[ +\-@\\]")
+
+
+def sanitize_log(log: str, red: Redactor) -> str:
+    """ansible-playbook's stdout with --diff, redacted: a diff block whose before/after header names
+    a sensitive path is replaced by one line, as in comments; then credential values and patterns
+    are masked."""
+    out: list[str] = []
+    lines = (log or "").splitlines(keepends=True)
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = _DIFF_START.match(line.rstrip("\n"))
+        if m:
+            paths = [m.group(1) or ""]
+            j = i + 1
+            if j < len(lines):
+                a = _DIFF_AFTER.match(lines[j].rstrip("\n"))
+                if a:
+                    paths.append(a.group(1) or "")
+            if any(p and red.sensitive_path(p.strip()) for p in paths):
+                shown = ", ".join(dict.fromkeys(p.strip() for p in paths if p and "/.ansible/tmp/" not in p))
+                out.append(f"--- {shown}: {MASK} {_SENSITIVE_HIDDEN}\n")
+                j = i + 1
+                while (j < len(lines) and _DIFF_BODY.match(lines[j])
+                       and not (j > i + 1 and _DIFF_START.match(lines[j].rstrip("\n")))):
+                    j += 1
+                i = j
+                continue
+        out.append(line)
+        i += 1
+    return red.text("".join(out)) or ""
+
+
+def task_results(events: list[dict], red: Redactor) -> list[dict]:
+    """Every result event of the run, in order: host, task, role, status, and the full diff text
+    (changed) or message (others). Redacted like the report."""
+    out = []
+    for ev in events:
+        if ev.get("type") != "result":
+            continue
+        status = str(ev.get("status") or "")
+        row = {"host": red.text(str(ev.get("host") or "")), "task": red.text(str(ev.get("task") or "")),
+               "role": red.text(ev["role"]) if isinstance(ev.get("role"), str) else None,
+               "status": status, "diff": "", "msg": ""}
+        if ev.get("no_log"):
+            row["msg"] = "no_log task: details hidden"
+        else:
+            target = ev.get("target") if isinstance(ev.get("target"), str) else None
+            if status == "changed":
+                row["diff"] = "\n".join(_diff_parts(ev.get("diff"), target, red))
+                if target:
+                    row["target"] = red.text(target)
+            msg = ev.get("msg")
+            if isinstance(msg, (dict, list)):
+                msg = json.dumps(msg, indent=2, sort_keys=True)
+            if msg not in (None, ""):
+                row["msg"] = red.text(str(msg))
+        out.append(row)
+    return out
+
+
+def build_record(*, run_id: str, action: str, repo: str, change: int | None, sha: str, inventory: str,
+                 user: str, at: float, result: dict, rollup: str, run, red: Redactor,
+                 limit: str | None = None, run_limit: str | None = None, tags: str | None = None,
+                 skip_tags: str | None = None, trace_id: str | None = None, version: str = "",
+                 job_url: str = "", change_url: str = "") -> dict:
+    """The record for one plan or apply. `rollup`: the full report (report.full, plain text);
+    `run`: the RunResult (its events and log are redacted here)."""
+    events = [_sanitized_event(ev, red) for ev in (run.events or [])]
+    hosts = {}
+    for name, h in sorted(run.hosts.items()):
+        hosts[red.text(name)] = {"state": h.state, "ok": h.ok, "changed": h.changed, "failed": h.failed,
+                                 "skipped": h.skipped, "unreachable": bool(h.unreachable),
+                                 "blocked": red.text(h.blocked) if h.blocked else None}
+    return {
+        "v": RECORD_VERSION,
+        "id": run_id,
+        "action": action,
+        "repo": repo,
+        "change": change,
+        "change_url": change_url,
+        "sha": sha,
+        "inventory": inventory,
+        "limit": red.text(limit) if limit else None,
+        "run_limit": red.text(run_limit) if run_limit else None,
+        "tags": tags,
+        "skip_tags": skip_tags,
+        "user": user,
+        "at": at,
+        "result": result,
+        "trace_id": trace_id,
+        "ferry_version": version,
+        "job_url": job_url,
+        "rc": run.rc,
+        "hosts": hosts,
+        "rollup": rollup,
+        "results": task_results(run.events or [], red),
+        "events": "".join(json.dumps(ev, sort_keys=True, ensure_ascii=False) + "\n" for ev in events),
+        "log": sanitize_log(run.log or "", red),
+    }
+
+
+def canonical(record: dict) -> bytes:
+    return json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def seal(key: bytes, run_id: str, sha256: str) -> str:
+    return hmac.new(key, f"ferry-audit:{run_id}:{sha256}".encode(), hashlib.sha256).hexdigest()
+
+
+# ---- the store ---------------------------------------------------------------------------------
+
+class AuditExists(Exception):
+    """A record with this id is already stored; records are never replaced."""
+
+
+@dataclass
+class Stored:
+    id: str
+    data: bytes          # the canonical record bytes, as read back
+    sha256: str          # the hash stored at write time
+    mac: str
+    hash_ok: bool        # sha256(data) == sha256
+    mac_ok: bool | None  # seal matches under the service key (None: no key to check with)
+
+    @property
+    def intact(self) -> bool:
+        return self.hash_ok and self.mac_ok is not False
+
+    def record(self) -> dict:
+        return json.loads(self.data)
+
+
+class AuditStore:
+    """Append-only SQLite store. Bodies are zlib-compressed canonical JSON."""
+
+    def __init__(self, path: str | Path, key: bytes | None = None):
+        self.path = str(path)
+        self.key = key
+        self._lock = threading.Lock()
+        if self.path != ":memory:":
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        self._db.execute("PRAGMA journal_mode=WAL" if self.path != ":memory:" else "PRAGMA journal_mode=MEMORY")
+        with self._lock:
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS audit_runs (id TEXT PRIMARY KEY, repo TEXT NOT NULL,"
+                " change INTEGER, action TEXT NOT NULL, inventory TEXT NOT NULL, sha TEXT NOT NULL,"
+                " user TEXT, at REAL NOT NULL, verdict TEXT, sha256 TEXT NOT NULL, mac TEXT NOT NULL,"
+                " size INTEGER NOT NULL, body BLOB NOT NULL)")
+            self._db.execute("CREATE INDEX IF NOT EXISTS audit_runs_change ON audit_runs (repo, change, at)")
+            for op in ("UPDATE", "DELETE"):
+                self._db.execute(
+                    f"CREATE TRIGGER IF NOT EXISTS audit_runs_no_{op.lower()} BEFORE {op} ON audit_runs "
+                    f"BEGIN SELECT RAISE(ABORT, 'audit records are immutable'); END")
+
+    def put(self, record: dict) -> tuple[str, str]:
+        """Store a record; returns (id, sha256). Refuses an id that exists (AuditExists)."""
+        rid = str(record.get("id") or "")
+        if not RUN_ID_RE.match(rid):
+            raise ValueError(f"bad audit run id {rid!r}")
+        data = canonical(record)
+        sha = digest(data)
+        mac = seal(self.key, rid, sha) if self.key else ""
+        verdict = (record.get("result") or {}).get("verdict", "")
+        try:
+            with self._lock:
+                self._db.execute(
+                    "INSERT INTO audit_runs (id, repo, change, action, inventory, sha, user, at, verdict,"
+                    " sha256, mac, size, body) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (rid, record.get("repo") or "", record.get("change"), record.get("action") or "",
+                     record.get("inventory") or "", record.get("sha") or "", record.get("user"),
+                     float(record.get("at") or time.time()), verdict, sha, mac, len(data),
+                     zlib.compress(data, 6)))
+        except sqlite3.IntegrityError as e:
+            raise AuditExists(rid) from e
+        return rid, sha
+
+    def get(self, rid: str) -> Stored | None:
+        if not RUN_ID_RE.match(rid or ""):
+            return None
+        with self._lock:
+            row = self._db.execute("SELECT sha256, mac, body FROM audit_runs WHERE id = ?", (rid,)).fetchone()
+        if row is None:
+            return None
+        sha, mac, body = row
+        try:
+            data = zlib.decompress(body)
+        except zlib.error:
+            data = b""
+        hash_ok = digest(data) == sha
+        mac_ok = None if not self.key else hmac.compare_digest(mac or "", seal(self.key, rid, sha))
+        return Stored(rid, data, sha, mac, hash_ok, mac_ok)
+
+    def list(self, repo: str | None = None, change: int | None = None, limit: int = 200) -> list[dict]:
+        q = "SELECT id, repo, change, action, inventory, sha, user, at, verdict, sha256, size FROM audit_runs"
+        where, args = [], []
+        if repo:
+            where.append("repo = ?")
+            args.append(repo)
+        if change is not None:
+            where.append("change = ?")
+            args.append(change)
+        if where:
+            q += " WHERE " + " AND ".join(where)
+        q += " ORDER BY at DESC, rowid DESC LIMIT ?"  # same timestamp: insertion order
+        args.append(max(1, min(int(limit), 1000)))
+        with self._lock:
+            rows = self._db.execute(q, args).fetchall()
+        keys = ("id", "repo", "change", "action", "inventory", "sha", "user", "at", "verdict", "sha256", "size")
+        return [dict(zip(keys, r)) for r in rows]
+
+
+class AuditSink:
+    """What the engine records to: the store, the public base URL pages are linked at, the repo."""
+
+    def __init__(self, store: AuditStore, base_url: str, repo: str):
+        base_url = (base_url or "").rstrip("/")
+        if not re.fullmatch(r"https?://[A-Za-z0-9.\-]+(:[0-9]+)?(/[A-Za-z0-9._~\-/]*)?", base_url):
+            raise ValueError(f"FERRY_AUDIT_URL must be an http(s) base URL, not {base_url!r}")
+        self.store = store
+        self.base_url = base_url
+        self.base_path = urlsplit(base_url).path.rstrip("/")
+        self.repo = repo
+
+    def put(self, record: dict) -> tuple[str, str]:
+        return self.store.put(record)
+
+    def url(self, run_id: str) -> str:
+        return f"{self.base_url}/runs/{run_id}"
+
+
+# ---- access -------------------------------------------------------------------------------------
+
+@dataclass
+class AuditAuth:
+    """Who may read audit pages. `header`: a forward-auth proxy (authentik, oauth2-proxy with GitHub
+    org/OIDC, ...) in front of ferry sets the user header; requests without it are refused, and with
+    `groups` set, the groups header must name one of them. `off`: no check (local use only).
+
+    The header is only trustworthy when the proxy is the only way to reach the audit listener:
+    serve audit pages on their own port (FERRY_AUDIT_PORT) and let only the proxy reach it."""
+    mode: str = "header"
+    user_header: str = "x-authentik-username"
+    groups_header: str = "x-authentik-groups"
+    groups: tuple = ()
+
+    def check(self, headers) -> tuple[bool, str]:
+        """(allowed, who-or-reason)."""
+        if self.mode == "off":
+            return True, "anonymous (audit auth off)"
+        user = (headers.get(self.user_header) or "").strip()
+        if not user:
+            return False, "sign-in required"
+        if self.groups:
+            have = {g.strip() for g in re.split(r"[|,]", headers.get(self.groups_header) or "") if g.strip()}
+            if not have.intersection(self.groups):
+                return False, "not in an allowed group"
+        return True, user
+
+
+def parse_auth(mode: str | None, user_header: str | None, groups_header: str | None,
+               groups: str | None) -> AuditAuth:
+    mode = (mode or "header").strip().lower()
+    if mode not in ("header", "off"):
+        raise ValueError(f"FERRY_AUDIT_AUTH must be header or off, not {mode!r}")
+    return AuditAuth(mode=mode, user_header=(user_header or "x-authentik-username").strip().lower(),
+                     groups_header=(groups_header or "x-authentik-groups").strip().lower(),
+                     groups=tuple(g.strip() for g in (groups or "").split(",") if g.strip()))
+
+
+# ---- rendering ----------------------------------------------------------------------------------
+
+_CSS = """
+body{font:14px/1.45 system-ui,sans-serif;margin:0 auto;max-width:1200px;padding:1rem 1.5rem;color:#1d1d1f}
+h1{font-size:1.4rem}h2{font-size:1.2rem;border-bottom:1px solid #ddd;padding-bottom:.2rem;margin-top:2rem}
+h3{font-size:1.05rem}h4{font-size:1rem}
+pre{background:#f6f8fa;padding:.6rem;overflow:auto;font:12px/1.4 ui-monospace,monospace;white-space:pre}
+code{font:12px ui-monospace,monospace;background:#f6f8fa;padding:0 .2rem}
+table{border-collapse:collapse;margin:.5rem 0}td,th{border:1px solid #ddd;padding:.2rem .5rem;text-align:left;vertical-align:top}
+details{margin:.3rem 0}summary{cursor:pointer}
+.hdr td:first-child{font-weight:600;white-space:nowrap}.bad{color:#b00020;font-weight:600}.ok{color:#137333}
+.s-changed{color:#b06000}.s-failed,.s-unreachable{color:#b00020}.s-ok{color:#137333}.s-skipped{color:#666}
+.add{color:#137333}.del{color:#b00020}.hunk{color:#6f42c1}
+"""
+
+
+def _e(s) -> str:
+    return html.escape("" if s is None else str(s), quote=True)
+
+
+def _inline_md(text: str) -> str:
+    out = _e(text)
+    out = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", out)
+    out = re.sub(r"`([^`]+)`", r"<code>\1</code>", out)
+    out = re.sub(r"(?<![\w*])_(.+?)_(?![\w*])", r"<em>\1</em>", out)
+    return out
+
+
+def _diff_html(text: str) -> str:
+    lines = []
+    for line in text.splitlines():
+        cls = ("hunk" if line.startswith("@@") else "add" if line.startswith("+") and not line.startswith("+++")
+               else "del" if line.startswith("-") and not line.startswith("---") else "")
+        lines.append(f'<span class="{cls}">{_e(line)}</span>' if cls else _e(line))
+    return "<pre>" + "\n".join(lines) + "</pre>"
+
+
+def markdown_html(md: str) -> str:
+    """The small Markdown subset report.full(plain=True) writes: headings, ``` fences, pipe tables,
+    bullet lists, paragraphs, **bold**, `code`, _em_. Everything is escaped first."""
+    out: list[str] = []
+    lines = md.splitlines()
+    i = 0
+    para: list[str] = []
+
+    def flush():
+        if para:
+            out.append("<p>" + "<br>".join(_inline_md(p) for p in para) + "</p>")
+            para.clear()
+
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("```"):
+            flush()
+            lang = line[3:].strip()
+            j = i + 1
+            body = []
+            while j < len(lines) and not lines[j].startswith("```"):
+                body.append(lines[j])
+                j += 1
+            out.append(_diff_html("\n".join(body)) if lang == "diff" else "<pre>" + _e("\n".join(body)) + "</pre>")
+            i = j + 1
+            continue
+        m = re.match(r"^(#{1,4}) (.*)$", line)
+        if m:
+            flush()
+            level = min(len(m.group(1)) + 1, 5)  # the page's own h1 is the header
+            out.append(f"<h{level}>{_inline_md(m.group(2))}</h{level}>")
+            i += 1
+            continue
+        if line.startswith("|"):
+            flush()
+            rows = []
+            while i < len(lines) and lines[i].startswith("|"):
+                cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                if not all(re.fullmatch(r"-+", c) for c in cells if c):
+                    rows.append(cells)
+                i += 1
+            if rows:
+                head, *rest = rows
+                out.append("<table><tr>" + "".join(f"<th>{_inline_md(c)}</th>" for c in head) + "</tr>"
+                           + "".join("<tr>" + "".join(f"<td>{_inline_md(c)}</td>" for c in r) + "</tr>" for r in rest)
+                           + "</table>")
+            continue
+        if line.startswith("- "):
+            flush()
+            items = []
+            while i < len(lines) and lines[i].startswith("- "):
+                items.append(f"<li>{_inline_md(lines[i][2:])}</li>")
+                i += 1
+            out.append("<ul>" + "".join(items) + "</ul>")
+            continue
+        if not line.strip():
+            flush()
+        else:
+            para.append(line)
+        i += 1
+    flush()
+    return "\n".join(out)
+
+
+def _when(at) -> str:
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(float(at)))
+    except (TypeError, ValueError):
+        return ""
+
+
+def _page(title: str, body: str) -> str:
+    return (f"<!doctype html><html lang=en><head><meta charset=utf-8><meta name=robots content=noindex>"
+            f"<meta name=viewport content='width=device-width,initial-scale=1'><title>{_e(title)}</title>"
+            f"<style>{_CSS}</style></head><body>{body}</body></html>")
+
+
+def render_run(stored: Stored, base: str = "") -> str:
+    """The audit page: header, roll-up, then Full output (every task result per host with its whole
+    diff, then the raw events and stdout). Rendered from the stored bytes on every request."""
+    try:
+        rec = stored.record()
+    except ValueError:
+        rec = {}
+    if not stored.hash_ok:
+        integrity = ('<span class=bad>MISMATCH: the stored record does not hash to this value; '
+                     'it was changed after ferry wrote it</span>')
+    elif stored.mac_ok is False:
+        integrity = ('<span class=bad>SEAL MISMATCH: the record matches its hash, but the hash is not sealed '
+                     "by this ferry's key (the row was rewritten, or the webhook secret changed since)</span>")
+    else:
+        integrity = ('<span class=ok>verified</span>: the stored record hashes to this value'
+                     + ("" if stored.mac_ok is None else " and its seal matches"))
+    res = rec.get("result") or {}
+    change = rec.get("change")
+    change_cell = _e(f"#{change}" if change is not None else "")
+    if rec.get("change_url") and re.match(r"^https?://", str(rec["change_url"])):
+        change_cell = f'<a href="{_e(rec["change_url"])}">{change_cell}</a>'
+    index = f'{base}/runs?{urlencode({"repo": rec.get("repo") or "", "change": change if change is not None else ""})}'
+    rows = [
+        ("Run", f'<code>{_e(stored.id)}</code> · <a href="{_e(index)}">all runs for this change</a>'),
+        ("Action", _e(rec.get("action"))),
+        ("Repository", _e(rec.get("repo"))),
+        ("Change", change_cell),
+        ("Commit", f'<code>{_e(rec.get("sha"))}</code>'),
+        ("Inventory", _e(rec.get("inventory"))),
+        ("Limit", _e(rec.get("limit") or "none") + (f' (ran with <code>{_e(rec.get("run_limit"))}</code>)'
+                                                     if rec.get("run_limit") else "")),
+        ("Tags", _e(", ".join(f"{k} {v}" for k, v in (("tags", rec.get("tags")), ("skip-tags", rec.get("skip_tags"))) if v)
+                    or "all")),
+        ("Triggered by", _e(rec.get("user"))),
+        ("When", _e(_when(rec.get("at")))),
+        ("Result", _inline_md(res.get("verdict") or "") + f' (ansible rc {_e(rec.get("rc"))})'),
+        ("Trace", f'<code>{_e(rec.get("trace_id") or "none")}</code>'),
+        ("ferry", _e(rec.get("ferry_version"))),
+        ("sha256", f'<code>{_e(stored.sha256)}</code><br>{integrity}'),
+    ]
+    if rec.get("job_url") and re.match(r"^https?://", str(rec["job_url"])):
+        rows.insert(-3, ("Job", f'<a href="{_e(rec["job_url"])}">{_e(rec["job_url"])}</a>'))
+    title = f'ferry {rec.get("action", "")}: {rec.get("inventory", "")} @ {str(rec.get("sha", ""))[:8]}'
+    parts = [f"<h1>{_e(title)}</h1>",
+             '<table class=hdr>' + "".join(f"<tr><td>{k}</td><td>{v}</td></tr>" for k, v in rows) + "</table>",
+             f'<p>Downloads: <a href="{base}/runs/{stored.id}/record.json">record.json</a> (the bytes the sha256 is of) · '
+             f'<a href="{base}/runs/{stored.id}/events.jsonl">events.jsonl</a> · '
+             f'<a href="{base}/runs/{stored.id}/output.txt">output.txt</a></p>',
+             '<h2 id=rollup>Roll-up</h2>', markdown_html(rec.get("rollup") or "")]
+
+    parts.append('<h2 id=full-output>Full output</h2>')
+    hosts = rec.get("hosts") or {}
+    by_host: dict[str, list[dict]] = {}
+    for r in rec.get("results") or []:
+        by_host.setdefault(r.get("host") or "", []).append(r)
+    total = sum(len(v) for v in by_host.values())
+    parts.append(f"<p>{total} task result(s) on {len(by_host)} host(s), in run order per host. Nothing is cut.</p>")
+    for host in sorted(set(by_host) | set(hosts)):
+        results = by_host.get(host, [])
+        h = hosts.get(host) or {}
+        counts = ", ".join(f"{k} {h[k]}" for k in ("ok", "changed", "failed", "skipped") if h.get(k))
+        state = h.get("state") or ""
+        open_ = " open" if state in ("failed", "unreachable", "blocked") else ""
+        parts.append(f'<details{open_}><summary><strong>{_e(host)}</strong> · <span class="s-{_e(state)}">{_e(state)}</span>'
+                     f'{" · " + _e(counts) if counts else ""} · {len(results)} result(s)</summary>')
+        if h.get("blocked"):
+            parts.append(f"<p>Blocked: {_e(h['blocked'])}</p>")
+        for r in results:
+            name = (f"{r.get('role')}: " if r.get("role") else "") + str(r.get("task") or "")
+            parts.append(f'<div><span class="s-{_e(r.get("status"))}">{_e(r.get("status"))}</span>: {_e(name)}'
+                         + (f' → <code>{_e(r["target"])}</code>' if r.get("target") else "") + "</div>")
+            if r.get("diff"):
+                parts.append(_diff_html(r["diff"]))
+            if r.get("msg"):
+                parts.append("<pre>" + _e(r["msg"]) + "</pre>")
+        parts.append("</details>")
+    events = rec.get("events") or ""
+    log = rec.get("log") or ""
+    parts.append(f'<h3 id=raw-events>Raw events (ferry_events JSON lines, {events.count(chr(10))} lines)</h3>'
+                 f'<details><summary>show</summary><pre>{_e(events)}</pre></details>')
+    parts.append(f'<h3 id=raw-output>Raw ansible-playbook output ({log.count(chr(10))} lines)</h3>'
+                 f'<details><summary>show</summary><pre>{_e(log)}</pre></details>')
+    return _page(title, "\n".join(parts))
+
+
+def render_index(rows: list[dict], repo: str | None, change: int | None, base: str = "") -> str:
+    what = " ".join(x for x in (repo or "", f"#{change}" if change is not None else "") if x) or "all"
+    body = [f"<h1>ferry audit trail: {_e(what)}</h1>"]
+    if not rows:
+        body.append("<p>No runs recorded.</p>")
+    else:
+        body.append("<table><tr><th>when</th><th>action</th><th>inventory</th><th>change</th><th>commit</th>"
+                    "<th>by</th><th>result</th><th>run</th></tr>")
+        for r in rows:
+            body.append(f"<tr><td>{_e(_when(r['at']))}</td><td>{_e(r['action'])}</td><td>{_e(r['inventory'])}</td>"
+                        f"<td>{_e('' if r['change'] is None else '#' + str(r['change']))}</td><td><code>{_e(r['sha'][:8])}</code></td>"
+                        f"<td>{_e(r['user'])}</td><td>{_inline_md(r['verdict'] or '')}</td>"
+                        f'<td><a href="{base}/runs/{quote(r["id"])}">{_e(r["id"])}</a></td></tr>')
+        body.append("</table>")
+    return _page(f"ferry audit: {what}", "\n".join(body))

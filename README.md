@@ -75,6 +75,7 @@ against your own repository, start with [Drivers](docs/drivers.md).
 | [Security model](docs/security.md) | Trust boundaries, threat model, the decisions behind them, known limits |
 | [Reporting a vulnerability](SECURITY.md) | How to report security problems privately, supported versions |
 | [Configuration reference](docs/configuration.md) | `ferry.yaml` keys, environment variables, CLI flags, HTTP endpoints |
+| [Audit pages](docs/audit.md) | Permanent, immutable plan/apply records served by `ferry serve`; integrity, access, storage |
 | [Operations](docs/operations.md) | Runbooks: freeze applies, stuck locks, backups, metrics, alerts, upgrades |
 | [Troubleshooting](docs/troubleshooting.md) | Refusal messages and what to do about them |
 | [Development](docs/development.md) | Tests, the local lab, merging and releasing |

@@ -6,6 +6,9 @@
 - [practices.md](practices.md): how to change, test, merge, release; image CI
 - `tmp/`: session scratch (git-ignored)
 
+Audit pages (#152): `src/ferry/audit.py` (store, record, renderer, auth), served by `service.py`
+(`_audit_get`, `make_audit_handler`), recorded by `Engine._audit`; docs/audit.md.
+
 User-facing behavior is in `docs/` (map in the top-level README): gates, locks and drift in
 `docs/concepts.md`, the threat model in `docs/security.md`, settings in `docs/configuration.md`.
 Rules for coding agents are in the top-level `AGENTS.md`.
