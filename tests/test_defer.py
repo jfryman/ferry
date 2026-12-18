@@ -208,3 +208,15 @@ def test_real_ansible_guard_defers(tmp_path, fact):
     assert run.deferred["busy"] == {"reasons": ["flag a set"], "until": "2026-12-19T03:10:00Z"}
     assert run.hosts["free"].state == "ok" and run.clean
     assert "never reported" not in json.dumps(run.events)  # only the defer fact leaves the host
+
+
+def test_apply_refused_when_every_host_is_deferred(env):  # noqa: F811
+    cfg, vcs, locks, clock, make = env
+    vcs.add_cr(1, SHA, author="pip", files=["roles/chrony/tasks/main.yml"])
+    vcs.approvals[1] = ["james"]
+    eng, _ = make(([*guard("voron", {"reasons": ["busy"]}), ev_stats(voron=stats())], 2))
+    assert eng.plan(1, SHA, "pip").ok
+    eng, runner = make()
+    out = eng.apply(1, SHA, "james")
+    assert not out.ok and runner.requests == []
+    assert "every planned host is deferred" in vcs.notes[1][-1].body

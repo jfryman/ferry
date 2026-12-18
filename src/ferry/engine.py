@@ -514,6 +514,11 @@ class Engine:
                 reasons.append(f"latest plan is for `{str(plan.get('sha'))[:8]}`, not the MR head `{cr.head_sha[:8]}`: re-run the plan")
             if plan.get("config") != self.cfg.digest():
                 reasons.append("ferry.yaml changed since the plan: re-run the plan")
+            deferred = plan.get("deferred") if isinstance(plan.get("deferred"), dict) else {}
+            if deferred and len(deferred) >= int((plan.get("counts") or {}).get("hosts", 0) or 0):
+                # #154: nothing left to apply; ansible would refuse an empty limit anyway.
+                reasons.append(f"every planned host is deferred ({', '.join(f'`{h}`' for h in sorted(deferred))}): "
+                               "plan again once they're free")
             if rules.require_clean_plan and not plan.get("clean"):
                 reasons.append("latest plan was not clean (failed, unreachable or blocked hosts); if a host "
                                "is down on purpose, plan without it: `/ferry plan --limit 'all:!HOST'`")
