@@ -63,7 +63,8 @@ class Scope:
 
     def describe(self) -> str:
         if self.resolved_empty:
-            return "no hosts (the changed plays' host patterns match no host in this inventory)"
+            what = "the changed plays' host patterns" if self.everything else ", ".join(sorted(self.patterns))
+            return f"no hosts ({what} match no host in this inventory)"
         if self.everything:
             return "all hosts"
         if self.empty:

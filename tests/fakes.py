@@ -115,8 +115,8 @@ class FakeRunner:
 
     def run(self, req: RunRequest) -> RunResult:
         self.requests.append(req)
-        lines, rc = self.queue.pop(0) if self.queue else ([ev_stats()], 0)
-        return parse_events(lines, self.busy_marker, rc=rc)
+        lines, rc, *tail = self.queue.pop(0) if self.queue else ([ev_stats()], 0)
+        return parse_events(lines, self.busy_marker, rc=rc, log_tail=tail[0] if tail else "")
 
 
 def resolve_run(limit_hosts, scope_hosts, rc=0):
