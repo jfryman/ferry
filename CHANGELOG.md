@@ -4,6 +4,14 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-18
+
+### Fixed
+
+- The report shows task names without the `role : ` prefix Ansible adds to a role's tasks, so a change
+  reads `sshd: Hardening drop-in`, not `sshd: sshd : Hardening drop-in` (#149).
+- The GitLab upload of the full report no longer repeats its verdict above the title.
+
 ## [0.14.0] - 2026-12-18
 
 No marker, API or state DB changes. `report:` is not part of the config digest: plans made before the
@@ -577,7 +585,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.14.1...HEAD
+[0.14.1]: https://github.com/jfryman/ferry/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/jfryman/ferry/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/jfryman/ferry/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/jfryman/ferry/compare/v0.12.0...v0.12.1

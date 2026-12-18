@@ -341,3 +341,14 @@ def test_engine_links_the_full_report_or_keeps_details_in_the_comment(env, fail)
         assert name == "ferry plan (homelab)" and title.startswith("✅ plan is clean")
         assert "Set motd" in text and "## Task results by host" in text
     assert "**Expected** (from `ferry-expect:`): roles `base`" in body
+
+
+def test_the_role_prefix_ansible_puts_on_task_names_is_dropped():
+    lines = [json.dumps({"type": "result", "host": "h1", "task": "sshd : Hardening drop-in", "role": "sshd",
+                         "status": "changed", "diff": [], "groups": ["all"]}),
+             json.dumps({"type": "stats", "hosts": {"h1": {"changed": 1}}})]
+    run = parse_events(lines, "B")
+    rep = report.build(run, None, [], RED)
+    assert rep.changes[0].task == "Hardening drop-in" and rep.changes[0].label == "sshd: Hardening drop-in"
+    full = report.full(rep, "t", RED)
+    assert "changed: Hardening drop-in (sshd)" in full
