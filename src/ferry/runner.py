@@ -102,10 +102,21 @@ class AnsibleRunner:
         env.pop(CREDS_DIR_ENV, None)
         return env
 
-    def _collect(self, lines: Iterable[str], tail: list[str]) -> None:
+    # The whole output is kept for the audit record (#152); past this many characters the rest is
+    # dropped with a note (memory bound for a runaway play, far above any real run).
+    MAX_LOG_CHARS = 64 * 1024 * 1024
+
+    def _collect(self, lines: Iterable[str], tail: list[str], full: list[str] | None = None) -> None:
+        size = 0
         for line in lines:
             shown = self.echo(line) if self.echo else line
             print(shown or "", end="", flush=True)  # the human log stays in the CI job output
+            if full is not None:
+                if size + len(line) <= self.MAX_LOG_CHARS:
+                    full.append(line)
+                elif size <= self.MAX_LOG_CHARS:
+                    full.append(f"\nferry: output past {self.MAX_LOG_CHARS} characters not kept\n")
+                size += len(line)
             tail.append(line)
             if len(tail) > 40:
                 tail.pop(0)
@@ -139,15 +150,17 @@ class AnsibleRunner:
                 timer.daemon = True
                 timer.start()
             tail: list[str] = []
+            full: list[str] = []
             assert proc.stdout is not None
             try:
-                self._collect(proc.stdout, tail)
+                self._collect(proc.stdout, tail, full)
                 rc = proc.wait()
             finally:
                 if timer:
                     timer.cancel()
             if timed_out.is_set():
                 tail.append(f"\nferry: killed after {self.timeout:.0f}s (job timeout)\n")
+                full.append(tail[-1])
                 rc = rc if rc else -signal.SIGKILL
             with tracing.span("ferry.results.parse"):
-                return parse_file(events, self.busy_marker, rc=rc, log_tail="".join(tail))
+                return parse_file(events, self.busy_marker, rc=rc, log_tail="".join(tail), log="".join(full))

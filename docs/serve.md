@@ -395,7 +395,8 @@ Without the permission, ferry logs once and carries on without statuses until it
 
 ## HTTP endpoints and edge routing
 
-The service has one listener. All paths are on the same port.
+The service has one listener, plus an optional second one for [audit pages](audit.md)
+(`FERRY_AUDIT_PORT`). Without it, all paths are on the same port.
 
 | Path | Method | Authentication | Purpose |
 |---|---|---|---|
@@ -407,6 +408,8 @@ The service has one listener. All paths are on the same port.
 | `/healthz` | GET | None | Queue depth, the last job, and the switches |
 | `/metrics` | GET | None | Prometheus metrics |
 | `/jobs` | GET | None | Job history, `?limit=N` (default 50, at most 200) |
+| `/runs/{id}` | GET | Forward-auth proxy header | An [audit page](audit.md) (with `FERRY_AUDIT_DB`); `/runs/{id}/record.json`, `events.jsonl`, `output.txt` |
+| `/runs?repo=&pr=` | GET | Forward-auth proxy header | Every recorded run of a change |
 
 **`/healthz`, `/metrics` and `/jobs` are unauthenticated.** They contain no secrets and no error
 text, but they are internal. Never route them publicly. Scrape them from inside the private
@@ -418,8 +421,11 @@ At the public edge, allow only:
 - `GET /api/version` for credential-free compatibility discovery.
 - `POST /api/runs` and `POST /api/runs/{id}/lease|finish`, if operators reach the service that way.
 
-Deny every other path and method. Do not expose the backend port directly. The service has no
-second listener, so the split has to be enforced in your ingress or reverse proxy. The Nomad
+Audit pages (`/runs`) go only through your login proxy, best on their own listener
+(`FERRY_AUDIT_PORT`) that nothing else can reach; see [audit pages](audit.md#access).
+
+Deny every other path and method. Do not expose the backend port directly. The split has to be
+enforced in your ingress or reverse proxy. The Nomad
 example has an explicit path allowlist.
 
 ## Deployment examples

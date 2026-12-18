@@ -245,6 +245,10 @@ semantics apply, and a writer can skip guard tasks. See [task selection](concept
   `/jobs` off public routes.
 - **One instance.** The lock store is a single SQLite file. Losing it frees every lock.
 - **Redaction is pattern-based.** It cannot recognise a transformed secret. Use `no_log`.
+- **Audit pages trust a proxy header.** Anyone who can reach the audit listener without the proxy
+  can set it. Use `FERRY_AUDIT_PORT` and let only the proxy reach that port. Someone with write
+  access to the audit file can drop its triggers; the hash, the seal and the signed comment marker
+  make a change visible, they don't prevent it. See [audit pages](audit.md).
 
 ## Repository-managed host trust
 

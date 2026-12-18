@@ -50,6 +50,11 @@ class RunResult:
     hosts: dict[str, HostResult] = field(default_factory=dict)
     changes: list[TaskChange] = field(default_factory=list)
     log_tail: str = ""
+    # The whole ansible-playbook output (#152, the audit page's raw output), unredacted: redact before
+    # showing or storing it. log_tail stays the short excerpt the comment uses.
+    log: str = ""
+    # Every ferry_events event of the run, in order (#152, the audit page's full output). Unredacted.
+    events: list[dict] = field(default_factory=list)
     # msg of an ok result whose task ferry shipped and named `ferry_...` (limits.RESOLVE_TASK), by task.
     values: dict[str, object] = field(default_factory=dict)
     # Timing only, for trace spans (tracing.ansible_spans): play/task starts, each result's task,
@@ -78,8 +83,8 @@ class RunResult:
         }
 
 
-def parse_events(lines, busy_marker: str, rc: int = 0, log_tail: str = "") -> RunResult:
-    run = RunResult(rc=rc, log_tail=log_tail)
+def parse_events(lines, busy_marker: str, rc: int = 0, log_tail: str = "", log: str = "") -> RunResult:
+    run = RunResult(rc=rc, log_tail=log_tail, log=log)
 
     def host(name: str) -> HostResult:
         if name not in run.hosts:
@@ -91,6 +96,8 @@ def parse_events(lines, busy_marker: str, rc: int = 0, log_tail: str = "") -> Ru
         if not line:
             continue
         ev = json.loads(line)
+        if isinstance(ev, dict):
+            run.events.append(ev)
         kind = ev.get("type")
         if kind in ("play", "task"):
             run.timeline.append({k: ev.get(k) for k in ("type", "t", "play", "task", "action", "role", "handler")})
@@ -149,9 +156,9 @@ def parse_events(lines, busy_marker: str, rc: int = 0, log_tail: str = "") -> Ru
     return run
 
 
-def parse_file(path: Path, busy_marker: str, rc: int = 0, log_tail: str = "") -> RunResult:
+def parse_file(path: Path, busy_marker: str, rc: int = 0, log_tail: str = "", log: str = "") -> RunResult:
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
-    return parse_events(lines, busy_marker, rc=rc, log_tail=log_tail)
+    return parse_events(lines, busy_marker, rc=rc, log_tail=log_tail, log=log)
 
 
 def _as_lines(value) -> list[str]:

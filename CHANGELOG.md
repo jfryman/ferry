@@ -4,6 +4,23 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-18
+
+### Added
+
+- Audit pages (#152): with `FERRY_AUDIT_DB` + `FERRY_AUDIT_URL`, `ferry serve` stores every plan and
+  apply as an immutable record and serves it at `/runs/<id>`, linked from the comment
+  ("🔒 Audit: …"). The page has the header (repo, change, commit, inventory, limit, who, when,
+  result, trace id, ferry version, sha256), the roll-up (the full report), then the full output:
+  every task result of every host with its whole diff, the raw events and the raw ansible-playbook
+  output (also as plain-text downloads). `/runs?repo=&pr=` lists a change's runs. Records are
+  insert-only (SQLite triggers refuse UPDATE/DELETE), hashed (sha256 of the canonical JSON, served
+  as `record.json`), sealed with a key derived from the webhook secret, and pinned by the comment's
+  signed marker (`audit: {id, sha256}`). Access goes through a forward-auth proxy header
+  (`FERRY_AUDIT_AUTH`, `_USER_HEADER`, `_GROUPS_HEADER`, `_GROUPS`), optionally on its own listener
+  (`FERRY_AUDIT_PORT`). See docs/audit.md (#152).
+- Runners keep the whole ansible-playbook output and every callback event of a run (for the record).
+
 ## [0.14.3] - 2026-12-18
 
 ### Fixed
@@ -605,7 +622,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.14.3...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/jfryman/ferry/compare/v0.14.3...v0.15.0
 [0.14.3]: https://github.com/jfryman/ferry/compare/v0.14.2...v0.14.3
 [0.14.2]: https://github.com/jfryman/ferry/compare/v0.14.1...v0.14.2
 [0.14.1]: https://github.com/jfryman/ferry/compare/v0.14.0...v0.14.1

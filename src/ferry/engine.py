@@ -7,6 +7,7 @@ Config, a VCSBackend, a LockStore and a Runner, then call one method.
 from __future__ import annotations
 
 import json
+import logging
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -19,6 +20,8 @@ from .results import RunResult
 from .runner import PLAYBOOK_DIR, RunRequest, Runner
 from .sanitize import Redactor
 from .vcs.base import VCSBackend, is_not_found
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -63,6 +66,7 @@ class Engine:
         marker_key: bytes | None = None,
         pushers=None,
         config_from_default_branch: bool = False,
+        audit=None,
     ):
         self.cfg = cfg
         self.repo = Path(repo_dir)
@@ -86,6 +90,8 @@ class Engine:
         # `cfg` is the default branch's ferry.yaml and `repo_dir` the change's head (ferry serve): a
         # head ferry.yaml that differs only in display settings (`report`) then doesn't widen scope.
         self.config_from_default_branch = config_from_default_branch
+        # #152: where plans and applies are recorded as permanent audit pages (audit.AuditSink), or None.
+        self.audit = audit
 
     # ---- helpers -------------------------------------------------------------------------------
 
@@ -123,15 +129,23 @@ class Engine:
             with tracing.span("ferry.comment", {"ferry.comment.chars": len(body)}):
                 self.vcs.post_note(cr_id, body)
 
-    def _report(self, action: str, cr, inventory: str, sha: str, sc, run: RunResult) -> dict:
+    def _report(self, action: str, cr, inventory: str, sha: str, sc, run: RunResult,
+                user: str = "", meta: dict | None = None, cr_id: int | None = None) -> dict:
         """The change-first report (#146) and, when the backend can publish one, the full report next
         to the comment. Returns render kwargs: rep, report_link, budget. Publishing is best effort: a
-        failure keeps the details in the comment (up to max_comment_chars) and says why."""
-        explicit = report_mod.parse_expect(getattr(cr, "description", "") or "")
+        failure keeps the details in the comment (up to max_comment_chars) and says why.
+        #152: with an audit sink, the run is first stored as a permanent audit page; the comment links
+        it and `meta` (the signed marker) records its id and sha256."""
+        explicit = report_mod.parse_expect(getattr(cr, "description", "") or "") if cr is not None else None
         rep = report_mod.build(run, sc, self.cfg.report.classes, self.red, explicit)
         out = {"rep": rep, "report_link": "", "budget": self.cfg.max_comment_chars}
+        if self.audit is not None:
+            audit_link = self._audit(action, cr, cr_id, inventory, sha, sc, run, rep, user, meta or {})
+            if audit_link:
+                out["audit_link"] = audit_link
+                out["budget"] = min(self.cfg.report.comment_chars, self.cfg.max_comment_chars)
         publish = getattr(self.vcs, "publish_report", None)
-        if not self.cfg.report.publish or not callable(publish):
+        if cr is None or not self.cfg.report.publish or not callable(publish):
             return out
         name = f"ferry {action} ({inventory})"
         title = report_mod.verdict(rep, action).replace("**", "")
@@ -148,6 +162,35 @@ class Engine:
             out["report_link"] = f"[{name}]({url})"
             out["budget"] = min(self.cfg.report.comment_chars, self.cfg.max_comment_chars)
         return out
+
+    def _audit(self, action: str, cr, cr_id, inventory: str, sha: str, sc, run: RunResult, rep, user: str,
+               meta: dict) -> str:
+        """Store the run's audit record (#152). Returns the comment's link text, or a note on failure:
+        the comment still goes out, and says the record is missing."""
+        from . import __version__
+        from . import audit as audit_mod
+        rid = audit_mod.new_run_id(self.clock())
+        heading = f"ferry {action}: {inventory} @ {sha[:8]}"
+        try:
+            with tracing.span("ferry.audit", {"ferry.inventory": inventory}):
+                record = audit_mod.build_record(
+                    run_id=rid, action=action, repo=self.audit.repo,
+                    change=cr.id if cr is not None else cr_id, sha=sha, inventory=inventory, user=user,
+                    at=float(meta.get("at") or self.clock()),
+                    result={"verdict": report_mod.verdict(rep, action), "clean": run.clean, "counts": run.counts()},
+                    rollup=report_mod.full(rep, heading, self.red, sc, plain=True, action=action),
+                    run=run, red=self.red, limit=meta.get("user_limit"),
+                    run_limit=meta.get("run_limit") or meta.get("limit"),
+                    tags=meta.get("tags"), skip_tags=meta.get("skip_tags"), trace_id=tracing.trace_id(),
+                    version=__version__, job_url=self.job_url,
+                    change_url=getattr(cr, "web_url", "") if cr is not None else "")
+                rid, digest = self.audit.put(record)
+        except Exception as e:  # noqa: BLE001 - the comment must still go out
+            log.warning("audit record for %s %s @ %s not stored: %s", action, inventory, sha[:8], type(e).__name__)
+            return f"_not recorded ({inline_reason(type(e).__name__)})_"
+        meta["audit"] = {"id": rid, "sha256": digest}
+        url = self.audit.url(rid)
+        return f"[{url}]({url})" if _SAFE_URL(url) else f"`{rid}`"
 
     def _refuse(self, action: str, cr_id: int, inventory: str, sha: str, reasons: list[str]) -> Outcome:
         body = render.refusal_comment(action, inventory, sha, reasons, self.red)
@@ -358,7 +401,7 @@ class Engine:
         body = render.plan_comment(inv.name, sha, sc, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
                                    warnings=warnings, marker_key=self.marker_key, excluded=excluded,
                                    trace_id=tracing.trace_id(), **self._apply_how(),
-                                   **self._report("plan", cr, inv.name, sha, sc, run))
+                                   **self._report("plan", cr, inv.name, sha, sc, run, user, meta))
         self._post(cr_id, body)
         return Outcome(run.clean, "plan", run=run, note_body=body, extra=meta)
 
@@ -551,7 +594,8 @@ class Engine:
             sc = self.scope_for(self.vcs.changed_files(cr_id), inv.name)
         except Exception:  # noqa: BLE001 - only the report's "expected" needs these; apply already ran
             cr, sc = None, None
-        extra = self._report("apply", cr, inv.name, sha, sc, run) if cr is not None else {}
+        extra = (self._report("apply", cr, inv.name, sha, sc, run, user, meta, cr_id)
+                 if cr is not None or self.audit is not None else {})
         body = render.apply_comment(inv.name, sha, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
                                     marker_key=self.marker_key, trace_id=tracing.trace_id(), scope=sc, **extra)
         self._post(cr_id, body)

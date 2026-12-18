@@ -510,7 +510,7 @@ def _change_line(ch: Change, report: Report, red: Redactor) -> tuple[str, str]:
 
 
 def comment(report: Report, head: str, tail: str, budget: int, red: Redactor, scope_md: str,
-            report_link: str = "", action: str = "plan") -> str:
+            report_link: str = "", action: str = "plan", audit_link: str = "") -> str:
     """The short comment: verdict, Unexpected first, the deduped expected changes (collapsed),
     cohorts, scope, the link to the full report. Within `budget` characters, tail included."""
     top = [head, verdict(report, action)]
@@ -519,7 +519,8 @@ def comment(report: Report, head: str, tail: str, budget: int, red: Redactor, sc
         top.append(cl)
     src = "from this change's files" if report.expect.source == "derived" else "from `ferry-expect:`"
     top.append(f"**Expected** ({src}): {report.expect.describe()}")
-    link = f"📄 **Full report:** {report_link}" if report_link else ""
+    link = " · ".join(x for x in (f"🔒 **Audit:** {audit_link}" if audit_link else "",
+                                   f"📄 **Full report:** {report_link}" if report_link else "") if x)
     cohorts = cohort_line(report)
     fixed = "\n\n".join(top) + "\n\n" + "\n\n".join(x for x in (cohorts, scope_md, link) if x) + tail
     room = max(budget - len(fixed) - 300, 1000)

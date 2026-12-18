@@ -156,6 +156,7 @@ def plan_comment(
     warnings: list[str] | tuple[str, ...] = (), marker_key: bytes | None = None,
     excluded: list[str] | tuple[str, ...] = (), trace_id: str | None = None,
     rep: "report_mod.Report | None" = None, report_link: str = "", budget: int | None = None,
+    audit_link: str = "",
 ) -> str:
     """The plan comment (#146): verdict, Unexpected first, deduplicated changes, cohorts, scope, and a
     link to the full report when one was published. `budget`: the comment's size target (defaults to
@@ -188,7 +189,7 @@ def plan_comment(
         head += "\n\nansible-playbook failed before any host ran:\n\n" + _fence((red.text(run.log_tail) or "")[-2000:])
     scope_md = report_mod.scope_line(scope, red, limit_md)
     limit_chars = min(budget or max_chars, max_chars)
-    body = report_mod.comment(rep, head, "", limit_chars - len(tail), red, scope_md, report_link, "plan")
+    body = report_mod.comment(rep, head, "", limit_chars - len(tail), red, scope_md, report_link, "plan", audit_link)
     return _bounded(body, tail, max_chars)
 
 
@@ -203,7 +204,7 @@ def _bounded(text: str, tail: str, max_chars: int) -> str:
 def apply_comment(inventory: str, sha: str, run: RunResult, meta: dict, red: Redactor, max_chars: int,
                   job_url: str = "", marker_key: bytes | None = None, trace_id: str | None = None,
                   rep: "report_mod.Report | None" = None, report_link: str = "", budget: int | None = None,
-                  scope: Scope | None = None) -> str:
+                  scope: Scope | None = None, audit_link: str = "") -> str:
     ok = run.clean
     head = f"### ferry apply: `{inventory}` @ `{sha[:8]}` {'✅ applied' if ok else '❌ apply had failures'}"
     head += task_selection(meta, red)
@@ -218,7 +219,7 @@ def apply_comment(inventory: str, sha: str, run: RunResult, meta: dict, red: Red
     if rep is None:
         rep = report_mod.build(run, scope, [], red)
     limit_chars = min(budget or max_chars, max_chars)
-    body = report_mod.comment(rep, head, "", limit_chars - len(tail), red, "", report_link, "apply")
+    body = report_mod.comment(rep, head, "", limit_chars - len(tail), red, "", report_link, "apply", audit_link)
     return _bounded(body, tail, max_chars)
 
 
