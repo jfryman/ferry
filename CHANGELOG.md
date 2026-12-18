@@ -4,6 +4,16 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-18
+
+### Fixed
+
+- A change whose ferry.yaml differs from the default branch's only in display settings (`report`)
+  no longer plans every host: under `ferry serve`, ferry.yaml then counts as ignored for scope
+  ("only display settings (report) changed"), so a docs-and-report change is a no-op plan (#150).
+  Any other difference, or a ferry.yaml that doesn't load, still plans everything. The CI driver
+  reads ferry.yaml from the change itself and keeps the old behaviour.
+
 ## [0.14.1] - 2026-12-18
 
 ### Fixed
@@ -585,7 +595,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.14.1...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.14.2...HEAD
+[0.14.2]: https://github.com/jfryman/ferry/compare/v0.14.1...v0.14.2
 [0.14.1]: https://github.com/jfryman/ferry/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/jfryman/ferry/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/jfryman/ferry/compare/v0.12.1...v0.13.0

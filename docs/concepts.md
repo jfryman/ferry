@@ -93,6 +93,9 @@ expected?" before anything else. It is organized by change, not by host:
   `report.comment_chars` (10,000 by default). If publishing fails, the comment says so and keeps the
   details itself, up to `max_comment_chars`.
 
+A change to ferry.yaml plans every host, except under `ferry serve` when the only difference from the
+default branch's ferry.yaml is `report` (display settings): then it counts as ignored.
+
 Diffs name the file a task manages (its `dest` or `path`) instead of Ansible's temporary copy of a
 template, and the "why" list counts ignored files instead of listing them.
 

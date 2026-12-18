@@ -206,7 +206,10 @@ def compute(
     playbook: str,
     ignore: list[str],
     roles_dir: str = "roles",
+    inert: dict[str, str] | None = None,
 ) -> Scope:
+    """`inert`: changed files known to change no host, with the reason (e.g. a ferry.yaml whose
+    only change is display settings, #150); treated like ignored files."""
     repo = Path(repo)
     graph = RepoGraph(repo, playbook, roles_dir)
     scope = Scope()
@@ -231,6 +234,9 @@ def compute(
     for f in sorted(set(changed_files)):
         if any(fnmatch.fnmatch(f, g) for g in ignore):
             scope.reasons.append((f, "ignored"))
+            continue
+        if inert and f in inert:
+            scope.reasons.append((f, f"ignored: {inert[f]}"))
             continue
         host_root = next((r for r in vars_roots[0] if f.startswith(r)), None)
         group_root = next((r for r in vars_roots[1] if f.startswith(r)), None)

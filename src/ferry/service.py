@@ -1074,7 +1074,7 @@ class Service:
         red = self._redactor(cfg, env)
         vcs = _JobVCS(self, job) if job is not None else self.vcs
         return Engine(cfg, checkout, self._runner(cfg, checkout, env, red), vcs, self.locks, red,
-                      clock=self.clock, apply_how="comment `/ferry apply` once the PR is approved",
+                      clock=self.clock, config_from_default_branch=True, apply_how="comment `/ferry apply` once the PR is approved",
                       default_branch=self.settings.default_branch, marker_key=self.marker_key(),
                       pushers=self.state.pushers)
 
@@ -1131,7 +1131,8 @@ class Service:
                 # plan) costs no OpenBao login and no certificate. apply() checks again with them.
                 pre = Engine(cfg, checkout, _NoRunner(), _JobVCS(self, job), self.locks, self._redactor(cfg, env),
                              clock=self.clock, default_branch=self.settings.default_branch,
-                             marker_key=self.marker_key(), pushers=self.state.pushers)
+                             marker_key=self.marker_key(), pushers=self.state.pushers,
+                             config_from_default_branch=True)
                 bare = pre.bare_apply_reason(job.inventory)
                 if bare:  # apply.require_inventory (#27): nothing runs, not even the first one
                     out = pre.apply_precheck(job.pr, job.sha, job.user, None)
@@ -1165,7 +1166,8 @@ class Service:
                 # Plans also must acquire before credentials: a CLI holder is never a PR to query.
                 # Only where the plan reaches a host (#123): a no-host plan takes no lock and waits
                 # on nobody's. Telling may resolve play patterns (#120), which needs no credential.
-                pre = Engine(cfg, checkout, _NoRunner(), self.vcs, self.locks, clock=self.clock)
+                pre = Engine(cfg, checkout, _NoRunner(), self.vcs, self.locks, clock=self.clock,
+                             config_from_default_branch=True)
                 with tracing.span("ferry.changed_files"):
                     files = self.vcs.changed_files(job.pr)
                 for inv in todo:

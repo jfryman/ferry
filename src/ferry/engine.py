@@ -58,6 +58,7 @@ class Engine:
         default_branch: str | None = None,
         marker_key: bytes | None = None,
         pushers=None,
+        config_from_default_branch: bool = False,
     ):
         self.cfg = cfg
         self.repo = Path(repo_dir)
@@ -78,14 +79,37 @@ class Engine:
         self.marker_key = marker_key
         # Users the driver saw push to a PR (webhook senders), on top of what the code host lists.
         self.pushers = pushers or (lambda cr_id: set())
+        # `cfg` is the default branch's ferry.yaml and `repo_dir` the change's head (ferry serve): a
+        # head ferry.yaml that differs only in display settings (`report`) then doesn't widen scope.
+        self.config_from_default_branch = config_from_default_branch
 
     # ---- helpers -------------------------------------------------------------------------------
 
     def scope_for(self, files: list[str], inventory: str | None = None) -> scope_mod.Scope:
         inv = self.cfg.inventory(inventory)
         return scope_mod.compute(
-            self.repo, files, inv.path, self.cfg.playbook, self.cfg.scope.ignore, self.cfg.scope.roles_dir
+            self.repo, files, inv.path, self.cfg.playbook, self.cfg.scope.ignore, self.cfg.scope.roles_dir,
+            inert=self._inert_files(files),
         )
+
+    CONFIG_FILE = "ferry.yaml"
+
+    def _inert_files(self, files: list[str]) -> dict[str, str]:
+        """Changed files that change nothing on any host, with the reason (#150). Today: a ferry.yaml
+        whose only differences from the default branch's are display settings (`report`), judged on
+        the parsed config (Config.digest() leaves `report` out). Only when `cfg` is the default
+        branch's and the repo is the change's head; a head ferry.yaml that doesn't load, or any other
+        difference, keeps the usual "everything" scope."""
+        if not self.config_from_default_branch or self.CONFIG_FILE not in files:
+            return {}
+        from . import config as config_mod
+        try:
+            head = config_mod.load(self.repo / self.CONFIG_FILE)
+        except Exception:  # noqa: BLE001 - unparseable: let scope treat it as any other change
+            return {}
+        if (self.repo / self.CONFIG_FILE).is_file() and head.digest() == self.cfg.digest():
+            return {self.CONFIG_FILE: "only display settings (report) changed"}
+        return {}
 
     def _apply_how(self) -> dict:
         return {"apply_how": self.apply_how} if self.apply_how else {}

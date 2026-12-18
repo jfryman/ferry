@@ -7,7 +7,7 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.14.1; per-release detail in CHANGELOG.md)
+## State (0.14.2; per-release detail in CHANGELOG.md)
 
 - Change-first report (0.14.0, #146/#147): plan/apply comments by change with class coverage,
   Unexpected first (failed, outside expected classes, not from this change, divergent, gaps), cohorts,
