@@ -384,7 +384,7 @@ class GitLabBackend:
     def publish_report(self, cr_id: int, sha: str, name: str, title: str, text) -> str:
         """The full report as a project upload (GitLab has no check runs); returns its link, relative
         to the project (`/uploads/...`), which GitLab resolves in a note."""
-        body = (title + "\n\n" + text(True)).encode()
+        body = text(True).encode()
         if len(body) > self.REPORT_MAX_BYTES:
             body = body[: self.REPORT_MAX_BYTES] + b"\n\n... cut (report size limit)\n"
         slug = re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-").lower()

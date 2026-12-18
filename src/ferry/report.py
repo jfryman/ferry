@@ -279,6 +279,13 @@ def classify(run: RunResult, classes: list[str]) -> dict[str, str]:
     return out
 
 
+def task_name(task: str, role: str | None) -> str:
+    """Ansible names a role's tasks `role : task`; the report shows the role separately."""
+    if role and task.startswith(f"{role} : "):
+        return task[len(role) + 3:]
+    return task
+
+
 def _delta(a: str, b: str) -> tuple[int, str]:
     lines = list(difflib.unified_diff(a.splitlines(), b.splitlines(), "peers", "this host", lineterm="", n=1))
     changed = sum(1 for x in lines[2:] if x[:1] in "+-")
@@ -300,7 +307,7 @@ def build(run: RunResult, scope: Scope | None, classes: list[str], red: Redactor
     by_host: dict[str, list[tuple[str, TaskChange]]] = {}
     for c in run.changes:
         host = red.text(c.host)
-        task = _mask_host(red.text(c.task), host)
+        task = _mask_host(red.text(task_name(c.task, c.role)), host)
         key = (c.status, c.role, task)
         if key not in changes:
             changes[key] = Change(f"C{len(changes) + 1}", c.status, c.role, task)
@@ -655,7 +662,7 @@ def full(report: Report, title: str, red: Redactor, scope: Scope | None = None, 
     for name in sorted(report.by_host):
         lines = [f"### {esc(red.text(name))}"]
         for cid, c in report.by_host[name]:
-            lines.append(f"- {ICON.get(c.status, '')} {c.status}: {esc(red.text(c.task))}"
+            lines.append(f"- {ICON.get(c.status, '')} {c.status}: {esc(red.text(task_name(c.task, c.role)))}"
                          + (f" ({esc(c.role)})" if c.role else "") + f" → {cid}")
         out.append("\n".join(lines))
     if scope is not None:
