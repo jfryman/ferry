@@ -4,12 +4,14 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-18
+
 No marker, API or state DB changes. `report:` is not part of the config digest: plans made before the
 upgrade stay valid.
 
 ### Added
 
-- **Change-first plan and apply report** (#146). Comments are organized by change, not by host: the
+- **Change-first plan and apply report** (#146, #147). Comments are organized by change, not by host: the
   verdict, then **Unexpected** first (failed/unreachable/blocked hosts, changes outside the expected
   classes, changes from roles the PR didn't touch, hosts whose diff differs from their class peers,
   hosts missing a change their peers get), or one line "Only what you expected: …". Then each change
@@ -575,7 +577,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/jfryman/ferry/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/jfryman/ferry/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/jfryman/ferry/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/jfryman/ferry/compare/v0.11.1...v0.12.0
