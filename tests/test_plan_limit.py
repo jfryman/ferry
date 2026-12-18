@@ -140,8 +140,8 @@ def test_a_limited_plan_is_clean_without_the_excluded_host(env):
     assert plan_req.limit == "all,!printer-2" and plan_req.check
     body = vcs.notes[1][-1].body
     assert "all hosts, limited to `all:!printer-2`" in body
-    assert "| printer-2 | ⏭️ excluded (limit) | – | – |" in body
-    assert "✅ plan is clean" in body and "1 excluded by the limit" in body
+    assert "⏭️ 1 host(s) excluded by the limit" in body and "printer-2" in body
+    assert "✅ plan is clean" in body and "1 host(s) excluded by the limit" in body
     kind, meta = last_marker(vcs)
     assert meta["user_limit"] == "all:!printer-2" and meta["run_limit"] == "all,!printer-2" and meta["clean"]
 

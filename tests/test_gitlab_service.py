@@ -987,7 +987,7 @@ def test_plan_limit_end_to_end(repo, tmp_path):
     [plan] = world.drain()
     assert plan["ok"], plan
     body = world.notes[-1]["body"]
-    assert "limited to `all:!printer-2`" in body and "| printer-2 | ⏭️ excluded (limit)" in body
+    assert "limited to `all:!printer-2`" in body and "excluded by the limit" in body and "printer-2" in body
     assert world.runner.requests[1].limit == "ntp-1"
     world.approved_by = [{"user": {"username": "alice"}, "approved_at": "2026-11-20T12:05:00Z"}]
     world.deliver("Note Hook", world.note_event("/ferry apply", user="bob"))

@@ -29,6 +29,7 @@ as the App and fetches code with short-lived installation tokens.
 | Metadata: read (always granted) | Collaborator permission, and the branch's active rulesets |
 | Checks: read, Commit statuses: read | See which required checks passed on the head |
 | Commit statuses: write | Only with `FERRY_COMMIT_STATUS=1` |
+| Checks: write | Publish the full plan/apply report as a check run ([the report](concepts.md#the-report)). Without it the comment keeps the details and says the report wasn't published. |
 | Administration: read | Only if the target branch uses classic branch protection. ferry refuses to apply until it can read the rules. |
 
 Do not give the App a bypass on the branch's rulesets. It does not need one, and GitHub computes
@@ -112,7 +113,8 @@ than 100 checks or review threads), it refuses and names the App permission to a
 | `FERRY_DEFAULT_BRANCH` | Defaults to the project's default branch |
 | `FERRY_GITLAB_GIT_URL` | Optional. Defaults to the project's `http_url_to_repo`. |
 
-**The token** needs role **Developer** and scopes **`api`** (notes, approvals, members) and
+**The token** needs role **Developer** and scopes **`api`** (notes, approvals, members, and the
+project upload that holds the full plan/apply report) and
 **`read_repository`** (checkouts). Developer is enough because the service keeps locks in its own
 file, not in tags. The token reaches git only as an `http.extraHeader` in the environment. It is
 never placed in a URL, in argv or in `.git/config`.

@@ -54,7 +54,23 @@ redact:
 | `inventories` | one inventory named `default` at `inventory` | See [Inventories](#inventories). At least one is required. |
 | `base_branches` | `[]` | Branches, besides the default branch, that changes may target. Changes into any other branch are never planned or applied. |
 | `max_comment_chars` | `60000` | Upper bound on the size of a comment ferry posts |
-| `apply`, `scope`, `drift`, `guard`, `policy`, `redact`, `ssh` | | Sections below |
+| `apply`, `scope`, `drift`, `guard`, `policy`, `redact`, `ssh`, `report` | | Sections below |
+
+### `report`
+
+How plan and apply results are shown ([the report](concepts.md#the-report)). Presentation only: not
+part of the plan digest, so changing it never invalidates a plan.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `classes` | `[]` | Inventory groups that are machine classes, in priority order. A host belongs to the first one it is in, or to `unclassified`. Empty: each host's smallest group among the planned hosts stands in. |
+| `comment_chars` | `10000` | The comment's size target when the full report is published next to it. Without a published report the comment may use `max_comment_chars`. At least 2000. |
+| `publish` | `true` | Publish the full report (a GitHub check run, a GitLab upload) and link it from the comment. `false`: everything goes in the comment. |
+
+```yaml
+report:
+  classes: [compute, storage, daq]
+```
 
 ### `ssh`
 

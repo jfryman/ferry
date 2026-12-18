@@ -134,6 +134,19 @@ class PolicyConfig:
 
 
 @dataclass
+class ReportConfig:
+    """How plan/apply results are reported (#146). Presentation only: not part of the plan digest."""
+    # Inventory groups that are machine classes, in priority order: a host belongs to the first one it
+    # is in, or to `unclassified`. Empty: each host's smallest group (by planned hosts) stands in.
+    classes: list[str] = field(default_factory=list)
+    # The comment's size target when the full report is published elsewhere (a GitHub check run, a
+    # GitLab upload). Without one, the comment may use max_comment_chars.
+    comment_chars: int = 10000
+    # Publish the full report next to the comment. Off: everything goes in the comment, as before.
+    publish: bool = True
+
+
+@dataclass
 class SSHConfig:
     known_hosts: str | None = None
 
@@ -151,6 +164,7 @@ class Config:
     guard: GuardConfig = field(default_factory=GuardConfig)
     drift: DriftConfig = field(default_factory=DriftConfig)
     policy: PolicyConfig = field(default_factory=PolicyConfig)
+    report: ReportConfig = field(default_factory=ReportConfig)
     max_comment_chars: int = 60000
     # Base branches ferry handles besides the default branch. A PR into any other branch is never
     # planned or applied: that branch's merge rules (usually none) would be the only review gate.
@@ -174,7 +188,8 @@ class Config:
 
     def digest(self) -> str:
         """Stable hash: a plan made under one config is not valid for an apply under another."""
-        blob = json.dumps(asdict(self), sort_keys=True).encode()
+        # `report` only changes how results are shown (#146): a plan stays valid across it.
+        blob = json.dumps({k: v for k, v in asdict(self).items() if k != "report"}, sort_keys=True).encode()
         return hashlib.sha256(blob).hexdigest()[:16]
 
 
@@ -216,7 +231,7 @@ def load(path: str | Path) -> Config:
     for key, value in raw.items():
         if key == "inventories":
             cfg.inventories = [InventoryConfig(**i) for i in value]
-        elif key in ("scope", "redact", "apply", "guard", "drift", "policy", "ssh"):
+        elif key in ("scope", "redact", "apply", "guard", "drift", "policy", "ssh", "report"):
             sub = getattr(cfg, key)
             setattr(cfg, key, _merge(type(sub), value))
         elif hasattr(cfg, key):
@@ -238,6 +253,14 @@ def load(path: str | Path) -> Config:
     for key in ("auto_pass_unchanged", "auto_rebase", "keep_approval_on_same_diff"):
         if not isinstance(getattr(cfg.apply, key), bool):
             raise ValueError(f"ferry.yaml: apply.{key} must be true or false")
+    classes = cfg.report.classes
+    if not isinstance(classes, list) or not all(isinstance(c, str) and c.strip() for c in classes):
+        raise ValueError("ferry.yaml: report.classes must be a list of inventory group names")
+    n = cfg.report.comment_chars
+    if not isinstance(n, int) or isinstance(n, bool) or n < 2000:
+        raise ValueError("ferry.yaml: report.comment_chars must be a whole number >= 2000")
+    if not isinstance(cfg.report.publish, bool):
+        raise ValueError("ferry.yaml: report.publish must be true or false")
     if not isinstance(cfg.base_branches, list) or not all(isinstance(b, str) and b for b in cfg.base_branches):
         raise ValueError("ferry.yaml: base_branches must be a list of branch names")
     return cfg

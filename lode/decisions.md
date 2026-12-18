@@ -442,3 +442,33 @@ post-quantum type later), so no code path names an algorithm.
 - Not configurable on purpose: defining new types in config. ssh-keygen arguments from config would
   be a command-injection surface, and a new type needs code-level tests against real OpenSSH anyway.
 
+
+## Change-first report, outliers first (#146, 2026-12-18)
+A real plan for one new host plus a role change was 59 KB, 1,523 lines, 38 collapsibles and still cut
+11 results. The reviewer's question is "what does this do to the fleet, and only what I expected?"
+(James 2026-12-18: outliers first for the whole report). `ferry/report.py` builds the report from the
+same `RunResult`; `render.plan_comment/apply_comment` keep their signatures and lay it out.
+- Expected is derived from scope (roles + the roles that pull them in, host_vars hosts, group_vars
+  groups); files ferry can't attribute (site.yml, known_hosts, unknown) add nothing, so their effects
+  show up as "not from this change". The PR body's `ferry-expect:` line *replaces* a key it names
+  (so it can also widen, e.g. `roles=ssh_known_hosts`); `classes=` narrows. A comment flag
+  (`/ferry plan --expect`) was not added: it would thread through the command parser, job queue and
+  marker for little gain over the description line.
+- Classes come from inventory groups the callback emits once per host (`groups`, names only). First
+  match in `report.classes` wins, so overlapping groups (printers that are also Pis) are fine.
+- Fingerprints group identical raw diffs first; masking the host's own name only merges single-host
+  variants. Masking first split fleet-wide files that list every host (a known_hosts file) into one
+  variant per host.
+- Divergent = a minority variant inside a class whose majority has >= 2 hosts. Gap = reachable class
+  peers without a change that >= 2 peers get and that more peers get than miss. Both only for
+  expected changes; unexpected ones are already listed.
+- `report` is presentation: excluded from `Config.digest()`, so changing classes never invalidates a plan.
+- Publishing is optional per backend (`publish_report`, like `rebase`), best effort: a failure keeps the
+  details in the comment (up to `max_comment_chars`) with "not published (status)". GitHub: a completed,
+  neutral check run (needs Checks: write; summary then text, 65,535 chars each). GitLab: a project
+  upload, plain text (GitLab serves uploads as files, so no markdown escaping), linked `/uploads/...`.
+- The callback now also emits `target` (the task's templated `dest`/`path`, absolute, never for
+  censored results) so diffs name the real file, not `~/.ansible/tmp/...` copies of templates.
+- The comment budget fits every change's line first, then adds drill-down diffs smallest first; a
+  diff over 40 lines lives only in the full report. Summaries are HTML: ferry's bold/code become
+  `<b>`/`<code>`, and only safe-charset names are ever put in code spans.

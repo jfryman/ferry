@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import limits as limits_mod, policy, render, scope as scope_mod, tracing
+from . import limits as limits_mod, policy, render, report as report_mod, scope as scope_mod, tracing
 from .config import Config
 from .locks import LockStore, new_lock
 from .results import RunResult
@@ -29,6 +29,18 @@ class Outcome:
     run: RunResult | None = None
     note_body: str = ""
     extra: dict = field(default_factory=dict)
+
+
+def _SAFE_URL(url: str) -> bool:
+    """A report URL from the code host, safe inside a markdown link."""
+    import re
+    return bool(re.fullmatch(r"(https://|/)[A-Za-z0-9._~:/?#@!$&'*+,;=%-]{1,2000}", url)) and "(" not in url \
+        and ")" not in url
+
+
+def inline_reason(reason) -> str:
+    from .render import inline
+    return inline(str(reason))[:80]
 
 
 class Engine:
@@ -82,6 +94,32 @@ class Engine:
         if self.vcs is not None:
             with tracing.span("ferry.comment", {"ferry.comment.chars": len(body)}):
                 self.vcs.post_note(cr_id, body)
+
+    def _report(self, action: str, cr, inventory: str, sha: str, sc, run: RunResult) -> dict:
+        """The change-first report (#146) and, when the backend can publish one, the full report next
+        to the comment. Returns render kwargs: rep, report_link, budget. Publishing is best effort: a
+        failure keeps the details in the comment (up to max_comment_chars) and says why."""
+        explicit = report_mod.parse_expect(getattr(cr, "description", "") or "")
+        rep = report_mod.build(run, sc, self.cfg.report.classes, self.red, explicit)
+        out = {"rep": rep, "report_link": "", "budget": self.cfg.max_comment_chars}
+        publish = getattr(self.vcs, "publish_report", None)
+        if not self.cfg.report.publish or not callable(publish):
+            return out
+        name = f"ferry {action} ({inventory})"
+        title = report_mod.verdict(rep, action).replace("**", "")
+        heading = f"ferry {action}: {inventory} @ {sha[:8]}"
+        try:
+            with tracing.span("ferry.report", {"ferry.inventory": inventory}):
+                url = publish(cr.id, sha, name, title,
+                              lambda plain: report_mod.full(rep, heading, self.red, sc, plain=plain, action=action))
+        except Exception as e:  # noqa: BLE001 - the comment must still go out
+            reason = getattr(e, "status", None) or type(e).__name__
+            out["report_link"] = f"_not published ({inline_reason(reason)}); details are in this comment_"
+            return out
+        if isinstance(url, str) and _SAFE_URL(url):
+            out["report_link"] = f"[{name}]({url})"
+            out["budget"] = min(self.cfg.report.comment_chars, self.cfg.max_comment_chars)
+        return out
 
     def _refuse(self, action: str, cr_id: int, inventory: str, sha: str, reasons: list[str]) -> Outcome:
         body = render.refusal_comment(action, inventory, sha, reasons, self.red)
@@ -293,7 +331,8 @@ class Engine:
         meta["counts"] = run.counts()
         body = render.plan_comment(inv.name, sha, sc, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
                                    warnings=warnings, marker_key=self.marker_key, excluded=excluded,
-                                   trace_id=tracing.trace_id(), **self._apply_how())
+                                   trace_id=tracing.trace_id(), **self._apply_how(),
+                                   **self._report("plan", cr, inv.name, sha, sc, run))
         self._post(cr_id, body)
         return Outcome(run.clean, "plan", run=run, note_body=body, extra=meta)
 
@@ -467,8 +506,14 @@ class Engine:
                 meta[key] = plan[key]
         if "user_limit" in plan:
             meta["user_limit"], meta["run_limit"] = plan.get("user_limit"), run_limit
+        try:
+            cr = self.vcs.get_change_request(cr_id)
+            sc = self.scope_for(self.vcs.changed_files(cr_id), inv.name)
+        except Exception:  # noqa: BLE001 - only the report's "expected" needs these; apply already ran
+            cr, sc = None, None
+        extra = self._report("apply", cr, inv.name, sha, sc, run) if cr is not None else {}
         body = render.apply_comment(inv.name, sha, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
-                                    marker_key=self.marker_key, trace_id=tracing.trace_id())
+                                    marker_key=self.marker_key, trace_id=tracing.trace_id(), scope=sc, **extra)
         self._post(cr_id, body)
         return Outcome(run.clean, "apply", run=run, note_body=body, extra=meta)
 

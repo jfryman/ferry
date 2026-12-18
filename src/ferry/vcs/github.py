@@ -173,6 +173,7 @@ class GitHubBackend:
             merge_status=merge_state,
             blocked_reasons=sorted({merge_state} & BLOCKING_MERGE_STATE) if state == "opened" else [],
             web_url=pr.get("html_url", ""),
+            description=pr.get("body") or "",
         )
 
     def _is_own_check(self, name: str, ctx: protection.Context | None, app_id: int | None) -> bool:
@@ -280,6 +281,26 @@ class GitHubBackend:
             data["target_url"] = url
         self.client.request("POST", f"{self._r}/statuses/{sha}", data=data)
 
+    # GitHub caps a check run's output.summary and output.text at 65,535 characters each.
+    CHECK_OUTPUT_CHARS = 65000
+
+    def publish_report(self, cr_id: int, sha: str, name: str, title: str, text) -> str:
+        """The full report as a completed, neutral check run on `sha` (needs the App's "Checks:
+        write"); returns its page. Over GitHub's limits the report continues from summary into text,
+        and what is left beyond both is cut with a note."""
+        body = text(False)
+        cap = self.CHECK_OUTPUT_CHARS
+        summary, rest = _split_at_line(body, cap)
+        out = {"title": title[:1000], "summary": summary}
+        if rest:
+            more, left = _split_at_line(rest, cap - 200)
+            if left:
+                more += f"\n\n_… {len(left)} more characters cut (GitHub's check run size limit)._"
+            out["text"] = more
+        run = self.client.request("POST", f"{self._r}/check-runs", data={
+            "name": name[:100], "head_sha": sha, "status": "completed", "conclusion": "neutral", "output": out})
+        return str(run.get("html_url") or "")
+
     def changed_files(self, cr_id: int) -> list[str]:
         files: set[str] = set()
         for f in self.client.paged(f"{self._r}/pulls/{cr_id}/files"):
@@ -339,3 +360,12 @@ class GitHubBackend:
     def change_requests_for_commit(self, sha: str) -> list[int]:
         prs = self.client.request("GET", f"{self._r}/commits/{sha}/pulls") or []
         return sorted(p["number"] for p in prs)
+
+
+def _split_at_line(text: str, cap: int) -> tuple[str, str]:
+    """text cut at the last line break before cap characters: (head, rest)."""
+    if len(text) <= cap:
+        return text, ""
+    cut = text.rfind("\n", 0, cap)
+    cut = cut if cut > cap // 2 else cap
+    return text[:cut], text[cut:].lstrip("\n")

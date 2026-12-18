@@ -17,6 +17,7 @@ class TaskChange:
     diffs: list[dict] = field(default_factory=list)
     msg: str | None = None
     no_log: bool = False
+    target: str | None = None  # the file the task manages (its dest/path), when it names one (#146)
 
 
 @dataclass
@@ -28,6 +29,7 @@ class HostResult:
     unreachable: bool = False
     skipped: int = 0
     blocked: str | None = None  # reason, when a guard refused to touch the host
+    groups: list[str] = field(default_factory=list)  # inventory groups, from the callback (#146)
 
     @property
     def state(self) -> str:
@@ -115,6 +117,9 @@ def parse_events(lines, busy_marker: str, rc: int = 0, log_tail: str = "") -> Ru
             run.values[task] = msg  # ferry's own playbooks' answers; not a host result
             continue
         h = host(ev["host"])
+        if isinstance(ev.get("groups"), list) and not h.groups:
+            h.groups = [str(g) for g in ev["groups"]]
+        target = ev.get("target") if isinstance(ev.get("target"), str) else None
         if isinstance(msg, (list, dict)):
             msg = json.dumps(msg)
         if status == "failed" and isinstance(msg, str) and msg.startswith(busy_marker):
@@ -138,6 +143,7 @@ def parse_events(lines, busy_marker: str, rc: int = 0, log_tail: str = "") -> Ru
                     "changed",
                     diffs=ev.get("diff") or [],
                     no_log=ev.get("no_log", False),
+                    target=target,
                 )
             )
     return run
@@ -163,17 +169,24 @@ def diff_paths(diff: dict) -> list[str]:
     return [str(diff[k]) for k in ("before_header", "after_header") if diff.get(k)]
 
 
-def render_diff(diff: dict) -> str:
-    """One Ansible diff dict -> unified diff text."""
+def _temp_path(path) -> bool:
+    return "/.ansible/tmp/" in str(path) or "ansible-local-" in str(path)
+
+
+def render_diff(diff: dict, target: str | None = None) -> str:
+    """One Ansible diff dict -> unified diff text. `target`: the file the task manages (#146), shown
+    instead of the controller's temp copy of a template and instead of a bare before/after."""
     if "prepared" in diff and diff["prepared"]:
         return str(diff["prepared"]).rstrip("\n") + "\n"
     before = _as_lines(diff.get("before"))
     after = _as_lines(diff.get("after"))
     if before == after:
         return ""
-    a = diff.get("before_header", "before")
-    b = diff.get("after_header", "after")
+    a = diff.get("before_header") or target or "before"
+    b = diff.get("after_header") or target or "after"
     # template/copy report the controller's temp source as after_header; show the target instead.
-    if "before_header" in diff and ("/.ansible/tmp/" in str(b) or "ansible-local-" in str(b)):
-        b = a
+    if _temp_path(b):
+        b = target or (a if "before_header" in diff else b)
+    if a == "before" and target and b == target:
+        a = target  # a new file: both sides name it
     return "".join(difflib.unified_diff(before, after, fromfile=str(a), tofile=str(b)))

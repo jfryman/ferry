@@ -133,7 +133,9 @@ def test_a_plan_over_hundreds_of_hosts_fits_the_comment_limit(env):
     body = vcs.notes[1][-1].body
     assert len(body) <= cfg.max_comment_chars
     assert body.rstrip().splitlines()[-1].startswith("<!-- ferry:plan ")
-    assert "more host" in body
+    # #146: 900 hosts with the same change are one change, its diff shown once.
+    assert "1 distinct changes (900 task results)" in body and body.count("Write a long file") == 1
+    assert "+894 more" in body or "900/900" in body
     assert eng.latest_plan(1, "homelab") is not None
 
 

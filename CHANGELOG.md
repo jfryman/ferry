@@ -4,6 +4,33 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+No marker, API or state DB changes. `report:` is not part of the config digest: plans made before the
+upgrade stay valid.
+
+### Added
+
+- **Change-first plan and apply report** (#146). Comments are organized by change, not by host: the
+  verdict, then **Unexpected** first (failed/unreachable/blocked hosts, changes outside the expected
+  classes, changes from roles the PR didn't touch, hosts whose diff differs from their class peers,
+  hosts missing a change their peers get), or one line "Only what you expected: …". Then each change
+  once, with its coverage per machine class (`compute 40/40 · storage 11/12`), hosts with the same diff
+  sharing it, and cohorts of hosts with identical plans. A real 59 KB plan with 11 results left out
+  now fits in under 10 KB with none left out.
+- `report:` in ferry.yaml: `classes` (inventory groups that are machine classes, first match wins),
+  `comment_chars` (default 10000), `publish` (default true).
+- A `ferry-expect: classes=… roles=… hosts=… groups=…` line in the PR/MR description sets what the
+  change is expected to touch, instead of what ferry derives from the changed files.
+- The full report (every task result of every host) is published next to the comment and linked: a
+  GitHub check run (the App needs **Checks: write**) or a GitLab project upload. If publishing fails,
+  the comment says so and keeps the details.
+
+### Changed
+
+- Diffs name the file a task manages instead of Ansible's temporary copy of a template (the
+  `ferry_events` callback records the task's `dest`/`path` and the host's inventory groups).
+- The "why" list under Scope counts ignored files instead of listing them; changes without a diff
+  always show their task name.
+
 ## [0.13.0] - 2026-12-17
 
 Service API 6 (was 5). No ferry.yaml, marker or state DB changes. With no new setting, behaviour is
