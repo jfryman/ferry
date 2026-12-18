@@ -267,10 +267,20 @@ reasons. Those go on the change and into the service log.
 
 ## Upgrade
 
+Run a second, development instance next to production and upgrade it first. Give it everything of its
+own: its own config repository (a test repo whose inventory is only throwaway or canary hosts), its own
+namespace or host, service identity, secrets-store role and policy, SSH principal and signing role, state
+volume, webhook and hostname. Nothing it holds should let it reach production hosts, and nothing in
+production should depend on it. Then:
+
 1. Read the [changelog](../CHANGELOG.md) for the versions you are crossing.
-2. Wait for the queue to drain (`/healthz` shows `"queued": 0`), or switch applies off first.
-3. Deploy the new image tag for both the service and the executor. Keep them on the same version.
-4. Check `/healthz` and `ferry_build_info`.
+2. Upgrade the development instance (steps 3-5 below on it).
+3. Wait for the queue to drain (`/healthz` shows `"queued": 0`), or switch applies off first.
+4. Deploy the new image tag for both the service and the executor. Keep them on the same version.
+5. Check `/healthz` and `ferry_build_info`.
+6. Prove it on the development instance: open a change in its test repo, `/ferry plan`, approve,
+   `/ferry apply`, and check the host changed and the audit page (if enabled) opens. Only then
+   repeat steps 3-5 on production.
 
 The service runs as a single instance, so an upgrade is a short outage for webhooks. Do not count on
 the code host to retry deliveries that arrive while it is down, and a manual redelivery more than
