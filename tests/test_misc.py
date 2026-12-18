@@ -67,9 +67,12 @@ def test_callback_plugin_real_ansible_run_respects_no_log(tmp_path):
             - name: Secret file
               ansible.builtin.copy: {{content: "TOPSECRET-VALUE\\n", dest: "{tmp_path}/secret.txt"}}
               no_log: true
+            - name: New file from a template
+              ansible.builtin.template: {{src: "{tmp_path}/t.j2", dest: "{tmp_path}/{{{{ inventory_hostname }}}}.conf"}}
             - name: Busy guard
               ansible.builtin.fail: {{msg: "FERRY_HOST_BUSY: printer is printing"}}
     """))
+    (tmp_path / "t.j2").write_text("hello {{ 1 + 1 }}\n")
     res = AnsibleRunner(tmp_path, "FERRY_HOST_BUSY").run(RunRequest("pb.yml", "inv.yml", None, check=True, diff=True))
     assert target.read_text() == "old\n"  # check mode
     h = res.hosts["testhost"]
@@ -78,6 +81,24 @@ def test_callback_plugin_real_ansible_run_respects_no_log(tmp_path):
     assert any("+new" in json.dumps(d) or d.get("after") == "new\n" for d in changes["Change a file"].diffs)
     assert changes["Secret file"].no_log and changes["Secret file"].diffs == []
     assert "TOPSECRET" not in json.dumps([c.__dict__ for c in res.changes])
+    # #146: the real target (templated), not the controller's temp copy; the host's groups.
+    assert changes["Change a file"].target == str(target)
+    assert changes["New file from a template"].target == f"{tmp_path}/testhost.conf"
+    assert changes["Secret file"].target is None
+    assert "all" in h.groups
+    from ferry.results import render_diff
+    out = render_diff(changes["New file from a template"].diffs[0], changes["New file from a template"].target)
+    assert f"+++ {tmp_path}/testhost.conf" in out and ".ansible/tmp" not in out
+
+
+def test_diff_names_the_target_of_a_new_templated_file():
+    from ferry.results import render_diff
+    d = {"before": "", "after": "x\n", "after_header": "/home/ci/.ansible/tmp/ansible-local-1abc/tmpz/x.conf.j2"}
+    out = render_diff(d, "/etc/x.conf")
+    assert "--- /etc/x.conf" in out and "+++ /etc/x.conf" in out and ".ansible/tmp" not in out
+    # A file module's before/after state dicts are labelled with the path too.
+    out = render_diff({"before": {"state": "absent"}, "after": {"state": "directory"}}, "/etc/d")
+    assert "--- /etc/d" in out and "+++ /etc/d" in out
 
 
 def test_diff_header_hides_controller_temp_path():

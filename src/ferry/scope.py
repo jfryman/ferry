@@ -44,6 +44,11 @@ class Scope:
     narrow: list[str] | None = None
     # Set by the plan: narrow resolved to no host in this inventory.
     resolved_empty: bool = False
+    # What the change touches, for the report's "expected" (#146): roles (with the roles that pull
+    # them in), hosts (host_vars) and groups (group_vars; `all` = every host).
+    roles: set[str] = field(default_factory=set)
+    hosts: set[str] = field(default_factory=set)
+    groups: set[str] = field(default_factory=set)
 
     @property
     def empty(self) -> bool:
@@ -232,10 +237,12 @@ def compute(
         if host_root:
             h = _first_component(f[len(host_root):])
             scope.patterns.add(h)
+            scope.hosts.add(h)
             scope.reasons.append((f, f"host {h}"))
             continue
         if group_root:
             g = _first_component(f[len(group_root):])
+            scope.groups.add(g)
             if g == "all":
                 everything("group all", f)
             else:
@@ -245,6 +252,7 @@ def compute(
         if f.startswith(f"{roles_dir}/"):
             role = f[len(roles_dir) + 1:].split("/", 1)[0]
             users = graph.roles_using(role)
+            scope.roles.update(users)
             plays = [p for p in graph.plays if p.roles & users]
             if not plays:
                 scope.reasons.append((f, f"role {role} is not used by any play"))

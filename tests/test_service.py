@@ -1716,7 +1716,7 @@ def test_plan_limit_end_to_end(repo, tmp_path):
     [plan] = world.drain()
     assert plan["ok"], plan
     body = world.comments[-1]["body"]
-    assert "limited to `all:!printer-2`" in body and "| printer-2 | ⏭️ excluded (limit)" in body
+    assert "limited to `all:!printer-2`" in body and "excluded by the limit" in body and "printer-2" in body
     assert world.runner.requests[1].limit == "ntp-1"
     assert world.svc.state.jobs(5)[0]["limit"] == "all:!printer-2"
     world.reviews.append({"user": {"login": "james"}, "state": "APPROVED", "commit_id": world.sha})

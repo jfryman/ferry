@@ -7,8 +7,9 @@ import hmac
 import json
 import re
 
-from .results import RunResult, diff_paths, render_diff
-from .sanitize import MASK, Redactor
+from . import report as report_mod
+from .results import RunResult
+from .sanitize import Redactor
 from .scope import Scope
 
 MARKER_RE = re.compile(r"<!-- ferry:(plan|apply|lock|unlock) (\{.*?\}) -->", re.DOTALL)
@@ -86,69 +87,6 @@ def _fence(text: str, lang: str = "") -> str:
     return f"{ticks}{lang}\n{text.rstrip()}\n{ticks}"
 
 
-_ORDER = {"failed": 0, "unreachable": 1, "blocked": 2, "changed": 3, "ok": 4}
-
-
-def _host_table(run: RunResult, budget: int = 1 << 30, excluded: list[str] | tuple[str, ...] = ()) -> str:
-    excluded = [e for e in excluded if e not in run.hosts]
-    if not run.hosts and not excluded:
-        return "_No hosts matched._"
-    rows = ["| host | state | changed | failed |", "|---|---|---|---|"]
-    used = sum(len(r) + 1 for r in rows)
-    # Worst first, so a cut table still shows what went wrong; hosts the limit left out last (#102).
-    names = sorted(run.hosts, key=lambda n: (_ORDER.get(run.hosts[n].state, 5), n)) + sorted(excluded)
-    for i, name in enumerate(names):
-        if name in run.hosts:
-            h = run.hosts[name]
-            state = h.state + (f" ({inline(h.blocked)})" if h.blocked else "")
-            row = f"| {inline(name)} | {ICON.get(h.state, '')} {state} | {h.changed} | {h.failed} |"
-        else:
-            row = f"| {inline(name)} | {ICON['excluded']} excluded (limit) | – | – |"
-        if used + len(row) + 1 > budget - 80:
-            rest = len(names) - i
-            rows.append(f"\n_{rest} more host(s) not listed (comment size limit)._")
-            break
-        used += len(row) + 1
-        rows.append(row)
-    return "\n".join(rows)
-
-
-def _changes(run: RunResult, red: Redactor, budget: int) -> str:
-    parts = []
-    used = 0
-    omitted = 0
-    for c in run.changes:
-        title = f"{c.host}: {c.task}" + (f" ({c.role})" if c.role else "")
-        if c.status == "changed":
-            if c.no_log:
-                body = "_no_log task: changed, details hidden._"
-            else:
-                diffs = []
-                for d in c.diffs:
-                    paths = diff_paths(d)
-                    if any(red.sensitive_path(p) for p in paths):
-                        diffs.append(f"{', '.join(paths)}: {MASK} (sensitive path, diff hidden)")
-                        continue
-                    text = render_diff(d)
-                    if text:
-                        diffs.append(red.text(text))
-                body = _fence("\n".join(diffs), "diff") if diffs else "_changed (no diff reported by the module)_"
-        elif c.status == "blocked":
-            body = f"Host refused changes: {inline(red.text(c.msg or ''))}"
-        else:
-            msg = "_details hidden (no_log)_" if c.no_log else _fence(red.text(str(c.msg or "")) or "")
-            body = f"**{c.status}**\n\n{msg}"
-        block = f"<details><summary>{ICON.get(c.status, '')} {inline(red.text(title))}</summary>\n\n{body}\n\n</details>"
-        if used + len(block) > budget:
-            omitted += 1
-            continue
-        used += len(block)
-        parts.append(block)
-    if omitted:
-        parts.append(f"_{omitted} more task results omitted (comment size limit); see the CI job log._")
-    return "\n".join(parts) if parts else "_No changes._"
-
-
 def _limit_code(limit: str, red: Redactor) -> str:
     """A `--limit` pattern (#102) for a comment: a code span when it passed limits.problem() (no
     backtick, `<` or space can be in it) and the redactor leaves it alone, else escaped text."""
@@ -203,12 +141,25 @@ def _trace_line(trace_id: str | None) -> str:
     return f"\n\n<sub>trace `{trace_id}`</sub>"
 
 
+def _excluded_line(excluded, red: Redactor) -> str:
+    if not excluded:
+        return ""
+    names = ", ".join(inline(red.text(e)) for e in sorted(excluded)[:20])
+    more = f" +{len(excluded) - 20} more" if len(excluded) > 20 else ""
+    return (f"⏭️ {len(excluded)} host(s) excluded by the limit (not planned, and `/ferry apply` won't touch "
+            f"them): {names}{more}")
+
+
 def plan_comment(
     inventory: str, sha: str, scope: Scope, run: RunResult | None, meta: dict, red: Redactor,
     max_chars: int, job_url: str = "", apply_how: str = "run the manual `ferry:apply` job in this MR's pipeline",
     warnings: list[str] | tuple[str, ...] = (), marker_key: bytes | None = None,
     excluded: list[str] | tuple[str, ...] = (), trace_id: str | None = None,
+    rep: "report_mod.Report | None" = None, report_link: str = "", budget: int | None = None,
 ) -> str:
+    """The plan comment (#146): verdict, Unexpected first, deduplicated changes, cohorts, scope, and a
+    link to the full report when one was published. `budget`: the comment's size target (defaults to
+    max_chars); the trusted marker on the last line is never cut."""
     head = f"### ferry plan: `{inventory}` @ `{sha[:8]}`" + task_selection(meta, red)
     for w in warnings:
         head += f"\n\n> ⚠️ {neutralize(red.text(w))}"
@@ -221,29 +172,24 @@ def plan_comment(
         foot += f" [plan job]({job_url})"
     foot += _trace_line(trace_id)
     tail = foot + "\n\n" + marker("plan", meta, marker_key)
-    # The whole comment stays under max_chars (#24): the scope list, the host table and the task
-    # results each get a share of what's left, and say what they left out.
-    room = max(max_chars - len(head) - len(tail) - 200, 2000)
     limit = meta.get("user_limit")
-    scope_block = _scope_block(scope, red, budget=room // 5, limit=limit if isinstance(limit, str) else None)
-    room -= len(scope_block)
+    limit_md = f", limited to {_limit_code(limit, red)}" if isinstance(limit, str) else ""
     if run is None:
+        room = max(max_chars - len(head) - len(tail) - 200, 2000)
+        scope_block = _scope_block(scope, red, budget=room // 5, limit=limit if isinstance(limit, str) else None)
         body = "Nothing to plan: no host is affected by this change."
-    else:
-        t = run.totals()
-        verdict = "✅ plan is clean" if run.clean else "❌ plan is **not** clean (apply will be refused)"
-        summary = (f"{verdict}: {t['changed']} host(s) would change, {t['ok']} unchanged, "
-                   f"{t['failed']} failed, {t['unreachable']} unreachable, {t['blocked']} blocked")
-        excl = [e for e in excluded if e not in run.hosts]
-        summary += (f"; {len(excl)} excluded by the limit (not planned, and `/ferry apply` won't touch them)."
-                    if excl else ".")
-        table = _host_table(run, budget=room // 3, excluded=excl)
-        body = summary + "\n\n" + table + "\n\n"
-        extra = ""
-        if run.rc not in (0, 2) and not run.hosts:
-            extra = "\n\nansible-playbook failed before any host ran:\n\n" + _fence((red.text(run.log_tail) or "")[-2000:])
-        body += _changes(run, red, budget=max(room - len(body) - len(extra) - 200, 500)) + extra
-    return _bounded("\n\n".join([head, scope_block, body]), tail, max_chars)
+        return _bounded("\n\n".join([head, scope_block, body]), tail, max_chars)
+    if rep is None:
+        rep = report_mod.build(run, scope, [], red)
+    excl = [e for e in excluded if e not in run.hosts]
+    if excl:
+        head += "\n\n" + _excluded_line(excl, red)
+    if run.rc not in (0, 2) and not run.hosts:
+        head += "\n\nansible-playbook failed before any host ran:\n\n" + _fence((red.text(run.log_tail) or "")[-2000:])
+    scope_md = report_mod.scope_line(scope, red, limit_md)
+    limit_chars = min(budget or max_chars, max_chars)
+    body = report_mod.comment(rep, head, "", limit_chars - len(tail), red, scope_md, report_link, "plan")
+    return _bounded(body, tail, max_chars)
 
 
 def _bounded(text: str, tail: str, max_chars: int) -> str:
@@ -255,8 +201,9 @@ def _bounded(text: str, tail: str, max_chars: int) -> str:
 
 
 def apply_comment(inventory: str, sha: str, run: RunResult, meta: dict, red: Redactor, max_chars: int,
-                  job_url: str = "", marker_key: bytes | None = None, trace_id: str | None = None) -> str:
-    t = run.totals()
+                  job_url: str = "", marker_key: bytes | None = None, trace_id: str | None = None,
+                  rep: "report_mod.Report | None" = None, report_link: str = "", budget: int | None = None,
+                  scope: Scope | None = None) -> str:
     ok = run.clean
     head = f"### ferry apply: `{inventory}` @ `{sha[:8]}` {'✅ applied' if ok else '❌ apply had failures'}"
     head += task_selection(meta, red)
@@ -268,13 +215,11 @@ def apply_comment(inventory: str, sha: str, run: RunResult, meta: dict, red: Red
     tail += "\n\nThe inventory lock stays with this MR until it is merged or closed."
     tail += _trace_line(trace_id)
     tail += f"\n\n{marker('apply', meta, marker_key)}"
-    room = max(max_chars - len(head) - len(tail) - 200, 2000)
-    summary = (f"{t['changed']} host(s) changed, {t['ok']} unchanged, {t['failed']} failed, "
-               f"{t['unreachable']} unreachable, {t['blocked']} blocked.")
-    table = _host_table(run, budget=room // 3)
-    body = summary + "\n\n" + table + "\n\n"
-    body += _changes(run, red, budget=max(room - len(body) - 200, 500))
-    return _bounded(f"{head}\n\n{body}", tail, max_chars)
+    if rep is None:
+        rep = report_mod.build(run, scope, [], red)
+    limit_chars = min(budget or max_chars, max_chars)
+    body = report_mod.comment(rep, head, "", limit_chars - len(tail), red, "", report_link, "apply")
+    return _bounded(body, tail, max_chars)
 
 
 def refusal_comment(action: str, inventory: str, sha: str, reasons: list[str], red: Redactor) -> str:

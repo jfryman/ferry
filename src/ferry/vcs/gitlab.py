@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timedelta
 from typing import Callable
 
@@ -96,6 +97,20 @@ class GitLabClient:
             raise GitLabError(status, method, path, raw.decode(errors="replace"))
         return json.loads(raw) if raw else None
 
+    def upload(self, path: str, filename: str, content: bytes, content_type: str = "text/plain"):
+        """multipart/form-data POST of one file (field `file`), e.g. the project uploads API."""
+        boundary = "ferry-" + uuid.uuid4().hex
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", filename)[:100] or "file"
+        body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe}\"\r\n"
+                f"Content-Type: {content_type}\r\n\r\n").encode() + content + f"\r\n--{boundary}--\r\n".encode()
+        token = self._token() if callable(self._token) else self._token
+        headers = {"PRIVATE-TOKEN": token, "Accept": "application/json",
+                   "Content-Type": f"multipart/form-data; boundary={boundary}"}
+        status, raw = self._transport("POST", f"{self.api_url}{path}", headers, body)
+        if status >= 400:
+            raise GitLabError(status, "POST", path, raw.decode(errors="replace"))
+        return json.loads(raw) if raw else None
+
     def paged(self, path: str, params: dict | None = None, max_pages: int = 50) -> list:
         out = []
         for page in range(1, max_pages + 1):
@@ -148,6 +163,7 @@ class GitLabBackend:
             merge_status=status,
             blocked_reasons=blocked,
             web_url=mr.get("web_url", ""),
+            description=mr.get("description") or "",
         )
 
     def _only_own_statuses_pending(self, sha: str) -> bool:
@@ -361,6 +377,19 @@ class GitLabBackend:
                 return False
             raise
         return bool(cfg.get("reset_approvals_on_push"))
+
+    # An upload ferry makes is plain text: GitLab serves it as a file, not rendered.
+    REPORT_MAX_BYTES = 5_000_000
+
+    def publish_report(self, cr_id: int, sha: str, name: str, title: str, text) -> str:
+        """The full report as a project upload (GitLab has no check runs); returns its link, relative
+        to the project (`/uploads/...`), which GitLab resolves in a note."""
+        body = (title + "\n\n" + text(True)).encode()
+        if len(body) > self.REPORT_MAX_BYTES:
+            body = body[: self.REPORT_MAX_BYTES] + b"\n\n... cut (report size limit)\n"
+        slug = re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-").lower()
+        res = self.client.upload(f"{self._p}/uploads", f"{slug}-{sha[:8]}.md", body, "text/markdown")
+        return str((res or {}).get("url") or "")
 
     def list_notes(self, cr_id: int) -> list[Note]:
         notes = self.client.paged(

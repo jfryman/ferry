@@ -35,6 +35,7 @@ class ChangeRequest:
     merge_status: str = "mergeable"  # backend-specific detail, shown in refusals
     blocked_reasons: list[str] = field(default_factory=list)  # backend-computed merge blockers
     web_url: str = ""
+    description: str = ""  # PR/MR body; ferry reads only its `ferry-expect:` line (#146)
 
     @property
     def open(self) -> bool:
@@ -100,3 +101,8 @@ class VCSBackend(Protocol):
         ...
 
     def change_requests_for_commit(self, sha: str) -> list[int]: ...
+
+    # Optional (#146): `publish_report(cr_id, sha, name, title, text) -> url` publishes the full
+    # plan/apply report next to the comment (GitHub: a check run; GitLab: an upload) and returns a
+    # link for it. `text(plain)` renders it: markdown for a host that renders it, plain otherwise.
+    # A backend without it gets everything in the comment.

@@ -7,7 +7,12 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.12.1; per-release detail in CHANGELOG.md)
+## State (0.13.0; per-release detail in CHANGELOG.md)
+
+- Change-first report (#146, unreleased → 0.14.0): plan/apply comments by change with class coverage,
+  Unexpected first (failed, outside expected classes, not from this change, divergent, gaps), cohorts,
+  full report published as a GitHub check run / GitLab upload. `report:` in ferry.yaml (classes,
+  comment_chars, publish), `ferry-expect:` in the PR body. See [decisions](decisions.md).
 
 - OpenTelemetry job traces (0.12.0, #134/#138): `ferry.job` → phases → `ansible.run` → play → task,
   off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set; trace id in `/jobs` and the comment footer. API stays 5.

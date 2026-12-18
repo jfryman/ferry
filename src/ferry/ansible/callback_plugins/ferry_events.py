@@ -56,6 +56,19 @@ def _diffs(res):
     return out
 
 
+def _target(task):
+    """The file a task manages (its templated `dest` or `path` argument), so a diff can name the real
+    target instead of the controller's temp copy of a template (#146). Absolute paths only."""
+    args = getattr(task, "args", None)
+    if not isinstance(args, dict):
+        return None
+    for key in ("dest", "path"):
+        value = args.get(key)
+        if isinstance(value, str) and value.startswith("/") and len(value) < 1024 and "\n" not in value:
+            return value
+    return None
+
+
 class CallbackModule(CallbackBase):
     CALLBACK_VERSION = 2.0
     CALLBACK_TYPE = "aggregate"
@@ -67,6 +80,7 @@ class CallbackModule(CallbackBase):
         path = os.environ.get("FERRY_EVENTS_FILE")
         self._fh = open(path, "a", encoding="utf-8") if path else None
         self._play = None
+        self._grouped = set()  # hosts whose groups were already emitted (#146)
 
     def _emit(self, event):
         if self._fh is None:
@@ -110,6 +124,19 @@ class CallbackModule(CallbackBase):
             "diff": [] if censored else _diffs(res),
             "msg": None if censored else res.get("msg"),
         }
+        target = _target(task) if not censored else None
+        if target:
+            event["target"] = target
+        host = getattr(result, "_host", None)
+        name = event["host"]
+        if host is not None and name not in self._grouped:
+            # The host's inventory groups (ancestors included), once per host: ferry maps hosts to
+            # classes with them (#146). Group names only, never variables.
+            self._grouped.add(name)
+            try:
+                event["groups"] = sorted({g.get_name() for g in host.get_groups()})
+            except Exception:  # noqa: BLE001 - never break a run over a report detail
+                pass
         event.update(extra)
         self._emit(event)
 

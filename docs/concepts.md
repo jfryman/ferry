@@ -47,7 +47,7 @@ webhook events. See [Drivers](drivers.md).
 ## Plan
 
 A plan is `ansible-playbook --check --diff --limit <scope>` run against the change's head commit.
-ferry posts the result as a comment: per-host results, sanitized diffs, and a hidden **plan
+ferry posts the result as a comment: [the report](#the-report) (by change, outliers first), and a hidden **plan
 record** (called the marker in the code).
 
 The plan record holds the inventory, the commit, the `--limit`, whether the plan was clean, a
@@ -61,6 +61,40 @@ Markers anywhere else, or in anyone else's comments, are ignored.
 
 A plan is **clean** when Ansible exited normally and no host failed, was unreachable or was
 [blocked](#busy-hosts).
+
+### The report
+
+A plan or apply comment answers "what does this change do to the fleet, and is that only what I
+expected?" before anything else. It is organized by change, not by host:
+
+- **Verdict**: clean or not, how many hosts change, how many distinct changes, how many are unexpected.
+- **Classes**: each host belongs to a machine class (`report.classes` in [ferry.yaml](configuration.md#report),
+  inventory groups, first match wins; `unclassified` otherwise). Every change shows its coverage per
+  class: `compute 40/40 · storage 11/12`.
+- **Expected**: the roles, hosts and groups the change's files touch ([scope](#scope)). A line in the
+  pull request description replaces what ferry derives, for each key it names, and can narrow the classes:
+
+  ```
+  ferry-expect: classes=compute,storage roles=sshd
+  ```
+
+  Keys: `classes`, `roles`, `hosts`, `groups`; values are comma-separated names.
+- **Unexpected**, first and worst first: failed, unreachable or blocked hosts; changes on classes
+  outside `ferry-expect: classes=`; changes from roles the change didn't touch (drift, side effects);
+  a host whose diff differs from its class peers; hosts that miss a change their class peers get.
+  When there is nothing unexpected, one line says so: **Only what you expected: `sshd` on compute 40/40.**
+- **As expected**, collapsed: each change once, by role, with its coverage and its diff. Hosts that get
+  the same diff share it, so a fleet-wide change is one diff. A diff that differs only by the host's
+  own name (for example a file named after the host) counts as the same, shown with `⟨host⟩`.
+- **Cohorts**: hosts of a class with identical plans, `compute A=33 (2 changes) B=7 (3 changes)`.
+- **Full report**: every task result of every host, the cohort and host tables and the whole scope.
+  On GitHub it is a check run (`ferry plan (INVENTORY)`, conclusion neutral; the App needs
+  **Checks: write**); on GitLab a project upload. The comment links it and stays under
+  `report.comment_chars` (10,000 by default). If publishing fails, the comment says so and keeps the
+  details itself, up to `max_comment_chars`.
+
+Diffs name the file a task manages (its `dest` or `path`) instead of Ansible's temporary copy of a
+template, and the "why" list counts ignored files instead of listing them.
 
 Ansible has no plan file, so apply re-runs the playbook live with the same `--limit`. The apply
 gates bound how far the hosts and the change can move in between.

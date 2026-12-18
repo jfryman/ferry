@@ -12,3 +12,10 @@
 - **Executor**: `ferry executor`, which runs the playbooks for `ferry serve` as another user or container.
 - **Plan rule**: plans run automatically only for authors and pushers with write access. Anyone else needs `/ferry plan`.
 - **Plan limit**: `/ferry plan --limit PATTERN` (#102). Ansible resolves the pattern; the marker keeps `user_limit` (the pattern) and `run_limit` (the exact `--limit` used). Apply uses `run_limit`, never a limit of its own. Hosts it leaves out are **excluded**, not unreachable.
+- **Report** (#146): the change-first plan/apply output (`ferry/report.py`). The comment holds the verdict, Unexpected, the deduplicated changes, cohorts and scope; the **full report** (every task result of every host) is published next to it (GitHub check run, GitLab upload) and linked.
+- **Class**: a host's machine class, the first `report.classes` inventory group it is in, else `unclassified` (a pet). Without `report.classes`, the host's smallest group among the planned hosts.
+- **Change** (report): one task (role + task name, host name masked) with one outcome (changed/failed/unreachable/blocked). Its **variants** are the distinct diffs; hosts with the same diff share one.
+- **Fingerprint**: hash of a result's rendered, redacted diff (or note). Single-host variants that are equal once the host's own name is masked (`⟨host⟩`) are merged.
+- **Expected**: the roles/hosts/groups the change's files touch (`Scope.roles/hosts/groups`), or the PR description's `ferry-expect:` line, which replaces each key it names and can narrow `classes`.
+- **Unexpected**: failed/unreachable/blocked; outside the expected classes; not from this change (drift, side effects); divergent (differs from the class majority); gap (missing on class peers). Ranked in that order.
+- **Cohort**: hosts of one class with identical plans (same changes, same variants, same state).
