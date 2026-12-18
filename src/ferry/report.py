@@ -27,7 +27,9 @@ from __future__ import annotations
 import difflib
 import hashlib
 import re
+import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 from .results import RunResult, TaskChange, diff_paths, render_diff
 from .sanitize import MASK, Redactor
@@ -41,7 +43,7 @@ _EXPECT_RE = re.compile(r"^[ \t>*-]*ferry-expect:[ \t]*(?P<body>[^\r\n]*)$", re.
 # Diffs longer than this stay out of the comment (they're in the full report).
 COMMENT_DIFF_LINES = 40
 
-ICON = {"changed": "🟡", "failed": "❌", "unreachable": "📵", "blocked": "⏸️", "ok": "✅"}
+ICON = {"changed": "🟡", "failed": "❌", "unreachable": "📵", "blocked": "⏸️", "deferred": "⏳", "ok": "✅"}
 KIND_ICON = {"failed": "❌", "unreachable": "📵", "blocked": "⏸️", "outside": "🎯", "drift": "🔀",
              "divergent": "≠", "gap": "∅"}
 KIND_LABEL = {"failed": "failed", "unreachable": "unreachable", "blocked": "blocked",
@@ -306,6 +308,8 @@ def build(run: RunResult, scope: Scope | None, classes: list[str], red: Redactor
     raw: dict[tuple, dict[str, list]] = {}
     by_host: dict[str, list[tuple[str, TaskChange]]] = {}
     for c in run.changes:
+        if c.status == "deferred":
+            continue  # #154: its own section (deferred_section), never "unexpected"
         host = red.text(c.host)
         task = _mask_host(red.text(task_name(c.task, c.role)), host)
         key = (c.status, c.role, task)
@@ -418,9 +422,46 @@ def verdict(report: Report, action: str = "plan") -> str:
     else:
         head = "**✅ applied**" if run.clean else "**❌ apply had failures**"
     parts = [head, f"{t['changed']}/{t['hosts']} hosts change", f"{distinct} distinct changes ({tasks} task results)"]
+    if t.get("deferred"):
+        parts.append(f"⏳ {t['deferred']} deferred")
     if report.items:
         parts.append(f"⚠️ {len(report.items)} unexpected")
     return " · ".join(parts)
+
+
+def _left(until: str, now: float) -> str:
+    try:
+        at = datetime.strptime(until, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return ""
+    secs = int(at - now)
+    if secs <= 0:
+        return "due now"
+    h, m = divmod((secs + 59) // 60, 60)
+    return f"~{h}h {m}m left" if h else f"~{m}m left"
+
+
+def deferred_lines(deferred: dict, red: Redactor, now: float | None = None) -> list[str]:
+    """One line per deferred host (#154): every reason as given, and the ETA when the guard named one.
+    Reasons are the guard's own text: redacted and escaped, never interpreted."""
+    now = time.time() if now is None else now
+    out = []
+    for host in sorted(deferred):
+        d = deferred[host] or {}
+        reasons = "; ".join(inline(red.text(r)) for r in d.get("reasons") or [])
+        until = d.get("until")
+        eta = f" · until {code(until)} ({_left(until, now)})" if isinstance(until, str) and until else \
+            " · no ETA (re-check on the normal schedule)"
+        out.append(f"- {code(red.text(host))}: {reasons}{eta}")
+    return out
+
+
+def deferred_section(run: RunResult, red: Redactor, action: str = "plan", now: float | None = None) -> str:
+    if not run.deferred:
+        return ""
+    what = ("apply will skip them; plan again once they're free" if action == "plan"
+            else "not applied; plan and apply again once they're free")
+    return f"#### ⏳ Deferred ({len(run.deferred)}): {what}\n\n" + "\n".join(deferred_lines(run.deferred, red, now))
 
 
 def _class_line(report: Report) -> str:
@@ -527,6 +568,9 @@ def comment(report: Report, head: str, tail: str, budget: int, red: Redactor, sc
 
     # Unexpected first: every item's line, diffs as the budget allows (they come before expected diffs).
     sections = []
+    dsec = deferred_section(report.run, red, action)
+    if dsec:
+        sections.append(dsec)
     if report.items:
         blocks = []
         for i, item in enumerate(report.items):
@@ -656,6 +700,9 @@ def full(report: Report, title: str, red: Redactor, scope: Scope | None = None, 
     for name in sorted(report.run.hosts):
         h = report.run.hosts[name]
         state = h.state + (f" ({esc(red.text(h.blocked))})" if h.blocked else "")
+        if h.deferred:
+            state += f" ({esc('; '.join(red.text(r) for r in h.deferred.get('reasons') or []))}" + (
+                f", until {esc(h.deferred['until'])})" if h.deferred.get("until") else ")")
         rows.append(f"| {esc(red.text(name))} | {esc(report.classes.get(name, UNCLASSIFIED))} | "
                     f"{ICON.get(h.state, '')} {state} | {h.changed} | {h.failed} |")
     out.append("\n".join(rows))

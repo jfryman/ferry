@@ -1090,7 +1090,7 @@ class Service:
         return red
 
     def _runner(self, cfg, checkout: Path, env: dict, red: Redactor):
-        runner = self.runner_factory(checkout, cfg.guard.busy_marker, env)
+        runner = self.runner_factory(checkout, cfg.guard.busy_marker, {**env, "FERRY_DEFER_FACT": cfg.guard.defer_fact})
         if isinstance(runner, AnsibleRunner):
             runner.echo = red.text
             if self.settings.job_timeout_minutes > 0:

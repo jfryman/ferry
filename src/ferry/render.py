@@ -15,7 +15,8 @@ from .scope import Scope
 MARKER_RE = re.compile(r"<!-- ferry:(plan|apply|lock|unlock) (\{.*?\}) -->", re.DOTALL)
 # The one marker ferry trusts: the whole last line of a comment (#24).
 LAST_LINE_MARKER_RE = re.compile(r"\A<!-- ferry:(plan|apply|lock|unlock) (\{[^\n]*\}) -->\Z")
-ICON = {"ok": "✅", "changed": "🟡", "failed": "❌", "unreachable": "📵", "blocked": "⏸️", "excluded": "⏭️"}
+ICON = {"ok": "✅", "changed": "🟡", "failed": "❌", "unreachable": "📵", "blocked": "⏸️", "deferred": "⏳",
+        "excluded": "⏭️"}
 
 # Characters that are markup in GitHub/GitLab markdown or HTML, as numeric entities. Applied to
 # PR- and host-controlled text outside code fences, so a task name can't close ferry's <details>,
@@ -210,6 +211,11 @@ def apply_comment(inventory: str, sha: str, run: RunResult, meta: dict, red: Red
     head += task_selection(meta, red)
     if isinstance(meta.get("user_limit"), str):
         head += f"\n\nLimited to {_limit_code(meta['user_limit'], red)}, as planned."
+    skipped = meta.get("skipped_deferred") or []
+    if skipped:
+        names = ", ".join(inline(red.text(h)) for h in skipped[:20])
+        head += (f"\n\n⏳ Skipped {len(skipped)} host(s) the plan deferred: {names}. "
+                 "Plan again once they're free to apply them.")
     tail = ""
     if job_url:
         tail += f"\n\n[apply job]({job_url})"

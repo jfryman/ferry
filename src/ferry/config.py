@@ -104,6 +104,10 @@ class GuardConfig:
     # A failed task whose message starts with this marker means "host refused to be touched"
     # (e.g. a 3D printer mid-print), not a broken run. Shown as blocked, not failed.
     busy_marker: str = "FERRY_HOST_BUSY"
+    # The host fact a guard sets before it fails to say "defer this host, don't fail it" (#154):
+    # {"reasons": [str, ...], "until": "<ISO-8601>" (optional)}. A deferred host keeps the plan clean
+    # and apply skips it. Reasons are opaque text; ferry knows nothing else about them.
+    defer_fact: str = "ferry_defer"
 
 
 @dataclass

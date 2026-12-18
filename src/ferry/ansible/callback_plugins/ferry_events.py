@@ -56,6 +56,13 @@ def _diffs(res):
     return out
 
 
+def _defer(res):
+    facts = res.get("ansible_facts")
+    if not isinstance(facts, dict):
+        return None
+    return facts.get(os.environ.get("FERRY_DEFER_FACT") or "ferry_defer")
+
+
 def _target(task):
     """The file a task manages (its templated `dest` or `path` argument), so a diff can name the real
     target instead of the controller's temp copy of a template (#146). Absolute paths only."""
@@ -124,6 +131,11 @@ class CallbackModule(CallbackBase):
             "diff": [] if censored else _diffs(res),
             "msg": None if censored else res.get("msg"),
         }
+        defer = _defer(res) if not censored else None
+        if defer is not None:
+            # The one host fact ferry reads (#154): a guard's verdict that the host should be
+            # deferred, set just before the guard fails. Only this fact is written, never others.
+            event["defer"] = defer
         target = _target(task) if not censored else None
         if target:
             event["target"] = target

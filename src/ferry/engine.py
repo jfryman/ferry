@@ -398,6 +398,15 @@ class Engine:
             return self._noop_plan(cr_id, inv.name, sha, sc, meta, warnings)
         meta["clean"] = run.clean
         meta["counts"] = run.counts()
+        if run.deferred:
+            # #154: hosts a guard deferred. The plan stays clean; apply runs on the plan's hosts minus
+            # these (a comma-separated limit, so it composes with the scope or a --limit).
+            meta["deferred"] = run.deferred
+            if isinstance(meta.get("run_limit"), str):
+                base = [meta["run_limit"]]
+            else:
+                base = sorted(sc.patterns) if (sc.patterns and not sc.everything) else ["all"]
+            meta["apply_limit"] = ",".join(base + [f"!{h}" for h in sorted(run.deferred)])
         body = render.plan_comment(inv.name, sha, sc, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
                                    warnings=warnings, marker_key=self.marker_key, excluded=excluded,
                                    trace_id=tracing.trace_id(), **self._apply_how(),
@@ -579,6 +588,8 @@ class Engine:
             return self._refuse("apply", cr_id, inv.name, sha, [conflict])
         # Exactly the plan's limit: the scope's, or the run limit a `/ferry plan --limit` recorded (#102).
         run_limit = plan.get("run_limit") if "user_limit" in plan else plan.get("limit")
+        if isinstance(plan.get("apply_limit"), str):
+            run_limit = plan["apply_limit"]  # #154: the plan minus the hosts a guard deferred
         run = tracing.run(self.runner, RunRequest(self.cfg.playbook, inv.path, run_limit, check=False, diff=True,
                                                   tags=plan.get("tags"), skip_tags=plan.get("skip_tags")),
                           redact=self.red.text)
@@ -589,6 +600,10 @@ class Engine:
                 meta[key] = plan[key]
         if "user_limit" in plan:
             meta["user_limit"], meta["run_limit"] = plan.get("user_limit"), run_limit
+        if isinstance(plan.get("deferred"), dict) and plan["deferred"]:
+            meta["skipped_deferred"] = sorted(plan["deferred"])
+        if run.deferred:
+            meta["deferred"] = run.deferred
         try:
             cr = self.vcs.get_change_request(cr_id)
             sc = self.scope_for(self.vcs.changed_files(cr_id), inv.name)

@@ -172,6 +172,9 @@ def build_record(*, run_id: str, action: str, repo: str, change: int | None, sha
         hosts[red.text(name)] = {"state": h.state, "ok": h.ok, "changed": h.changed, "failed": h.failed,
                                  "skipped": h.skipped, "unreachable": bool(h.unreachable),
                                  "blocked": red.text(h.blocked) if h.blocked else None}
+        if h.deferred:  # #154
+            hosts[red.text(name)]["deferred"] = {"reasons": [red.text(r) for r in h.deferred.get("reasons") or []],
+                                                 "until": h.deferred.get("until")}
     return {
         "v": RECORD_VERSION,
         "id": run_id,
@@ -549,11 +552,15 @@ def render_run(stored: Stored, base: str = "") -> str:
         h = hosts.get(host) or {}
         counts = ", ".join(f"{k} {h[k]}" for k in ("ok", "changed", "failed", "skipped") if h.get(k))
         state = h.get("state") or ""
-        open_ = " open" if state in ("failed", "unreachable", "blocked") else ""
+        open_ = " open" if state in ("failed", "unreachable", "blocked", "deferred") else ""
         parts.append(f'<details{open_}><summary><strong>{_e(host)}</strong> · <span class="s-{_e(state)}">{_e(state)}</span>'
                      f'{" · " + _e(counts) if counts else ""} · {len(results)} result(s)</summary>')
         if h.get("blocked"):
             parts.append(f"<p>Blocked: {_e(h['blocked'])}</p>")
+        d = h.get("deferred")
+        if isinstance(d, dict):
+            reasons = "".join(f"<li>{_e(r)}</li>" for r in d.get("reasons") or [])
+            parts.append(f"<p>Deferred{' until ' + _e(d['until']) if d.get('until') else ' (no ETA)'}:</p><ul>{reasons}</ul>")
         for r in results:
             name = (f"{r.get('role')}: " if r.get("role") else "") + str(r.get("task") or "")
             parts.append(f'<div><span class="s-{_e(r.get("status"))}">{_e(r.get("status"))}</span>: {_e(name)}'
