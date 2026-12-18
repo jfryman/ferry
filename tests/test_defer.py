@@ -220,3 +220,22 @@ def test_apply_refused_when_every_host_is_deferred(env):  # noqa: F811
     out = eng.apply(1, SHA, "james")
     assert not out.ok and runner.requests == []
     assert "every planned host is deferred" in vcs.notes[1][-1].body
+
+
+def test_audit_page_shows_deferred_host_with_reasons(tmp_path):
+    from ferry import audit
+    from ferry.report import full
+    red = Redactor([], [], [], environ={})
+    run = run_of(*guard("printer-1", {"reasons": ["printing <x>", "apt lock held"], "until": "2026-12-19T03:10:00Z"}),
+                 ev_stats(**{"printer-1": stats()}))
+    rep = build(run, None, [], red)
+    rec = audit.build_record(run_id="01MA5S2KVKDYB9RMC85EKJFE0R", action="plan", repo="example/ansible", change=1,
+                             sha=SHA, inventory="lab", user="alice", at=NOW, result={"clean": run.clean},
+                             rollup=full(rep, "plan", red), run=run, red=red)
+    assert rec["hosts"]["printer-1"]["deferred"] == {"reasons": ["printing <x>", "apt lock held"],
+                                                     "until": "2026-12-19T03:10:00Z"}
+    store = audit.AuditStore(tmp_path / "audit.db")
+    store.put(rec)
+    page = audit.render_run(store.get("01MA5S2KVKDYB9RMC85EKJFE0R"))
+    assert "<details open><summary><strong>printer-1</strong>" in page
+    assert "Deferred until 2026-12-19T03:10:00Z" in page and "<li>printing &lt;x&gt;</li>" in page
