@@ -194,6 +194,9 @@ SERVE_HELP = """Run ferry as an Atlantis-style service. Settings come from the e
   FERRY_AUDIT_USER_HEADER        default x-authentik-username (oauth2-proxy: x-forwarded-user)
   FERRY_AUDIT_GROUPS_HEADER      default x-authentik-groups (oauth2-proxy: x-forwarded-groups)
   FERRY_AUDIT_GROUPS             comma-separated: the groups header must name one of these
+  FERRY_LIVE_MAX_PER_RUN         live run view (#156): most viewers streaming one run (default 100)
+  FERRY_LIVE_MAX_VIEWERS         most live streams in all (default 400); past either cap a viewer
+                                 gets 503 and the page stays a snapshot
   FERRY_SWITCH_DIR               where `disable-apply` / `disable-autoplan` switch files live
                                  (default: FERRY_LOCK_DB's directory); see `ferry switch --help`
   FERRY_JOB_TIMEOUT_MINUTES      kill a plan/apply/drift run after this long (0: no limit); keep it
@@ -542,9 +545,13 @@ def _audit_settings() -> dict:
         sys.exit(f"ferry serve: {e}")
     if not _env("FERRY_AUDIT_URL"):
         sys.exit("ferry serve: FERRY_AUDIT_DB needs FERRY_AUDIT_URL (the base URL comments link to)")
+    try:
+        per_run, viewers = int(_env("FERRY_LIVE_MAX_PER_RUN", "100")), int(_env("FERRY_LIVE_MAX_VIEWERS", "400"))
+    except ValueError:
+        sys.exit("ferry serve: FERRY_LIVE_MAX_PER_RUN and FERRY_LIVE_MAX_VIEWERS must be numbers")
     return dict(audit_db=db, audit_url=_env("FERRY_AUDIT_URL"), audit_port=port, audit_auth=auth.mode,
                 audit_user_header=auth.user_header, audit_groups_header=auth.groups_header,
-                audit_groups=auth.groups)
+                audit_groups=auth.groups, live_max_per_run=per_run, live_max_viewers=viewers)
 
 
 def _allow_commands() -> tuple:

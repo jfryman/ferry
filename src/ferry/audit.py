@@ -273,6 +273,96 @@ class AuditStore:
                     f"CREATE TRIGGER IF NOT EXISTS audit_followups_no_{op.lower()} BEFORE {op} ON audit_followups "
                     f"BEGIN SELECT RAISE(ABORT, 'audit records are immutable'); END")
 
+        # #156: live runs. `live_events` is a run's stream as the page saw it, append-only like the
+        # records (one producer writes it; the SSE endpoint replays it for Last-Event-ID). `live_runs` is
+        # bookkeeping, not part of any record or hash: when a run started and ended, its scope for the
+        # ETA, and its host classes for the sealed page's board.
+        with self._lock:
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS live_runs (id TEXT PRIMARY KEY, repo TEXT, change INTEGER,"
+                " action TEXT NOT NULL, inventory TEXT NOT NULL, scope TEXT NOT NULL, started REAL NOT NULL,"
+                " ended REAL, outcome TEXT, meta TEXT NOT NULL DEFAULT '{}')")
+            self._db.execute("CREATE INDEX IF NOT EXISTS live_runs_eta ON live_runs (action, inventory, scope, ended)")
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS live_events (run_id TEXT NOT NULL, seq INTEGER NOT NULL,"
+                " body TEXT NOT NULL, PRIMARY KEY (run_id, seq))")
+            for op in ("UPDATE", "DELETE"):
+                self._db.execute(
+                    f"CREATE TRIGGER IF NOT EXISTS live_events_no_{op.lower()} BEFORE {op} ON live_events "
+                    f"BEGIN SELECT RAISE(ABORT, 'live event logs are append-only'); END")
+
+    # ---- live runs (#156) ----
+
+    def live_begin(self, rid: str, *, repo: str, change: int | None, action: str, inventory: str, scope: str,
+                   started: float, meta: dict | None = None) -> None:
+        if not RUN_ID_RE.match(rid or ""):
+            raise ValueError(f"bad run id {rid!r}")
+        with self._lock:
+            self._db.execute("INSERT INTO live_runs (id, repo, change, action, inventory, scope, started, meta)"
+                             " VALUES (?,?,?,?,?,?,?,?)", (rid, repo, change, action, inventory, scope, started,
+                                                         json.dumps(meta or {}, sort_keys=True)))
+
+    def live_append(self, rid: str, rows: list[tuple[int, str]]) -> None:
+        """Append (seq, body) rows to a run's stream log."""
+        if not rows:
+            return
+        with self._lock:
+            self._db.execute("BEGIN")
+            try:
+                self._db.executemany("INSERT INTO live_events (run_id, seq, body) VALUES (?,?,?)",
+                                     [(rid, seq, body) for seq, body in rows])
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+
+    def live_events(self, rid: str, after: int = 0, limit: int = 100000) -> list[tuple[int, str]]:
+        with self._lock:
+            return self._db.execute("SELECT seq, body FROM live_events WHERE run_id = ? AND seq > ? ORDER BY seq"
+                                    " LIMIT ?", (rid, after, limit)).fetchall()
+
+    def live_end(self, rid: str, ended: float, outcome: str, meta: dict | None = None) -> None:
+        with self._lock:
+            if meta is None:
+                self._db.execute("UPDATE live_runs SET ended = ?, outcome = ? WHERE id = ? AND ended IS NULL",
+                                 (ended, outcome, rid))
+            else:
+                self._db.execute("UPDATE live_runs SET ended = ?, outcome = ?, meta = ? WHERE id = ? AND ended IS NULL",
+                                 (ended, outcome, json.dumps(meta, sort_keys=True), rid))
+
+    def live_get(self, rid: str) -> dict | None:
+        if not RUN_ID_RE.match(rid or ""):
+            return None
+        with self._lock:
+            row = self._db.execute("SELECT id, repo, change, action, inventory, scope, started, ended, outcome, meta"
+                                   " FROM live_runs WHERE id = ?", (rid,)).fetchone()
+        return self._live_row(row) if row else None
+
+    @staticmethod
+    def _live_row(row) -> dict:
+        keys = ("id", "repo", "change", "action", "inventory", "scope", "started", "ended", "outcome", "meta")
+        d = dict(zip(keys, row))
+        try:
+            d["meta"] = json.loads(d["meta"] or "{}")
+        except ValueError:
+            d["meta"] = {}
+        return d
+
+    def live_unended(self) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute("SELECT id, repo, change, action, inventory, scope, started, ended, outcome, meta"
+                                    " FROM live_runs WHERE ended IS NULL ORDER BY started DESC LIMIT 200").fetchall()
+        return [self._live_row(r) for r in rows]
+
+    def live_history(self, action: str, inventory: str, scope: str, limit: int = 5) -> list[dict]:
+        """The last `limit` sealed runs with this action, inventory and scope (for the ETA)."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, repo, change, action, inventory, scope, started, ended, outcome, meta FROM live_runs"
+                " WHERE action = ? AND inventory = ? AND scope = ? AND outcome = 'sealed' AND ended IS NOT NULL"
+                " ORDER BY ended DESC LIMIT ?", (action, inventory, scope, limit)).fetchall()
+        return [self._live_row(r) for r in rows]
+
     def add_followup(self, run_id: str, entry: dict) -> None:
         """Append a follow-up to a stored run (#154): {"at", "outcome", "hosts", "sha", "run"?, "note"?}."""
         if not RUN_ID_RE.match(run_id or ""):
@@ -522,9 +612,56 @@ def _when(at) -> str:
 
 
 def _page(title: str, body: str) -> str:
+    from .live import LIVE_CSS
     return (f"<!doctype html><html lang=en><head><meta charset=utf-8><meta name=robots content=noindex>"
             f"<meta name=viewport content='width=device-width,initial-scale=1'><title>{_e(title)}</title>"
-            f"<style>{_CSS}</style></head><body>{body}</body></html>")
+            f"<style>{_CSS}{LIVE_CSS}</style></head><body>{body}</body></html>")
+
+
+def rollup_html(md: str) -> str:
+    """The roll-up (report.full, plain) for the page (#156): Unexpected items open, Changes one
+    collapsed row each (`ch-<id>`, the live page's rows), the rest as before."""
+    sections: list[tuple[str, list[str]]] = [("", [])]
+    for line in (md or "").splitlines():
+        if line.startswith("## "):
+            sections.append((line[3:].strip(), []))
+        else:
+            sections[-1][1].append(line)
+    out = []
+    for name, lines in sections:
+        if name in ("Unexpected", "Changes"):
+            out.append(f"<h3 id={'unexpected' if name == 'Unexpected' else 'changes-h'}>{_e(name)}</h3>")
+            chunks: list[tuple[str, list[str]]] = [("", [])]
+            for line in lines:
+                if line.startswith("### "):
+                    chunks.append((line[4:], []))
+                else:
+                    chunks[-1][1].append(line)
+            head = "\n".join(chunks[0][1]).strip()
+            if head:
+                out.append(markdown_html(head))
+            if name == "Changes" and len(chunks) > 1:
+                out.append("<div class=tools><button type=button data-act=expand>Expand all</button></div>")
+            rows = []
+            for i, (title, body) in enumerate(chunks[1:]):
+                if name == "Changes":
+                    m = re.match(r"^(C\d+)\b", title)
+                    rid = f' id="ch-{m.group(1)}"' if m else ""
+                    rows.append(f"<details{rid} class=chg><summary>{_inline_md(title)}</summary>"
+                                f"{markdown_html(chr(10).join(body))}</details>")
+                else:
+                    kind = "unexpected"
+                    for k in ("failed", "unreachable", "blocked", "deferred"):
+                        if title.lower().startswith(k):
+                            kind = k
+                    rows.append(f'<details id="ux-{i + 1}" class="ux k-{kind}" open><summary>{_inline_md(title)}</summary>'
+                                f"{markdown_html(chr(10).join(body))}</details>")
+            out.append(f"<div id={'changes' if name == 'Changes' else 'ux-all'}>" + "".join(rows) + "</div>")
+        elif name:
+            out.append(markdown_html(f"## {name}\n" + "\n".join(lines)))
+        else:
+            out.append(markdown_html("\n".join(l for l in lines if not l.startswith("# "))))
+    return "\n".join(out)
 
 
 FOLLOWUP_LABEL = {"applied": "✅ caught up", "superseded": "↪️ superseded", "deferred": "⏳ still deferred",
@@ -549,7 +686,48 @@ def _followups_html(followups: list[dict], base: str) -> str:
     return "<h2 id=catch-up>Catch-up of deferred hosts</h2><ul>" + "".join(items) + "</ul>"
 
 
-def render_run(stored: Stored, base: str = "", followups: list[dict] | None = None) -> str:
+def _sealed_bar(rec: dict, stored: Stored, live: dict | None) -> str:
+    """The pinned bar of a sealed record (#156): verdict, what, how long, and the hash."""
+    res = rec.get("result") or {}
+    verdict = _inline_md(res.get("verdict") or "")
+    took = ""
+    if live and live.get("ended") and live.get("started"):
+        from .live import duration
+        took = f" · took {_e(duration(float(live['ended']) - float(live['started'])))}"
+    title = f'ferry {rec.get("action", "")}: {rec.get("inventory", "")} @ {str(rec.get("sha", ""))[:8]}'
+    ok = stored.intact
+    seal = (f'🔒 sha256 <code>{_e(stored.sha256[:12])}…{_e(stored.sha256[-6:])}</code> '
+            + ('<span class=ok>verified</span>' if ok else '<span class=bad>MISMATCH</span>'))
+    bad = []
+    for name, h in sorted((rec.get("hosts") or {}).items()):
+        state = (h or {}).get("state")
+        if state in ("failed", "unreachable", "blocked", "deferred"):
+            from .live import slug
+            cls = "bad" if state in ("failed", "unreachable") else "warn"
+            bad.append(f'<a class={cls} href="#{slug("host", name)}">{_e(name)} {_e(state)}</a>')
+    wrong = " · ".join(bad[:6]) + (f" +{len(bad) - 6} more" if len(bad) > 6 else "") if bad else "Nothing needs attention."
+    return (f'<div id=bar class=bar data-state=sealed><div class=l1><strong class=st>{verdict}</strong> · {_e(title)}{took}</div>'
+            f'<div class=l2>{seal}</div><div class=wrong>{wrong}</div></div>')
+
+
+def _sealed_board(rec: dict, live: dict | None) -> str:
+    meta = (live or {}).get("meta") or {}
+    classes = meta.get("classes")
+    if not isinstance(classes, dict) or not classes:
+        return ""
+    from .live import board_html
+    hosts = {name: {"status": (h or {}).get("state") or "ok", "changed": int((h or {}).get("changed") or 0)}
+             for name, h in (rec.get("hosts") or {}).items()}
+    members: dict[str, list[str]] = {}
+    for name in sorted(hosts):
+        members.setdefault(str(classes.get(name) or "unclassified"), []).append(name)
+    order = [c for c in meta.get("class_order") or [] if c in members]
+    order += sorted(c for c in members if c not in order)
+    return board_html([(c, members[c]) for c in order], hosts)
+
+
+def render_run(stored: Stored, base: str = "", followups: list[dict] | None = None,
+               live: dict | None = None) -> str:
     """The audit page: header, roll-up, then Full output (every task result per host with its whole
     diff, then the raw events and stdout). Rendered from the stored bytes on every request."""
     try:
@@ -594,12 +772,17 @@ def render_run(stored: Stored, base: str = "", followups: list[dict] | None = No
     if rec.get("job_url") and re.match(r"^https?://", str(rec["job_url"])):
         rows.insert(-3, ("Job", f'<a href="{_e(rec["job_url"])}">{_e(rec["job_url"])}</a>'))
     title = f'ferry {rec.get("action", "")}: {rec.get("inventory", "")} @ {str(rec.get("sha", ""))[:8]}'
-    parts = [f"<h1>{_e(title)}</h1>",
-             '<table class=hdr>' + "".join(f"<tr><td>{k}</td><td>{v}</td></tr>" for k, v in rows) + "</table>",
+    if live and live.get("started"):
+        rows.insert(-4, ("Started", _e(_when(live["started"]))))
+    parts = [f'<main id=main data-run="{_e(stored.id)}" data-base="{_e(base)}" data-sealed=1>',
+             _sealed_bar(rec, stored, live),
+             f"<h1>{_e(title)}</h1>",
+             '<details id=details><summary>Run details</summary>'
+             '<table class=hdr>' + "".join(f"<tr><td>{k}</td><td>{v}</td></tr>" for k, v in rows) + "</table></details>",
              f'<p>Downloads: <a href="{base}/runs/{stored.id}/record.json">record.json</a> (the bytes the sha256 is of) · '
              f'<a href="{base}/runs/{stored.id}/events.jsonl">events.jsonl</a> · '
              f'<a href="{base}/runs/{stored.id}/output.txt">output.txt</a></p>',
-             '<h2 id=rollup>Roll-up</h2>', markdown_html(rec.get("rollup") or "")]
+             '<h2 id=rollup>Roll-up</h2>', _sealed_board(rec, live), rollup_html(rec.get("rollup") or "")]
     if followups:
         parts.append(_followups_html(followups, base))
 
@@ -616,7 +799,8 @@ def render_run(stored: Stored, base: str = "", followups: list[dict] | None = No
         counts = ", ".join(f"{k} {h[k]}" for k in ("ok", "changed", "failed", "skipped") if h.get(k))
         state = h.get("state") or ""
         open_ = " open" if state in ("failed", "unreachable", "blocked", "deferred") else ""
-        parts.append(f'<details{open_}><summary><strong>{_e(host)}</strong> · <span class="s-{_e(state)}">{_e(state)}</span>'
+        from .live import slug
+        parts.append(f'<details id="{slug("host", host)}"{open_}><summary><strong>{_e(host)}</strong> · <span class="s-{_e(state)}">{_e(state)}</span>'
                      f'{" · " + _e(counts) if counts else ""} · {len(results)} result(s)</summary>')
         if h.get("blocked"):
             parts.append(f"<p>Blocked: {_e(h['blocked'])}</p>")
@@ -639,12 +823,26 @@ def render_run(stored: Stored, base: str = "", followups: list[dict] | None = No
                  f'<details><summary>show</summary><pre>{_e(events)}</pre></details>')
     parts.append(f'<h3 id=raw-output>Raw ansible-playbook output ({log.count(chr(10))} lines)</h3>'
                  f'<details><summary>show</summary><pre>{_e(log)}</pre></details>')
-    return _page(title, "\n".join(parts))
+    verdict_word = (re.sub(r"[*_`]", "", res.get("verdict") or "").split() or [""])[0]
+    verdict_word = verdict_word if verdict_word and not verdict_word[0].isalnum() else ""  # its glyph
+    parts.append(f'<div id=sr class=sr aria-live=polite></div></main><script src="{_e(base)}/runs/live.js"></script>')
+    return _page(f"{verdict_word} {title}".strip(), "\n".join(parts))
 
 
-def render_index(rows: list[dict], repo: str | None, change: int | None, base: str = "") -> str:
+def render_index(rows: list[dict], repo: str | None, change: int | None, base: str = "",
+                 running: list | None = None) -> str:
     what = " ".join(x for x in (repo or "", f"#{change}" if change is not None else "") if x) or "all"
     body = [f"<h1>ferry audit trail: {_e(what)}</h1>"]
+    if running:  # #156: runs still going, first
+        from .live import STATE_WORD
+        body.append("<h2>Running now</h2><ul>")
+        for r in running:
+            m = r.meta
+            body.append(f'<li>▶ {_e(STATE_WORD.get(r.state, r.state))} · ferry {_e(m.get("action"))}: '
+                        f'{_e(m.get("inventory"))} @ <code>{_e(str(m.get("sha") or "")[:8])}</code>'
+                        f'{" · #" + _e(m["change"]) if m.get("change") else ""} · '
+                        f'<a href="{base}/runs/{quote(r.id)}">{_e(r.id)}</a></li>')
+        body.append("</ul>")
     if not rows:
         body.append("<p>No runs recorded.</p>")
     else:

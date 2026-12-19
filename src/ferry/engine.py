@@ -70,6 +70,7 @@ class Engine:
         pushers=None,
         config_from_default_branch: bool = False,
         audit=None,
+        live=None,
     ):
         self.cfg = cfg
         self.repo = Path(repo_dir)
@@ -95,6 +96,9 @@ class Engine:
         self.config_from_default_branch = config_from_default_branch
         # #152: where plans and applies are recorded as permanent audit pages (audit.AuditSink), or None.
         self.audit = audit
+        # #156: starts a run's live page (service.JobLive: `begin(**kw) -> live.LiveRun`), or None. Only
+        # with an audit sink: the live page becomes the run's audit record.
+        self.live = live
 
     # ---- helpers -------------------------------------------------------------------------------
 
@@ -127,13 +131,57 @@ class Engine:
     def _apply_how(self) -> dict:
         return {"apply_how": self.apply_how} if self.apply_how else {}
 
+    def _live_begin(self, action: str, cr_id, inventory: str, sha: str, user: str, run_limit, expect: dict | None,
+                    plan_run: str | None = None, catchup_of: str | None = None):
+        """#156: a run id and a live page for the run about to start, or None (no audit sink, or it
+        couldn't start: the run goes on and is recorded as before)."""
+        if self.live is None or self.audit is None:
+            return None
+        try:
+            return self.live.begin(action=action, change=cr_id, inventory=inventory, sha=sha, user=user,
+                                   scope=run_limit if isinstance(run_limit, str) and run_limit else "all",
+                                   expect=expect, red=self.red, busy_marker=self.cfg.guard.busy_marker,
+                                   classes=list(self.cfg.report.classes), plan_run=plan_run, catchup_of=catchup_of)
+        except Exception as e:  # noqa: BLE001 - a live page never stops a run
+            log.warning("live page for %s %s not started: %s", action, inventory, type(e).__name__)
+            return None
+
+    def _run(self, req: RunRequest, live) -> RunResult:
+        """runner.run, feeding the live page as ansible writes its events (#156)."""
+        streams = live is not None and hasattr(self.runner, "on_event")
+        if streams:
+            self.runner.on_event = live.feed
+        try:
+            run = tracing.run(self.runner, req, redact=self.red.text)
+        finally:
+            if streams:
+                self.runner.on_event = None
+        if live is not None and live.events_in == 0:
+            for ev in run.events or []:  # a runner that doesn't stream (an older executor): all at once
+                live.feed(ev)
+        return run
+
+    @staticmethod
+    def _live_close(live, word: str = "Ended", reason: str = "") -> None:
+        """A live page whose run ends without a record (nothing to plan, an error) says so."""
+        if live is not None and live.ended is None:
+            try:
+                live.end(word, reason)
+            except Exception:  # noqa: BLE001
+                log.exception("live page not closed")
+
+    def _expect_of(self, cr, sc) -> dict:
+        explicit = report_mod.parse_expect(getattr(cr, "description", "") or "") if cr is not None else None
+        return report_mod.expect_dict(report_mod.expectation(sc, explicit)) | ({"groups": ["all"]} if sc is None and
+                                                                                 explicit is None else {})
+
     def _post(self, cr_id: int, body: str) -> None:
         if self.vcs is not None:
             with tracing.span("ferry.comment", {"ferry.comment.chars": len(body)}):
                 self.vcs.post_note(cr_id, body)
 
     def _report(self, action: str, cr, inventory: str, sha: str, sc, run: RunResult,
-                user: str = "", meta: dict | None = None, cr_id: int | None = None) -> dict:
+                user: str = "", meta: dict | None = None, cr_id: int | None = None, live=None) -> dict:
         """The change-first report (#146) and, when the backend can publish one, the full report next
         to the comment. Returns render kwargs: rep, report_link, budget. Publishing is best effort: a
         failure keeps the details in the comment (up to max_comment_chars) and says why.
@@ -143,7 +191,7 @@ class Engine:
         rep = report_mod.build(run, sc, self.cfg.report.classes, self.red, explicit)
         out = {"rep": rep, "report_link": "", "budget": self.cfg.max_comment_chars}
         if self.audit is not None:
-            audit_link = self._audit(action, cr, cr_id, inventory, sha, sc, run, rep, user, meta or {})
+            audit_link = self._audit(action, cr, cr_id, inventory, sha, sc, run, rep, user, meta or {}, live)
             if audit_link:
                 out["audit_link"] = audit_link
                 out["budget"] = min(self.cfg.report.comment_chars, self.cfg.max_comment_chars)
@@ -167,12 +215,13 @@ class Engine:
         return out
 
     def _audit(self, action: str, cr, cr_id, inventory: str, sha: str, sc, run: RunResult, rep, user: str,
-               meta: dict) -> str:
+               meta: dict, live=None) -> str:
         """Store the run's audit record (#152). Returns the comment's link text, or a note on failure:
-        the comment still goes out, and says the record is missing."""
+        the comment still goes out, and says the record is missing. #156: the record takes the live
+        page's run id, and the live page seals into it."""
         from . import __version__
         from . import audit as audit_mod
-        rid = audit_mod.new_run_id(self.clock())
+        rid = live.id if live is not None else audit_mod.new_run_id(self.clock())
         heading = f"ferry {action}: {inventory} @ {sha[:8]}"
         kind = "plan" if action.endswith("plan") else "apply"  # "catch-up plan" reads as a plan (#154)
         try:
@@ -192,9 +241,16 @@ class Engine:
                 rid, digest = self.audit.put(record)
         except Exception as e:  # noqa: BLE001 - the comment must still go out
             log.warning("audit record for %s %s @ %s not stored: %s", action, inventory, sha[:8], type(e).__name__)
+            self._live_close(live, "Not recorded", f"the record couldn't be stored ({type(e).__name__})")
             return f"_not recorded ({inline_reason(type(e).__name__)})_"
         meta["audit"] = {"id": rid, "sha256": digest}
         url = self.audit.url(rid)
+        if live is not None:
+            try:
+                live.seal(digest, report_mod.verdict(rep, kind), url,
+                          {"classes": dict(rep.classes)})
+            except Exception:  # noqa: BLE001
+                log.exception("live page not sealed")
         return f"[{url}]({url})" if _SAFE_URL(url) else f"`{rid}`"
 
     def _refuse(self, action: str, cr_id: int, inventory: str, sha: str, reasons: list[str]) -> Outcome:
@@ -391,8 +447,17 @@ class Engine:
                 return self._refuse("plan", cr_id, inv.name, sha, [res.refusal])
             run_limit, excluded = res.run_limit, res.excluded
             meta["run_limit"] = run_limit
-        run = tracing.run(self.runner, RunRequest(self.cfg.playbook, inv.path, run_limit, check=True, diff=True,
-                                                  tags=tags, skip_tags=skip_tags), redact=self.red.text)
+        live = self._live_begin("plan", cr_id, inv.name, sha, user, run_limit, self._expect_of(cr, sc))
+        try:
+            return self._plan_run(cr_id, cr, inv, sha, user, sc, meta, warnings, run_limit, excluded, limit, tags,
+                                  skip_tags, live)
+        finally:
+            self._live_close(live)
+
+    def _plan_run(self, cr_id, cr, inv, sha, user, sc, meta, warnings, run_limit, excluded, limit, tags, skip_tags,
+                  live) -> Outcome:
+        run = self._run(RunRequest(self.cfg.playbook, inv.path, run_limit, check=True, diff=True,
+                                   tags=tags, skip_tags=skip_tags), live)
         if (limit is None and not sc.everything and sc.patterns and not run.hosts
                 and NO_HOSTS_MARK in (run.log_tail or "")):
             # #151: the scope's plain patterns (groups/hosts from roles or vars) match no host in this
@@ -400,6 +465,7 @@ class Engine:
             # Ansible refuses to run; that is "nothing to plan here", not a failed plan.
             sc.resolved_empty = True
             meta["noop"], meta["resolved_empty"], meta["narrow"] = True, True, sorted(sc.patterns)
+            self._live_close(live, "Nothing to plan", "the change's hosts are not in this inventory")
             return self._noop_plan(cr_id, inv.name, sha, sc, meta, warnings)
         meta["clean"] = run.clean
         meta["counts"] = run.counts()
@@ -415,7 +481,7 @@ class Engine:
         body = render.plan_comment(inv.name, sha, sc, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
                                    warnings=warnings, marker_key=self.marker_key, excluded=excluded,
                                    trace_id=tracing.trace_id(), **self._apply_how(),
-                                   **self._report("plan", cr, inv.name, sha, sc, run, user, meta))
+                                   **self._report("plan", cr, inv.name, sha, sc, run, user, meta, live=live))
         self._post(cr_id, body)
         return Outcome(run.clean, "plan", run=run, note_body=body, extra=meta)
 
@@ -600,9 +666,21 @@ class Engine:
         run_limit = plan.get("run_limit") if "user_limit" in plan else plan.get("limit")
         if isinstance(plan.get("apply_limit"), str):
             run_limit = plan["apply_limit"]  # #154: the plan minus the hosts a guard deferred
-        run = tracing.run(self.runner, RunRequest(self.cfg.playbook, inv.path, run_limit, check=False, diff=True,
-                                                  tags=plan.get("tags"), skip_tags=plan.get("skip_tags")),
-                          redact=self.red.text)
+        try:
+            cr0 = self.vcs.get_change_request(cr_id)
+            expect = self._expect_of(cr0, self.scope_for(self.vcs.changed_files(cr_id), inv.name))
+        except Exception:  # noqa: BLE001 - only the live page's "unexpected" needs it
+            expect = None
+        live = self._live_begin("apply", cr_id, inv.name, sha, user, run_limit, expect,
+                                plan_run=(plan.get("audit") or {}).get("id"))
+        try:
+            return self._apply_run(cr_id, inv, sha, user, plan, run_limit, live)
+        finally:
+            self._live_close(live)
+
+    def _apply_run(self, cr_id, inv, sha, user, plan, run_limit, live) -> Outcome:
+        run = self._run(RunRequest(self.cfg.playbook, inv.path, run_limit, check=False, diff=True,
+                                   tags=plan.get("tags"), skip_tags=plan.get("skip_tags")), live)
         meta = {"v": 1, "inventory": inv.name, "sha": sha, "limit": plan.get("limit"), "ok": run.clean,
                 "at": self.clock(), "user": user, "counts": run.counts()}
         for key in ("tags", "skip_tags"):
@@ -619,7 +697,7 @@ class Engine:
             sc = self.scope_for(self.vcs.changed_files(cr_id), inv.name)
         except Exception:  # noqa: BLE001 - only the report's "expected" needs these; apply already ran
             cr, sc = None, None
-        extra = (self._report("apply", cr, inv.name, sha, sc, run, user, meta, cr_id)
+        extra = (self._report("apply", cr, inv.name, sha, sc, run, user, meta, cr_id, live=live)
                  if cr is not None or self.audit is not None else {})
         body = render.apply_comment(inv.name, sha, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
                                     marker_key=self.marker_key, trace_id=tracing.trace_id(), scope=sc, **extra)
@@ -636,19 +714,27 @@ class Engine:
         comment; with an audit sink the run is recorded (linked to `catchup_of`). Returns (run, audit id)."""
         inv = self.cfg.inventory(inventory)
         limit = ",".join(sorted(hosts))
-        run = tracing.run(self.runner, RunRequest(self.cfg.playbook, inv.path, limit, check=check, diff=True),
-                          redact=self.red.text)
+        exp = {k: set(v) for k, v in (expect or {}).items() if k in ("roles", "hosts", "groups", "classes")}
+        action = "catch-up plan" if check else "catch-up apply"
+        live = self._live_begin(action, change, inventory, sha, user, "catch-up",
+                                {k: sorted(v) for k, v in exp.items()} or {"hosts": sorted(hosts)}, catchup_of=catchup_of)
+        try:
+            return self._catchup_run(inv, inventory, sha, hosts, limit, check, change, catchup_of, user, exp, live)
+        finally:
+            self._live_close(live)
+
+    def _catchup_run(self, inv, inventory, sha, hosts, limit, check, change, catchup_of, user, exp, live):
+        run = self._run(RunRequest(self.cfg.playbook, inv.path, limit, check=check, diff=True), live)
         rid = None
         if self.audit is not None:
             # #158: a catch-up applies the original run's approved change set, so what that run expected
             # is expected here. Rows recorded before 0.17 carry no expectation: their hosts are the ones
             # the change targeted, so they are what's expected.
-            exp = {k: set(v) for k, v in (expect or {}).items() if k in ("roles", "hosts", "groups", "classes")}
             rep = report_mod.build(run, None, self.cfg.report.classes, self.red, exp or {"hosts": set(hosts)})
             rep.expect.source = f"catch-up of {catchup_of}" if catchup_of else "catch-up"
             meta = {"run_limit": limit, "catchup_of": catchup_of, "at": self.clock()}
             self._audit("catch-up plan" if check else "catch-up apply", None, change, inventory, sha, None, run,
-                        rep, user, meta)
+                        rep, user, meta, live)
             rid = (meta.get("audit") or {}).get("id")
         return run, rid
 

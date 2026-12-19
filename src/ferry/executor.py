@@ -51,7 +51,7 @@ from typing import Iterator
 from . import galaxy as galaxy_mod
 from . import tracing
 from .results import RunResult, parse_file
-from .runner import CREDS_DIR_ENV, AnsibleRunner, RunRequest, ferry_ansible_env
+from .runner import CREDS_DIR_ENV, AnsibleRunner, EventTail, RunRequest, feed_line, ferry_ansible_env
 
 log = logging.getLogger("ferry.executor")
 
@@ -88,8 +88,11 @@ class ExecutorRunner(AnsibleRunner):
         if req.extra_vars_file:
             files["extra-vars.json"] = base64.b64encode(Path(req.extra_vars_file).read_bytes()).decode()
             args = [f"@{JOB}/extra-vars.json" if a == f"@{req.extra_vars_file}" else a for a in args]
-        return {"v": 1, "args": args, "cwd": str(self.repo_dir), "env": env, "files": files,
-                "timeout": self.timeout}
+        msg = {"v": 1, "args": args, "cwd": str(self.repo_dir), "env": env, "files": files,
+               "timeout": self.timeout}
+        if self.on_event is not None:
+            msg["live"] = True  # #156: forward ferry_events lines as they are written
+        return msg
 
     def run(self, req: RunRequest) -> RunResult:
         msg = self.request(req)
@@ -97,11 +100,16 @@ class ExecutorRunner(AnsibleRunner):
         full: list[str] = []
         final: dict = {}
 
+        on_event = self.on_event
+
         def lines(conn) -> Iterator[str]:
             for raw in conn.makefile("r", encoding="utf-8", newline="\n"):
                 m = json.loads(raw)
                 if "out" in m:
                     yield m["out"]
+                elif "ev" in m:  # #156: a ferry_events line, live
+                    if on_event is not None and isinstance(m["ev"], str):
+                        feed_line(on_event, m["ev"])
                 else:
                     final.update(m)
                     return
@@ -323,9 +331,12 @@ class Executor:
         return args, where, env, blobs, float(timeout) if timeout else None
 
     def handle(self, conn: socket.socket) -> None:
+        lock = threading.Lock()  # output lines and live event lines come from two threads (#156)
+
         def send(obj) -> bool:
             try:
-                conn.sendall(json.dumps(obj).encode() + b"\n")
+                with lock:
+                    conn.sendall(json.dumps(obj).encode() + b"\n")
                 return True
             except OSError:
                 return False
@@ -355,7 +366,14 @@ class Executor:
             env = dict(os.environ)  # the executor's own environment holds no secrets
             env.update(ferry_ansible_env(env, str(events)))
             env.update({k: _subst(v, job) for k, v in req_env.items()})
-            rc, timed_out = self._run([self.bin, *[_subst(a, job) for a in args]], cwd, env, timeout, send)
+            follow = None
+            if msg.get("live") is True:  # #156: the events file's lines too, as they are written
+                follow = EventTail(events, lambda line: send({"ev": line})).start()
+            try:
+                rc, timed_out = self._run([self.bin, *[_subst(a, job) for a in args]], cwd, env, timeout, send)
+            finally:
+                if follow:
+                    follow.stop()
             data = events.read_bytes() if events.exists() else b""
             send({"rc": rc, "timed_out": timed_out, "events": base64.b64encode(data).decode()})
         except ExecutorError as e:

@@ -24,7 +24,7 @@ ferry = "ferry.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-ferry = ["ansible/callback_plugins/*.py", "ansible/playbooks/*.yml"]
+ferry = ["ansible/callback_plugins/*.py", "ansible/playbooks/*.yml", "static/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
