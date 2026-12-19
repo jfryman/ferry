@@ -600,3 +600,10 @@ def test_pages_never_scroll_sideways_on_a_phone():
     from ferry.live import LIVE_CSS
     assert ".hdr code{word-break:break-all}" in LIVE_CSS
     assert "table:not(.hdr){display:block;max-width:100%;overflow-x:auto}" in LIVE_CSS
+
+
+def test_no_estimate_names_the_action_in_plural(hub):
+    from ferry.live import _plural
+    assert [_plural(a) for a in ("plan", "apply", "catch-up apply")] == ["plans", "applies", "catch-up applies"]
+    live = start(hub, action="apply")
+    assert "earlier applies of lab" in render_live_page(live, "", audit._page)

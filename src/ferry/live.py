@@ -65,6 +65,12 @@ def duration(seconds: float) -> str:
     return f"{h}h {m:02d}m"
 
 
+def _plural(action) -> str:
+    """plan -> plans, apply -> applies, catch-up apply -> catch-up applies."""
+    action = str(action or "run")
+    return action[:-1] + "ies" if action.endswith("y") else action + "s"
+
+
 def _mins(seconds: float) -> int:
     return max(1, round(seconds / 60))
 
@@ -378,7 +384,7 @@ def render_bar(run: "LiveRun", now: float) -> str:
                          f' data-usually="{_e(eta["usually"])}" title="middle half of the last {eta["runs"]} runs of'
                          f' this action, inventory and scope"><span data-tick=eta>usually {_e(eta["usually"])}</span></div>')
         else:
-            parts.append(f'<div class=eta>No estimate: fewer than {ETA_MIN_RUNS} earlier {_e(meta.get("action"))}s of'
+            parts.append(f'<div class=eta>No estimate: fewer than {ETA_MIN_RUNS} earlier {_e(_plural(meta.get("action")))} of'
                          f' {_e(meta.get("inventory"))} at this scope</div>')
         parts.append(_wrong_line(m))
     else:  # ended without a record (refused late, error, restart)
