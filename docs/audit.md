@@ -22,9 +22,16 @@ In this order:
    hosts, task results by host, and the scope.
 3. **Full output**: every task result of every host in run order (ok and skipped results included),
    each changed result with its **whole diff**, failed results with their message. One collapsible
-   section per host; failed, unreachable and blocked hosts start open. Nothing is cut.
+   section per host; failed, unreachable, blocked and deferred hosts start open. Nothing is cut.
    Then the **raw events** (ferry's callback JSON lines) and the **raw ansible-playbook output**,
    both collapsed, both also downloadable as plain text (`events.jsonl`, `output.txt`).
+
+An apply that skipped [deferred hosts](concepts.md#deferred-hosts) also gets a **Catch-up of
+deferred hosts** section (`#catch-up`, between the roll-up and the full output): one line per
+outcome as ferry catches those hosts up later (caught up, still deferred, superseded, …), with the
+commit and a link to the catch-up's own plan or apply record. These lines live in a separate
+append-only table, each sealed like a record; the run's own record and sha256 never change. A
+catch-up's records say "Catch-up of" with a link back to the run.
 
 Pages are rendered on the server from the stored record. Large runs work: the whole record is one
 compressed row, and the browser only renders what you expand.

@@ -145,6 +145,7 @@ Each entry in `inventories`:
 | Key | Default | Meaning |
 |---|---|---|
 | `busy_marker` | `FERRY_HOST_BUSY` | A failed task whose message starts with this means the host refused to be touched. See [Busy hosts](concepts.md#busy-hosts). |
+| `defer_fact` | `ferry_defer` | The host fact a guard sets before failing to defer a host: `{"reasons": [...], "until": "<UTC>"}`. See [Deferred hosts](concepts.md#deferred-hosts). |
 
 ### `policy`
 
@@ -184,6 +185,8 @@ Each entry in `inventories`:
 | `FERRY_JOB_HISTORY` | `200` | Finished jobs kept for `GET /jobs` |
 | `FERRY_JOB_TIMEOUT_MINUTES` | `0` (no limit) | Kill a plan, apply or drift run after this long |
 | `FERRY_DRIFT_INTERVAL_HOURS` | `0` (disabled) | Run drift this often |
+| `FERRY_CATCHUP_INTERVAL_MINUTES` | `15` | Re-check [deferred hosts](concepts.md#deferred-hosts) waiting for catch-up this often when they gave no ETA; `0` stops re-checks (they stay pending and become overdue) |
+| `FERRY_CATCHUP_OVERDUE_HOURS` | `24` | A deferred host pending catch-up longer than this counts in `ferry_deferred_hosts_overdue` |
 | `FERRY_COMMIT_STATUS` | off | `1` posts [commit statuses](serve.md#commit-statuses) |
 
 ### GitHub

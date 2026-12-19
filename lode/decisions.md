@@ -516,3 +516,35 @@ audit trail, holding the roll-up and then the full output of changes.
 - **Mirrors stay:** the GitHub check run / GitLab upload full report is still published when
   `report.publish` is on; the comment links the audit page first.
 - **CI driver:** records nothing (no service to serve pages from).
+
+## Deferred hosts and catch-up (#154, 0.16.0)
+
+- **Contract:** one host fact (`guard.defer_fact`, default `ferry_defer`) =
+  `{"reasons": [non-empty str], "until": ISO-8601?}`, read only from a host that then fails. ferry
+  knows "a list of strings and maybe a time", nothing about printers or apt. Malformed = not a
+  defer (the failure counts as before); `until` normalised to UTC, unreadable = no ETA. The guard
+  still fails with the busy marker, so an older ferry shows *blocked*.
+- **Apply without new state:** the signed plan marker carries `deferred` + `apply_limit`; apply runs
+  that limit and can't be widened. All-deferred apply is refused (nothing left to run).
+- **Catch-up tracks state in the lock DB** (`deferred`, `applied` tables in `SQLiteState`), not in
+  markers: it must outlive the change. Rows wait in `merge` until the code host says merged (polled
+  by the catch-up tick, so a missed close webhook doesn't lose them), then `pending`.
+- **When catch-up may apply:** only while the default branch's *tree* equals one of the last 20
+  trees ferry applied cleanly to that inventory (sha match as fallback). Trees, not shas, so
+  merge commits / squash / fast-forward all match the applied head. Anything else on main was never
+  planned against those hosts: "superseded", left to the next change. Considered "re-plan whatever
+  main is": rejected, it would apply unreviewed-against-these-hosts commits by itself.
+- **Per-host outcome:** catch-up plans the pending hosts (check mode), applies only those that
+  planned ok/changed and aren't deferred; others keep their row and are re-checked at `until` or
+  every `FERRY_CATCHUP_INTERVAL_MINUTES`. A later clean apply of the host by any change drops its row
+  ("covered").
+- **Where it's recorded:** catch-up runs are audit records of their own (`catch-up plan/apply`,
+  `catchup_of` → the skipping run). The skipping run's record is immutable, so outcomes go in an
+  append-only, sealed `audit_followups` table and render as a section on its page. MR notes only for
+  outcomes a person may care about (applied, superseded, not clean, apply failed, covered); "still
+  deferred" stays on the audit page so a long job doesn't flood the MR.
+- **Overdue** is a gauge, not a notification: `ferry_deferred_hosts_overdue` (pending longer than
+  `FERRY_CATCHUP_OVERDUE_HOURS`) for the deployment's alerting.
+- **Lock fix found on the way:** the service pre-takes the inventory lock before `Engine.plan`, whose
+  policy check could then refuse and leave the lock held. A plan refused before it ran now releases
+  a lock it took itself (not one the change already held).

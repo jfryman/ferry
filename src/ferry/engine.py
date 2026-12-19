@@ -171,19 +171,21 @@ class Engine:
         from . import audit as audit_mod
         rid = audit_mod.new_run_id(self.clock())
         heading = f"ferry {action}: {inventory} @ {sha[:8]}"
+        kind = "plan" if action.endswith("plan") else "apply"  # "catch-up plan" reads as a plan (#154)
         try:
             with tracing.span("ferry.audit", {"ferry.inventory": inventory}):
                 record = audit_mod.build_record(
                     run_id=rid, action=action, repo=self.audit.repo,
                     change=cr.id if cr is not None else cr_id, sha=sha, inventory=inventory, user=user,
                     at=float(meta.get("at") or self.clock()),
-                    result={"verdict": report_mod.verdict(rep, action), "clean": run.clean, "counts": run.counts()},
-                    rollup=report_mod.full(rep, heading, self.red, sc, plain=True, action=action),
+                    result={"verdict": report_mod.verdict(rep, kind), "clean": run.clean, "counts": run.counts()},
+                    rollup=report_mod.full(rep, heading, self.red, sc, plain=True, action=kind),
                     run=run, red=self.red, limit=meta.get("user_limit"),
                     run_limit=meta.get("run_limit") or meta.get("limit"),
                     tags=meta.get("tags"), skip_tags=meta.get("skip_tags"), trace_id=tracing.trace_id(),
                     version=__version__, job_url=self.job_url,
-                    change_url=getattr(cr, "web_url", "") if cr is not None else "")
+                    change_url=getattr(cr, "web_url", "") if cr is not None else "",
+                    catchup_of=meta.get("catchup_of"))
                 rid, digest = self.audit.put(record)
         except Exception as e:  # noqa: BLE001 - the comment must still go out
             log.warning("audit record for %s %s @ %s not stored: %s", action, inventory, sha[:8], type(e).__name__)
@@ -620,6 +622,24 @@ class Engine:
                                     marker_key=self.marker_key, trace_id=tracing.trace_id(), scope=sc, **extra)
         self._post(cr_id, body)
         return Outcome(run.clean, "apply", run=run, note_body=body, extra=meta)
+
+    def catchup(self, sha: str, inventory: str, hosts: list[str], *, check: bool, change: int | None = None,
+                catchup_of: str | None = None, user: str = "ferry catch-up") -> tuple[RunResult, str | None]:
+        """#154: run the default branch at `sha` on just `hosts` (hosts an earlier apply skipped because a
+        guard deferred them): check mode first, then for real on the hosts that planned clean. Posts no
+        comment; with an audit sink the run is recorded (linked to `catchup_of`). Returns (run, audit id)."""
+        inv = self.cfg.inventory(inventory)
+        limit = ",".join(sorted(hosts))
+        run = tracing.run(self.runner, RunRequest(self.cfg.playbook, inv.path, limit, check=check, diff=True),
+                          redact=self.red.text)
+        rid = None
+        if self.audit is not None:
+            rep = report_mod.build(run, None, self.cfg.report.classes, self.red, None)
+            meta = {"run_limit": limit, "catchup_of": catchup_of, "at": self.clock()}
+            self._audit("catch-up plan" if check else "catch-up apply", None, change, inventory, sha, None, run,
+                        rep, user, meta)
+            rid = (meta.get("audit") or {}).get("id")
+        return run, rid
 
     def unlock_for_commit(self, sha: str, inventory: str | None = None) -> list[int]:
         """After a merge to main: release locks held by the MRs that contained this commit."""

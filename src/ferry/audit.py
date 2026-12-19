@@ -163,8 +163,9 @@ def build_record(*, run_id: str, action: str, repo: str, change: int | None, sha
                  user: str, at: float, result: dict, rollup: str, run, red: Redactor,
                  limit: str | None = None, run_limit: str | None = None, tags: str | None = None,
                  skip_tags: str | None = None, trace_id: str | None = None, version: str = "",
-                 job_url: str = "", change_url: str = "") -> dict:
-    """The record for one plan or apply. `rollup`: the full report (report.full, plain text);
+                 job_url: str = "", change_url: str = "", catchup_of: str | None = None) -> dict:
+    """The record for one plan or apply (or a catch-up's, #154: `catchup_of` names the run whose
+    deferred hosts it catches up). `rollup`: the full report (report.full, plain text);
     `run`: the RunResult (its events and log are redacted here)."""
     events = [_sanitized_event(ev, red) for ev in (run.events or [])]
     hosts = {}
@@ -200,6 +201,7 @@ def build_record(*, run_id: str, action: str, repo: str, change: int | None, sha
         "results": task_results(run.events or [], red),
         "events": "".join(json.dumps(ev, sort_keys=True, ensure_ascii=False) + "\n" for ev in events),
         "log": sanitize_log(run.log or "", red),
+        **({"catchup_of": catchup_of} if catchup_of else {}),
     }
 
 
@@ -260,6 +262,41 @@ class AuditStore:
                 self._db.execute(
                     f"CREATE TRIGGER IF NOT EXISTS audit_runs_no_{op.lower()} BEFORE {op} ON audit_runs "
                     f"BEGIN SELECT RAISE(ABORT, 'audit records are immutable'); END")
+            # #154: what happened later to a run's deferred hosts (catch-up applied, superseded, ...),
+            # appended to the run's page. Append-only like the records, each line sealed.
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS audit_followups (seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+                " run_id TEXT NOT NULL, at REAL NOT NULL, body TEXT NOT NULL, mac TEXT NOT NULL)")
+            self._db.execute("CREATE INDEX IF NOT EXISTS audit_followups_run ON audit_followups (run_id, seq)")
+            for op in ("UPDATE", "DELETE"):
+                self._db.execute(
+                    f"CREATE TRIGGER IF NOT EXISTS audit_followups_no_{op.lower()} BEFORE {op} ON audit_followups "
+                    f"BEGIN SELECT RAISE(ABORT, 'audit records are immutable'); END")
+
+    def add_followup(self, run_id: str, entry: dict) -> None:
+        """Append a follow-up to a stored run (#154): {"at", "outcome", "hosts", "sha", "run"?, "note"?}."""
+        if not RUN_ID_RE.match(run_id or ""):
+            raise ValueError(f"bad audit run id {run_id!r}")
+        body = json.dumps(entry, sort_keys=True, separators=(",", ":"))
+        mac = seal(self.key, run_id, digest(body.encode())) if self.key else ""
+        with self._lock:
+            self._db.execute("INSERT INTO audit_followups (run_id, at, body, mac) VALUES (?,?,?,?)",
+                             (run_id, float(entry.get("at") or time.time()), body, mac))
+
+    def followups(self, run_id: str) -> list[dict]:
+        """A run's follow-ups, oldest first; each with `intact` (its seal matches, or no key)."""
+        with self._lock:
+            rows = self._db.execute("SELECT body, mac FROM audit_followups WHERE run_id = ? ORDER BY seq",
+                                    (run_id,)).fetchall()
+        out = []
+        for body, mac in rows:
+            try:
+                entry = json.loads(body)
+            except ValueError:
+                entry = {}
+            ok = True if not self.key else hmac.compare_digest(mac or "", seal(self.key, run_id, digest(body.encode())))
+            out.append({**(entry if isinstance(entry, dict) else {}), "intact": ok})
+        return out
 
     def put(self, record: dict) -> tuple[str, str]:
         """Store a record; returns (id, sha256). Refuses an id that exists (AuditExists)."""
@@ -490,7 +527,29 @@ def _page(title: str, body: str) -> str:
             f"<style>{_CSS}</style></head><body>{body}</body></html>")
 
 
-def render_run(stored: Stored, base: str = "") -> str:
+FOLLOWUP_LABEL = {"applied": "✅ caught up", "superseded": "↪️ superseded", "deferred": "⏳ still deferred",
+                  "not_clean": "❌ catch-up plan not clean", "apply_failed": "❌ catch-up apply had failures",
+                  "covered": "✅ covered by a later apply", "not_merged": "✖️ change closed unmerged",
+                  "overdue": "⚠️ overdue"}
+
+
+def _followups_html(followups: list[dict], base: str) -> str:
+    """#154: what happened to this run's deferred hosts afterwards, newest last."""
+    items = []
+    for f in followups:
+        hosts = ", ".join(f"<code>{_e(h)}</code>" for h in (f.get("hosts") or [])[:50])
+        link = ""
+        if isinstance(f.get("run"), str) and RUN_ID_RE.match(f["run"]):
+            link = f' · <a href="{base}/runs/{_e(f["run"])}">run</a>'
+        sha = f' @ <code>{_e(str(f.get("sha") or "")[:12])}</code>' if f.get("sha") else ""
+        note = f" · {_e(f['note'])}" if f.get("note") else ""
+        bad = "" if f.get("intact", True) else ' <span class=bad>SEAL MISMATCH</span>'
+        items.append(f"<li>{_e(_when(f.get('at')))}: {_e(FOLLOWUP_LABEL.get(f.get('outcome'), f.get('outcome')))}"
+                     f" {hosts}{sha}{note}{link}{bad}</li>")
+    return "<h2 id=catch-up>Catch-up of deferred hosts</h2><ul>" + "".join(items) + "</ul>"
+
+
+def render_run(stored: Stored, base: str = "", followups: list[dict] | None = None) -> str:
     """The audit page: header, roll-up, then Full output (every task result per host with its whole
     diff, then the raw events and stdout). Rendered from the stored bytes on every request."""
     try:
@@ -519,6 +578,8 @@ def render_run(stored: Stored, base: str = "") -> str:
         ("Change", change_cell),
         ("Commit", f'<code>{_e(rec.get("sha"))}</code>'),
         ("Inventory", _e(rec.get("inventory"))),
+        *([("Catch-up of", f'<a href="{base}/runs/{_e(rec["catchup_of"])}"><code>{_e(rec["catchup_of"])}</code></a>')]
+          if isinstance(rec.get("catchup_of"), str) and RUN_ID_RE.match(rec["catchup_of"]) else []),
         ("Limit", _e(rec.get("limit") or "none") + (f' (ran with <code>{_e(rec.get("run_limit"))}</code>)'
                                                      if rec.get("run_limit") else "")),
         ("Tags", _e(", ".join(f"{k} {v}" for k, v in (("tags", rec.get("tags")), ("skip-tags", rec.get("skip_tags"))) if v)
@@ -539,6 +600,8 @@ def render_run(stored: Stored, base: str = "") -> str:
              f'<a href="{base}/runs/{stored.id}/events.jsonl">events.jsonl</a> · '
              f'<a href="{base}/runs/{stored.id}/output.txt">output.txt</a></p>',
              '<h2 id=rollup>Roll-up</h2>', markdown_html(rec.get("rollup") or "")]
+    if followups:
+        parts.append(_followups_html(followups, base))
 
     parts.append('<h2 id=full-output>Full output</h2>')
     hosts = rec.get("hosts") or {}

@@ -4,6 +4,31 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-19
+
+### Added
+
+- Deferred hosts (#154): a guard sets one host fact (`guard.defer_fact`, default `ferry_defer`:
+  `{"reasons": ["…"], "until": "<UTC ISO-8601>"}`) and then fails, and ferry treats the host as
+  **deferred**, not failed or blocked. The plan stays clean and lists every reason and the ETA; the
+  signed plan marker records the deferred hosts and an apply limit without them; apply skips them and
+  says so; an apply where every planned host is deferred is refused. `until` is normalised to UTC;
+  a malformed fact is not a defer (the failure counts as before), and the busy marker still works, so
+  a guard can serve old and new ferry. See docs/concepts.md "Deferred hosts".
+- Catch-up (#154): `ferry serve` tracks the hosts an apply skipped. Once the change merges, it plans
+  the default branch on just those hosts and applies the ones that plan clean and aren't deferred,
+  at their ETA or every `FERRY_CATCHUP_INTERVAL_MINUTES` (15), and only while the default branch is a
+  commit ferry applied cleanly to that inventory; otherwise they're recorded as superseded for the
+  next change. Each outcome is appended to the skipping apply's audit page ("Catch-up of deferred
+  hosts") and, when it needs a person, noted on the change. New metrics:
+  `ferry_deferred_hosts_pending`, `ferry_deferred_hosts_overdue` (pending longer than
+  `FERRY_CATCHUP_OVERDUE_HOURS`, 24) and `ferry_catchups_total{outcome}`.
+
+### Fixed
+
+- A plan refused before it ran (policy check, bad limit, …) no longer keeps the inventory lock the
+  service took for it; a lock the change already held stays.
+
 ### Changed
 
 - Docs: upgrades go to a separate development instance first (own config repo, identity, state and
@@ -628,7 +653,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/jfryman/ferry/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/jfryman/ferry/compare/v0.14.3...v0.15.0
 [0.14.3]: https://github.com/jfryman/ferry/compare/v0.14.2...v0.14.3
 [0.14.2]: https://github.com/jfryman/ferry/compare/v0.14.1...v0.14.2
