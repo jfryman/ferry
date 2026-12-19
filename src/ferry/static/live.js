@@ -76,7 +76,7 @@
 
   // --- keep the reader's place ---
   function barH() { var b = bar(); return b ? b.getBoundingClientRect().height : 0; }
-  function anchor() {
+  function anchor(openedOnly) {
     // What the reader opened (a change, a host), nearest the middle of the screen; rows that open by
     // themselves (Unexpected, the board) only when nothing else is there.
     var top = barH(), mid = (top + window.innerHeight) / 2, best = null, bestD = Infinity;
@@ -90,13 +90,15 @@
       });
       return !!best;
     });
-    if (best) return best;
+    if (best) return best.matches("#changes details, details[id^=host-]") || !openedOnly ? best : null;
+    if (openedOnly) return null;
     var el = document.elementFromPoint(window.innerWidth / 2, mid);
     while (el && el !== main && !el.id) el = el.parentElement;
     return el && el !== main && el.id !== "bar" ? el : null;
   }
   function still(fn) {
-    var a = window.scrollY > 0 ? anchor() : null, y0 = a ? a.getBoundingClientRect().top : 0;
+    // At the very top only a row the reader opened is held in place (new things may push the rest).
+    var a = window.scrollY > 0 ? anchor() : anchor(true), y0 = a ? a.getBoundingClientRect().top : 0;
     var id = a && a.id;
     fn();
     if (a && !document.body.contains(a)) a = id ? document.getElementById(id) : null; // replaced: same id

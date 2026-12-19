@@ -4,6 +4,14 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.17.3] - 2026-12-19
+
+### Fixed
+
+- Live run view (#156): a row you opened on a page too short to scroll no longer moves when the run
+  seals (the reading position was only held once the page was scrolled). "No estimate" says
+  "earlier applies", not "applys".
+
 ## [0.17.2] - 2026-12-19
 
 ### Fixed
@@ -703,7 +711,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.17.2...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.17.3...HEAD
+[0.17.3]: https://github.com/jfryman/ferry/compare/v0.17.2...v0.17.3
 [0.17.2]: https://github.com/jfryman/ferry/compare/v0.17.1...v0.17.2
 [0.17.1]: https://github.com/jfryman/ferry/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/jfryman/ferry/compare/v0.16.0...v0.17.0

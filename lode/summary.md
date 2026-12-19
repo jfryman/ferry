@@ -7,7 +7,9 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.17.2; per-release detail in CHANGELOG.md)
+## State (0.17.3; per-release detail in CHANGELOG.md)
+
+- 0.17.3: an opened row stays put at the seal even on a page too short to scroll; "earlier applies".
 
 - 0.17.2: run pages never scroll sideways on a phone (the header's sha256 wraps, tables scroll inside).
 
