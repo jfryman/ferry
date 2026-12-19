@@ -410,6 +410,9 @@ def test_fifty_clients_one_producer_every_event_in_order(server, hub, store):
         assert [s for s, _, _ in got if s is not None] == want
     assert [s for s, _, _ in resumed if s is not None] == want[5:]
     assert live.events_in == feeds  # one producer fed once
+    deadline = time.time() + 10  # the server threads finish just after the clients read the seal
+    while hub.subscribers and time.time() < deadline:
+        time.sleep(0.05)
     assert hub.subscribers == 0  # every stream released its slot
 
 
