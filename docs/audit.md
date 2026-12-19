@@ -21,7 +21,9 @@ starts, and edits the change's "running" comment to link it:
 Live: https://ferry.example/runs/01KCRB6V1E… (running since 21:53 UTC · usually 11–12 min; it becomes the audit record when the run ends)
 ```
 
-It edits that comment once more on the first failure (`❌ 1 host failed so far: daq-02`), and the
+In a job over several inventories the line names the inventory; each later inventory's run posts
+its own "running" comment with its link, which that inventory's result then replaces. It edits the
+comment once more on the first failure (`❌ 1 host failed so far: daq-02`), and the
 result comment then replaces it, linking the same URL as `🔒 Audit:`.
 
 The page fills in as ansible writes its events:

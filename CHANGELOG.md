@@ -4,6 +4,15 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-19
+
+### Fixed
+
+- Live run view (#156): in a job over several inventories, only the first inventory's run was linked
+  from a comment; its result replaced the "running" comment before the next inventory started. Each
+  later inventory's run now posts its own "running · Live:" comment, which its result replaces. The
+  Live line names the inventory whenever the job covers more than one.
+
 ## [0.17.0] - 2026-12-19
 
 ### Added
@@ -687,7 +696,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.17.1...HEAD
+[0.17.1]: https://github.com/jfryman/ferry/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/jfryman/ferry/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/jfryman/ferry/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/jfryman/ferry/compare/v0.14.3...v0.15.0

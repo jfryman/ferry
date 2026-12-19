@@ -7,7 +7,10 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.17.0; per-release detail in CHANGELOG.md)
+## State (0.17.1; per-release detail in CHANGELOG.md)
+
+- 0.17.1: every inventory of a multi-inventory job gets its own "running · Live:" comment (found in the
+  ferry-dev proof: the first result replaced the ack before the second inventory started).
 
 - Live run view (0.17.0, #156): the run id is handed out as ansible starts and the "running" comment
   links `/runs/<id>`, which streams the run (SSE `/runs/<id>/events`, Last-Event-ID resume, heartbeat
