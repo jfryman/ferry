@@ -90,6 +90,8 @@ def test_ok_and_skipped_are_counted_not_sent(hub):
     live._flush(time.time())
     assert live.model.counts["ok"] == 2 and live.model.counts["skipped"] == 2
     assert not [p for p in patches(live) if p["op"] == "append"]
+    sofar = [p for p in patches(live) if p["op"] == "html" and p["id"] == "sofar"][-1]["html"]
+    assert "2 ok, 2 skipped" in sofar  # the counts refresh without a host changing state
     bar = [p for p in patches(live) if p["op"] == "html" and p["id"] == "bar"][-1]["html"]
     assert "Task 1" in bar and "2 of 2 hosts answered" in bar
 

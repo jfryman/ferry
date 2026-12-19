@@ -4,6 +4,13 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.17.4] - 2026-12-19
+
+### Fixed
+
+- Live run view (#156): the "So far" line now counts ok and skipped results as they come (it only
+  refreshed when a host's state changed; seen on the first production run).
+
 ## [0.17.3] - 2026-12-19
 
 ### Fixed
@@ -711,7 +718,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.17.3...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.17.4...HEAD
+[0.17.4]: https://github.com/jfryman/ferry/compare/v0.17.3...v0.17.4
 [0.17.3]: https://github.com/jfryman/ferry/compare/v0.17.2...v0.17.3
 [0.17.2]: https://github.com/jfryman/ferry/compare/v0.17.1...v0.17.2
 [0.17.1]: https://github.com/jfryman/ferry/compare/v0.17.0...v0.17.1

@@ -560,7 +560,7 @@ class LiveRun:
                     self._dirty |= {"bar", "board"}
                     out.append(("patch", {"op": "title", "text": self._title()}))
                 elif what in ("progress", "board"):
-                    self._dirty |= {"bar"} if what == "progress" else {"bar", "board"}
+                    self._dirty |= {"bar", "sofar"} if what == "progress" else {"bar", "board"}
                 elif what == "host":
                     self._dirty |= {"bar", "board", "sofar"}
                 elif what == "change":
