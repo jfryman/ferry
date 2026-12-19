@@ -593,3 +593,10 @@ def test_every_inventory_of_a_job_gets_its_live_link(repo, tmp_path):
     for body in results:  # each result links its own record, the URL its running comment showed
         rid = body.split("/audit/runs/")[1][:26]
         assert store.get(rid) is not None
+
+
+def test_pages_never_scroll_sideways_on_a_phone():
+    """The header's sha256 wraps and the roll-up's tables scroll inside themselves (found on ferry-dev)."""
+    from ferry.live import LIVE_CSS
+    assert ".hdr code{word-break:break-all}" in LIVE_CSS
+    assert "table:not(.hdr){display:block;max-width:100%;overflow-x:auto}" in LIVE_CSS
