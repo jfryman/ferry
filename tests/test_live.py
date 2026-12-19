@@ -529,7 +529,7 @@ def test_the_running_comment_links_the_live_page_which_seals_into_the_record(wor
     assert res["ok"], res
     rid = during["rid"]
     url = f"https://ferry.example/audit/runs/{rid}"
-    assert any(f"Live: {url}" in b and "running" in b for b in during["ack"]), during["ack"]
+    assert any("Live: " in b and url in b and "running" in b for b in during["ack"]), during["ack"]
     assert "data-live=1" in during["page"]
     store = world.svc.audit.store
     stored = store.get(rid)  # the record took the live page's id
@@ -563,3 +563,33 @@ def test_a_run_that_ends_without_a_record_says_so(world, store=None):
     r.end("Nothing to plan", "no hosts")
     page = render_ended_page(world.svc.audit.store.live_get(r.id), r, "", audit._page)
     assert "No record was sealed" in page and "Nothing to plan" in page
+
+
+def test_every_inventory_of_a_job_gets_its_live_link(repo, tmp_path):
+    """A plan over two inventories: the first run's link goes in the ack (which its result replaces); the
+    second run posts its own running comment with its link, and its result replaces that one."""
+    from test_service import clean_run, two_inventory_world
+    w = two_inventory_world(repo, tmp_path, runs=(clean_run(), clean_run()))
+    store = audit.AuditStore(tmp_path / "a2.db", key=b"k")
+    w.svc.audit = audit.AuditSink(store, "https://ferry.example/audit", "acme/ansible")
+    w.svc.live = LiveHub(store, clock=w.svc.clock)
+    seen = []
+    real = w.runner.run
+
+    def run(req):
+        seen.append([c["body"] for c in w.comments])
+        return real(req)
+
+    w.runner.run = run
+    w.deliver("issue_comment", w.comment_event("/ferry plan"))
+    [res] = w.drain()
+    assert res["ok"], res
+    first, second = seen
+    assert any("Live: `homelab` https://ferry.example/audit/runs/" in b for b in first)
+    assert any("Live: `prod` https://ferry.example/audit/runs/" in b and "running" in b for b in second)
+    results = [c["body"] for c in w.comments]
+    assert len(results) == 2 and all("ferry plan: `" in b for b in results)  # both comments became results
+    assert "`homelab`" in results[0] and "`prod`" in results[1]
+    for body in results:  # each result links its own record, the URL its running comment showed
+        rid = body.split("/audit/runs/")[1][:26]
+        assert store.get(rid) is not None

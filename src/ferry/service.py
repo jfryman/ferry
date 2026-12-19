@@ -229,10 +229,27 @@ class JobLive:
                               "inventory": inventory, "sha": sha, "user": user, "scope": scope,
                               "expected_tasks": expected, "catchup_of": catchup_of})
         job = self._job
-        if job is not None and job.ack and not job.ack_used and change == job.pr:
+        if job is None or not job.pr or change != job.pr:
+            return run
+        if job.ack and not job.ack_used:
             job.live.append((inventory, svc.audit.url(rid), run))
             svc._edit_ack(job, svc._ack_body(job, "running", svc._live_note(job)))
-            run.on_first_failure = lambda r, host: self._failed(r, host)
+        else:
+            # The ack already holds an earlier inventory's result (several inventories in one job):
+            # this run gets a "running" comment of its own, which its result then replaces.
+            job.live, job.live_failed = [(inventory, svc.audit.url(rid), run)], ""
+            try:
+                note = svc.vcs.post_note(job.pr, svc._ack_body(job, "running", svc._live_note(job)))
+            except Exception as e:  # noqa: BLE001 - a comment never stops a run
+                log.warning("couldn't post the live link on #%s (%s)", job.pr, type(e).__name__)
+                return run
+            job.ack, job.ack_used = note.id, False
+            if job.id:
+                try:
+                    svc.state.update_job(job.id, {"ack": job.ack})  # a restart then says it stopped
+                except Exception:  # noqa: BLE001
+                    log.exception("couldn't store the ack of job %s", job.id)
+        run.on_first_failure = lambda r, host: self._failed(r, host)
         return run
 
     def _failed(self, run, host: str) -> None:
@@ -884,7 +901,7 @@ class Service:
             since = time.strftime("%H:%M UTC", time.gmtime(run.started))
             eta = run.meta.get("eta")
             usual = f" · usually {eta['usually']}" if eta else ""
-            what = f"`{inv}` " if len(job.live) > 1 else ""
+            what = f"`{inv}` " if not job.inventory else ""  # a job over several inventories names it
             lines.append(f"Live: {what}{url} (running since {since}{usual}; it becomes the audit record when the run ends)")
         if job.live_failed:
             lines.append(f"❌ 1 host failed so far: `{red.text(job.live_failed)}`")
