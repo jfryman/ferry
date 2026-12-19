@@ -268,6 +268,64 @@ def test_a_queued_catch_up_is_not_queued_twice(world):
     assert world.svc.jobs.qsize() == 1
 
 
+def _catchup_rollups(world, row):
+    ups = world.svc.audit.store.followups(row["run_id"])
+    rec = json.loads(world.svc.audit.store.get(ups[-1]["run"]).data)
+    return rec["rollup"]
+
+
+def test_catch_up_changes_are_expected(world):
+    """#158: a catch-up applies the original run's approved change set: its changes are expected, and
+    the roll-up says what it is a catch-up of."""
+    world.gh.routes[("GET", f"{R}/pulls/1")] = lambda q, d: (200, {**pr_json(
+        number=1, sha=world.sha, state="closed" if world.merged else "open", merged=world.merged),
+        "body": "Chrony everywhere.\n\nferry-expect: roles=chrony"})
+    row = plan_and_apply(world)
+    assert row["expect"] == {"hosts": ["ntp-1"], "roles": ["chrony"]}, row  # the original run's expected set
+    merge(world)
+    world.runner.queue += [applied("printer-1"), applied("printer-1")]
+    world.svc.catchup_tick()
+    [res] = world.drain()
+    assert res["applied"] == ["printer-1"], res
+    rollup = _catchup_rollups(world, row)
+    assert f"Expected (catch-up of {row['run_id']})" in rollup
+    assert "Nothing: only what you expected." in rollup and "(unexpected)" not in rollup
+
+
+def test_catch_up_of_a_row_from_before_0_17_expects_its_hosts(world):
+    """#158: a deferred row recorded before the expectation was kept: the host itself is expected."""
+    row = plan_and_apply(world)
+    row.pop("expect")
+    world.svc.state.defer_put(row)
+    merge(world)
+    world.runner.queue += [applied("printer-1"), applied("printer-1")]
+    world.svc.catchup_tick()
+    world.drain()
+    rollup = _catchup_rollups(world, row)
+    assert "Nothing: only what you expected." in rollup and "hosts printer-1" in rollup
+
+
+def test_a_running_catch_up_is_not_queued_again(world, monkeypatch):
+    """#159: a tick while the catch-up job runs (its rows still pending and due) queues nothing; once it
+    ends, the inventory can be queued again."""
+    plan_and_apply(world)
+    merge(world)
+    world.runner.queue += [applied("printer-1"), applied("printer-1")]
+    assert world.svc.catchup_tick() == ["homelab"]
+    ticks = []
+    real = world.runner.run
+
+    def run(req):
+        ticks.append(world.svc.catchup_tick())  # the scheduler's thread, mid-job
+        return real(req)
+
+    monkeypatch.setattr(world.runner, "run", run)
+    [res] = world.drain()
+    assert res["applied"] == ["printer-1"], res
+    assert ticks == [[], []] and world.svc.jobs.qsize() == 0
+    assert world.svc._catchup_queued == set()
+
+
 def test_state_survives_a_restart(tmp_path):
     from ferry.state import SQLiteState
     s = SQLiteState(tmp_path / "s.db")

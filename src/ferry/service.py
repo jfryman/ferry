@@ -307,7 +307,7 @@ class Service:
         self._fence: dict[int, int] = {}
         self._inventories: tuple = ()  # from the last ferry.yaml a job loaded: for "queued" statuses
         self._bases: frozenset = frozenset({self.settings.default_branch})  # and the bases it handles
-        self._catchup_queued: set[str] = set()  # inventories with a catch-up job in the queue (#154)
+        self._catchup_queued: set[str] = set()  # inventories with a catch-up job queued or running (#154, #159)
         self._catchup_mutex = threading.Lock()
         self.audit = None  # audit.AuditSink (#152)
         self.audit_auth = None
@@ -1365,7 +1365,8 @@ class Service:
             self.state.defer_put({
                 "inventory": inv, "host": host, "pr": job.pr, "sha": job.sha, "run_id": run_id,
                 "reasons": list(d.get("reasons") or []), "until": d.get("until"),
-                "since": old.get("since") or now, "state": "merge", "next_check": now, "checks": 0})
+                "since": old.get("since") or now, "state": "merge", "next_check": now, "checks": 0,
+                **({"expect": out.expect} if out.expect is not None else {})})
         log.info("#%s: %d deferred host(s) on %s wait for catch-up after the merge", job.pr, len(skipped), inv)
 
     def overdue_hosts(self) -> list[dict]:
@@ -1455,9 +1456,16 @@ class Service:
         return at if at is not None and at > now else now + interval
 
     def _catchup(self, job: Job) -> dict:
+        """#159: the inventory stays marked (queued or running) until this job ends, so a tick while it
+        runs doesn't queue a second catch-up for the same hosts."""
         inv = job.inventory or ""
-        with self._catchup_mutex:
-            self._catchup_queued.discard(inv)
+        try:
+            return self._catchup_run(inv)
+        finally:
+            with self._catchup_mutex:
+                self._catchup_queued.discard(inv)
+
+    def _catchup_run(self, inv: str) -> dict:
         now = self.clock()
         rows = [r for r in self.state.defer_rows(inv)
                 if r.get("state") == "pending" and float(r.get("next_check") or 0) <= now]
@@ -1527,7 +1535,8 @@ class Service:
         now = self.clock()
         retry = now + max(60.0, self.settings.catchup_interval_minutes * 60)
         hosts = [r["host"] for r in group]
-        plan, plan_rid = eng.catchup(sha, inv, hosts, check=True, change=pr, catchup_of=run_id)
+        expect = next((r["expect"] for r in group if isinstance(r.get("expect"), dict)), None)  # #158
+        plan, plan_rid = eng.catchup(sha, inv, hosts, check=True, change=pr, catchup_of=run_id, expect=expect)
         ready, still, bad = [], [], []
         for r in group:
             h = plan.hosts.get(r["host"])
@@ -1554,7 +1563,8 @@ class Service:
             self._followup(group[0], "not_clean", bad, sha, run=plan_rid)
         if not ready:
             return
-        ap, apply_rid = eng.catchup(sha, inv, [r["host"] for r in ready], check=False, change=pr, catchup_of=run_id)
+        ap, apply_rid = eng.catchup(sha, inv, [r["host"] for r in ready], check=False, change=pr, catchup_of=run_id,
+                                    expect=expect)
         applied, failed, again = [], [], []
         for r in ready:
             h = ap.hosts.get(r["host"])

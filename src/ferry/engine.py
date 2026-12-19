@@ -32,6 +32,9 @@ class Outcome:
     run: RunResult | None = None
     note_body: str = ""
     extra: dict = field(default_factory=dict)
+    # #158: what the run was expected to change (report.Expectation as a dict of name lists), kept
+    # for a later catch-up of its deferred hosts.
+    expect: dict | None = None
 
 
 def _SAFE_URL(url: str) -> bool:
@@ -621,10 +624,13 @@ class Engine:
         body = render.apply_comment(inv.name, sha, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
                                     marker_key=self.marker_key, trace_id=tracing.trace_id(), scope=sc, **extra)
         self._post(cr_id, body)
-        return Outcome(run.clean, "apply", run=run, note_body=body, extra=meta)
+        rep = extra.get("rep")
+        return Outcome(run.clean, "apply", run=run, note_body=body, extra=meta,
+                       expect=report_mod.expect_dict(rep.expect) if rep is not None else None)
 
     def catchup(self, sha: str, inventory: str, hosts: list[str], *, check: bool, change: int | None = None,
-                catchup_of: str | None = None, user: str = "ferry catch-up") -> tuple[RunResult, str | None]:
+                catchup_of: str | None = None, user: str = "ferry catch-up",
+                expect: dict | None = None) -> tuple[RunResult, str | None]:
         """#154: run the default branch at `sha` on just `hosts` (hosts an earlier apply skipped because a
         guard deferred them): check mode first, then for real on the hosts that planned clean. Posts no
         comment; with an audit sink the run is recorded (linked to `catchup_of`). Returns (run, audit id)."""
@@ -634,7 +640,12 @@ class Engine:
                           redact=self.red.text)
         rid = None
         if self.audit is not None:
-            rep = report_mod.build(run, None, self.cfg.report.classes, self.red, None)
+            # #158: a catch-up applies the original run's approved change set, so what that run expected
+            # is expected here. Rows recorded before 0.17 carry no expectation: their hosts are the ones
+            # the change targeted, so they are what's expected.
+            exp = {k: set(v) for k, v in (expect or {}).items() if k in ("roles", "hosts", "groups", "classes")}
+            rep = report_mod.build(run, None, self.cfg.report.classes, self.red, exp or {"hosts": set(hosts)})
+            rep.expect.source = f"catch-up of {catchup_of}" if catchup_of else "catch-up"
             meta = {"run_limit": limit, "catchup_of": catchup_of, "at": self.clock()}
             self._audit("catch-up plan" if check else "catch-up apply", None, change, inventory, sha, None, run,
                         rep, user, meta)
