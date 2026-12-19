@@ -27,6 +27,9 @@ HELP = {
     "ferry_queue_depth": ("gauge", "Jobs waiting for the worker."),
     "ferry_locks_held": ("gauge", "Inventory locks currently held."),
     "ferry_build_info": ("gauge", "The running ferry version."),
+    "ferry_deferred_hosts_pending": ("gauge", "Hosts an apply skipped because a guard deferred them, not caught up yet."),
+    "ferry_deferred_hosts_overdue": ("gauge", "Deferred hosts pending catch-up for longer than the overdue limit."),
+    "ferry_catchups_total": ("counter", "Catch-up outcomes for deferred hosts (applied, deferred, superseded, ...)."),
     "ferry_enabled": ("gauge", "1 if plan, apply or automatic plans are enabled on this ferry, 0 if switched off."),
 }
 

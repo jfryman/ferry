@@ -366,6 +366,69 @@ ferry reports that host as **blocked**, not failed:
   proceed.
 - Drift does not write to a blocked host.
 
+## Deferred hosts
+
+A blocked host stops the whole apply. Often that's more than you want: a printer mid-print should be
+left alone, but the rest of the fleet can take the change now and the printer can catch up later. A
+guard **defers** a host by setting one host fact and then failing:
+
+```yaml
+- name: Collect defer reasons
+  ansible.builtin.set_fact:
+    ferry_defer: {reasons: ["printing benchy.gcode"], until: "2026-12-19T03:10:00Z"}
+- name: Defer
+  ansible.builtin.fail:
+    msg: "FERRY_HOST_BUSY: printing benchy.gcode"   # an older ferry still shows it blocked
+```
+
+The contract (the fact's name is `guard.defer_fact`, default `ferry_defer`):
+
+```json
+{"reasons": ["non-empty string", "..."], "until": "YYYY-MM-DDTHH:MM:SSZ"}
+```
+
+- `reasons`: one or more non-empty strings, shown as given (redacted, escaped, never interpreted).
+  Duplicates are dropped; at most 20 are kept.
+- `until`: optional, when the host expects to be free. Send UTC with `Z`; ferry also accepts other
+  ISO-8601 offsets and normalises them to UTC, and a time without an offset is taken as UTC. Missing or
+  unreadable means "no ETA".
+- ferry reads the fact only from a host that then **fails**. A fact on a host that didn't fail is
+  ignored. Anything else (not a mapping, no or empty `reasons`, a reason that isn't a non-empty
+  string) is not a defer: the failure counts as it would without the fact (failed, or blocked when
+  its message starts with the busy marker).
+- ferry reads only this fact from the task results, never other facts.
+
+What ferry does with a deferred host:
+
+- **Plan**: the host is listed under "⏳ Deferred" with every reason and the ETA; the plan stays clean.
+  The signed plan marker records the deferred hosts and the apply limit (the plan's hosts minus them).
+- **Apply**: runs exactly that limit, so the deferred hosts are skipped, and says so. An apply where
+  every planned host is deferred is refused ("plan again once they're free").
+- **Catch-up** (`ferry serve`): ferry remembers the hosts an apply skipped (or that deferred during
+  it). Once the change merges, it plans the default branch on just those hosts and applies the ones
+  that plan clean and aren't deferred any more. It re-checks a host at its `until`, or every
+  `FERRY_CATCHUP_INTERVAL_MINUTES` (15) when there is no ETA. It only does this while the default
+  branch has the same content as a commit ferry recently applied cleanly to that inventory (the
+  change itself, or a later one). If something else landed in between, nobody planned that against
+  these hosts, so ferry records them as **superseded** and leaves them to the next change that plans
+  them. Every outcome (caught up, still deferred, superseded, not clean, apply failed, covered by a
+  later apply, change closed unmerged) is appended to the skipping apply's audit page, and the
+  outcomes that need a person are noted briefly on its change. A host pending longer than
+  `FERRY_CATCHUP_OVERDUE_HOURS` (24) counts in `ferry_deferred_hosts_overdue`; alert on it.
+- Catch-up takes the inventory lock like any run (a lock held by the merged change itself is
+  stale), honours the apply switch, and posts no plan comment: its plan and apply are audit records
+  of their own ("catch-up plan", "catch-up apply") linked from the original run.
+- Drift does not write to a deferred host. `ferry plan` / `ferry apply` in CI report deferred hosts
+  the same way, but only `ferry serve` catches up.
+
+A generic guard play can collect reasons from any number of checks, so ferry and the guard never need
+to change when a new reason appears. With Ansible local facts, each role ships an executable
+`/etc/ansible/facts.d/defer_<name>.fact` that prints `{"defer": bool, "reason": str, "until"?: str}`,
+and one play at the top of the playbook gathers `ansible_local`, collects every `defer_*` that says
+`defer: true` (and every check that errored as "check <name> unknown"), sets `ferry_defer` and fails.
+Wrap each check in a timeout: Ansible has no per-fact timeout, so a hanging check hangs the guard.
+Compute the latest `until` on parsed times, not strings, unless every check emits UTC `Z`.
+
 ## Policy checks
 
 `ferry policy` runs static checks over the playbooks and roles. Plan and apply run them first and

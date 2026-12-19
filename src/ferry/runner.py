@@ -49,6 +49,8 @@ def ferry_ansible_env(base: dict[str, str], events_file: str) -> dict[str, str]:
     enabled = [c for c in base.get("ANSIBLE_CALLBACKS_ENABLED", "").split(",") if c]
     return {
         "FERRY_EVENTS_FILE": events_file,
+        # The host fact a guard sets to defer a host (#154); the callback reports only this fact.
+        "FERRY_DEFER_FACT": base.get("FERRY_DEFER_FACT") or "ferry_defer",
         "ANSIBLE_CALLBACK_PLUGINS": os.pathsep.join(
             p for p in [str(PLUGIN_DIR), base.get("ANSIBLE_CALLBACK_PLUGINS", "")] if p),
         "ANSIBLE_CALLBACKS_ENABLED": ",".join(enabled + ["ferry_events"]),

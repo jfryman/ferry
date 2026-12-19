@@ -7,7 +7,12 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.15.0; per-release detail in CHANGELOG.md)
+## State (0.16.0; per-release detail in CHANGELOG.md)
+
+- Deferred hosts + catch-up (0.16.0, #154): a guard sets `ferry_defer` {reasons, until} and fails →
+  host *deferred* (plan clean, apply skips it); `ferry serve` catches skipped hosts up from the
+  default branch after the merge, only while main matches a commit ferry applied; outcomes on the
+  run's audit page; `ferry_deferred_hosts_overdue`. Decisions in decisions.md.
 
 - Audit pages (0.15.0, #152): `FERRY_AUDIT_DB` + `FERRY_AUDIT_URL` → every serve plan/apply stored
   insert-only (sha256 + seal + id/hash in the signed marker) and served at `/runs/<ULID>` (header,

@@ -108,6 +108,10 @@ class Workspace:
                      self.git_timeout)
         return dest
 
+    def tree(self, path: Path) -> str:
+        """The checkout's tree id (#154): the same content has the same tree, however it was merged."""
+        return _git(["rev-parse", "HEAD^{tree}"], path, timeout=self.git_timeout)
+
     def discard(self, path: Path) -> None:
         shutil.rmtree(path, ignore_errors=True)
 

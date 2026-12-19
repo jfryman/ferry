@@ -6,6 +6,10 @@
 - [practices.md](practices.md): how to change, test, merge, release; image CI
 - `tmp/`: session scratch (git-ignored)
 
+Deferred hosts + catch-up (#154): contract parsing `results.parse_defer`, plan/apply in `engine.py`,
+catch-up job/scheduler `Service._catchup*` + `state.defer_*`, audit follow-ups `AuditStore.add_followup`;
+docs/concepts.md "Deferred hosts"; tests/test_defer.py, tests/test_catchup.py.
+
 Audit pages (#152): `src/ferry/audit.py` (store, record, renderer, auth), served by `service.py`
 (`_audit_get`, `make_audit_handler`), recorded by `Engine._audit`; docs/audit.md.
 

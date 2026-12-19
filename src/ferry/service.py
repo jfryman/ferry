@@ -106,6 +106,7 @@ def delivery_keys(delivery: str, body: bytes) -> list[str]:
 
 
 COMMANDS = ("plan", "apply")
+SCHEDULED = ("drift", "catchup")  # jobs the service starts on its own
 
 
 def parse_allow_commands(value: str | None) -> tuple:
@@ -163,7 +164,7 @@ class NotHandled(Exception):
 
 @dataclass
 class Job:
-    action: str  # plan | apply | unlock | drift
+    action: str  # plan | apply | unlock | drift | catchup
     pr: int = 0
     sha: str = ""
     user: str = ""
@@ -209,6 +210,12 @@ class Settings:
     ssh_user: str | None = None
     drift_interval_hours: float = 0.0  # 0: no scheduled drift runs
     drift_write_report: bool = True
+    # #154: hosts an apply skipped because a guard deferred them are caught up from the default branch
+    # once the change merges: re-checked at their ETA, else every catchup_interval_minutes (0: never
+    # re-checked; they stay pending and count as overdue). Pending longer than catchup_overdue_hours:
+    # ferry_deferred_hosts_overdue.
+    catchup_interval_minutes: float = 15.0
+    catchup_overdue_hours: float = 24.0
     max_queued_jobs: int = 50  # beyond this, webhooks get 503 (the code host retries or the user re-comments)
     job_timeout_minutes: float = 0.0  # 0: no limit. Keep it below the SSH certificate's TTL.
     # Events whose own timestamps are older than this are refused (replays, very late redeliveries).
@@ -300,6 +307,8 @@ class Service:
         self._fence: dict[int, int] = {}
         self._inventories: tuple = ()  # from the last ferry.yaml a job loaded: for "queued" statuses
         self._bases: frozenset = frozenset({self.settings.default_branch})  # and the bases it handles
+        self._catchup_queued: set[str] = set()  # inventories with a catch-up job in the queue (#154)
+        self._catchup_mutex = threading.Lock()
         self.audit = None  # audit.AuditSink (#152)
         self.audit_auth = None
         self.setup_audit()
@@ -531,6 +540,8 @@ class Service:
         live = {"ferry_queue_depth": self.jobs.qsize}
         if count is not None:
             live["ferry_locks_held"] = count
+        live["ferry_deferred_hosts_pending"] = lambda: float(len(self.state.defer_rows()))
+        live["ferry_deferred_hosts_overdue"] = lambda: float(len(self.overdue_hosts()))
         return self.metrics.render(live, version=__version__)
 
     def handle_request(self, headers, body: bytes) -> tuple[int, str]:
@@ -947,7 +958,7 @@ class Service:
         started_ns = tracing.now_ns()
         attrs = {"ferry.action": job.action, "ferry.repo": self.settings.repo, "ferry.vcs": self.vcs_kind,
                  "ferry.change": job.pr or None, "ferry.sha": job.sha or None, "ferry.inventory": job.inventory,
-                 "ferry.trigger": "schedule" if job.action == "drift" else "webhook",
+                 "ferry.trigger": "schedule" if job.action in SCHEDULED else "webhook",
                  "ferry.pinned": job.pinned, "ferry.limit_set": job.limit is not None}
         with tracing.span("ferry.job", attrs, start_ns=job.received_ns or job.queued_ns or None) as root:
             if job.received_ns and job.queued_ns:
@@ -985,6 +996,8 @@ class Service:
                 result.update(self._unlock_command(job) if job.pinned else self._unlock(job))
             elif job.action == "drift":
                 result.update(self._drift())
+            elif job.action == "catchup":
+                result.update(self._catchup(job))
             else:
                 result.update(self._plan_or_apply(job))
         except CheckoutError as e:
@@ -1030,12 +1043,12 @@ class Service:
         log.info("job done: %s", result)
         try:
             self.metrics.job_done(job.action, result["result"], finished - started, finished,
-                                  trigger="schedule" if job.action == "drift" else "webhook")
+                                  trigger="schedule" if job.action in SCHEDULED else "webhook")
             row = {"action": job.action, "pr": job.pr or None, "sha": job.sha[:12] or None,
                    "user": job.user or None, "inventory": job.inventory, "limit": job.limit,
                    "tags": job.tags, "skip_tags": job.skip_tags,
                    "result": result["result"], "started": started, "seconds": result["seconds"],
-                   "trigger": "webhook" if job.action != "drift" else "schedule",
+                   "trigger": "schedule" if job.action in SCHEDULED else "webhook",
                    "trace_id": tracing.trace_id()}
             if job.id:  # opened when it was queued (#89)
                 self.state.update_job(job.id, {**row, "ack": job.ack or None})
@@ -1090,7 +1103,7 @@ class Service:
         return red
 
     def _runner(self, cfg, checkout: Path, env: dict, red: Redactor):
-        runner = self.runner_factory(checkout, cfg.guard.busy_marker, env)
+        runner = self.runner_factory(checkout, cfg.guard.busy_marker, {**env, "FERRY_DEFER_FACT": cfg.guard.defer_fact})
         if isinstance(runner, AnsibleRunner):
             runner.echo = red.text
             if self.settings.job_timeout_minutes > 0:
@@ -1152,6 +1165,7 @@ class Service:
             resolved: dict = {}
             selections: dict = {}
             planned: dict = {}
+            fresh_locks: set = set()
             culprit, why = None, ""
             if job.action == "apply":
                 # Every apply gate first, without credentials: a refused apply (no approval, a stale
@@ -1205,6 +1219,9 @@ class Service:
                         reach_span.set_attribute("ferry.reach.hosts", bool(reaches))
                     if not reaches:
                         continue
+                    prior = self.locks.get(inv)
+                    if prior is None or prior.holder != job.pr:
+                        fresh_locks.add(inv)  # taken by this plan: released again if the plan is refused
                     reason = pre._lock_conflict(inv, job.pr, job.sha, job.user)
                     if reason:
                         self._report_not_run(job, reason)
@@ -1219,11 +1236,19 @@ class Service:
                         if job.action == "plan":
                             out = eng.plan(job.pr, job.sha, job.user, inv, limit=job.limit,
                                            tags=job.tags, skip_tags=job.skip_tags, resolved=resolved.get(inv))
+                            if out.run is None and not out.ok and not out.extra and inv in fresh_locks:
+                                # Refused before it ran (policy, limit, ...): there is no plan to apply,
+                                # so the lock this plan took must not hold the inventory (#154 spike).
+                                self.locks.release(inv, job.pr)
                             self._plan_status(job.sha, inv, out, cfg.apply_for(inv), job.pr)
                         else:
                             self._status(job.sha, "apply", inv, "running", "running")
                             out = eng.apply(job.pr, job.sha, job.user, inv, expected_plan=planned[inv])
                             self._apply_status(job.sha, inv, out, job.user)
+                            try:
+                                self._track_deferred(job, inv, out, planned[inv], checkout)
+                            except Exception:  # bookkeeping never fails an apply that ran
+                                log.exception("couldn't record the deferred hosts of #%s on %s", job.pr, inv)
                         if out.extra:
                             selections[inv] = {k: out.extra.get(k) for k in ("tags", "skip_tags")}
                         outcomes[inv] = {"ok": out.ok, "reasons": out.reasons, **selections.get(inv, {})}
@@ -1294,6 +1319,275 @@ class Service:
                 self.locks.release(inv.name, "drift")
         return {"ok": True, "sha": sha[:12], "drift": results}
 
+    # ---- catch-up of deferred hosts (#154) --------------------------------------------------------
+    # An apply that skipped hosts a guard deferred leaves them behind the change. ferry tracks them
+    # (state.defer_*), and once the change has merged, the catch-up job plans the default branch on just
+    # those hosts and applies the ones that plan clean and aren't deferred any more. Only while the
+    # default branch is exactly what ferry last applied (same tree as one of the recent clean applies):
+    # anything else on it was never planned against these hosts, so they're "superseded" and the next
+    # change covers them. Every outcome is appended to the skipping run's audit page and noted on its MR.
+
+    APPLIED_HISTORY = 20
+
+    def _tree(self, path: Path) -> str | None:
+        tree = getattr(self.workspace, "tree", None)
+        try:
+            return tree(path) if callable(tree) else None
+        except Exception as e:  # noqa: BLE001 - then only an identical sha counts
+            log.warning("couldn't read the tree of %s (%s)", path, type(e).__name__)
+            return None
+
+    def _track_deferred(self, job: Job, inv: str, out, plan: dict, checkout: Path) -> None:
+        """After an apply: remember what it applied, drop pending hosts it just applied cleanly
+        (covered), and add the hosts it skipped (the plan deferred them) or that deferred during it."""
+        if out.run is None:
+            return
+        now = self.clock()
+        if out.ok:
+            hist = (self.state.applied_get(inv) or {}).get("history") or []
+            hist = ([{"sha": job.sha, "tree": self._tree(checkout), "pr": job.pr, "at": now}] + hist)[:self.APPLIED_HISTORY]
+            self.state.applied_put(inv, {"history": hist})
+        done = {h for h, r in out.run.hosts.items() if r.state in ("ok", "changed")}
+        for row in self.state.defer_rows(inv):
+            if row["host"] in done and row.get("pr") != job.pr:
+                self.state.defer_drop(inv, row["host"])
+                self._followup(row, "covered", [row["host"]], job.sha, note=f"applied by #{job.pr}")
+        deferred = dict(plan.get("deferred") or {}) if isinstance(plan.get("deferred"), dict) else {}
+        deferred.update(out.extra.get("deferred") or {})
+        skipped = sorted(set(out.extra.get("skipped_deferred") or []) | set(out.extra.get("deferred") or {}))
+        if not skipped:
+            return
+        run_id = ((out.extra.get("audit") or {}).get("id")) or None
+        existing = {r["host"]: r for r in self.state.defer_rows(inv)}
+        for host in skipped:
+            d = deferred.get(host) or {}
+            old = existing.get(host) or {}
+            self.state.defer_put({
+                "inventory": inv, "host": host, "pr": job.pr, "sha": job.sha, "run_id": run_id,
+                "reasons": list(d.get("reasons") or []), "until": d.get("until"),
+                "since": old.get("since") or now, "state": "merge", "next_check": now, "checks": 0})
+        log.info("#%s: %d deferred host(s) on %s wait for catch-up after the merge", job.pr, len(skipped), inv)
+
+    def overdue_hosts(self) -> list[dict]:
+        limit = self.settings.catchup_overdue_hours * 3600
+        now = self.clock()
+        return [r for r in self.state.defer_rows() if limit > 0 and now - float(r.get("since") or now) > limit]
+
+    def _followup(self, row: dict, outcome: str, hosts: list[str], sha: str = "", run: str | None = None,
+                  note: str = "", mr_note: bool = True) -> None:
+        """Record a catch-up outcome on the skipping run's audit page, and (briefly) on its MR."""
+        self.metrics.inc("ferry_catchups_total", outcome=outcome)
+        rid = row.get("run_id")
+        if self.audit is not None and rid:
+            try:
+                entry = {"at": self.clock(), "outcome": outcome, "hosts": sorted(hosts), "sha": sha}
+                if run:
+                    entry["run"] = run
+                if note:
+                    entry["note"] = note
+                self.audit.store.add_followup(rid, entry)
+            except Exception as e:  # noqa: BLE001
+                log.warning("couldn't record the catch-up of run %s (%s)", rid, type(e).__name__)
+        if not mr_note or not row.get("pr") or self.vcs is None:
+            return
+        red = self._job_red or Redactor(values=list(self.startup_secret_values))
+        names = ", ".join(f"`{red.text(h)}`" for h in sorted(hosts)[:20])
+        what = {"applied": f"applied {names} from `{self.settings.default_branch}` @ `{sha[:8]}`; they're caught up",
+                "superseded": f"{names} not caught up: `{self.settings.default_branch}` has moved on to `{sha[:8]}`, "
+                              "which ferry hasn't applied; the next change that plans them covers them",
+                "apply_failed": f"applying {names} from `{self.settings.default_branch}` @ `{sha[:8]}` had failures; "
+                                "ferry retries on its schedule",
+                "not_clean": f"the catch-up plan for {names} wasn't clean; ferry retries on its schedule",
+                "covered": f"{names} were applied by a later change; nothing left to catch up",
+                "not_merged": f"this {self.noun} closed without merging; {names} have nothing to catch up",
+                }.get(outcome, f"{outcome}: {names}")
+        link = ""
+        if self.audit is not None and rid:
+            link = f" · [audit]({self.audit.url(rid)}#catch-up)"
+        inv = row.get("inventory") or ""
+        try:
+            self.vcs.post_note(int(row["pr"]), f"⏳ **ferry catch-up** (`{inv}`): {what}{link}")
+        except Exception as e:  # noqa: BLE001 - a note is a courtesy; the audit page has it
+            log.info("couldn't note the catch-up on #%s (%s)", row.get("pr"), type(e).__name__)
+
+    def catchup_tick(self) -> list[str]:
+        """Move merged changes' hosts to pending, drop closed ones, queue a catch-up for each inventory
+        with a host due. Returns the inventories queued."""
+        now = self.clock()
+        interval = self.settings.catchup_interval_minutes * 60
+        states: dict[int, str] = {}
+        due: set[str] = set()
+        for row in self.state.defer_rows():
+            if row.get("state") == "merge":
+                pr = int(row.get("pr") or 0)
+                if pr not in states:
+                    try:
+                        states[pr] = self.vcs.get_change_request(pr).state
+                    except Exception as e:  # noqa: BLE001 - ask again next tick
+                        log.info("catch-up: couldn't read #%s (%s)", pr, type(e).__name__)
+                        states[pr] = "unknown"
+                if states[pr] == "merged":
+                    row.update(state="pending", merged_at=now)
+                    self.state.defer_put(row)
+                elif states[pr] == "closed":
+                    self.state.defer_drop(row["inventory"], row["host"])
+                    self._followup(row, "not_merged", [row["host"]], mr_note=False)
+                    continue
+            if row.get("state") == "pending" and interval > 0 and float(row.get("next_check") or 0) <= now:
+                due.add(row["inventory"])
+        queued = []
+        for inv in sorted(due):
+            with self._catchup_mutex:
+                if inv in self._catchup_queued:
+                    continue
+                self._catchup_queued.add(inv)
+            code, _ = self._enqueue(Job("catchup", inventory=inv, user="ferry catch-up"))
+            if code >= 300:
+                with self._catchup_mutex:
+                    self._catchup_queued.discard(inv)
+            else:
+                queued.append(inv)
+        return queued
+
+    def _next_check(self, until: str | None, now: float) -> float:
+        interval = max(60.0, self.settings.catchup_interval_minutes * 60)
+        at = parse_time(until) if until else None
+        return at if at is not None and at > now else now + interval
+
+    def _catchup(self, job: Job) -> dict:
+        inv = job.inventory or ""
+        with self._catchup_mutex:
+            self._catchup_queued.discard(inv)
+        now = self.clock()
+        rows = [r for r in self.state.defer_rows(inv)
+                if r.get("state") == "pending" and float(r.get("next_check") or 0) <= now]
+        if not rows:
+            return {"ok": True, "skipped": "nothing due"}
+        if not self.switches()["apply"]:
+            for r in rows:
+                r["next_check"] = now + max(60.0, self.settings.catchup_interval_minutes * 60)
+                self.state.defer_put(r)
+            return {"ok": True, "skipped": "apply disabled"}
+        with tracing.span("ferry.checkout", {"ferry.checkout.ref": "default_branch"}):
+            main_dir, sha = self.workspace.main(self.settings.default_branch)
+        cfg = config_mod.load(main_dir / "ferry.yaml")
+        self._learn(cfg)
+        if inv not in [i.name for i in cfg.inventories]:
+            for r in rows:
+                self.state.defer_drop(inv, r["host"])
+                self._followup(r, "superseded", [r["host"]], sha, note="inventory no longer in ferry.yaml")
+            return {"ok": True, "superseded": [r["host"] for r in rows]}
+        tree = self._tree(main_dir)
+        hist = (self.state.applied_get(inv) or {}).get("history") or []
+        if not any(h.get("sha") == sha or (tree and h.get("tree") == tree) for h in hist):
+            by_run: dict = {}
+            for r in rows:
+                self.state.defer_drop(inv, r["host"])
+                by_run.setdefault((r.get("run_id"), r.get("pr")), []).append(r)
+            for group in by_run.values():
+                self._followup(group[0], "superseded", [r["host"] for r in group], sha)
+            return {"ok": True, "superseded": [r["host"] for r in rows]}
+        held = self.locks.try_acquire(Lock(inv, "catchup", sha, "schedule", now))
+        if held and isinstance(held.holder, int) and held.holder:
+            # The merged change's own lock, before its close event released it (or another closed one):
+            # stale, as for a plan. Anything still open, or that can't be read, keeps it.
+            try:
+                stale = not self.vcs.get_change_request(held.holder).open
+            except Exception:  # noqa: BLE001
+                stale = False
+            if stale:
+                self.locks.release(inv, held.holder)
+                held = self.locks.try_acquire(Lock(inv, "catchup", sha, "schedule", now))
+        if held:
+            for r in rows:
+                r["next_check"] = now + max(60.0, self.settings.catchup_interval_minutes * 60)
+                self.state.defer_put(r)
+            return {"ok": True, "skipped": "inventory locked"}
+        result: dict = {"ok": True, "sha": sha[:12], "applied": [], "deferred": [], "not_clean": [],
+                        "apply_failed": []}
+        try:
+            host_env = host_key_env(known_hosts(cfg, main_dir)[0])
+            env = {**self._collections(main_dir), **host_env}
+            with job_credentials(self.bao, self.settings.ssh_user) as creds:
+                job_env = {**env, **creds}
+                red = self._redactor(cfg, job_env)
+                eng = Engine(cfg, main_dir, self._runner(cfg, main_dir, job_env, red), redactor=red,
+                             clock=self.clock, audit=self.audit)
+                by_run: dict = {}
+                for r in rows:
+                    by_run.setdefault((r.get("run_id"), r.get("pr")), []).append(r)
+                for (run_id, pr), group in by_run.items():
+                    self._catchup_group(eng, inv, sha, run_id, pr, group, result)
+        finally:
+            self.locks.release(inv, "catchup")
+        result["ok"] = not result["apply_failed"]
+        return result
+
+    def _catchup_group(self, eng: Engine, inv: str, sha: str, run_id, pr, group: list[dict], result: dict) -> None:
+        now = self.clock()
+        retry = now + max(60.0, self.settings.catchup_interval_minutes * 60)
+        hosts = [r["host"] for r in group]
+        plan, plan_rid = eng.catchup(sha, inv, hosts, check=True, change=pr, catchup_of=run_id)
+        ready, still, bad = [], [], []
+        for r in group:
+            h = plan.hosts.get(r["host"])
+            r["checks"] = int(r.get("checks") or 0) + 1
+            if h is not None and h.state == "deferred":
+                d = h.deferred or {}
+                news = (list(d.get("reasons") or []), d.get("until"))
+                if r["checks"] == 1 or news != (r.get("reasons"), r.get("until")):
+                    still.append(r["host"])  # recorded when it's news, not on every re-check
+                r.update(reasons=news[0], until=news[1], next_check=self._next_check(news[1], now))
+                self.state.defer_put(r)
+                result["deferred"].append(r["host"])
+            elif h is not None and h.state in ("ok", "changed") and plan.rc in (0, 2, 4):
+                ready.append(r)
+            else:
+                r["next_check"] = retry
+                self.state.defer_put(r)
+                bad.append(r["host"])
+        if still:
+            # On the audit page only: a long print re-checked every few minutes would flood the MR.
+            self._followup(group[0], "deferred", still, sha, run=plan_rid, mr_note=False)
+        if bad:
+            result["not_clean"] += bad
+            self._followup(group[0], "not_clean", bad, sha, run=plan_rid)
+        if not ready:
+            return
+        ap, apply_rid = eng.catchup(sha, inv, [r["host"] for r in ready], check=False, change=pr, catchup_of=run_id)
+        applied, failed, again = [], [], []
+        for r in ready:
+            h = ap.hosts.get(r["host"])
+            if h is not None and h.state in ("ok", "changed"):
+                self.state.defer_drop(inv, r["host"])
+                applied.append(r["host"])
+            elif h is not None and h.state == "deferred":
+                d = h.deferred or {}
+                r.update(reasons=list(d.get("reasons") or []), until=d.get("until"),
+                         next_check=self._next_check(d.get("until"), now))
+                self.state.defer_put(r)
+                again.append(r["host"])
+            else:
+                r["next_check"] = retry
+                self.state.defer_put(r)
+                failed.append(r["host"])
+        if applied:
+            result["applied"] += applied
+            self._followup(group[0], "applied", applied, sha, run=apply_rid)
+        if again:
+            result["deferred"] += again
+            self._followup(group[0], "deferred", again, sha, run=apply_rid, mr_note=False)
+        if failed:
+            result["apply_failed"] += failed
+            self._followup(group[0], "apply_failed", failed, sha, run=apply_rid)
+
+    def catchup_scheduler(self, stop: threading.Event, tick: float = 60.0) -> None:
+        while not stop.wait(tick):
+            try:
+                self.catchup_tick()
+            except Exception:  # noqa: BLE001 - the schedule keeps going
+                log.exception("catch-up tick failed")
+
     def _report_error(self, job: Job, error: str) -> None:
         # The job's own redactor (ferry.yaml patterns, its credentials and vault password), or, if the
         # job failed before it had one, the built-in patterns and the service's environment.
@@ -1357,7 +1651,7 @@ def _audit_get(handler, service: Service, path: str, query: dict) -> None:
         name = f"ferry-{rec.get('action', 'run')}-{stored.id}-{part}"
         return handler._send_bytes(200, text.encode(), "text/plain; charset=utf-8",
                                    {"Content-Disposition": f'inline; filename="{name}"'})
-    page = audit_mod.render_run(stored, base)
+    page = audit_mod.render_run(stored, base, service.audit.store.followups(stored.id))
     handler._send_bytes(200 if stored.intact else 409, page.encode(), "text/html; charset=utf-8")
 
 
@@ -1522,6 +1816,7 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
     if service.settings.mode == "webhook":
         threading.Thread(target=service.worker, args=(stop,), daemon=True, name="ferry-worker").start()
         threading.Thread(target=service.drift_scheduler, args=(stop,), daemon=True, name="ferry-drift").start()
+        threading.Thread(target=service.catchup_scheduler, args=(stop,), daemon=True, name="ferry-catchup").start()
     def expire_runs():
         while not stop.wait(1):
             try:

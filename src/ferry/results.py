@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import json
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -13,7 +14,7 @@ class TaskChange:
     host: str
     task: str
     role: str | None
-    status: str  # changed | failed | unreachable | blocked
+    status: str  # changed | failed | unreachable | blocked | deferred
     diffs: list[dict] = field(default_factory=list)
     msg: str | None = None
     no_log: bool = False
@@ -29,10 +30,14 @@ class HostResult:
     unreachable: bool = False
     skipped: int = 0
     blocked: str | None = None  # reason, when a guard refused to touch the host
+    # A guard deferred the host (#154): {"reasons": [str, ...], "until": ISO-8601 str | None}.
+    deferred: dict | None = None
     groups: list[str] = field(default_factory=list)  # inventory groups, from the callback (#146)
 
     @property
     def state(self) -> str:
+        if self.deferred:
+            return "deferred"
         if self.blocked:
             return "blocked"
         if self.unreachable:
@@ -63,13 +68,20 @@ class RunResult:
 
     @property
     def clean(self) -> bool:
-        """No host failed, was unreachable or was blocked, and ansible itself exited cleanly."""
+        """No host failed, was unreachable or was blocked, and ansible itself exited cleanly. A deferred
+        host (#154) keeps the run clean: apply skips it and a later plan picks it up."""
         if self.rc not in (0, 2):  # 2 = some host failed; that's reflected per host below
             return False
-        return all(h.state in ("ok", "changed") for h in self.hosts.values())
+        return all(h.state in ("ok", "changed", "deferred") for h in self.hosts.values())
+
+    @property
+    def deferred(self) -> dict[str, dict]:
+        """host -> {"reasons": [...], "until": str | None}, for the hosts a guard deferred."""
+        return {n: h.deferred for n, h in sorted(self.hosts.items()) if h.deferred}
 
     def totals(self) -> dict[str, int]:
-        out = {"hosts": len(self.hosts), "changed": 0, "failed": 0, "unreachable": 0, "blocked": 0, "ok": 0}
+        out = {"hosts": len(self.hosts), "changed": 0, "failed": 0, "unreachable": 0, "blocked": 0, "deferred": 0,
+               "ok": 0}
         for h in self.hosts.values():
             out[h.state] = out.get(h.state, 0) + 1
         return out
@@ -83,8 +95,43 @@ class RunResult:
         }
 
 
+def parse_until(value) -> str | None:
+    """An ISO-8601 time as UTC `YYYY-MM-DDTHH:MM:SSZ`, or None when missing or unreadable (#154: no
+    ETA then, not a failure). A time without an offset is taken as UTC."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        t = datetime.fromisoformat(value.strip().replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        return None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_defer(value) -> dict | None:
+    """The defer fact a guard set (#154) -> {"reasons": [...], "until": str | None}, or None when it
+    isn't the contract's shape: a mapping with a non-empty list of non-empty strings under `reasons`.
+    None means "not deferred": the host's failure counts as it would without the fact."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    if not isinstance(value, dict):
+        return None
+    reasons = value.get("reasons")
+    if not isinstance(reasons, list) or not reasons:
+        return None
+    if not all(isinstance(r, str) and r.strip() for r in reasons):
+        return None
+    clean = list(dict.fromkeys(r.strip() for r in reasons))
+    return {"reasons": clean[:20], "until": parse_until(value.get("until"))}
+
+
 def parse_events(lines, busy_marker: str, rc: int = 0, log_tail: str = "", log: str = "") -> RunResult:
     run = RunResult(rc=rc, log_tail=log_tail, log=log)
+    defer_seen: dict[str, object] = {}  # host -> the defer fact its last result carried (#154)
 
     def host(name: str) -> HostResult:
         if name not in run.hosts:
@@ -129,6 +176,17 @@ def parse_events(lines, busy_marker: str, rc: int = 0, log_tail: str = "", log: 
         target = ev.get("target") if isinstance(ev.get("target"), str) else None
         if isinstance(msg, (list, dict)):
             msg = json.dumps(msg)
+        if "defer" in ev:
+            defer_seen[h.host] = ev["defer"]
+        if status == "failed" and h.host in defer_seen:
+            # A guard set the defer fact, then failed (#154): deferred, when the fact has the
+            # contract's shape. Otherwise this failure counts as it would without the fact.
+            d = parse_defer(defer_seen[h.host])
+            if d is not None:
+                h.deferred, h.blocked = d, None
+                run.changes.append(TaskChange(h.host, ev["task"], ev.get("role"), "deferred",
+                                              msg="; ".join(d["reasons"])))
+                continue
         if status == "failed" and isinstance(msg, str) and msg.startswith(busy_marker):
             h.blocked = msg[len(busy_marker):].lstrip(": ").strip() or "busy"
             run.changes.append(TaskChange(h.host, ev["task"], ev.get("role"), "blocked", msg=h.blocked))

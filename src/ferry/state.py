@@ -39,6 +39,8 @@ class MemoryState:
         self._seen: OrderedDict[str, float] = OrderedDict()
         self._heads: dict[int, tuple[str, float]] = {}  # pr -> (head, when it became the head)
         self._pushers: dict[int, set[str]] = {}  # pr -> users ferry saw push to it (#25)
+        self._deferred: dict[tuple[str, str], dict] = {}  # (inventory, host) -> pending catch-up (#154)
+        self._applied: dict[str, dict] = {}  # inventory -> the last commit ferry applied cleanly (#154)
 
     def first_sight(self, keys: list[str], now: float) -> bool:
         """Record these delivery keys; False if any of them was seen before (a duplicate)."""
@@ -123,6 +125,34 @@ class MemoryState:
             done = [{f: j.get(f) for f in JOB_FIELDS} for j in self._jobs if j.get("result") not in UNFINISHED]
             return list(reversed(done[-max(0, limit):])) if limit > 0 else []
 
+    # ---- deferred hosts waiting for catch-up (#154) ------------------------------------------------
+    # A row per (inventory, host) that an apply skipped because a guard deferred it: which change and
+    # run skipped it, its reasons and ETA, and where catch-up stands ("merge": waiting for the change
+    # to merge; "pending": main has it, the host doesn't yet). Bounded by the inventories' hosts.
+
+    def defer_put(self, row: dict) -> None:
+        with self._lock:
+            self._deferred[(row["inventory"], row["host"])] = dict(row)
+
+    def defer_rows(self, inventory: str | None = None) -> list[dict]:
+        with self._lock:
+            rows = [dict(r) for r in self._deferred.values()]
+        return sorted((r for r in rows if inventory is None or r["inventory"] == inventory),
+                      key=lambda r: (r["inventory"], r["host"]))
+
+    def defer_drop(self, inventory: str, host: str) -> None:
+        with self._lock:
+            self._deferred.pop((inventory, host), None)
+
+    def applied_put(self, inventory: str, row: dict) -> None:
+        with self._lock:
+            self._applied[inventory] = dict(row)
+
+    def applied_get(self, inventory: str) -> dict | None:
+        with self._lock:
+            row = self._applied.get(inventory)
+            return dict(row) if row else None
+
 
 class SQLiteState(MemoryState):
     def __init__(self, path: str | Path, job_history: int = JOB_HISTORY):
@@ -137,6 +167,9 @@ class SQLiteState(MemoryState):
             db.execute("CREATE TABLE IF NOT EXISTS heads (pr INTEGER PRIMARY KEY, sha TEXT NOT NULL, at REAL NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS pushers (pr INTEGER NOT NULL, user TEXT NOT NULL, at REAL NOT NULL,"
                        " PRIMARY KEY (pr, user))")
+            db.execute("CREATE TABLE IF NOT EXISTS deferred (inventory TEXT NOT NULL, host TEXT NOT NULL,"
+                       " row TEXT NOT NULL, PRIMARY KEY (inventory, host))")
+            db.execute("CREATE TABLE IF NOT EXISTS applied (inventory TEXT PRIMARY KEY, row TEXT NOT NULL)")
 
         with closing(self._connect()) as db:
             existing = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
@@ -243,3 +276,30 @@ class SQLiteState(MemoryState):
             if job.get('counts') is not None:
                 job['counts'] = json.loads(job['counts'])
         return jobs
+
+    def defer_put(self, row):
+        with closing(self._connect()) as db:
+            db.execute("INSERT OR REPLACE INTO deferred (inventory, host, row) VALUES (?, ?, ?)",
+                       (row["inventory"], row["host"], json.dumps(row, sort_keys=True)))
+
+    def defer_rows(self, inventory=None):
+        with closing(self._connect()) as db:
+            if inventory is None:
+                rows = db.execute("SELECT row FROM deferred ORDER BY inventory, host").fetchall()
+            else:
+                rows = db.execute("SELECT row FROM deferred WHERE inventory = ? ORDER BY host", (inventory,)).fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+    def defer_drop(self, inventory, host):
+        with closing(self._connect()) as db:
+            db.execute("DELETE FROM deferred WHERE inventory = ? AND host = ?", (inventory, host))
+
+    def applied_put(self, inventory, row):
+        with closing(self._connect()) as db:
+            db.execute("INSERT OR REPLACE INTO applied (inventory, row) VALUES (?, ?)",
+                       (inventory, json.dumps(row, sort_keys=True)))
+
+    def applied_get(self, inventory):
+        with closing(self._connect()) as db:
+            r = db.execute("SELECT row FROM applied WHERE inventory = ?", (inventory,)).fetchone()
+        return json.loads(r[0]) if r else None

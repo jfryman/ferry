@@ -171,19 +171,21 @@ class Engine:
         from . import audit as audit_mod
         rid = audit_mod.new_run_id(self.clock())
         heading = f"ferry {action}: {inventory} @ {sha[:8]}"
+        kind = "plan" if action.endswith("plan") else "apply"  # "catch-up plan" reads as a plan (#154)
         try:
             with tracing.span("ferry.audit", {"ferry.inventory": inventory}):
                 record = audit_mod.build_record(
                     run_id=rid, action=action, repo=self.audit.repo,
                     change=cr.id if cr is not None else cr_id, sha=sha, inventory=inventory, user=user,
                     at=float(meta.get("at") or self.clock()),
-                    result={"verdict": report_mod.verdict(rep, action), "clean": run.clean, "counts": run.counts()},
-                    rollup=report_mod.full(rep, heading, self.red, sc, plain=True, action=action),
+                    result={"verdict": report_mod.verdict(rep, kind), "clean": run.clean, "counts": run.counts()},
+                    rollup=report_mod.full(rep, heading, self.red, sc, plain=True, action=kind),
                     run=run, red=self.red, limit=meta.get("user_limit"),
                     run_limit=meta.get("run_limit") or meta.get("limit"),
                     tags=meta.get("tags"), skip_tags=meta.get("skip_tags"), trace_id=tracing.trace_id(),
                     version=__version__, job_url=self.job_url,
-                    change_url=getattr(cr, "web_url", "") if cr is not None else "")
+                    change_url=getattr(cr, "web_url", "") if cr is not None else "",
+                    catchup_of=meta.get("catchup_of"))
                 rid, digest = self.audit.put(record)
         except Exception as e:  # noqa: BLE001 - the comment must still go out
             log.warning("audit record for %s %s @ %s not stored: %s", action, inventory, sha[:8], type(e).__name__)
@@ -398,6 +400,15 @@ class Engine:
             return self._noop_plan(cr_id, inv.name, sha, sc, meta, warnings)
         meta["clean"] = run.clean
         meta["counts"] = run.counts()
+        if run.deferred:
+            # #154: hosts a guard deferred. The plan stays clean; apply runs on the plan's hosts minus
+            # these (a comma-separated limit, so it composes with the scope or a --limit).
+            meta["deferred"] = run.deferred
+            if isinstance(meta.get("run_limit"), str):
+                base = [meta["run_limit"]]
+            else:
+                base = sorted(sc.patterns) if (sc.patterns and not sc.everything) else ["all"]
+            meta["apply_limit"] = ",".join(base + [f"!{h}" for h in sorted(run.deferred)])
         body = render.plan_comment(inv.name, sha, sc, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
                                    warnings=warnings, marker_key=self.marker_key, excluded=excluded,
                                    trace_id=tracing.trace_id(), **self._apply_how(),
@@ -505,6 +516,11 @@ class Engine:
                 reasons.append(f"latest plan is for `{str(plan.get('sha'))[:8]}`, not the MR head `{cr.head_sha[:8]}`: re-run the plan")
             if plan.get("config") != self.cfg.digest():
                 reasons.append("ferry.yaml changed since the plan: re-run the plan")
+            deferred = plan.get("deferred") if isinstance(plan.get("deferred"), dict) else {}
+            if deferred and len(deferred) >= int((plan.get("counts") or {}).get("hosts", 0) or 0):
+                # #154: nothing left to apply; ansible would refuse an empty limit anyway.
+                reasons.append(f"every planned host is deferred ({', '.join(f'`{h}`' for h in sorted(deferred))}): "
+                               "plan again once they're free")
             if rules.require_clean_plan and not plan.get("clean"):
                 reasons.append("latest plan was not clean (failed, unreachable or blocked hosts); if a host "
                                "is down on purpose, plan without it: `/ferry plan --limit 'all:!HOST'`")
@@ -579,6 +595,8 @@ class Engine:
             return self._refuse("apply", cr_id, inv.name, sha, [conflict])
         # Exactly the plan's limit: the scope's, or the run limit a `/ferry plan --limit` recorded (#102).
         run_limit = plan.get("run_limit") if "user_limit" in plan else plan.get("limit")
+        if isinstance(plan.get("apply_limit"), str):
+            run_limit = plan["apply_limit"]  # #154: the plan minus the hosts a guard deferred
         run = tracing.run(self.runner, RunRequest(self.cfg.playbook, inv.path, run_limit, check=False, diff=True,
                                                   tags=plan.get("tags"), skip_tags=plan.get("skip_tags")),
                           redact=self.red.text)
@@ -589,6 +607,10 @@ class Engine:
                 meta[key] = plan[key]
         if "user_limit" in plan:
             meta["user_limit"], meta["run_limit"] = plan.get("user_limit"), run_limit
+        if isinstance(plan.get("deferred"), dict) and plan["deferred"]:
+            meta["skipped_deferred"] = sorted(plan["deferred"])
+        if run.deferred:
+            meta["deferred"] = run.deferred
         try:
             cr = self.vcs.get_change_request(cr_id)
             sc = self.scope_for(self.vcs.changed_files(cr_id), inv.name)
@@ -600,6 +622,24 @@ class Engine:
                                     marker_key=self.marker_key, trace_id=tracing.trace_id(), scope=sc, **extra)
         self._post(cr_id, body)
         return Outcome(run.clean, "apply", run=run, note_body=body, extra=meta)
+
+    def catchup(self, sha: str, inventory: str, hosts: list[str], *, check: bool, change: int | None = None,
+                catchup_of: str | None = None, user: str = "ferry catch-up") -> tuple[RunResult, str | None]:
+        """#154: run the default branch at `sha` on just `hosts` (hosts an earlier apply skipped because a
+        guard deferred them): check mode first, then for real on the hosts that planned clean. Posts no
+        comment; with an audit sink the run is recorded (linked to `catchup_of`). Returns (run, audit id)."""
+        inv = self.cfg.inventory(inventory)
+        limit = ",".join(sorted(hosts))
+        run = tracing.run(self.runner, RunRequest(self.cfg.playbook, inv.path, limit, check=check, diff=True),
+                          redact=self.red.text)
+        rid = None
+        if self.audit is not None:
+            rep = report_mod.build(run, None, self.cfg.report.classes, self.red, None)
+            meta = {"run_limit": limit, "catchup_of": catchup_of, "at": self.clock()}
+            self._audit("catch-up plan" if check else "catch-up apply", None, change, inventory, sha, None, run,
+                        rep, user, meta)
+            rid = (meta.get("audit") or {}).get("id")
+        return run, rid
 
     def unlock_for_commit(self, sha: str, inventory: str | None = None) -> list[int]:
         """After a merge to main: release locks held by the MRs that contained this commit."""

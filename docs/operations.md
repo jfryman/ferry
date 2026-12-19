@@ -142,7 +142,7 @@ the volume too; ferry never prunes it.
 
 | Metric | Type | Labels |
 |---|---|---|
-| `ferry_jobs_total` | counter | `action` (plan, apply, unlock, drift), `result` (ok, failed, refused, skipped, error) |
+| `ferry_jobs_total` | counter | `action` (plan, apply, unlock, drift, catchup), `result` (ok, failed, refused, skipped, error) |
 | `ferry_jobs_by_trigger_total` | counter | `trigger` (webhook, schedule, cli), `action`, `result` |
 | `ferry_job_duration_seconds` | histogram | `action` |
 | `ferry_jobs_queued_total` | counter | `action` |
@@ -150,6 +150,9 @@ the volume too; ferry never prunes it.
 | `ferry_last_job_timestamp_seconds` | gauge | `action` |
 | `ferry_queue_depth` | gauge | |
 | `ferry_locks_held` | gauge | |
+| `ferry_deferred_hosts_pending` | gauge | (hosts an apply skipped because a guard deferred them, not caught up yet) |
+| `ferry_deferred_hosts_overdue` | gauge | (of those, pending longer than `FERRY_CATCHUP_OVERDUE_HOURS`; alert on `> 0`) |
+| `ferry_catchups_total` | counter | `outcome` (applied, deferred, superseded, not_clean, apply_failed, covered, not_merged) |
 | `ferry_enabled` | gauge | `switch` (plan, apply, autoplan): 1 if enabled, 0 if switched off |
 | `ferry_build_info` | gauge | `version` |
 
@@ -251,6 +254,21 @@ ansible_drift_changed_tasks > 0
 # the drift check has not run on a host for two days
 time() - ansible_drift_last_run_timestamp_seconds > 172800
 ```
+
+## A deferred host is overdue
+
+`ferry_deferred_hosts_overdue > 0`: a host an apply skipped (a guard deferred it) has not been caught
+up within `FERRY_CATCHUP_OVERDUE_HOURS`. Open the skipping apply's audit page (linked from the apply
+comment); its "Catch-up of deferred hosts" section says what happened at each re-check:
+
+- **still deferred**: the guard still defers it (a very long job, or a check stuck on "unknown").
+  Fix the check or wait; ferry keeps re-checking.
+- **catch-up plan not clean** / **apply had failures**: the default branch fails on that host. Fix
+  it in a change; that change's apply covers the host.
+- Nothing after the merge: the change hasn't merged, or the service can't read its state.
+
+To give up on a pending host, plan a change that covers it (its clean apply drops the host from the
+list), or let a later commit on the default branch supersede it.
 
 ## Job history
 

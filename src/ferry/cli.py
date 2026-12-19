@@ -59,7 +59,8 @@ def build_engine(args, need_vcs: bool = True) -> Engine:
     repo = Path(args.repo).resolve()
     cfg = config_mod.load(repo / args.config)
     from .ssh import known_hosts, host_key_env
-    runner = AnsibleRunner(repo, cfg.guard.busy_marker, env=host_key_env(known_hosts(cfg, repo)[0]))
+    runner = AnsibleRunner(repo, cfg.guard.busy_marker, env={**host_key_env(known_hosts(cfg, repo)[0]),
+                                                             "FERRY_DEFER_FACT": cfg.guard.defer_fact})
     vcs = locks = None
     if need_vcs and _vcs_kind(args) == "github":
         repo_name = args.project or _env("FERRY_GITHUB_REPO") or _env("GITHUB_REPOSITORY")
@@ -134,6 +135,10 @@ SERVE_HELP = """Run ferry as an Atlantis-style service. Settings come from the e
                                  /jobs: unauthenticated, no secrets; keep them inside the cluster)
   FERRY_SSH_USER                 remote user for ansible (e.g. root)
   FERRY_DRIFT_INTERVAL_HOURS     0 (default) disables scheduled drift runs
+  FERRY_CATCHUP_INTERVAL_MINUTES 15 (default): re-check deferred hosts waiting for catch-up this often
+                                 when they gave no ETA; 0 stops re-checks (they stay pending)
+  FERRY_CATCHUP_OVERDUE_HOURS    24 (default): a deferred host pending longer counts in
+                                 ferry_deferred_hosts_overdue
   FERRY_STARTUP_ATTEMPTS         8 (default): tries to reach the code host at start, with backoff
   FERRY_WEBHOOK_MAX_AGE_MINUTES  10 (default): refuse events whose own timestamps are older (replays)
   FERRY_MAX_BODY_BYTES           1048576 (default): larger webhook bodies get 413
@@ -376,6 +381,8 @@ def _build_service(vcs: str | None = None):
                   run_lease_seconds=float(_env("FERRY_RUN_LEASE_SECONDS", "300")),
                   run_cert_ttl=_env("FERRY_RUN_CERT_TTL", "15m"),
                   run_ssh_role=_env("FERRY_RUN_SSH_ROLE"), run_ssh_principal=_env("FERRY_RUN_SSH_PRINCIPAL"), ssh_user=_env("FERRY_SSH_USER"), drift_interval_hours=float(_env("FERRY_DRIFT_INTERVAL_HOURS", "0")),
+                  catchup_interval_minutes=float(_env("FERRY_CATCHUP_INTERVAL_MINUTES", "15")),
+                  catchup_overdue_hours=float(_env("FERRY_CATCHUP_OVERDUE_HOURS", "24")),
                   job_timeout_minutes=float(_env("FERRY_JOB_TIMEOUT_MINUTES", "0")),
                   max_event_age_minutes=float(_env("FERRY_WEBHOOK_MAX_AGE_MINUTES", "10")),
                   max_body_bytes=int(_env("FERRY_MAX_BODY_BYTES", str(1024 * 1024))),
