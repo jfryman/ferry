@@ -38,6 +38,7 @@ log = logging.getLogger("ferry.live")
 
 HEARTBEAT_SECONDS = 15.0
 THROTTLE_SECONDS = 0.5
+STREAM_GAP_SECONDS = 0.25     # a viewer's stream wakes at most this often (patches batch up meanwhile)
 KEEP_SEALED_SECONDS = 600.0  # a sealed run stays in memory this long for streams still attached
 BOARD_CHIPS_MAX = 12          # a class this small shows every host as a chip; larger ones show counts
 ETA_RUNS = 5                  # the ETA comes from the last this many runs of the same action/inventory/scope
@@ -131,6 +132,7 @@ class LiveModel:
         self.counts = {"ok": 0, "changed": 0, "failed": 0, "skipped": 0, "unreachable": 0}
         self.defer_seen: dict[str, object] = {}
         self.first_failure: str | None = None
+        self._last_task_raw = None
 
     # ---- folding ----
 
@@ -175,6 +177,7 @@ class LiveModel:
                 out.append(("board", None))
             return out
         if kind == "task":
+            self._last_task_raw = ev.get("task")
             self.tasks += 1
             role = ev.get("role") if isinstance(ev.get("role"), str) else None
             name = task_name(str(ev.get("task") or ""), role)
@@ -193,6 +196,12 @@ class LiveModel:
         raw_host = str(ev.get("host") or "?")
         if status == "ok" and str(ev.get("task") or "").startswith("ferry_") and raw_host == "localhost":
             return out
+        role = ev.get("role") if isinstance(ev.get("role"), str) else None
+        tname = self.red.text(task_name(str(ev.get("task") or ""), role))
+        if self.task is None or (self.task["name"] != tname and ev.get("task") != self._last_task_raw):
+            # A result whose task start wasn't seen (events from before task events, a recording):
+            # its task starts here.
+            out += self.apply({"type": "task", "task": ev.get("task"), "role": role, "t": ev.get("t")}, now)
         name = self.red.text(raw_host)
         h = self.host(name)
         before = h["status"]
@@ -342,10 +351,14 @@ def render_bar(run: "LiveRun", now: float) -> str:
         total = meta.get("expected_tasks")
         if t is not None:
             of = ""
-            if isinstance(total, int) and total > 0:
+            if isinstance(total, int) and t["n"] <= total:
                 of = f" of {'~' if meta.get('expected_tasks_approx') else ''}{total}"
-            answered = len(t["answered"])
-            targets = len(t["targets"]) if t["targets"] is not None else len(m.active) or len(m.hosts)
+            else:
+                total = None  # past the estimate (or none): no total, no bar
+            if t["targets"] is not None:
+                answered, targets = len(t["answered"] & set(t["targets"])), len(t["targets"])
+            else:
+                answered, targets = len(t["answered"]), len(m.active) or len(m.hosts)
             pending = m.pending()
             wait = ""
             if pending and len(pending) <= 3 and answered:
@@ -504,7 +517,8 @@ class LiveRun:
         self.state = "planning" if meta.get("action", "").endswith("plan") else "applying"
         self.model = LiveModel(red, busy_marker, classes, expect)
         self.cond = threading.Condition()
-        self.log: list[tuple[int, str, str]] = []  # (seq, event name, data)
+        self.log: list[tuple[int, str, str, bytes]] = []  # (seq, event name, data, the SSE frame)
+        self._unsaved: list[tuple[int, str]] = []
         self.seq = 0
         self.subscribers = 0
         self.ended: float | None = None
@@ -570,6 +584,7 @@ class LiveRun:
             for name, data in out:
                 self._emit(name, data)
             self._maybe_flush(now)
+            self._publish()
         if self.model.first_failure and not self._failure_told and self.on_first_failure:
             self._failure_told = True
             try:
@@ -597,6 +612,7 @@ class LiveRun:
             self._timer = None
             if self.ended is None:
                 self._flush(self.hub.clock())
+                self._publish()
 
     def _flush(self, now: float) -> None:
         dirty, self._dirty = self._dirty, set()
@@ -616,13 +632,22 @@ class LiveRun:
                                          + (f" +{len(ch.drift) - 20} more" if len(ch.drift) > 20 else "")})
 
     def _emit(self, name: str, data: dict) -> None:
+        """Add a patch to the log; subscribers see it at the next _publish (one wake per burst)."""
         body = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
         with self.cond:
             self.seq += 1
             seq = self.seq
-            self.log.append((seq, name, body))
+            self.log.append((seq, name, body, sse(seq, name, body)))  # framed once, for every viewer
+        self._unsaved.append((seq, json.dumps({"e": name, "d": body}, separators=(",", ":"))))
+
+    def _publish(self) -> None:
+        """Write what was emitted since the last call (one transaction) and wake the subscribers once."""
+        rows, self._unsaved = self._unsaved, []
+        if not rows:
+            return
+        self.hub.persist_rows(self.id, rows)
+        with self.cond:
             self.cond.notify_all()
-        self.hub.persist(self.id, seq, name, body)
 
     # -- the end --
 
@@ -637,6 +662,7 @@ class LiveRun:
             self.sealed = {"sha256": sha256, "verdict": verdict, "url": url}
             self._emit("seal", {"op": "seal", "sha256": sha256, "verdict": verdict, "url": url,
                                 "seconds": round(now - self.started, 1)})
+            self._publish()
             self._end(now, "sealed", extra)
 
     def end(self, word: str, reason: str = "") -> None:
@@ -649,6 +675,7 @@ class LiveRun:
             self.end_word = word
             self._emit("end", {"op": "end", "word": word, "reason": self.red.text(reason) or "",
                                "html": render_bar(self, now)})
+            self._publish()
             self._end(now, "ended", None)
 
     def settle(self) -> None:
@@ -657,6 +684,7 @@ class LiveRun:
             self._cancel_timer()
             if self._dirty:
                 self._flush(self.hub.clock())
+            self._publish()
 
     def _cancel_timer(self) -> None:
         if self._timer is not None:
@@ -675,7 +703,7 @@ class LiveRun:
 
     # -- subscribers --
 
-    def wait_after(self, seq: int, timeout: float) -> list[tuple[int, str, str]]:
+    def wait_after(self, seq: int, timeout: float) -> list[tuple[int, str, str, bytes]]:
         """Patches after `seq` (in order); waits up to `timeout` when there are none and the run is live."""
         with self.cond:
             if self.seq <= seq and self.ended is None:
@@ -703,6 +731,7 @@ class LiveHub:
         self.per_run = per_run
         self.total = total
         self.heartbeat = heartbeat
+        self.gap = STREAM_GAP_SECONDS
         self.runs: dict[str, LiveRun] = {}
         self.subscribers = 0
         self._lock = threading.Lock()
@@ -733,7 +762,9 @@ class LiveHub:
         with self._lock:
             self._sweep(now)
             self.runs[rid] = run
-        run._emit("patch", {"op": "html", "id": "bar", "html": render_bar(run, now)})
+        with run._lock:
+            run._emit("patch", {"op": "html", "id": "bar", "html": render_bar(run, now)})
+            run._publish()
         return run
 
     def get(self, rid: str) -> LiveRun | None:
@@ -744,11 +775,11 @@ class LiveHub:
         with self._lock:
             return [r for r in self.runs.values() if r.ended is None]
 
-    def persist(self, rid: str, seq: int, name: str, body: str) -> None:
+    def persist_rows(self, rid: str, rows: list[tuple[int, str]]) -> None:
         try:
-            self.store.live_append(rid, [(seq, json.dumps({"e": name, "d": body}, separators=(",", ":")))])
+            self.store.live_append(rid, rows)
         except Exception:  # noqa: BLE001 - memory still has it; a resume after a restart won't
-            log.exception("live view: event %s/%s not logged", rid, seq)
+            log.exception("live view: events %s/%s.. not logged", rid, rows[0][0])
 
     def finish(self, run: LiveRun, now: float, outcome: str, meta: dict) -> None:
         try:
@@ -815,8 +846,10 @@ class LiveHub:
             while True:
                 batch = run.wait_after(seq, self.heartbeat)
                 if batch:
-                    yield b"".join(sse(s, name, body) for s, name, body in batch)
+                    yield b"".join(frame for _, _, _, frame in batch)
                     seq = batch[-1][0]
+                    if run.ended is None and self.gap:
+                        time.sleep(self.gap)  # one wake per viewer per gap, however busy the run
                     continue
                 if run.ended is not None and seq >= run.seq:
                     return

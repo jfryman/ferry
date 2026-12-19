@@ -548,3 +548,49 @@ audit trail, holding the roll-up and then the full output of changes.
 - **Lock fix found on the way:** the service pre-takes the inventory lock before `Engine.plan`, whose
   policy check could then refuse and leave the lock held. A plan refused before it ran now releases
   a lock it took itself (not one the change already held).
+- **Catch-up expectations (#158, 0.17.0):** a catch-up applies the original run's approved change set,
+  so its roll-up's "expected" is that run's expectation (roles/hosts/groups/classes, kept on the
+  deferred row as `expect`), labelled "Expected (catch-up of <run>)". Rows from before 0.17 carry none:
+  their hosts are the expected set (they are the hosts the change targeted). Before this, the catch-up
+  report had no scope, so every change it made read as "not from this change".
+- **One catch-up job per inventory at a time (#159):** the inventory stays in `_catchup_queued` until
+  the job *ends*, not until it starts; a tick during a running catch-up no longer queues a second job.
+
+## Live run view (#156, 0.17.0)
+
+`/runs/<id>` is the run's page from the moment ansible starts until forever; it seals in place into
+the audit record. Design: docs/design/live-run-view.md (with its "As built" list).
+- **Run id at ansible start, not at queue time.** Before that, every gate can still refuse, and a
+  refused run has no record to become; ids handed out earlier would need refused/superseded pages.
+  The "running" ack edit carries the link; the first failure edits it once more.
+- **The server folds events into the page model and streams HTML fragments ("patches"), not raw
+  events.** One producer renders each fragment once for every viewer; the browser script only places
+  fragments (append-if-absent, replace-by-id keeping `open`, set text), so the templates live in one
+  language and a late joiner's server-rendered snapshot and the stream agree. Raw events are in the
+  sealed record (`events.jsonl`).
+- **Redaction:** the producer runs each raw event through the record's own functions
+  (`audit._diff_parts`, the job's Redactor); a test checks a credential value and a sensitive path
+  never reach a patch, the log or the page.
+- **Throttled:** bar, class board, coverage counts and "so far" are re-rendered at most every 0.5 s
+  (a timer flushes the tail); ok/skipped are counts. A 200-host × 40-task apply (8 000 events) is
+  ~135 patches.
+- **Append-only stream log** (`live_events`, triggers refuse UPDATE/DELETE), so `Last-Event-ID`
+  resumes from it and a stream can be replayed after the run left memory. `live_runs` is bookkeeping
+  (started/ended/outcome/scope for the ETA, host classes for the sealed board), outside every hash:
+  the record and its sha256 mean exactly what they meant in 0.15.
+- **Fan-out in memory** (`LiveHub`, a Condition per run). Single replica only; the hub is the swap
+  point for an external pub/sub. Cheap per viewer: each patch is framed once (the SSE bytes live in
+  the log), the producer publishes a burst with one DB transaction and one wake-up, and a viewer's
+  stream wakes at most every 0.25 s (`STREAM_GAP_SECONDS`). Measured: 50 viewers on a 200-host run
+  cost about what 1 does (numbers in the 0.17.0 PR); before the batching they cost ~28% of a core. Caps: per run and in all; streams give back their
+  `BoundedHTTPServer` slot (`detach`) so viewers can't starve webhooks.
+- **Producer seam:** `AnsibleRunner.on_event`; the runner tails the events file (`EventTail`), the
+  executor forwards lines as `{"ev": line}` only when the request says `"live": true` (an older
+  service never sees them). A runner that doesn't stream (older executor, tests) gets its events fed
+  after the run, so the page still seals.
+- **Seal in place:** the page fetches its own URL once and swaps `#main`, keeping open `<details>` by
+  id and the reading position (anchor: the open change/host nearest the middle). The sealed page
+  keeps the live page's ids (`ch-C<n>`, `host-<hash>`), change rows collapsed, Unexpected open, the
+  bar pinned (James's picks on the five open questions, 2026-12-18).
+- **ETA:** middle half of the last five sealed runs with the same action, inventory and scope; none
+  under three. History starts with 0.17.0 (no backfill from old records: they don't carry a start).

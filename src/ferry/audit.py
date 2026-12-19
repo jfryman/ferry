@@ -689,7 +689,9 @@ def _followups_html(followups: list[dict], base: str) -> str:
 def _sealed_bar(rec: dict, stored: Stored, live: dict | None) -> str:
     """The pinned bar of a sealed record (#156): verdict, what, how long, and the hash."""
     res = rec.get("result") or {}
-    verdict = _inline_md(res.get("verdict") or "")
+    # The verdict's first words ("❌ plan is not clean"); the whole line stays in the roll-up.
+    head = re.sub(r"\s*\(.*?\)", "", (res.get("verdict") or "").split(" · ")[0]).strip()
+    verdict = _inline_md(head)
     took = ""
     if live and live.get("ended") and live.get("started"):
         from .live import duration
@@ -704,7 +706,8 @@ def _sealed_bar(rec: dict, stored: Stored, live: dict | None) -> str:
         if state in ("failed", "unreachable", "blocked", "deferred"):
             from .live import slug
             cls = "bad" if state in ("failed", "unreachable") else "warn"
-            bad.append(f'<a class={cls} href="#{slug("host", name)}">{_e(name)} {_e(state)}</a>')
+            glyph = {"failed": "✕", "unreachable": "⚠", "blocked": "⛔", "deferred": "⏳"}[state]
+            bad.append(f'<a class={cls} href="#{slug("host", name)}">{glyph} {_e(name)} {_e(state)}</a>')
     wrong = " · ".join(bad[:6]) + (f" +{len(bad) - 6} more" if len(bad) > 6 else "") if bad else "Nothing needs attention."
     return (f'<div id=bar class=bar data-state=sealed><div class=l1><strong class=st>{verdict}</strong> · {_e(title)}{took}</div>'
             f'<div class=l2>{seal}</div><div class=wrong>{wrong}</div></div>')
@@ -776,7 +779,6 @@ def render_run(stored: Stored, base: str = "", followups: list[dict] | None = No
         rows.insert(-4, ("Started", _e(_when(live["started"]))))
     parts = [f'<main id=main data-run="{_e(stored.id)}" data-base="{_e(base)}" data-sealed=1>',
              _sealed_bar(rec, stored, live),
-             f"<h1>{_e(title)}</h1>",
              '<details id=details><summary>Run details</summary>'
              '<table class=hdr>' + "".join(f"<tr><td>{k}</td><td>{v}</td></tr>" for k, v in rows) + "</table></details>",
              f'<p>Downloads: <a href="{base}/runs/{stored.id}/record.json">record.json</a> (the bytes the sha256 is of) · '

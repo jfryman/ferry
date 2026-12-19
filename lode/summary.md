@@ -7,7 +7,14 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.16.0; per-release detail in CHANGELOG.md)
+## State (0.17.0; per-release detail in CHANGELOG.md)
+
+- Live run view (0.17.0, #156): the run id is handed out as ansible starts and the "running" comment
+  links `/runs/<id>`, which streams the run (SSE `/runs/<id>/events`, Last-Event-ID resume, heartbeat
+  15 s, caps `FERRY_LIVE_MAX_PER_RUN`/`_VIEWERS`) from one producer per run through an append-only
+  stream log and in-process fan-out, then seals in place into the audit record (hash unchanged in
+  meaning). Sealed pages: pinned bar, class board, changes collapsed. Catch-up fixes #158 (expects the
+  original run's change set) and #159 (no second job while one runs). [decisions](decisions.md).
 
 - Deferred hosts + catch-up (0.16.0, #154): a guard sets `ferry_defer` {reasons, until} and fails →
   host *deferred* (plan clean, apply skips it); `ferry serve` catches skipped hosts up from the

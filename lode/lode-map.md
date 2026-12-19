@@ -22,5 +22,9 @@ Rules for coding agents are in the top-level `AGENTS.md`.
 
 - [operator-runs.md](operator-runs.md): operator identity, shared lease locks, credential and audit boundaries
 
-Live run view (#156, design only): UX spec `docs/design/live-run-view.md`, replay prototype
-`docs/design/live-run-prototype/` (`index.html` self-contained, fixture from `build_fixture.py`).
+Live run view (#156, 0.17.0): `src/ferry/live.py` (model, patches, `LiveRun`, `LiveHub`, pages),
+`src/ferry/static/live.js` (the page script), producer seam `runner.EventTail` / `AnsibleRunner.on_event`
+and the executor's `{"ev"}` lines, engine `_live_begin`/`_run`/seal in `_audit`, service `JobLive` (ack
+link) and `_live_events` (SSE); tables `live_runs`/`live_events` in `audit.py`; tests/test_live.py;
+docs/audit.md "While the run happens". Design + "As built": `docs/design/live-run-view.md`, replay
+prototype `docs/design/live-run-prototype/`.

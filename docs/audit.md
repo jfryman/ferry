@@ -10,15 +10,81 @@ nothing to plan (no host in scope) run nothing and get no record; their comment 
 Off by default. Turn it on with `FERRY_AUDIT_DB` and `FERRY_AUDIT_URL`
 ([configuration](configuration.md#audit-pages)).
 
+## While the run happens: the live view
+
+The same URL shows the run **while it happens** (#156). ferry gives a run its id before ansible
+starts, and edits the change's "running" comment to link it:
+
+```
+⚙️ ferry apply: `lab` @ `89a8601a` running (job 12)
+
+Live: https://ferry.example/runs/01KCRB6V1E… (running since 21:53 UTC · usually 11–12 min; it becomes the audit record when the run ends)
+```
+
+It edits that comment once more on the first failure (`❌ 1 host failed so far: daq-02`), and the
+result comment then replaces it, linking the same URL as `🔒 Audit:`.
+
+The page fills in as ansible writes its events:
+
+- A **pinned bar**: the state (Planning, Applying), the task (`Task 10 of 50 · role: task · 4 of 5
+  hosts answered`), progress, an estimate, and what needs attention (failed, unreachable, blocked
+  and deferred hosts by name). When one host holds a task up well past its peers it says so:
+  "waiting on pi-04 for 1m 16s, peers took ~24s".
+- **Classes, not hosts**: one row per class (`report.classes` order). A class of 12 hosts or fewer
+  shows every host as a chip; a larger one shows counts and names only the hosts that need a look.
+- **Unexpected** first (failures with their message, changes not from this change, deferred
+  hosts), then **Changes**: one collapsed row per distinct change, its coverage counting up. Each
+  distinct diff is sent once; `ok` and `skipped` results are counted, not listed (they are all in
+  the record).
+- The page never moves what you are reading: new rows arrive collapsed at the bottom, a "N new
+  changes" pill says how many are below, **Follow new changes** keeps the newest in view, and
+  **Hold updates** freezes the lists.
+- **The estimate** is the middle half of the wall times of the last five runs with the same action,
+  inventory and scope (all hosts, or the same limit). With fewer than three it says "No estimate";
+  past the range it says "Longer than usual". For an apply the task total is the approved plan's.
+
+When the record is stored the page **seals in place**: no reload, the bar shows the verdict, the
+duration and the record's sha256, and whatever you had open stays open where it was. A page opened
+later is rendered by the server in that end state. Without JavaScript the page is a snapshot with
+"reload to update".
+
+How it works: the runner (or the executor, over its socket) hands each event line to one producer
+per run. It redacts it exactly as the record is redacted, folds it into the page's model and writes
+small page fragments to the run's **append-only stream log** (a table next to the records; UPDATE
+and DELETE are refused, like the records). Every browser subscribes to that run in the service's
+memory: N viewers never mean N reads of the executor or N database polls. `GET
+/runs/<id>/events` is a `text/event-stream`; its event ids are the log's sequence numbers, so a
+reconnect with `Last-Event-ID` resumes with nothing lost, and a page loaded mid-run continues from
+the sequence it was rendered at. A comment line goes out every 15 s while the run is quiet.
+
+Limits: `FERRY_LIVE_MAX_PER_RUN` (100) viewers per run and `FERRY_LIVE_MAX_VIEWERS` (400) in all; past
+either, the stream answers 503 and the page stays a snapshot. Streams don't count against
+`FERRY_MAX_CONNECTIONS`, so viewers can't crowd out webhooks.
+
+One process only: the broker is in memory. If ferry ever runs several replicas, `ferry.live.LiveHub`
+is the piece to back with an external pub/sub; the HTTP side stays as it is.
+
+A run that ends without a record (nothing to plan in this inventory, an error, ferry restarted)
+keeps its page, which says "No record was sealed" and why.
+
+**Behind a proxy**: the stream must not be buffered or compressed, and the route must not time out
+a long response. ferry sends `Cache-Control: no-transform` and `X-Accel-Buffering: no`; on Envoy
+(Gateway) give the `/runs` route no request timeout (or a long one) and leave compression off for
+`text/event-stream`. Browsers reconnect by themselves if a proxy cuts the stream, and resume from
+the last event.
+
 ## What a page holds
 
 In this order:
 
-1. **Header**: run id, action, repository, change (linked), commit, inventory, limit (and the
+0. **The bar** (pinned while you scroll): verdict, how long the run took, the sha256 with its
+   verification, and the hosts that need a look.
+1. **Header** (under "Run details", collapsed): run id, action, repository, change (linked), commit, inventory, limit (and the
    limit it ran with), tags, who triggered it, when, the result (verdict and ansible-playbook's exit
    code), trace id, job link, ferry version, and the record's **sha256** with its verification.
-2. **Roll-up**: the change-first report, the same as the full report a comment links to: verdict,
-   classes, what was expected, **Unexpected**, every distinct change with its coverage, cohorts,
+2. **Roll-up**: the class board, then the change-first report, the same as the full report a
+   comment links to: verdict, classes, what was expected, **Unexpected** (each item open), every
+   distinct change with its coverage (one collapsed row each, "Expand all" opens them), cohorts,
    hosts, task results by host, and the scope.
 3. **Full output**: every task result of every host in run order (ok and skipped results included),
    each changed result with its **whole diff**, failed results with their message. One collapsible
@@ -100,8 +166,9 @@ Examples:
 
 Each page view is logged with the reading user (`audit <id> read by <user>`).
 
-Responses carry a strict Content-Security-Policy (no scripts, no external loads), `no-store`,
-`noindex` and `no-referrer`.
+Responses carry a strict Content-Security-Policy (scripts and connections only from ferry itself,
+`/runs/live.js`; no inline script, no external loads), `no-store`, `noindex` and `no-referrer`. The
+stream is behind the same access check as the pages.
 
 ## Storage and backups
 

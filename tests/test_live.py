@@ -51,7 +51,7 @@ def start(hub, rid=RID, red=RED, expect=None, **meta):
 
 
 def patches(run) -> list[dict]:
-    return [json.loads(body) for _, name, body in run.log if name == "patch"]
+    return [json.loads(body) for _, name, body, _f in run.log if name == "patch"]
 
 
 # ---- the model --------------------------------------------------------------------------------------
@@ -157,7 +157,7 @@ def test_redaction_is_the_records(hub):
     for ev in evs:
         live.feed(ev)
     live._flush(time.time())
-    blob = "".join(body for _, _, body in live.log)
+    blob = "".join(body for _, _, body, _f in live.log)
     stored = "".join(b for _, b in hub.store.live_events(RID))
     page = render_live_page(live, "", audit._page)
     for text in (blob, stored, page):

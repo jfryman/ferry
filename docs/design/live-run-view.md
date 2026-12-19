@@ -1,6 +1,9 @@
 # Live run view: UX design
 
-Status: **design for review**, not built. Issue: [#156](https://github.com/jfryman/ferry/issues/156).
+Status: **built in 0.17.0** ([#156](https://github.com/jfryman/ferry/issues/156)). The five open
+questions below were answered with the recommendations. User-facing description:
+[docs/audit.md](../audit.md#while-the-run-happens-the-live-view); what the build does differently from
+this design is under [As built](#as-built).
 Builds on the change-first report ([#146](https://github.com/jfryman/ferry/issues/146)), audit
 pages ([docs/audit.md](../audit.md)) and deferred hosts
 ([#154](https://github.com/jfryman/ferry/issues/154)).
@@ -286,3 +289,30 @@ Out of scope here, but the design depends on these:
 
 Dark mode (the audit page has none), browser notifications, cancelling a run from the page, and
 the `/runs` index beyond "running runs first, each with its bar's first line".
+
+## As built
+
+0.17.0 follows this design, with these differences:
+
+- **The run id is handed out when ansible is about to start**, after every gate. The "queued"
+  comment has no link yet; the "running" edit adds it. So there are no refused or superseded pages:
+  a run refused before it started has no id, and its comment says so as before. A run that got an
+  id and then ended without a record (nothing to plan in this inventory, an error, a restart) has a
+  page that says "No record was sealed" and why.
+- **One comment edit when the run starts, one on the first failure**, as designed; with several
+  inventories in one job the comment lists one Live link per inventory as each starts.
+- **Live rows include failed, unreachable and blocked results** as rows of their own (as the record's
+  Changes do), so the change ids are the record's ids and nothing re-sorts at the seal.
+- **The live page has no per-host Full output** while running. Failures are shown in full under
+  Unexpected; every host's results appear when the record seals.
+- **Divergent variants and gaps** (a host whose diff differs from its class, peers that miss a
+  change) are only in the sealed record; live, Unexpected has failures, changes not from this change
+  or outside the expected classes, and deferred hosts.
+- **Without a configured `report.classes`** the live board uses each host's smallest group among
+  the hosts seen so far, so a host can move rows early in a run; the sealed board uses the record's
+  classes.
+- **The task total for a plan** comes from the last sealed run of the same action, inventory and
+  scope (marked `~`); for an apply, from its approved plan. Past the total the bar drops it.
+- **"Waiting on"** needs a play event with the play's hosts (ferry's callback sends it from 0.17.0).
+- **Screen readers, Safari and Firefox** are untested; the build was checked in headless Chromium at
+  1280×900 and 390×844.

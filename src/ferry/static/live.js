@@ -77,19 +77,30 @@
   // --- keep the reader's place ---
   function barH() { var b = bar(); return b ? b.getBoundingClientRect().height : 0; }
   function anchor() {
-    var top = barH(), opened = document.querySelectorAll("#main details[open][id]");
-    for (var i = 0; i < opened.length; i++) {
-      var r = opened[i].getBoundingClientRect();
-      if (r.top >= top && r.top < window.innerHeight && opened[i].id !== "details") return opened[i];
-    }
-    var el = document.elementFromPoint(window.innerWidth / 2, (top + window.innerHeight) / 2);
+    // What the reader opened (a change, a host), nearest the middle of the screen; rows that open by
+    // themselves (Unexpected, the board) only when nothing else is there.
+    var top = barH(), mid = (top + window.innerHeight) / 2, best = null, bestD = Infinity;
+    ["#changes details[open][id], details[open][id^=host-]", "#main details[open][id]"].some(function (sel) {
+      document.querySelectorAll(sel).forEach(function (d) {
+        if (d.id === "details") return;
+        var r = d.getBoundingClientRect();
+        if (r.bottom <= top || r.top >= window.innerHeight) return;
+        var dist = Math.abs(Math.max(r.top, top) - mid);
+        if (dist < bestD) { best = d; bestD = dist; }
+      });
+      return !!best;
+    });
+    if (best) return best;
+    var el = document.elementFromPoint(window.innerWidth / 2, mid);
     while (el && el !== main && !el.id) el = el.parentElement;
     return el && el !== main && el.id !== "bar" ? el : null;
   }
   function still(fn) {
     var a = window.scrollY > 0 ? anchor() : null, y0 = a ? a.getBoundingClientRect().top : 0;
+    var id = a && a.id;
     fn();
-    if (a && document.body.contains(a)) {
+    if (a && !document.body.contains(a)) a = id ? document.getElementById(id) : null; // replaced: same id
+    if (a) {
       var dy = a.getBoundingClientRect().top - y0;
       if (Math.abs(dy) > 0.5) window.scrollBy(0, dy);
     }

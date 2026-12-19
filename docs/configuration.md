@@ -238,6 +238,8 @@ Every plan and apply recorded as a permanent page, linked from the comment. See 
 | `FERRY_AUDIT_USER_HEADER` | `x-authentik-username` | The proxy's user header (oauth2-proxy: `x-forwarded-user`) |
 | `FERRY_AUDIT_GROUPS_HEADER` | `x-authentik-groups` | The proxy's groups header (oauth2-proxy: `x-forwarded-groups`) |
 | `FERRY_AUDIT_GROUPS` | none | Comma-separated; the groups header must name one |
+| `FERRY_LIVE_MAX_PER_RUN` | `100` | Live run view (#156): most viewers streaming one run; past it, 503 |
+| `FERRY_LIVE_MAX_VIEWERS` | `400` | Most live streams in all; streams don't count against `FERRY_MAX_CONNECTIONS` |
 
 ### OpenBao
 
