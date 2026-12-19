@@ -6,6 +6,7 @@ runs ansible-playbook as a separate, unprivileged user that can't read the servi
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -38,6 +39,65 @@ class RunRequest:
     extra_env: dict[str, str] = field(default_factory=dict)
     tags: str | None = None
     skip_tags: str | None = None
+
+
+class EventTail:
+    """Follows a ferry_events file while ansible writes it (#156): each complete JSON line, in order, to
+    `on_line` (from this tail's own thread). `stop()` reads what is left and joins."""
+
+    def __init__(self, path: str | Path, on_line: Callable[[str], None], interval: float = 0.2):
+        self.path = Path(path)
+        self.on_line = on_line
+        self.interval = interval
+        self._stop = threading.Event()
+        self._pos = 0
+        self._buf = b""
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="ferry-events-tail")
+
+    def start(self) -> "EventTail":
+        self._thread.start()
+        return self
+
+    def _read(self) -> None:
+        try:
+            with open(self.path, "rb") as fh:
+                fh.seek(self._pos)
+                data = fh.read(4 * 1024 * 1024)
+        except FileNotFoundError:
+            return
+        if not data:
+            return
+        self._pos += len(data)
+        self._buf += data
+        *lines, self._buf = self._buf.split(b"\n")
+        for line in lines:
+            if line.strip():
+                try:
+                    self.on_line(line.decode("utf-8", "replace"))
+                except Exception:  # noqa: BLE001 - a consumer error never stops the run
+                    pass
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.interval):
+            self._read()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5)
+        while True:  # whatever is left, in full
+            before = self._pos
+            self._read()
+            if self._pos == before:
+                break
+
+
+def feed_line(on_event: "Callable[[dict], None]", line: str) -> None:
+    try:
+        ev = json.loads(line)
+    except ValueError:
+        return
+    if isinstance(ev, dict):
+        on_event(ev)
 
 
 class Runner(Protocol):
@@ -79,6 +139,8 @@ class AnsibleRunner:
         # Applied to each output line before it's echoed (the service passes its redactor: there the
         # echo goes to the service log, not a CI job log).
         self.echo = echo
+        # #156: called with each ferry_events event as ansible writes it (the live run view), or None.
+        self.on_event: "Callable[[dict], None] | None" = None
 
     def args(self, req: RunRequest) -> list[str]:
         cmd = ["-i", req.inventory, req.playbook]
@@ -154,12 +216,16 @@ class AnsibleRunner:
             tail: list[str] = []
             full: list[str] = []
             assert proc.stdout is not None
+            on_event = self.on_event
+            follow = EventTail(events, lambda line: feed_line(on_event, line)).start() if on_event else None
             try:
                 self._collect(proc.stdout, tail, full)
                 rc = proc.wait()
             finally:
                 if timer:
                     timer.cancel()
+                if follow:
+                    follow.stop()
             if timed_out.is_set():
                 tail.append(f"\nferry: killed after {self.timeout:.0f}s (job timeout)\n")
                 full.append(tail[-1])

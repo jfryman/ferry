@@ -186,6 +186,9 @@ class Job:
     # For the job's trace (#134), in epoch ns: when its webhook arrived and when it was queued.
     received_ns: int = 0
     queued_ns: int = 0
+    # #156: (inventory, url, LiveRun) of each run this job started, and the first host that failed.
+    live: list = field(default_factory=list)
+    live_failed: str = ""
 
 
 class _JobVCS:
@@ -199,6 +202,45 @@ class _JobVCS:
 
     def post_note(self, cr_id: int, body: str):
         return self._svc._post_result(self._job, cr_id, body)
+
+
+class JobLive:
+    """#156: what the engine starts a run's live page through. Gives the run its id before it starts
+    and edits the job's ack to link it ("running ... Live: <url>"), and once more on the first failure."""
+
+    def __init__(self, svc: "Service", job: "Job | None"):
+        self._svc, self._job = svc, job
+
+    def begin(self, *, action: str, change, inventory: str, sha: str, user: str, scope: str, expect, red,
+              busy_marker: str, classes, plan_run: str | None = None, catchup_of: str | None = None):
+        from . import audit as audit_mod
+        svc = self._svc
+        hub = svc.live
+        if hub is None or svc.audit is None:
+            return None
+        rid = audit_mod.new_run_id(svc.clock())
+        expected = None
+        if plan_run:  # an apply runs the approved plan's tasks: its count is the total
+            row = svc.audit.store.live_get(plan_run)
+            if row and isinstance(row["meta"].get("tasks"), int):
+                expected = row["meta"]["tasks"]
+        run = hub.start(rid, red=red, busy_marker=busy_marker, classes=classes, expect=expect,
+                        meta={"action": action, "repo": svc.audit.repo, "change": change or None,
+                              "inventory": inventory, "sha": sha, "user": user, "scope": scope,
+                              "expected_tasks": expected, "catchup_of": catchup_of})
+        job = self._job
+        if job is not None and job.ack and not job.ack_used and change == job.pr:
+            job.live.append((inventory, svc.audit.url(rid), run))
+            svc._edit_ack(job, svc._ack_body(job, "running", svc._live_note(job)))
+            run.on_first_failure = lambda r, host: self._failed(r, host)
+        return run
+
+    def _failed(self, run, host: str) -> None:
+        job, svc = self._job, self._svc
+        if job is None or not job.ack or job.ack_used:
+            return
+        job.live_failed = host
+        svc._edit_ack(job, svc._ack_body(job, "running", svc._live_note(job)))
 
 
 @dataclass
@@ -259,6 +301,9 @@ class Settings:
     audit_user_header: str = "x-authentik-username"
     audit_groups_header: str = "x-authentik-groups"
     audit_groups: tuple = ()  # with header auth: the groups header must name one of these
+    # #156: the live run view's caps (streams held open by browsers; they don't use max_connections).
+    live_max_per_run: int = 100
+    live_max_viewers: int = 400
 
 
 @dataclass
@@ -307,10 +352,11 @@ class Service:
         self._fence: dict[int, int] = {}
         self._inventories: tuple = ()  # from the last ferry.yaml a job loaded: for "queued" statuses
         self._bases: frozenset = frozenset({self.settings.default_branch})  # and the bases it handles
-        self._catchup_queued: set[str] = set()  # inventories with a catch-up job in the queue (#154)
+        self._catchup_queued: set[str] = set()  # inventories with a catch-up job queued or running (#154, #159)
         self._catchup_mutex = threading.Lock()
         self.audit = None  # audit.AuditSink (#152)
         self.audit_auth = None
+        self.live = None  # live.LiveHub (#156), with the audit pages
         self.setup_audit()
 
     def setup_audit(self) -> None:
@@ -323,6 +369,10 @@ class Service:
                                                    self.settings.audit_groups_header, ",".join(self.settings.audit_groups))
             store = audit_mod.AuditStore(self.settings.audit_db, key=self.audit_key())
             self.audit = audit_mod.AuditSink(store, self.settings.audit_url, self.settings.repo)
+        if self.audit is not None and getattr(self, "live", None) is None:
+            from .live import LiveHub
+            self.live = LiveHub(self.audit.store, clock=self.clock, per_run=self.settings.live_max_per_run,
+                                total=self.settings.live_max_viewers)
 
     def recover_drift(self):
         """One recovery per service lifetime, never reap this process's own live drift.
@@ -825,6 +875,21 @@ class Service:
         return render.ack_comment(job.action, job.inventory, job.sha, state, job.id or None, note,
                                   limit=job.limit, tags=job.tags, skip_tags=job.skip_tags)
 
+    def _live_note(self, job: Job) -> str:
+        """The ack's lines while a run is live (#156): its page, since when, the usual time, the first
+        failure. Edited at most when a run starts and on the first failure."""
+        red = self._job_red or Redactor(values=list(self.startup_secret_values))
+        lines = []
+        for inv, url, run in job.live:
+            since = time.strftime("%H:%M UTC", time.gmtime(run.started))
+            eta = run.meta.get("eta")
+            usual = f" · usually {eta['usually']}" if eta else ""
+            what = f"`{inv}` " if len(job.live) > 1 else ""
+            lines.append(f"Live: {what}{url} (running since {since}{usual}; it becomes the audit record when the run ends)")
+        if job.live_failed:
+            lines.append(f"❌ 1 host failed so far: `{red.text(job.live_failed)}`")
+        return "\n\n".join(lines)
+
     def _open_ack(self, job: Job) -> None:
         """A row in the job history and the ack comment. Neither may stop the job: without an ack,
         its results are new comments, as before #89."""
@@ -1116,7 +1181,8 @@ class Service:
         return Engine(cfg, checkout, self._runner(cfg, checkout, env, red), vcs, self.locks, red,
                       clock=self.clock, config_from_default_branch=True, apply_how="comment `/ferry apply` once the PR is approved",
                       default_branch=self.settings.default_branch, marker_key=self.marker_key(),
-                      pushers=self.state.pushers, audit=self.audit)
+                      pushers=self.state.pushers, audit=self.audit,
+                      live=JobLive(self, job) if self.live is not None else None)
 
     def _report_moved(self, job: Job, why: str) -> None:
         self._report_not_run(job, f"{why}. Nothing ran against the hosts. Read the new commits, then "
@@ -1365,7 +1431,8 @@ class Service:
             self.state.defer_put({
                 "inventory": inv, "host": host, "pr": job.pr, "sha": job.sha, "run_id": run_id,
                 "reasons": list(d.get("reasons") or []), "until": d.get("until"),
-                "since": old.get("since") or now, "state": "merge", "next_check": now, "checks": 0})
+                "since": old.get("since") or now, "state": "merge", "next_check": now, "checks": 0,
+                **({"expect": out.expect} if out.expect is not None else {})})
         log.info("#%s: %d deferred host(s) on %s wait for catch-up after the merge", job.pr, len(skipped), inv)
 
     def overdue_hosts(self) -> list[dict]:
@@ -1455,9 +1522,16 @@ class Service:
         return at if at is not None and at > now else now + interval
 
     def _catchup(self, job: Job) -> dict:
+        """#159: the inventory stays marked (queued or running) until this job ends, so a tick while it
+        runs doesn't queue a second catch-up for the same hosts."""
         inv = job.inventory or ""
-        with self._catchup_mutex:
-            self._catchup_queued.discard(inv)
+        try:
+            return self._catchup_run(inv)
+        finally:
+            with self._catchup_mutex:
+                self._catchup_queued.discard(inv)
+
+    def _catchup_run(self, inv: str) -> dict:
         now = self.clock()
         rows = [r for r in self.state.defer_rows(inv)
                 if r.get("state") == "pending" and float(r.get("next_check") or 0) <= now]
@@ -1512,7 +1586,8 @@ class Service:
                 job_env = {**env, **creds}
                 red = self._redactor(cfg, job_env)
                 eng = Engine(cfg, main_dir, self._runner(cfg, main_dir, job_env, red), redactor=red,
-                             clock=self.clock, audit=self.audit)
+                             clock=self.clock, audit=self.audit,
+                             live=JobLive(self, None) if self.live is not None else None)
                 by_run: dict = {}
                 for r in rows:
                     by_run.setdefault((r.get("run_id"), r.get("pr")), []).append(r)
@@ -1527,7 +1602,8 @@ class Service:
         now = self.clock()
         retry = now + max(60.0, self.settings.catchup_interval_minutes * 60)
         hosts = [r["host"] for r in group]
-        plan, plan_rid = eng.catchup(sha, inv, hosts, check=True, change=pr, catchup_of=run_id)
+        expect = next((r["expect"] for r in group if isinstance(r.get("expect"), dict)), None)  # #158
+        plan, plan_rid = eng.catchup(sha, inv, hosts, check=True, change=pr, catchup_of=run_id, expect=expect)
         ready, still, bad = [], [], []
         for r in group:
             h = plan.hosts.get(r["host"])
@@ -1554,7 +1630,8 @@ class Service:
             self._followup(group[0], "not_clean", bad, sha, run=plan_rid)
         if not ready:
             return
-        ap, apply_rid = eng.catchup(sha, inv, [r["host"] for r in ready], check=False, change=pr, catchup_of=run_id)
+        ap, apply_rid = eng.catchup(sha, inv, [r["host"] for r in ready], check=False, change=pr, catchup_of=run_id,
+                                    expect=expect)
         applied, failed, again = [], [], []
         for r in ready:
             h = ap.hosts.get(r["host"])
@@ -1625,6 +1702,13 @@ def _audit_get(handler, service: Service, path: str, query: dict) -> None:
     if not ok:
         return handler._send(401 if who == "sign-in required" else 403, who)
     base = service.audit.base_path
+    if path == "/runs/live.js":  # #156: the live page's script (CSP: scripts from this origin only)
+        from importlib.resources import files
+        data = files("ferry").joinpath("static/live.js").read_bytes()
+        return handler._send_bytes(200, data, "text/javascript; charset=utf-8", {"Cache-Control": "private, max-age=300"})
+    m = re.fullmatch(r"/runs/([0-9A-Z]{26})/events", path)
+    if m:
+        return _live_events(handler, service, m.group(1), query, who)
     if path in ("/runs", "/runs/"):
         repo = (query.get("repo") or [None])[0] or None
         raw = (query.get("change") or query.get("pr") or query.get("mr") or [""])[0]
@@ -1633,9 +1717,24 @@ def _audit_get(handler, service: Service, path: str, query: dict) -> None:
         except ValueError:
             return handler._send(400, "bad change number")
         rows = service.audit.store.list(repo, change)
-        return handler._send_bytes(200, audit_mod.render_index(rows, repo, change, base).encode(), "text/html; charset=utf-8")
+        running = [r for r in (service.live.running() if getattr(service, 'live', None) else [])
+                   if (not repo or r.meta.get("repo") == repo) and (change is None or r.meta.get("change") == change)]
+        return handler._send_bytes(200, audit_mod.render_index(rows, repo, change, base, running).encode(),
+                                   "text/html; charset=utf-8")
     m = re.fullmatch(r"/runs/([0-9A-Z]{26})(?:/(record\.json|events\.jsonl|output\.txt))?", path)
     stored = service.audit.store.get(m.group(1)) if m else None
+    if stored is None and m and not m.group(2) and getattr(service, 'live', None) is not None:
+        # #156: a run still going is its live page; one that ended without a record says so.
+        from .live import render_ended_page, render_live_page
+        run = service.live.get(m.group(1))
+        if run is not None and run.ended is None:
+            log.info("live run %s read by %s", run.id, who)
+            return handler._send_bytes(200, render_live_page(run, base, audit_mod._page).encode(),
+                                       "text/html; charset=utf-8")
+        row = service.audit.store.live_get(m.group(1))
+        if row is not None and (run is None or run.sealed is None):
+            return handler._send_bytes(200, render_ended_page(row, run, base, audit_mod._page).encode(),
+                                       "text/html; charset=utf-8")
     if stored is None:
         return handler._send(404, "not found")
     log.info("audit %s read by %s", stored.id, who)
@@ -1651,8 +1750,63 @@ def _audit_get(handler, service: Service, path: str, query: dict) -> None:
         name = f"ferry-{rec.get('action', 'run')}-{stored.id}-{part}"
         return handler._send_bytes(200, text.encode(), "text/plain; charset=utf-8",
                                    {"Content-Disposition": f'inline; filename="{name}"'})
-    page = audit_mod.render_run(stored, base, service.audit.store.followups(stored.id))
+    page = audit_mod.render_run(stored, base, service.audit.store.followups(stored.id),
+                                live=service.audit.store.live_get(stored.id))
     handler._send_bytes(200 if stored.intact else 409, page.encode(), "text/html; charset=utf-8")
+
+
+def _live_events(handler, service: Service, rid: str, query: dict, who: str) -> None:
+    """GET /runs/<id>/events (#156): the run's stream as server-sent events. Resumes after Last-Event-ID
+    (or ?after=N, the page's snapshot), heartbeats every 15 s, ends with the seal. A stream holds its
+    connection open, so it gives back its general connection slot and counts against the live caps."""
+    from .live import TooMany, sse
+    hub = getattr(service, 'live', None)
+    if hub is None:
+        return handler._send(404, "not found")
+    raw = handler.headers.get("Last-Event-ID") or (query.get("after") or ["0"])[0]
+    try:
+        last = max(0, int(raw))
+    except ValueError:
+        last = 0
+    frames = None
+    if hub.get(rid) is None and service.audit.store.live_get(rid) is None:
+        stored = service.audit.store.get(rid)
+        if stored is None:
+            return handler._send(404, "not found")
+        # A record from before live pages: it is already sealed.
+        frames = iter([sse(None, "seal", json.dumps({"op": "seal", "sha256": stored.sha256,
+                                                    "url": service.audit.url(rid)}))])
+    else:
+        frames = hub.stream(rid, last)
+    try:
+        first = next(frames)
+    except TooMany as e:
+        return handler._send_bytes(503, (str(e) + "\n").encode(), "text/plain", {"Retry-After": "30"})
+    except StopIteration:
+        first = b""
+    log.info("live stream %s opened by %s after %s", rid, who, last)
+    handler.send_response(200)
+    for k, v in {**_AUDIT_HEADERS, "Content-Type": "text/event-stream; charset=utf-8",
+                 "Cache-Control": "private, no-store, no-transform", "X-Accel-Buffering": "no"}.items():
+        handler.send_header(k, v)
+    handler.end_headers()
+    release = getattr(handler.server, "detach", None)
+    if callable(release):
+        release()
+    try:
+        if first:
+            handler.wfile.write(first)
+            handler.wfile.flush()
+        for frame in frames:
+            handler.wfile.write(frame)
+            handler.wfile.flush()
+    except (OSError, ValueError):  # the browser went away
+        pass
+    finally:
+        close = getattr(frames, "close", None)
+        if callable(close):
+            close()
+        handler.close_connection = True
 
 
 def make_audit_handler(service: Service):
@@ -1678,8 +1832,9 @@ def make_audit_handler(service: Service):
     return AuditHandler
 
 
-_AUDIT_HEADERS = {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
-                                             "form-action 'none'; frame-ancestors 'none'",
+_AUDIT_HEADERS = {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; "
+                                             "connect-src 'self'; base-uri 'none'; form-action 'none'; "
+                                             "frame-ancestors 'none'",
                   "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
                   "Cache-Control": "private, no-store", "X-Robots-Tag": "noindex"}
 
@@ -1788,6 +1943,7 @@ class BoundedHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, addr, handler, max_connections: int = 32):
         self._slots = threading.BoundedSemaphore(max_connections)
+        self._local = threading.local()
         super().__init__(addr, handler)
 
     def process_request(self, request, client_address):
@@ -1802,9 +1958,17 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             raise
 
     def process_request_thread(self, request, client_address):
+        self._local.detached = False
         try:
             super().process_request_thread(request, client_address)
         finally:
+            if not self._local.detached:
+                self._slots.release()
+
+    def detach(self) -> None:
+        """A long-lived response (a live stream, #156) gives back its slot: the live caps bound those."""
+        if not getattr(self._local, "detached", True):
+            self._local.detached = True
             self._slots.release()
 
 
@@ -1812,6 +1976,8 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
     tracing.setup()  # #134: only with an OTLP endpoint in the OTEL_* environment
     if service.settings.mode == "webhook":
         service.recover_acks()  # before the worker: jobs the last run left queued or running (#89)
+    if service.live is not None:
+        service.live.recover()  # live pages the last run left open (#156)
     stop = threading.Event()
     if service.settings.mode == "webhook":
         threading.Thread(target=service.worker, args=(stop,), daemon=True, name="ferry-worker").start()

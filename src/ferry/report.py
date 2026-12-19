@@ -127,6 +127,11 @@ class Expectation:
         return "; ".join(parts) or "nothing"
 
 
+def expect_dict(exp: Expectation) -> dict:
+    """An Expectation as plain sorted lists (JSON), for a later catch-up (#158)."""
+    return {k: sorted(getattr(exp, k)) for k in ("roles", "hosts", "groups", "classes") if getattr(exp, k)}
+
+
 def parse_expect(description: str | None) -> dict | None:
     """The first `ferry-expect: classes=a,b roles=c hosts=d groups=e` line of a PR description, or
     None. Unknown keys and names that aren't plain identifiers are ignored."""

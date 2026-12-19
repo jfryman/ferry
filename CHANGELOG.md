@@ -4,6 +4,40 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-19
+
+### Added
+
+- Live run view (#156): `/runs/<id>` shows a plan or apply while it happens and becomes its audit
+  record when it ends, at the same URL. The run gets its id as ansible starts; the change's "running"
+  comment links the page (and says "usually N min" when ferry has run the same thing three times),
+  and is edited once more on the first failure. The page has a pinned bar (state, task N of M, hosts
+  answered, the host a task waits on, an estimate from the last five runs of the same action,
+  inventory and scope, what needs attention), a class board (every host as a chip in a class of 12
+  or fewer, counts plus the hosts that need a look in larger ones), Unexpected first, and one
+  collapsed row per distinct change with its coverage counting up. It never moves what you are
+  reading; "N new changes", Follow and Hold updates. When the record is stored the page seals in
+  place: verdict, duration and sha256 appear, nothing reloads. `GET /runs/<id>/events` is a
+  server-sent event stream from one producer per run, logged append-only (`Last-Event-ID` resumes
+  with nothing lost), fanned out in memory, redacted exactly as the record, with a heartbeat every
+  15 s. New settings `FERRY_LIVE_MAX_PER_RUN` (100) and `FERRY_LIVE_MAX_VIEWERS` (400). See
+  docs/audit.md "While the run happens".
+- ferry's events callback adds the play's host names to its `play` event.
+- The executor forwards ferry_events lines as ansible writes them when the service asks (`"live"`).
+
+### Changed
+
+- Audit pages: a pinned bar (verdict, duration, sha256), the class board, Unexpected items open and
+  changes collapsed with "Expand all", the header under "Run details". The record and its sha256 are
+  unchanged. The Content-Security-Policy now allows scripts and connections from ferry itself
+  (`/runs/live.js`); still no inline script and no external loads.
+
+### Fixed
+
+- Catch-up (#158): a catch-up's roll-up no longer lists its own changes as Unexpected; it expects
+  the original run's change set and says "Expected (catch-up of <run>)".
+- Catch-up (#159): no second catch-up job is queued for an inventory while one is running.
+
 ## [0.16.0] - 2026-12-19
 
 ### Added
@@ -653,7 +687,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/jfryman/ferry/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/jfryman/ferry/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/jfryman/ferry/compare/v0.14.3...v0.15.0
 [0.14.3]: https://github.com/jfryman/ferry/compare/v0.14.2...v0.14.3

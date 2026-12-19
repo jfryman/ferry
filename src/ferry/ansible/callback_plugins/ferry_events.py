@@ -98,7 +98,14 @@ class CallbackModule(CallbackBase):
 
     def v2_playbook_on_play_start(self, play):
         self._play = play.get_name()
-        self._emit({"type": "play", "play": self._play})
+        event = {"type": "play", "play": self._play}
+        try:
+            # The play's hosts after --limit (names only), so the live view knows who it waits on (#156).
+            inventory = play.get_variable_manager()._inventory
+            event["hosts"] = [h.get_name() for h in inventory.get_hosts(play.hosts)][:5000]
+        except Exception:  # noqa: BLE001 - never break a run over a report detail
+            pass
+        self._emit(event)
 
     def _task_start(self, task, handler):
         role = task._role.get_name() if getattr(task, "_role", None) is not None else None

@@ -237,5 +237,5 @@ def test_audit_page_shows_deferred_host_with_reasons(tmp_path):
     store = audit.AuditStore(tmp_path / "audit.db")
     store.put(rec)
     page = audit.render_run(store.get("01MA5S2KVKDYB9RMC85EKJFE0R"))
-    assert "<details open><summary><strong>printer-1</strong>" in page
+    assert " open><summary><strong>printer-1</strong>" in page
     assert "Deferred until 2026-12-19T03:10:00Z" in page and "<li>printing &lt;x&gt;</li>" in page

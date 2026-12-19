@@ -1,4 +1,4 @@
-<!doctype html><html lang=en><head><meta charset=utf-8><meta name=robots content=noindex><meta name=viewport content='width=device-width,initial-scale=1'><title>ferry plan: lab @ 89a8601a</title><style>
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=robots content=noindex><meta name=viewport content='width=device-width,initial-scale=1'><title>✅ ferry plan: lab @ 89a8601a</title><style>
 body{font:14px/1.45 system-ui,sans-serif;margin:0 auto;max-width:1200px;padding:1rem 1.5rem;color:#1d1d1f}
 h1{font-size:1.4rem}h2{font-size:1.2rem;border-bottom:1px solid #ddd;padding-bottom:.2rem;margin-top:2rem}
 h3{font-size:1.05rem}h4{font-size:1rem}
@@ -9,18 +9,41 @@ details{margin:.3rem 0}summary{cursor:pointer}
 .hdr td:first-child{font-weight:600;white-space:nowrap}.bad{color:#b00020;font-weight:600}.ok{color:#137333}
 .s-changed{color:#b06000}.s-failed,.s-unreachable{color:#b00020}.s-ok{color:#137333}.s-skipped{color:#666}
 .add{color:#137333}.del{color:#b00020}.hunk{color:#6f42c1}
-</style></head><body><h1>ferry plan: lab @ 89a8601a</h1>
-<table class=hdr><tr><td>Run</td><td><code>01KCRB5Q7E0000000000000000</code> · <a href="/runs?repo=example%2Fansible&amp;change=101">all runs for this change</a></td></tr><tr><td>Action</td><td>plan</td></tr><tr><td>Repository</td><td>example/ansible</td></tr><tr><td>Change</td><td><a href="https://code.example.invalid/example/ansible/-/merge_requests/101">#101</a></td></tr><tr><td>Commit</td><td><code>89a8601a00000000000000000000000000000000</code></td></tr><tr><td>Inventory</td><td>lab</td></tr><tr><td>Limit</td><td>none</td></tr><tr><td>Tags</td><td>all</td></tr><tr><td>Triggered by</td><td>alice</td></tr><tr><td>When</td><td>2026-12-16 21:53:20 UTC</td></tr><tr><td>Result</td><td><strong>✅ plan is clean</strong> · 8/9 hosts change · 50 distinct changes (56 task results) · ⚠️ 2 unexpected (ansible rc 0)</td></tr><tr><td>Trace</td><td><code>00000000000000000000000000000001</code></td></tr><tr><td>ferry</td><td>0.15.0</td></tr><tr><td>sha256</td><td><code>3efce4e584d40b60d9d8fcaef9e7eba8f5c2acd81b9f7f447f409de635ed8d36</code><br><span class=ok>verified</span>: the stored record hashes to this value and its seal matches</td></tr></table>
+
+#main{overflow-anchor:none}
+.bar{position:sticky;top:0;z-index:5;background:#fff;border-bottom:1px solid #ddd;padding:.45rem 0 .5rem;margin:0 0 .6rem}
+.bar .l1{font-size:1.05rem}.bar .l2{color:#333;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bar .eta{color:#555;font-size:.9rem}.bar .wrong{font-size:.92rem}.bar .wrong a{margin-right:.4rem}
+.prog{height:6px;background:#eee;border-radius:3px;margin:.3rem 0}.prog i{display:block;height:6px;background:#3b6fd6;border-radius:3px;transition:width .4s}
+a.bad,.bad{color:#b00020;font-weight:600}a.warn{color:#9a5b00;font-weight:600}
+.board{margin:.4rem 0}.crow{border:1px solid #e3e3e3;border-radius:6px;padding:.2rem .5rem;margin:.25rem 0}
+.chips{display:flex;flex-wrap:wrap;gap:.3rem;margin:.3rem 0}
+.chip{display:inline-block;border:1px solid #ccc;border-radius:5px;padding:.05rem .4rem;min-height:26px;line-height:24px;text-decoration:none;color:#1d1d1f;font-size:.9rem}
+.chip.s-failed,.chip.s-unreachable{border-color:#b00020;border-left-width:4px}.chip.s-deferred,.chip.s-blocked{border-color:#9a5b00;border-left-width:4px}
+.chip.s-changed{border-color:#b06000}.chip.s-running{border-style:dashed}
+.chg{border-bottom:1px solid #eee;padding:.25rem 0;margin:0}.chg>summary{min-height:44px;display:flex;flex-wrap:wrap;align-items:center;gap:.3rem}
+.chg.new{border-left:3px solid #3b6fd6;padding-left:.4rem}.cov{color:#555}
+.ux{border-left:4px solid #b00020;padding:.2rem .6rem;margin:.4rem 0;background:#fff7f7}.ux.k-drift,.ux.k-outside{border-color:#b06000;background:#fffaf2}
+.ux.k-deferred{border-color:#9a5b00;background:#fffcf2}.ux.k-unexpected{border-color:#b06000;background:#fffaf2}
+pre.wrap{white-space:pre-wrap;word-break:break-word}
+.tools{display:flex;flex-wrap:wrap;gap:.8rem;align-items:center;font-size:.92rem;margin:.3rem 0}
+#pill{position:fixed;bottom:1rem;left:50%;transform:translateX(-50%);z-index:6;border-radius:20px;border:1px solid #3b6fd6;background:#3b6fd6;color:#fff;padding:.5rem 1rem;font:inherit}
+.sr{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden}
+.card{border:1px solid #ddd;border-radius:6px;padding:.8rem 1rem;margin:1rem 0}
+@media (max-width:600px){body{padding:.5rem .7rem}.hdr td{display:block;border:0;padding:.1rem 0}.hdr tr{display:block;border-bottom:1px solid #eee;padding:.2rem 0}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
+</style></head><body><main id=main data-run="01KCRB5Q7E0000000000000000" data-base="" data-sealed=1>
+<div id=bar class=bar data-state=sealed><div class=l1><strong class=st><strong>✅ plan is clean</strong></strong> · ferry plan: lab @ 89a8601a</div><div class=l2>🔒 sha256 <code>3efce4e584d4…ed8d36</code> <span class=ok>verified</span></div><div class=wrong>Nothing needs attention.</div></div>
+<details id=details><summary>Run details</summary><table class=hdr><tr><td>Run</td><td><code>01KCRB5Q7E0000000000000000</code> · <a href="/runs?repo=example%2Fansible&amp;change=101">all runs for this change</a></td></tr><tr><td>Action</td><td>plan</td></tr><tr><td>Repository</td><td>example/ansible</td></tr><tr><td>Change</td><td><a href="https://code.example.invalid/example/ansible/-/merge_requests/101">#101</a></td></tr><tr><td>Commit</td><td><code>89a8601a00000000000000000000000000000000</code></td></tr><tr><td>Inventory</td><td>lab</td></tr><tr><td>Limit</td><td>none</td></tr><tr><td>Tags</td><td>all</td></tr><tr><td>Triggered by</td><td>alice</td></tr><tr><td>When</td><td>2026-12-16 21:53:20 UTC</td></tr><tr><td>Result</td><td><strong>✅ plan is clean</strong> · 8/9 hosts change · 50 distinct changes (56 task results) · ⚠️ 2 unexpected (ansible rc 0)</td></tr><tr><td>Trace</td><td><code>00000000000000000000000000000001</code></td></tr><tr><td>ferry</td><td>0.15.0</td></tr><tr><td>sha256</td><td><code>3efce4e584d40b60d9d8fcaef9e7eba8f5c2acd81b9f7f447f409de635ed8d36</code><br><span class=ok>verified</span>: the stored record hashes to this value and its seal matches</td></tr></table></details>
 <p>Downloads: <a href="/runs/01KCRB5Q7E0000000000000000/record.json">record.json</a> (the bytes the sha256 is of) · <a href="/runs/01KCRB5Q7E0000000000000000/events.jsonl">events.jsonl</a> · <a href="/runs/01KCRB5Q7E0000000000000000/output.txt">output.txt</a></p>
 <h2 id=rollup>Roll-up</h2>
-<h2>ferry plan: lab @ 89a8601a</h2>
+
 <p><strong>✅ plan is clean</strong> · 8/9 hosts change · 50 distinct changes (56 task results) · ⚠️ 2 unexpected</p>
 <p>Classes: build 2, daq 3, pi 4</p>
 <p>Expected (derived): roles nebula_sync, pihole_ftl, pihole_install; hosts pi-01</p>
 <p>Changed files ferry can&#x27;t tie to a role or host: inventories/lab/known_hosts, site.yml</p>
-<h3>Unexpected</h3>
-<h4>not from this change: ssh_known_hosts: Fleet host keys (C47)</h4>
-<p>Hosts: daq-01, daq-02, daq-03, pi-02, pi-03, pi-04</p>
+<h3 id=unexpected>Unexpected</h3>
+<div id=ux-all><details id="ux-1" class="ux k-unexpected" open><summary>not from this change: ssh_known_hosts: Fleet host keys (C47)</summary><p>Hosts: daq-01, daq-02, daq-03, pi-02, pi-03, pi-04</p>
 <pre>--- /etc/ssh/ssh_known_hosts (content)
 +++ /etc/ssh/ssh_known_hosts (content)
 <span class="hunk">@@ -1,7 +1,8 @@</span>
@@ -32,13 +55,11 @@ details{margin:.3rem 0}summary{cursor:pointer}
 <span class="add">+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY08B4B1BA0A</span>
  # 192.0.2.20:22 SSH-2.0-OpenSSH_8.4p1 (daq-03; verified 2026-11-24 against ssh-keygen -lf over pi@: SHA256:EXAMPLEFINGERPRINT)
  daq-03,192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY09123EE0E7
- pi-04,192.0.2.21 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY10D58517B6</pre>
-<h4>not from this change: macos_base: Pending base changes (check mode) (C50)</h4>
-<p>Hosts: build-02</p>
-<p><em>changed, no diff reported by the module</em></p>
-<h3>Changes</h3>
-<h4>C1 🟡 sshd: Hardening drop-in</h4>
-<p>changed on pi 1/4</p>
+ pi-04,192.0.2.21 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY10D58517B6</pre></details><details id="ux-2" class="ux k-unexpected" open><summary>not from this change: macos_base: Pending base changes (check mode) (C50)</summary><p>Hosts: build-02</p>
+<p><em>changed, no diff reported by the module</em></p></details></div>
+<h3 id=changes-h>Changes</h3>
+<div class=tools><button type=button data-act=expand>Expand all</button></div>
+<div id=changes><details id="ch-C1" class=chg><summary>C1 🟡 sshd: Hardening drop-in</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- /etc/ssh/sshd_config.d/10-ansible-hardening.conf
 +++ /etc/ssh/sshd_config.d/10-ansible-hardening.conf
@@ -58,16 +79,12 @@ details{margin:.3rem 0}summary{cursor:pointer}
 <span class="add">+PubkeyAcceptedAlgorithms -ssh-rsa*,rsa-sha2-*</span>
 <span class="add">+HostbasedAcceptedAlgorithms -ssh-rsa*,rsa-sha2-*</span>
 <span class="add">+CASignatureAlgorithms -ssh-rsa*,rsa-sha2-*</span>
-<span class="add">+HostKeyAlgorithms -ssh-rsa*,rsa-sha2-*</span></pre>
-<h4>C2 🟡 ssh_user_ca: CA public key</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+HostKeyAlgorithms -ssh-rsa*,rsa-sha2-*</span></pre></details><details id="ch-C2" class=chg><summary>C2 🟡 ssh_user_ca: CA public key</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ /etc/ssh/ansible_user_ca.pub
 <span class="hunk">@@ -0,0 +1 @@</span>
-<span class="add">+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY00FA1C0396</span></pre>
-<h4>C3 🟡 ssh_user_ca: Principals directory</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY00FA1C0396</span></pre></details><details id="ch-C3" class=chg><summary>C3 🟡 ssh_user_ca: Principals directory</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ after
@@ -76,17 +93,13 @@ details{margin:.3rem 0}summary{cursor:pointer}
    &quot;path&quot;: &quot;/etc/ssh/auth_principals&quot;,
 <span class="del">-  &quot;state&quot;: &quot;absent&quot;</span>
 <span class="add">+  &quot;state&quot;: &quot;directory&quot;</span>
- }</pre>
-<h4>C4 🟡 ssh_user_ca: Principals per account</h4>
-<p>changed on pi 1/4</p>
+ }</pre></details><details id="ch-C4" class=chg><summary>C4 🟡 ssh_user_ca: Principals per account</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ /etc/ssh/auth_principals/ansible
 <span class="hunk">@@ -0,0 +1,2 @@</span>
 <span class="add">+# Managed by Ansible (config repo) (ssh_user_ca)</span>
-<span class="add">+ansible</span></pre>
-<h4>C5 🟡 ssh_user_ca: CA drop-in</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+ansible</span></pre></details><details id="ch-C5" class=chg><summary>C5 🟡 ssh_user_ca: CA drop-in</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- /etc/ssh/sshd_config.d/20-ansible-user-ca.conf
 +++ /etc/ssh/sshd_config.d/20-ansible-user-ca.conf
@@ -95,9 +108,7 @@ details{margin:.3rem 0}summary{cursor:pointer}
 <span class="add">+# Certificates from core OpenBao&#x27;s ssh/ CA, only for the principals in /etc/ssh/auth_principals/&lt;user&gt;</span>
 <span class="add">+# (an account without that file accepts no certificates). authorized_keys keeps working as before.</span>
 <span class="add">+TrustedUserCAKeys /etc/ssh/ansible_user_ca.pub</span>
-<span class="add">+AuthorizedPrincipalsFile /etc/ssh/auth_principals/%u</span></pre>
-<h4>C6 🟡 chrony: Chrony package</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+AuthorizedPrincipalsFile /etc/ssh/auth_principals/%u</span></pre></details><details id="ch-C6" class=chg><summary>C6 🟡 chrony: Chrony package</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>Suggested packages:
   dnsutils networkd-dispatcher
@@ -105,9 +116,7 @@ The following packages will be REMOVED:
   systemd-timesyncd
 The following NEW packages will be installed:
   chrony
-0 upgraded, 1 newly installed, 1 to remove and 0 not upgraded.</pre>
-<h4>C7 🟡 unattended_upgrades: Unattended-upgrades package</h4>
-<p>changed on pi 1/4</p>
+0 upgraded, 1 newly installed, 1 to remove and 0 not upgraded.</pre></details><details id="ch-C7" class=chg><summary>C7 🟡 unattended_upgrades: Unattended-upgrades package</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>The following additional packages will be installed:
   gir1.2-girepository-2.0 gir1.2-glib-2.0 libgirepository-1.0-1 python3-dbus
@@ -118,9 +127,7 @@ Suggested packages:
 The following NEW packages will be installed:
   gir1.2-girepository-2.0 gir1.2-glib-2.0 libgirepository-1.0-1 python3-dbus
   python3-distro-info python3-gi unattended-upgrades
-0 upgraded, 7 newly installed, 0 to remove and 0 not upgraded.</pre>
-<h4>C8 🟡 unattended_upgrades: Periodic settings</h4>
-<p>changed on pi 1/4</p>
+0 upgraded, 7 newly installed, 0 to remove and 0 not upgraded.</pre></details><details id="ch-C8" class=chg><summary>C8 🟡 unattended_upgrades: Periodic settings</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- /etc/apt/apt.conf.d/20auto-upgrades
 +++ /etc/apt/apt.conf.d/20auto-upgrades
@@ -128,9 +135,7 @@ The following NEW packages will be installed:
 <span class="add">+// Managed by Ansible (unattended_upgrades role)</span>
 <span class="add">+APT::Periodic::Update-Package-Lists &quot;1&quot;;</span>
 <span class="add">+APT::Periodic::Unattended-Upgrade &quot;1&quot;;</span>
-<span class="add">+APT::Periodic::AutocleanInterval &quot;7&quot;;</span></pre>
-<h4>C9 🟡 unattended_upgrades: Security-only origins, no automatic reboot</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+APT::Periodic::AutocleanInterval &quot;7&quot;;</span></pre></details><details id="ch-C9" class=chg><summary>C9 🟡 unattended_upgrades: Security-only origins, no automatic reboot</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- /etc/apt/apt.conf.d/52unattended-upgrades-ansible
 +++ /etc/apt/apt.conf.d/52unattended-upgrades-ansible
@@ -143,9 +148,7 @@ The following NEW packages will be installed:
 <span class="add">+        &quot;origin=Debian,codename=${distro_codename},label=Debian-Security&quot;;</span>
 <span class="add">+};</span>
 <span class="add">+// Never reboot on our own; reboots are scheduled by a human.</span>
-<span class="add">+Unattended-Upgrade::Automatic-Reboot &quot;false&quot;;</span></pre>
-<h4>C10 🟡 node_exporter: Node exporter packages</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+Unattended-Upgrade::Automatic-Reboot &quot;false&quot;;</span></pre></details><details id="ch-C10" class=chg><summary>C10 🟡 node_exporter: Node exporter packages</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>The following additional packages will be installed:
   libio-pty-perl libipc-run-perl libtime-duration-perl libtimedate-perl
@@ -156,9 +159,7 @@ The following NEW packages will be installed:
   libio-pty-perl libipc-run-perl libtime-duration-perl libtimedate-perl
   moreutils prometheus-node-exporter prometheus-node-exporter-collectors
   python3-decorator python3-prometheus-client
-0 upgraded, 9 newly installed, 0 to remove and 0 not upgraded.</pre>
-<h4>C11 🟡 node_exporter: Install the wanted helpers</h4>
-<p>changed on pi 1/4</p>
+0 upgraded, 9 newly installed, 0 to remove and 0 not upgraded.</pre></details><details id="ch-C11" class=chg><summary>C11 🟡 node_exporter: Install the wanted helpers</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>The following additional packages will be installed:
   uuid-runtime
@@ -166,9 +167,7 @@ Suggested packages:
   gsmartcontrol smart-notifier mailx | mailutils
 The following NEW packages will be installed:
   nvme-cli smartmontools uuid-runtime
-0 upgraded, 3 newly installed, 0 to remove and 0 not upgraded.</pre>
-<h4>C12 🟡 node_exporter: Mask nvmf-autoconnect where NVMe-oF isn&#x27;t configured (nvme-cli enables it; it fails without config)</h4>
-<p>changed on pi 1/4</p>
+0 upgraded, 3 newly installed, 0 to remove and 0 not upgraded.</pre></details><details id="ch-C12" class=chg><summary>C12 🟡 node_exporter: Mask nvmf-autoconnect where NVMe-oF isn&#x27;t configured (nvme-cli enables it; it fails without config)</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- /etc/systemd/system/nvmf-autoconnect.service
 +++ /etc/systemd/system/nvmf-autoconnect.service
@@ -177,9 +176,7 @@ The following NEW packages will be installed:
    &quot;path&quot;: &quot;/etc/systemd/system/nvmf-autoconnect.service&quot;,
 <span class="del">-  &quot;state&quot;: &quot;absent&quot;</span>
 <span class="add">+  &quot;state&quot;: &quot;link&quot;</span>
- }</pre>
-<h4>C13 🟡 node_exporter: Host checks script</h4>
-<p>changed on pi 1/4</p>
+ }</pre></details><details id="ch-C13" class=chg><summary>C13 🟡 node_exporter: Host checks script</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- /usr/local/sbin/node-exporter-host-checks
 +++ /usr/local/sbin/node-exporter-host-checks
@@ -234,9 +231,7 @@ The following NEW packages will be installed:
 <span class="add">+} &gt; &quot;$tmp&quot;</span>
 <span class="add">+chmod 0644 &quot;$tmp&quot;</span>
 <span class="add">+mv &quot;$tmp&quot; &quot;$out&quot;</span>
-<span class="add">+trap - EXIT</span></pre>
-<h4>C14 🟡 node_exporter: Host checks units</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+trap - EXIT</span></pre></details><details id="ch-C14" class=chg><summary>C14 🟡 node_exporter: Host checks units</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ /etc/systemd/system/node-exporter-host-checks.service
@@ -261,17 +256,11 @@ The following NEW packages will be installed:
 <span class="add">+OnUnitActiveSec=5min</span>
 <span class="add">+</span>
 <span class="add">+[Install]</span>
-<span class="add">+WantedBy=timers.target</span></pre>
-<h4>C15 🟡 sshd: Reload ssh service</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+WantedBy=timers.target</span></pre></details><details id="ch-C15" class=chg><summary>C15 🟡 sshd: Reload ssh service</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>changed, no diff reported by the module</em></p>
-<h4>C16 🟡 ssh_user_ca: Reload ssh service (user CA)</h4>
-<p>changed on pi 1/4</p>
+<p><em>changed, no diff reported by the module</em></p></details><details id="ch-C16" class=chg><summary>C16 🟡 ssh_user_ca: Reload ssh service (user CA)</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>changed, no diff reported by the module</em></p>
-<h4>C17 🟡 syslog_forward: Rsyslog package</h4>
-<p>changed on pi 1/4</p>
+<p><em>changed, no diff reported by the module</em></p></details><details id="ch-C17" class=chg><summary>C17 🟡 syslog_forward: Rsyslog package</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>The following additional packages will be installed:
   libestr0 libfastjson4 liblognorm5
@@ -282,9 +271,7 @@ Suggested packages:
   | rsyslog-gnutls rsyslog-gssapi rsyslog-relp
 The following NEW packages will be installed:
   libestr0 libfastjson4 liblognorm5 rsyslog
-0 upgraded, 4 newly installed, 0 to remove and 0 not upgraded.</pre>
-<h4>C18 🟡 pihole_install: Config directory</h4>
-<p>changed on pi 1/4</p>
+0 upgraded, 4 newly installed, 0 to remove and 0 not upgraded.</pre></details><details id="ch-C18" class=chg><summary>C18 🟡 pihole_install: Config directory</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- /etc/pihole
 +++ /etc/pihole
@@ -293,9 +280,7 @@ The following NEW packages will be installed:
    &quot;path&quot;: &quot;/etc/pihole&quot;,
 <span class="del">-  &quot;state&quot;: &quot;absent&quot;</span>
 <span class="add">+  &quot;state&quot;: &quot;directory&quot;</span>
- }</pre>
-<h4>C19 🟡 pihole_install: Preseed pihole.toml (unattended install, no random password)</h4>
-<p>changed on pi 1/4</p>
+ }</pre></details><details id="ch-C19" class=chg><summary>C19 🟡 pihole_install: Preseed pihole.toml (unattended install, no random password)</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- /etc/pihole/pihole.toml
 +++ /etc/pihole/pihole.toml
@@ -307,13 +292,9 @@ The following NEW packages will be installed:
 <span class="add">+  listeningMode = &quot;ALL&quot;</span>
 <span class="add">+</span>
 <span class="add">+[webserver]</span>
-<span class="add">+  port = &quot;8080o,443os,[::]:8080o,[::]:443os&quot;</span></pre>
-<h4>C20 🟡 pihole_install: Pinned installer</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+  port = &quot;8080o,443os,[::]:8080o,[::]:443os&quot;</span></pre></details><details id="ch-C20" class=chg><summary>C20 🟡 pihole_install: Pinned installer</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>changed, no diff reported by the module</em></p>
-<h4>C21 🟡 nebula_sync: Release directory</h4>
-<p>changed on pi 1/4</p>
+<p><em>changed, no diff reported by the module</em></p></details><details id="ch-C21" class=chg><summary>C21 🟡 nebula_sync: Release directory</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ after
@@ -322,9 +303,7 @@ The following NEW packages will be installed:
    &quot;path&quot;: &quot;/usr/local/lib/nebula-sync/0.11.3&quot;,
 <span class="del">-  &quot;state&quot;: &quot;absent&quot;</span>
 <span class="add">+  &quot;state&quot;: &quot;directory&quot;</span>
- }</pre>
-<h4>C22 🟡 nebula_sync: Config directory</h4>
-<p>changed on pi 1/4</p>
+ }</pre></details><details id="ch-C22" class=chg><summary>C22 🟡 nebula_sync: Config directory</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- /etc/nebula-sync
 +++ /etc/nebula-sync
@@ -333,13 +312,9 @@ The following NEW packages will be installed:
    &quot;path&quot;: &quot;/etc/nebula-sync&quot;,
 <span class="del">-  &quot;state&quot;: &quot;absent&quot;</span>
 <span class="add">+  &quot;state&quot;: &quot;directory&quot;</span>
- }</pre>
-<h4>C23 🟡 nebula_sync: Env file (secrets)</h4>
-<p>changed on pi 1/4</p>
+ }</pre></details><details id="ch-C23" class=chg><summary>C23 🟡 nebula_sync: Env file (secrets)</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>no_log task: changed, details hidden.</em></p>
-<h4>C24 🟡 nebula_sync: Units</h4>
-<p>changed on pi 1/4</p>
+<p><em>no_log task: changed, details hidden.</em></p></details><details id="ch-C24" class=chg><summary>C24 🟡 nebula_sync: Units</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ /home/runner/.ansible/tmp/ansible-local-100382d05f04hy/tmpwv5ss2qz/nebula-sync.service.j2
@@ -376,9 +351,7 @@ The following NEW packages will be installed:
 <span class="add">+Persistent=true</span>
 <span class="add">+</span>
 <span class="add">+[Install]</span>
-<span class="add">+WantedBy=timers.target</span></pre>
-<h4>C25 🟡 bao_agent: Create the binary and config directories</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+WantedBy=timers.target</span></pre></details><details id="ch-C25" class=chg><summary>C25 🟡 bao_agent: Create the binary and config directories</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ after
@@ -414,9 +387,7 @@ The following NEW packages will be installed:
    &quot;path&quot;: &quot;/var/lib/bao-agent&quot;,
 <span class="del">-  &quot;state&quot;: &quot;absent&quot;</span>
 <span class="add">+  &quot;state&quot;: &quot;directory&quot;</span>
- }</pre>
-<h4>C26 🟡 bao_agent: Install the helper scripts</h4>
-<p>changed on pi 1/4</p>
+ }</pre></details><details id="ch-C26" class=chg><summary>C26 🟡 bao_agent: Install the helper scripts</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ /var/lib/ferry/work/pr-101/roles/bao_agent/files/bao-agent-install
@@ -752,9 +723,7 @@ The following NEW packages will be installed:
 <span class="add">+# bao-agent-unwrap: line 90 (content elided in the fixture)</span>
 <span class="add">+# bao-agent-unwrap: line 91 (content elided in the fixture)</span>
 <span class="add">+# bao-agent-unwrap: line 92 (content elided in the fixture)</span>
-<span class="add">+# bao-agent-unwrap: line 93 (content elided in the fixture)</span></pre>
-<h4>C27 🟡 bao_agent: Install bao-render (install, notify, metrics)</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+# bao-agent-unwrap: line 93 (content elided in the fixture)</span></pre></details><details id="ch-C27" class=chg><summary>C27 🟡 bao_agent: Install bao-render (install, notify, metrics)</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- /usr/local/sbin/bao-render
 +++ /var/lib/ferry/work/pr-101/roles/bao_agent/files/bao-render
@@ -1135,9 +1104,7 @@ The following NEW packages will be installed:
 <span class="add">+# bao-render: line 374 (content elided in the fixture)</span>
 <span class="add">+# bao-render: line 375 (content elided in the fixture)</span>
 <span class="add">+# bao-render: line 376 (content elided in the fixture)</span>
-<span class="add">+# bao-render: line 377 (content elided in the fixture)</span></pre>
-<h4>C28 🟡 bao_agent: Install bao-render-notify (the consumer wrapper, same script)</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+# bao-render: line 377 (content elided in the fixture)</span></pre></details><details id="ch-C28" class=chg><summary>C28 🟡 bao_agent: Install bao-render-notify (the consumer wrapper, same script)</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- /usr/local/sbin/bao-render-notify
 +++ /usr/local/sbin/bao-render-notify
@@ -1146,9 +1113,7 @@ The following NEW packages will be installed:
    &quot;path&quot;: &quot;/usr/local/sbin/bao-render-notify&quot;,
 <span class="del">-  &quot;state&quot;: &quot;absent&quot;</span>
 <span class="add">+  &quot;state&quot;: &quot;link&quot;</span>
- }</pre>
-<h4>C29 🟡 bao_agent: Create the render manifest and state directories</h4>
-<p>changed on pi 1/4</p>
+ }</pre></details><details id="ch-C29" class=chg><summary>C29 🟡 bao_agent: Create the render manifest and state directories</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ after
@@ -1166,9 +1131,7 @@ The following NEW packages will be installed:
    &quot;path&quot;: &quot;/var/lib/bao-agent/renders&quot;,
 <span class="del">-  &quot;state&quot;: &quot;absent&quot;</span>
 <span class="add">+  &quot;state&quot;: &quot;directory&quot;</span>
- }</pre>
-<h4>C30 🟡 bao_agent: Create the token and template directories of host-pi-01</h4>
-<p>changed on pi 1/4</p>
+ }</pre></details><details id="ch-C30" class=chg><summary>C30 🟡 bao_agent: Create the token and template directories of host-pi-01</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ after
@@ -1177,9 +1140,7 @@ The following NEW packages will be installed:
    &quot;path&quot;: &quot;/var/lib/bao-agent/host-pi-01&quot;,
 <span class="del">-  &quot;state&quot;: &quot;absent&quot;</span>
 <span class="add">+  &quot;state&quot;: &quot;directory&quot;</span>
- }</pre>
-<h4>C31 🟡 bao_agent: Create the identity directory of host-pi-01</h4>
-<p>changed on pi 1/4</p>
+ }</pre></details><details id="ch-C31" class=chg><summary>C31 🟡 bao_agent: Create the identity directory of host-pi-01</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ after
@@ -1188,9 +1149,7 @@ The following NEW packages will be installed:
    &quot;path&quot;: &quot;/var/lib/bao-agent/host-pi-01/identity&quot;,
 <span class="del">-  &quot;state&quot;: &quot;absent&quot;</span>
 <span class="add">+  &quot;state&quot;: &quot;directory&quot;</span>
- }</pre>
-<h4>C32 🟡 bao_agent: Write the agent config of host-pi-01</h4>
-<p>changed on pi 1/4</p>
+ }</pre></details><details id="ch-C32" class=chg><summary>C32 🟡 bao_agent: Write the agent config of host-pi-01</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ /home/runner/.ansible/tmp/ansible-local-100382d05f04hy/tmpsv7vmokk/agent.hcl.j2
@@ -1247,9 +1206,7 @@ The following NEW packages will be installed:
 <span class="add">+telemetry {</span>
 <span class="add">+  prometheus_retention_time = &quot;80h&quot;</span>
 <span class="add">+  disable_hostname          = true</span>
-<span class="add">+}</span></pre>
-<h4>C33 🟡 bao_agent: Write the bootstrap facts of host-pi-01</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+}</span></pre></details><details id="ch-C33" class=chg><summary>C33 🟡 bao_agent: Write the bootstrap facts of host-pi-01</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ /etc/openbao-agent/host-pi-01.json
@@ -1263,9 +1220,7 @@ The following NEW packages will be installed:
 <span class="add">+  &quot;name&quot;: &quot;host-pi-01&quot;,</span>
 <span class="add">+  &quot;unit&quot;: &quot;bao-agent-host-pi-01.service&quot;,</span>
 <span class="add">+  &quot;user&quot;: &quot;root&quot;</span>
-<span class="add">+}</span></pre>
-<h4>C34 🟡 bao_agent: Write the systemd units of host-pi-01</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+}</span></pre></details><details id="ch-C34" class=chg><summary>C34 🟡 bao_agent: Write the systemd units of host-pi-01</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ /home/runner/.ansible/tmp/ansible-local-100382d05f04hy/tmpd3zi11sb/bao-agent.service.j2
@@ -1351,13 +1306,9 @@ The following NEW packages will be installed:
 <span class="add">+OnUnitActiveSec=1min</span>
 <span class="add">+</span>
 <span class="add">+[Install]</span>
-<span class="add">+WantedBy=timers.target</span></pre>
-<h4>C35 🟡 bao_agent: Report the seed (check mode): host-pi-01</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+WantedBy=timers.target</span></pre></details><details id="ch-C35" class=chg><summary>C35 🟡 bao_agent: Report the seed (check mode): host-pi-01</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>changed, no diff reported by the module</em></p>
-<h4>C36 🟡 ssh_host_cert: State directory of ssh-host-cert-renew</h4>
-<p>changed on pi 1/4</p>
+<p><em>changed, no diff reported by the module</em></p></details><details id="ch-C36" class=chg><summary>C36 🟡 ssh_host_cert: State directory of ssh-host-cert-renew</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ after
@@ -1366,9 +1317,7 @@ The following NEW packages will be installed:
    &quot;path&quot;: &quot;/var/lib/ssh-host-cert-renew&quot;,
 <span class="del">-  &quot;state&quot;: &quot;absent&quot;</span>
 <span class="add">+  &quot;state&quot;: &quot;directory&quot;</span>
- }</pre>
-<h4>C37 🟡 ssh_host_cert: Host CA public key and the CA-only known_hosts the check uses</h4>
-<p>changed on pi 1/4</p>
+ }</pre></details><details id="ch-C37" class=chg><summary>C37 🟡 ssh_host_cert: Host CA public key and the CA-only known_hosts the check uses</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ /etc/ssh/ssh_host_ca.pub
@@ -1380,9 +1329,7 @@ The following NEW packages will be installed:
 <span class="hunk">@@ -0,0 +1,3 @@</span>
 <span class="add">+# Managed by Ansible (config repo) (ssh_host_cert): what ssh-host-cert-renew trusts when it checks the cert sshd</span>
 <span class="add">+# serves: ONLY our host CA for this host&#x27;s names, plus the reviewed @revoked lines from the inventory.</span>
-<span class="add">+@cert-authority 192.0.2.10,pi-01,example.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY018B38AA16</span></pre>
-<h4>C38 🟡 ad_login: Kerberos client config (krb5.conf)</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+@cert-authority 192.0.2.10,pi-01,example.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY018B38AA16</span></pre></details><details id="ch-C38" class=chg><summary>C38 🟡 ad_login: Kerberos client config (krb5.conf)</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- /etc/krb5.conf
 +++ /etc/krb5.conf
@@ -1403,9 +1350,7 @@ The following NEW packages will be installed:
 <span class="add">+</span>
 <span class="add">+[domain_realm]</span>
 <span class="add">+    .example.internal = example.internal</span>
-<span class="add">+    example.internal = example.internal</span></pre>
-<h4>C39 🟡 chrony: Chrony config</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+    example.internal = example.internal</span></pre></details><details id="ch-C39" class=chg><summary>C39 🟡 chrony: Chrony config</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- /etc/chrony/chrony.conf
 +++ /etc/chrony/chrony.conf
@@ -1460,17 +1405,11 @@ The following NEW packages will be installed:
 <span class="del">-leapseclist /usr/share/zoneinfo/leap-seconds.list</span>
 <span class="del">-</span>
 <span class="del">-# Include configuration files found in /etc/chrony/conf.d.</span>
-<span class="del">-confdir /etc/chrony/conf.d</span></pre>
-<h4>C40 🟡 chrony: Restart chrony</h4>
-<p>changed on pi 1/4</p>
+<span class="del">-confdir /etc/chrony/conf.d</span></pre></details><details id="ch-C40" class=chg><summary>C40 🟡 chrony: Restart chrony</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>changed, no diff reported by the module</em></p>
-<h4>C41 🟡 node_exporter: Host checks timer running</h4>
-<p>changed on pi 1/4</p>
+<p><em>changed, no diff reported by the module</em></p></details><details id="ch-C41" class=chg><summary>C41 🟡 node_exporter: Host checks timer running</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>changed, no diff reported by the module</em></p>
-<h4>C42 🟡 syslog_forward: Forward config</h4>
-<p>changed on pi 1/4</p>
+<p><em>changed, no diff reported by the module</em></p></details><details id="ch-C42" class=chg><summary>C42 🟡 syslog_forward: Forward config</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- /etc/rsyslog.d/60-loki-forward.conf
 +++ /etc/rsyslog.d/60-loki-forward.conf
@@ -1499,21 +1438,13 @@ The following NEW packages will be installed:
 <span class="add">+# Everything but debug.</span>
 <span class="add">+if $syslogseverity &lt;= 6 then {</span>
 <span class="add">+  call loki_forward</span>
-<span class="add">+}</span></pre>
-<h4>C43 🟡 syslog_forward: Restart rsyslog</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+}</span></pre></details><details id="ch-C43" class=chg><summary>C43 🟡 syslog_forward: Restart rsyslog</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>changed, no diff reported by the module</em></p>
-<h4>C44 🟡 nebula_sync: Timer</h4>
-<p>changed on pi 1/4</p>
+<p><em>changed, no diff reported by the module</em></p></details><details id="ch-C44" class=chg><summary>C44 🟡 nebula_sync: Timer</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>changed, no diff reported by the module</em></p>
-<h4>C45 🟡 pihole_install: Set the web password</h4>
-<p>changed on pi 1/4</p>
+<p><em>changed, no diff reported by the module</em></p></details><details id="ch-C45" class=chg><summary>C45 🟡 pihole_install: Set the web password</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>no_log task: changed, details hidden.</em></p>
-<h4>C46 🟡 ssh_host_cert: Units of ssh-host-cert-renew</h4>
-<p>changed on pi 1/4</p>
+<p><em>no_log task: changed, details hidden.</em></p></details><details id="ch-C46" class=chg><summary>C46 🟡 ssh_host_cert: Units of ssh-host-cert-renew</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ /home/runner/.ansible/tmp/ansible-local-107723x7z0exrr/tmpa2lywhvf/ssh-host-cert-renew.service.j2
@@ -1547,9 +1478,7 @@ The following NEW packages will be installed:
 <span class="add">+RandomizedDelaySec=300</span>
 <span class="add">+</span>
 <span class="add">+[Install]</span>
-<span class="add">+WantedBy=timers.target</span></pre>
-<h4>C47 🟡 ssh_known_hosts: Fleet host keys</h4>
-<p>changed on daq 3/3 · pi 4/4 (unexpected)</p>
+<span class="add">+WantedBy=timers.target</span></pre></details><details id="ch-C47" class=chg><summary>C47 🟡 ssh_known_hosts: Fleet host keys</summary><p>changed on daq 3/3 · pi 4/4 (unexpected)</p>
 <p>variant 1: 6 host(s): daq-01, daq-02, daq-03, pi-02, pi-03, pi-04</p>
 <pre>--- /etc/ssh/ssh_known_hosts (content)
 +++ /etc/ssh/ssh_known_hosts (content)
@@ -1596,9 +1525,7 @@ The following NEW packages will be installed:
 <span class="add">+# exact principal set (infra/terraform local.ssh_host_ca_hosts). The pinned lines above stay until every host has a cert</span>
 <span class="add">+# (removing them is its own MR). `@revoked` lines (old keys of rekeyed hosts) go below.</span>
 <span class="add">+@cert-authority 192.0.2.*,*.example.internal,pi-02,pi-03,daq-01,daq-02,pi-01,daq-03,pi-04,build-01,build-02 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY018B38AA16</span>
-<span class="add">+# END ANSIBLE MANAGED: fleet host keys (ssh_known_hosts role)</span></pre>
-<h4>C48 🟡 ad_login: SSSD, adcli, Kerberos packages</h4>
-<p>changed on pi 1/4</p>
+<span class="add">+# END ANSIBLE MANAGED: fleet host keys (ssh_known_hosts role)</span></pre></details><details id="ch-C48" class=chg><summary>C48 🟡 ad_login: SSSD, adcli, Kerberos packages</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>The following additional packages will be installed:
   libavahi-client3 libbasicobjects0t64 libcares2 libcollection4t64 libcrack2
@@ -1621,15 +1548,11 @@ The following NEW packages will be installed:
   libsss-certmap0 libsss-idmap0 libsss-nss-idmap0 libtdb1 libtevent0t64
   python3-sss python3-systemd samba-libs sssd-ad sssd-ad-common sssd-common
   sssd-krb5-common sssd-tools
-0 upgraded, 37 newly installed, 0 to remove and 0 not upgraded.</pre>
-<h4>C49 🟡 access_guard: Access is intact</h4>
-<p>changed on pi 1/4</p>
+0 upgraded, 37 newly installed, 0 to remove and 0 not upgraded.</pre></details><details id="ch-C49" class=chg><summary>C49 🟡 access_guard: Access is intact</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>changed, no diff reported by the module</em></p>
-<h4>C50 🟡 macos_base: Pending base changes (check mode)</h4>
-<p>changed on build 1/2 (unexpected)</p>
+<p><em>changed, no diff reported by the module</em></p></details><details id="ch-C50" class=chg><summary>C50 🟡 macos_base: Pending base changes (check mode)</summary><p>changed on build 1/2 (unexpected)</p>
 <p>1 host(s): build-02</p>
-<p><em>changed, no diff reported by the module</em></p>
+<p><em>changed, no diff reported by the module</em></p></details></div>
 <h3>Cohorts</h3>
 <table><tr><th>class</th><th>cohort</th><th>hosts</th><th>changes</th></tr><tr><td>build</td><td>A</td><td>build-01</td><td>0</td></tr><tr><td>build</td><td>B</td><td>build-02</td><td>1</td></tr><tr><td>daq</td><td>A</td><td>daq-01, daq-02, daq-03</td><td>1</td></tr><tr><td>pi</td><td>A</td><td>pi-02, pi-03, pi-04</td><td>1</td></tr><tr><td>pi</td><td>B</td><td>pi-01</td><td>49</td></tr></table>
 <h3>Hosts</h3>
@@ -1656,13 +1579,13 @@ The following NEW packages will be installed:
 <ul><li>docs/dns.md: ignored</li><li>lode/dns.md: ignored</li><li>inventories/lab/host_vars/pi-01.yml: host pi-01</li><li>inventories/lab/known_hosts: not a known host/group/role file</li><li>roles/nebula_sync/tasks/main.yml: role nebula_sync (play in site.yml targets all:!build_only)</li><li>roles/pihole_ftl/tasks/main.yml: role pihole_ftl (play in site.yml targets all:!build_only)</li><li>roles/pihole_install/tasks/main.yml: role pihole_install (play in site.yml targets all:!build_only)</li><li>site.yml: top-level playbook</li></ul>
 <h2 id=full-output>Full output</h2>
 <p>57 task result(s) on 9 host(s), in run order per host. Nothing is cut.</p>
-<details><summary><strong>build-01</strong> · <span class="s-ok">ok</span> · ok 20, skipped 5 · 1 result(s)</summary>
+<details id="host-843e1bef0379"><summary><strong>build-01</strong> · <span class="s-ok">ok</span> · ok 20, skipped 5 · 1 result(s)</summary>
 <div><span class="s-ok">ok</span>: macos_base: Pending base changes (check mode)</div>
 </details>
-<details><summary><strong>build-02</strong> · <span class="s-changed">changed</span> · ok 21, changed 1, skipped 5 · 1 result(s)</summary>
+<details id="host-e909e0dcbf80"><summary><strong>build-02</strong> · <span class="s-changed">changed</span> · ok 21, changed 1, skipped 5 · 1 result(s)</summary>
 <div><span class="s-changed">changed</span>: macos_base: Pending base changes (check mode)</div>
 </details>
-<details><summary><strong>daq-01</strong> · <span class="s-changed">changed</span> · ok 21, changed 1, skipped 5 · 1 result(s)</summary>
+<details id="host-930197fd503d"><summary><strong>daq-01</strong> · <span class="s-changed">changed</span> · ok 21, changed 1, skipped 5 · 1 result(s)</summary>
 <div><span class="s-changed">changed</span>: ssh_known_hosts: Fleet host keys → <code>/etc/ssh/ssh_known_hosts</code></div>
 <pre>--- /etc/ssh/ssh_known_hosts (content)
 +++ /etc/ssh/ssh_known_hosts (content)
@@ -1677,7 +1600,7 @@ The following NEW packages will be installed:
  daq-03,192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY09123EE0E7
  pi-04,192.0.2.21 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY10D58517B6</pre>
 </details>
-<details><summary><strong>daq-02</strong> · <span class="s-changed">changed</span> · ok 21, changed 1, skipped 5 · 1 result(s)</summary>
+<details id="host-86f65faf3071"><summary><strong>daq-02</strong> · <span class="s-changed">changed</span> · ok 21, changed 1, skipped 5 · 1 result(s)</summary>
 <div><span class="s-changed">changed</span>: ssh_known_hosts: Fleet host keys → <code>/etc/ssh/ssh_known_hosts</code></div>
 <pre>--- /etc/ssh/ssh_known_hosts (content)
 +++ /etc/ssh/ssh_known_hosts (content)
@@ -1692,7 +1615,7 @@ The following NEW packages will be installed:
  daq-03,192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY09123EE0E7
  pi-04,192.0.2.21 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY10D58517B6</pre>
 </details>
-<details><summary><strong>daq-03</strong> · <span class="s-changed">changed</span> · ok 21, changed 1, skipped 5 · 1 result(s)</summary>
+<details id="host-a3553717fb02"><summary><strong>daq-03</strong> · <span class="s-changed">changed</span> · ok 21, changed 1, skipped 5 · 1 result(s)</summary>
 <div><span class="s-changed">changed</span>: ssh_known_hosts: Fleet host keys → <code>/etc/ssh/ssh_known_hosts</code></div>
 <pre>--- /etc/ssh/ssh_known_hosts (content)
 +++ /etc/ssh/ssh_known_hosts (content)
@@ -1707,7 +1630,7 @@ The following NEW packages will be installed:
  daq-03,192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY09123EE0E7
  pi-04,192.0.2.21 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY10D58517B6</pre>
 </details>
-<details><summary><strong>pi-01</strong> · <span class="s-changed">changed</span> · ok 69, changed 49, skipped 5 · 49 result(s)</summary>
+<details id="host-2acee729c060"><summary><strong>pi-01</strong> · <span class="s-changed">changed</span> · ok 69, changed 49, skipped 5 · 49 result(s)</summary>
 <div><span class="s-changed">changed</span>: sshd: Hardening drop-in → <code>/etc/ssh/sshd_config.d/10-ansible-hardening.conf</code></div>
 <pre>--- /etc/ssh/sshd_config.d/10-ansible-hardening.conf
 +++ /etc/ssh/sshd_config.d/10-ansible-hardening.conf
@@ -3178,7 +3101,7 @@ The following NEW packages will be installed:
 0 upgraded, 37 newly installed, 0 to remove and 0 not upgraded.</pre>
 <div><span class="s-changed">changed</span>: access_guard: Access is intact</div>
 </details>
-<details><summary><strong>pi-02</strong> · <span class="s-changed">changed</span> · ok 21, changed 1, skipped 5 · 1 result(s)</summary>
+<details id="host-4b0ec121f36c"><summary><strong>pi-02</strong> · <span class="s-changed">changed</span> · ok 21, changed 1, skipped 5 · 1 result(s)</summary>
 <div><span class="s-changed">changed</span>: ssh_known_hosts: Fleet host keys → <code>/etc/ssh/ssh_known_hosts</code></div>
 <pre>--- /etc/ssh/ssh_known_hosts (content)
 +++ /etc/ssh/ssh_known_hosts (content)
@@ -3193,7 +3116,7 @@ The following NEW packages will be installed:
  daq-03,192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY09123EE0E7
  pi-04,192.0.2.21 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY10D58517B6</pre>
 </details>
-<details><summary><strong>pi-03</strong> · <span class="s-changed">changed</span> · ok 21, changed 1, skipped 5 · 1 result(s)</summary>
+<details id="host-c6094cfb989e"><summary><strong>pi-03</strong> · <span class="s-changed">changed</span> · ok 21, changed 1, skipped 5 · 1 result(s)</summary>
 <div><span class="s-changed">changed</span>: ssh_known_hosts: Fleet host keys → <code>/etc/ssh/ssh_known_hosts</code></div>
 <pre>--- /etc/ssh/ssh_known_hosts (content)
 +++ /etc/ssh/ssh_known_hosts (content)
@@ -3208,7 +3131,7 @@ The following NEW packages will be installed:
  daq-03,192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY09123EE0E7
  pi-04,192.0.2.21 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY10D58517B6</pre>
 </details>
-<details><summary><strong>pi-04</strong> · <span class="s-changed">changed</span> · ok 21, changed 1, skipped 5 · 1 result(s)</summary>
+<details id="host-7643af33bede"><summary><strong>pi-04</strong> · <span class="s-changed">changed</span> · ok 21, changed 1, skipped 5 · 1 result(s)</summary>
 <div><span class="s-changed">changed</span>: ssh_known_hosts: Fleet host keys → <code>/etc/ssh/ssh_known_hosts</code></div>
 <pre>--- /etc/ssh/ssh_known_hosts (content)
 +++ /etc/ssh/ssh_known_hosts (content)
@@ -3290,4 +3213,5 @@ The following NEW packages will be installed:
 +PermitRootLogin no
 
 changed: [pi-01]
-</pre></details></body></html>
+</pre></details>
+<div id=sr class=sr aria-live=polite></div></main><script src="/runs/live.js"></script></body></html>
