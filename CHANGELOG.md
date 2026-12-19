@@ -4,6 +4,13 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.17.2] - 2026-12-19
+
+### Fixed
+
+- Run pages on a phone (#156): the run details' full sha256 made the page scroll sideways; it wraps
+  now, and the roll-up's tables scroll inside themselves instead of widening the page.
+
 ## [0.17.1] - 2026-12-19
 
 ### Fixed
@@ -696,7 +703,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.17.1...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.17.2...HEAD
+[0.17.2]: https://github.com/jfryman/ferry/compare/v0.17.1...v0.17.2
 [0.17.1]: https://github.com/jfryman/ferry/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/jfryman/ferry/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/jfryman/ferry/compare/v0.15.0...v0.16.0
