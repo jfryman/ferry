@@ -4,6 +4,11 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Added
+
+- The image includes `hvac` (new `vault` extra), so playbooks run with
+  `FERRY_OPENBAO_PLAYBOOK_TOKEN=1` can use `community.hashi_vault` lookups. The build checks that it imports.
+
 ## [0.17.4] - 2026-12-19
 
 ### Fixed
