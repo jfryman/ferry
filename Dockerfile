@@ -1,5 +1,6 @@
-# ferry service image: ferry + ansible-core + git/ssh, plus hvac for community.hashi_vault lookups. Config repos' collections are installed per
-# requirements.yml into the work dir at run time (cached by hash), so the image stays generic.
+# ferry service image: ferry + ansible-core + git/ssh, plus hvac for community.hashi_vault lookups.
+# Config repos' collections are installed per requirements.yml into the work dir at run time
+# (cached by hash), so the image stays generic.
 FROM python:3.13-slim
 
 LABEL org.opencontainers.image.source="https://github.com/jfryman/ferry" \

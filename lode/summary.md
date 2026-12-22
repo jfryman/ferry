@@ -7,7 +7,10 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.17.4; per-release detail in CHANGELOG.md)
+## State (0.17.5; per-release detail in CHANGELOG.md)
+
+- 0.17.5: the image includes `hvac` (the `vault` extra) for `community.hashi_vault` lookups; higher
+  PyYAML and OpenTelemetry floors.
 
 - 0.17.4: the live "So far" counts ok/skipped as they come.
 

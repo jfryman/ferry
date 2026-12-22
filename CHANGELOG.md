@@ -4,10 +4,18 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
-### Added
+## [0.17.5] - 2026-12-22
+
+### Changed
+
+- Higher dependency floors: `opentelemetry-exporter-otlp-proto-http>=1.46.2` (#166), `PyYAML>=6.0.5`
+  (#167) and `opentelemetry-sdk>=1.46.2` (#168).
+
+### Fixed
 
 - The image includes `hvac` (new `vault` extra), so playbooks run with
-  `FERRY_OPENBAO_PLAYBOOK_TOKEN=1` can use `community.hashi_vault` lookups. The build checks that it imports.
+  `FERRY_OPENBAO_PLAYBOOK_TOKEN=1` can use `community.hashi_vault` lookups. The build checks that it
+  imports (#169).
 
 ## [0.17.4] - 2026-12-19
 
@@ -723,7 +731,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.17.4...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.17.5...HEAD
+[0.17.5]: https://github.com/jfryman/ferry/compare/v0.17.4...v0.17.5
 [0.17.4]: https://github.com/jfryman/ferry/compare/v0.17.3...v0.17.4
 [0.17.3]: https://github.com/jfryman/ferry/compare/v0.17.2...v0.17.3
 [0.17.2]: https://github.com/jfryman/ferry/compare/v0.17.1...v0.17.2
