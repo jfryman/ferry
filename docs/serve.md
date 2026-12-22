@@ -237,8 +237,10 @@ Things to set deliberately:
 - `FERRY_JOB_TIMEOUT_MINUTES`: kills a run after this long. Keep it below the certificate TTL, or
   a long apply fails on new connections halfway.
 - `FERRY_OPENBAO_PLAYBOOK_TOKEN=1`: keeps the token alive and passes it to playbooks as
-  `VAULT_TOKEN`, for `community.hashi_vault` lookups. That token can sign more certificates until
-  it expires. Off by default.
+  `VAULT_TOKEN`, for `community.hashi_vault` lookups. The image includes `hvac`, which those lookups
+  need on the controller (the executor); a custom image needs the `vault` extra. That token can sign
+  more certificates until it expires, and any playbook in the change can use it: give the role an
+  exact-path read policy and a short TTL. Off by default.
 
 **Kubernetes.** OpenBao's `kubernetes` and `jwt` auth methods take the same login body. Set
 `FERRY_OPENBAO_AUTH_MOUNT=kubernetes` and point `FERRY_OPENBAO_JWT_FILE` at the service account
