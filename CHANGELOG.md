@@ -4,28 +4,30 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-24
+
 ### Changed
 
 - **Breaking: first upgrade from 0.17.5 or earlier: pause new work, including schedules.** Wait until
   all work finishes using the [read-only check and drain steps](docs/serve.md#first-upgrade-from-0175-or-earlier).
   On 0.17.5, `/jobs` hides unfinished work. Stop the old service, then start the new one.
-  Check for missed commands and comment again after restart.
   In Kubernetes, RollingUpdate can mark a job stopped while the old pod still runs it.
   Use `spec.strategy.type: Recreate` **after** waiting: Recreate alone can interrupt an apply (#176).
 - **Breaking: keep the state file on local storage used by only one machine.** Network drives are
   unsupported even if locking seems to work: ferry can't tell if two machines got the same lock.
   Ferry creates `<state file>.owner` beside the database. Lock errors stop startup. On later
   upgrades, replacements return 503 for new work until ownership and recovery are complete (#176).
-- **Linux startup warns on recognized network drives.** Move `FERRY_LOCK_DB` to local storage.
-  The warning does not block startup, and silence does not prove the drive is local (#175).
 - **Breaking: in GitLab, HTTP 202 means received, not queued.** Check the merge request for the
   result. If GitLab can't confirm access within four seconds, ferry refuses the request
   and queues nothing. If no reply arrives, check the logs before retrying. GitHub's
   response is unchanged (#173).
+- **Linux startup warns on recognized network drives.** Move `FERRY_LOCK_DB` to local storage.
+  The warning does not block startup, and silence does not prove the drive is local (#178).
 - **From 0.18.0 on, `/jobs` shows queued and running service jobs.** Check `active` for
-  each job's state and when it began. The `jobs` history is unchanged (#175).
+  each job's state and when it began. The `jobs` history is unchanged (#179).
 - **Matching plan requests share one run.** If a plan for the same commit and options is
-  queued or running, the reply links to that plan instead of posting a second result. A whole-change plan can cover a single inventory.
+  queued or running, the reply links to that plan instead of posting a second result.
+  A whole-change plan can cover a single inventory.
   If it skips that inventory, ferry tries to queue your request separately. For a fresh
   plan, comment again after a result appears (#172).
 - **Check alerts on `ferry_webhook_rejected_total`.** Watch for `access_unavailable` and
@@ -770,7 +772,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.17.5...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/jfryman/ferry/compare/v0.17.5...v0.18.0
 [0.17.5]: https://github.com/jfryman/ferry/compare/v0.17.4...v0.17.5
 [0.17.4]: https://github.com/jfryman/ferry/compare/v0.17.3...v0.17.4
 [0.17.3]: https://github.com/jfryman/ferry/compare/v0.17.2...v0.17.3
