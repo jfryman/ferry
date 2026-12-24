@@ -84,9 +84,12 @@ The image is non-root. It has two users: `ferry` (uid 10001) for the service and
 (uid 10002) for the executor. One image runs both commands:
 
 ```bash
-docker run ... ghcr.io/jfryman/ferry:vX.Y.Z                    # ferry serve (the default command)
-docker run -u 10002 ... ghcr.io/jfryman/ferry:vX.Y.Z executor  # ferry executor
+docker run --stop-timeout 1800 ... ghcr.io/jfryman/ferry:vX.Y.Z                    # ferry serve (the default command)
+docker run --stop-timeout 1800 -u 10002 ... ghcr.io/jfryman/ferry:vX.Y.Z executor  # ferry executor
 ```
+
+The example allows 30 minutes for shutdown. Allow your longest job plus a minute and stop
+the executor last (see [Stopping the service](#stopping-the-service)).
 
 Image defaults:
 
@@ -533,6 +536,44 @@ Use the separate executor to isolate playbooks from the service process and work
 
 ## Stopping the service
 
+### First upgrade from 0.17.5 or earlier
+
+**Breaking: pause new requests, operator runs and schedules.** Let accepted requests finish
+entering the queue. Check the old service below and wait for all work to finish. Stop the old
+service before starting the new one. **Do not use `/jobs` to decide when to stop:** it lists
+finished jobs only, both in 0.17.5 and in the code for 0.18.0.
+
+On 0.17.5, run **one** of these read-only checks in the old service container. Set `NS` and
+`POD` to its namespace and pod name (adjust `-c ferry` if renamed), or `CONTAINER` to its
+Docker name. The image includes Python and SQLite.
+
+```sh
+kubectl exec -n "$NS" "$POD" -c ferry -- python -c 'import os,pathlib,sqlite3; db=sqlite3.connect(pathlib.Path(os.environ["FERRY_LOCK_DB"]).resolve().as_uri()+"?mode=ro",uri=True); print(db.execute("SELECT id,action,result FROM jobs WHERE result IN (?,?)",("queued","running")).fetchall())'
+docker exec "$CONTAINER" python -c 'import os,pathlib,sqlite3; db=sqlite3.connect(pathlib.Path(os.environ["FERRY_LOCK_DB"]).resolve().as_uri()+"?mode=ro",uri=True); print(db.execute("SELECT id,action,result FROM jobs WHERE result IN (?,?)",("queued","running")).fetchall())'
+```
+
+`[(2, 'apply', 'running')]` means job 2 is still running. **Wait and repeat for any rows.**
+Only a successful `[]` means no recorded queued or running jobs. An error or missing output
+is not an empty list. On older versions, do not assume the same schema or tracking.
+
+**An empty list alone is not proof.** History can be trimmed or a job can fail to record.
+Check the queue in `/healthz`, reconcile accepted commands with final results on the change,
+and confirm the executor and scheduled work are idle. If you use `ferry run`, wait for each
+operator's local process to finish; its lease is separate. If you cannot account for all work
+or prevent new starts, do not roll out.
+
+Once idle, use `spec.strategy.type: Recreate` on Kubernetes (remove `rollingUpdate`).
+After the replacement owns the state file and finishes recovery, resume intake and schedules.
+Check for missed commands and comment again; neither forge automatically replays them.
+
+`Recreate` prevents overlap; it doesn't let the old executor finish. Changing the new pod's grace
+period cannot protect the old pod. In a Kubernetes trial, stopping the old pod during an apply
+produced “connection closed mid-job” and left work unfinished. With a rolling update the new
+service reported the job stopped while it was still running: the old version takes no ownership
+lock. If interrupted, inspect the hosts and plan again before retrying an apply.
+
+### Shutdown from 0.18.0 onward
+
 On SIGTERM (`docker stop`, a rolling update, a drained node) ferry lets the job that is running finish
 and report, then exits. A second SIGTERM changes nothing. In the meantime:
 
@@ -559,11 +600,19 @@ is no limit on a job.
 **The executor** must outlive the service. On SIGTERM it finishes the playbook it is running and exits,
 so a job that still needs it for another inventory ends with an error. In Kubernetes, containers of a
 pod get SIGTERM together: run the executor as a sidecar (an init container with `restartPolicy: Always`),
-which is stopped after ferry. The Nomad example does the same with its `lifecycle` block. With Docker,
+which is stopped after ferry. The sidecar shares the pod’s grace period (30 seconds by default);
+it gets no separate grace period. The Nomad example does the same with its `lifecycle` block. With Docker,
 stop ferry first (Compose: `depends_on` the executor).
 
-**Old and new side by side.** ferry runs as one instance, so prefer an update that stops the old one first
-(Kubernetes: `strategy: Recreate`). If a new ferry does start on the same state file while the old one
-finishes its job, it refuses webhooks and new runs with 503 until it owns the file and finishes recovery.
-Comment again after the handover. A lock error at startup stops the service. It knows from a lock on `<state file>.owner`, which needs both on the
-same machine or a file system with working locks. Versions before this one don't take that lock.
+**One state file per repository.** Two services can share a directory if each has a distinct
+`FERRY_LOCK_DB` file. Share the whole directory, not just the database, between replacements:
+the lock lives on `<state file>.owner`. After a crash the file can remain; the kernel releases
+the lock. Don't remove the file. A lock error stops startup.
+
+**Keep the state file on local storage used by only one machine.** Network drives are unsupported
+even if locking seems to work: ferry can't tell if two machines got the same lock.
+
+**If a replacement waits**, check the service log for “another ferry still works on this state file”.
+Health checks can pass while webhooks and new runs get HTTP 503. Look for `standby` in
+`ferry_webhook_rejected_total`. Check which instance owns the file and let its job finish.
+Comment again once the replacement has taken the lock and finished recovery.

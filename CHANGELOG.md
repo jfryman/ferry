@@ -6,30 +6,38 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Changed
 
-- **Asking for a plan that is already queued or running no longer runs it twice** (#136): if someone
-  comments `/ferry plan` while a plan of the same commit with the same options is waiting or running,
-  ferry replies with a link to that plan. `/ferry plan INVENTORY` is covered by a plan of the whole
-  change. If that plan ends without planning what was asked for, ferry runs the request on its own.
-  For a fresh plan, ask again once a result is posted. Nothing to configure.
-- **GitLab no longer waits for ferry's own API calls** (#137), so a slow GitLab stops marking ferry's
-  webhook as failed (enough failures and GitLab switches the webhook off). ferry now answers
-  `202 received` once it knows the user has access, and the MR says what happened next. In GitLab's
-  webhook log a 202 no longer means that a job was queued. If GitLab takes more than four seconds to
-  confirm access, nothing runs and ferry says so on the MR: comment again. `ferry_webhook_rejected_total`
-  has two new reasons, `access_unavailable` and `intake_failed`; alert on them if you alert on failed
-  deliveries. GitHub is unchanged.
+- **Breaking: first upgrade from 0.17.5 or earlier: pause new work, including schedules.** Wait until
+  all work finishes using the [read-only check and drain steps](docs/serve.md#first-upgrade-from-0175-or-earlier).
+  `/jobs` hides unfinished work. Stop the old service, then start the new one.
+  Check for missed commands and comment again after restart.
+  In Kubernetes, RollingUpdate can mark a job stopped while the old pod still runs it.
+  Use `spec.strategy.type: Recreate` **after** waiting: Recreate alone can interrupt an apply (#176).
+- **Breaking: keep the state file on local storage used by only one machine.** Network drives are
+  unsupported even if locking seems to work: ferry can't tell if two machines got the same lock.
+  Ferry creates `<state file>.owner` beside the database. Lock errors stop startup. On later
+  upgrades, replacements return 503 for new work until ownership and recovery are complete (#176).
+- **Breaking: in GitLab, HTTP 202 means received, not queued.** Check the merge request for the
+  result. If GitLab can't confirm access within four seconds, ferry refuses the request
+  and queues nothing. If no reply arrives, check the logs before retrying. GitHub's
+  response is unchanged (#173).
+- **Matching plan requests share one run.** If a plan for the same commit and options is
+  queued or running, the reply links to that plan instead of posting a second result. A whole-change plan can cover a single inventory.
+  If it skips that inventory, ferry tries to queue your request separately. For a fresh
+  plan, comment again after a result appears (#172).
+- **Check alerts on `ferry_webhook_rejected_total`.** Watch for `access_unavailable` and
+  `intake_failed` on GitLab, and `stopping` and `standby` on either service (#173, #176).
 
 ### Fixed
 
-- **Stopping ferry no longer has to cut off a running plan or apply** (#175). In a container, ferry ignored
-  the stop signal and was killed when the grace period ran out. Now the running job finishes, then ferry
-  exits. **Check your grace period:** the defaults (Docker 10 seconds, Kubernetes 30, Nomad 5) are shorter
-  than most jobs, and when they run out the job is still killed. See
-  [Stopping the service](docs/serve.md#stopping-the-service) for what to set. While ferry stops, queued jobs
-  don't start and their comments say so, new webhooks get 503 (`ferry_webhook_rejected_total`, reason
-  `stopping`), and `ferry run` keeps its lease. The executor finishes its playbook too; in Kubernetes, run it
-  as a sidecar so that it stops last. A replacement sharing the state file refuses new work (503, `standby`) until it holds
-  the `<state file>.owner` lock and finishes recovery. Stop the old version first on upgrade.
+- **Give ferry time to finish a running plan or apply on shutdown.** Set the stop grace
+  period to your longest job in `/jobs` plus a minute. The defaults (Docker 10 seconds,
+  Kubernetes 30, Nomad 5) can still cut an apply short. Stop the executor last: use a
+  Kubernetes sidecar (it shares the pod’s 30-second default, not another 30 seconds).
+  See [Stopping the service](docs/serve.md#stopping-the-service)
+  for your runtime (#176).
+- **Queued jobs don't start during shutdown.** Ferry tells waiting callers to retry,
+  refuses new webhooks with 503 and keeps renewing existing `ferry run` leases. Nothing
+  is replayed on restart. Comment again when ferry is back (#176).
 
 ## [0.17.5] - 2026-12-22
 
