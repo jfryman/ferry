@@ -50,6 +50,8 @@ def reject_reason(status: int, text: str) -> str | None:
         (t == "intake failed", "intake_failed"),
         (t.endswith("the head isn't the one commented on"), "head_moved"),
         (t.endswith("refused: disabled") or t == "autoplan disabled", "disabled"),
+        (t.startswith("ferry is stopping"), "stopping"),
+        (t.startswith("another ferry owns"), "standby"),
         (status == 503, "queue_full"),
         (status == 413, "too_large"),
         (status in (400, 411), "bad_request"),

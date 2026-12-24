@@ -169,7 +169,7 @@ Job results:
 Webhook reject reasons: `bad_auth`, `duplicate`, `stale`, `future`, `undated`, `bad_json`,
 `foreign_repo`, `no_access`, `access_unavailable` (GitLab: the access check timed out or
 failed), `intake_failed` (GitLab: ferry answered, then couldn't queue the job), `head_moved`,
-`disabled`, `queue_full`, `too_large`, `bad_request`.
+`disabled`, `stopping`, `standby`, `queue_full`, `too_large`, `bad_request`.
 
 Every label value comes from a fixed set. Usernames, commits, branches, error text, URLs and
 credentials never appear in `/metrics`.
@@ -305,4 +305,6 @@ production should depend on it. Then:
 The service runs as a single instance, so an upgrade is a short outage for webhooks. Do not count on
 the code host to retry deliveries that arrive while it is down, and a manual redelivery more than
 10 minutes late is refused as stale. Comment again, or push again.
-A job that was running when the service stopped does not resume.
+A job that is running gets to finish if the runtime's grace period is long enough, and the defaults
+usually are not: see [Stopping the service](serve.md#stopping-the-service). A job that was cut off does
+not resume.

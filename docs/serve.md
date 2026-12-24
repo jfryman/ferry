@@ -461,7 +461,8 @@ example has an explicit path allowlist.
 
 - **Nomad:** [`deploy/nomad/ferry.nomad.hcl`](../deploy/nomad/ferry.nomad.hcl) is a starting point:
   the service and the executor as two tasks in one group, sharing the allocation directory.
-- **Kubernetes:** run the executor as a second container in the same pod, with the work directory
+- **Kubernetes:** run the executor as a sidecar in the same pod (an init container with
+  `restartPolicy: Always`, see [stopping](#stopping-the-service)), with the work directory
   and the socket directory as shared volumes. The repository has no manifest for this yet.
 - **Local lab:** [`deploy/local/`](../deploy/local/README.md) runs the whole setup in containers on
   one machine.
@@ -529,3 +530,40 @@ FERRY_WEBHOOK_SECRET_OPENBAO=secret/data/ferry#webhook_secret
 Do not also set the corresponding inline or `_FILE` source. These values stay in service
 memory, never on disk or in job environments. Restart to pick up rotated KV values.
 Use the separate executor to isolate playbooks from the service process and workload JWT.
+
+## Stopping the service
+
+On SIGTERM (`docker stop`, a rolling update, a drained node) ferry lets the job that is running finish
+and report, then exits. A second SIGTERM changes nothing. In the meantime:
+
+- **Queued jobs don't start.** Their acks say so at once, with the command to comment again. Nothing is
+  replayed after the restart.
+- **Webhooks get 503.** A push or comment in that time is not acted on, and neither GitHub nor GitLab
+  sends it again by itself. Comment again once ferry is back.
+- **Everything else keeps answering:** health, metrics, audit and live pages, and the lease renewals of
+  `ferry run`. New operator runs are refused.
+
+**Set the grace period. The defaults are too short for most jobs:** when it ends, the runtime kills ferry
+and the playbook with it, possibly in the middle of an apply. The next start then says on the change
+that the job "may have stopped part-way". Take your longest job (`/jobs` shows the seconds) plus a
+minute. A job that hangs uses all of it, so set `FERRY_JOB_TIMEOUT_MINUTES` below it; without that there
+is no limit on a job.
+
+| Runtime | Default | Set |
+|---|---|---|
+| Docker | 10 seconds | `docker stop -t 1800`, or `docker run --stop-timeout 1800` |
+| Compose | 10 seconds | `stop_grace_period: 30m` on ferry and the executor |
+| Kubernetes | 30 seconds | `terminationGracePeriodSeconds: 1800` |
+| Nomad | 5 seconds | `kill_timeout = "30m"` on both tasks, and `max_kill_timeout` (default 30s) at least that in the client agent's configuration |
+
+**The executor** must outlive the service. On SIGTERM it finishes the playbook it is running and exits,
+so a job that still needs it for another inventory ends with an error. In Kubernetes, containers of a
+pod get SIGTERM together: run the executor as a sidecar (an init container with `restartPolicy: Always`),
+which is stopped after ferry. The Nomad example does the same with its `lifecycle` block. With Docker,
+stop ferry first (Compose: `depends_on` the executor).
+
+**Old and new side by side.** ferry runs as one instance, so prefer an update that stops the old one first
+(Kubernetes: `strategy: Recreate`). If a new ferry does start on the same state file while the old one
+finishes its job, it refuses webhooks and new runs with 503 until it owns the file and finishes recovery.
+Comment again after the handover. A lock error at startup stops the service. It knows from a lock on `<state file>.owner`, which needs both on the
+same machine or a file system with working locks. Versions before this one don't take that lock.

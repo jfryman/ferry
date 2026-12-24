@@ -641,6 +641,7 @@ As its container's PID 1 it also kills every other process in the container afte
 def run_executor() -> int:
     import logging
     import signal
+    import threading
 
     from .executor import Executor
 
@@ -649,11 +650,14 @@ def run_executor() -> int:
     problems = Executor.check_separation((_env("FERRY_EXECUTOR_MUST_NOT_READ") or "").split(":"))
     if problems:
         sys.exit(f"ferry executor: not separated from the service: {'; '.join(problems)}")
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # PID 1 has no default SIGTERM action
+    # PID 1 has no default SIGTERM action. In a Kubernetes pod the executor gets it together with the
+    # service: the playbook on the hosts finishes (#175), then this exits.
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
     Executor(sock, [_env("FERRY_WORKDIR", "/var/lib/ferry/work")],
              ansible_playbook=_env("FERRY_EXECUTOR_ANSIBLE_PLAYBOOK", "ansible-playbook"),
              galaxy=_env("FERRY_EXECUTOR_ANSIBLE_GALAXY", "ansible-galaxy"),
-             collections_root=_env("FERRY_EXECUTOR_COLLECTIONS")).serve_forever()
+             collections_root=_env("FERRY_EXECUTOR_COLLECTIONS")).serve_forever(stop)
     return 0
 
 
@@ -755,7 +759,10 @@ def main(argv: list[str] | None = None) -> int:
         return run_switch(args)
 
     if args.cmd == "serve":
+        import signal
+
         from .service import serve
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # PID 1 has no default; serve() sets its own
         host, _, port = (_env("FERRY_LISTEN", "0.0.0.0:8080")).rpartition(":")
         serve(build_service_with_retry(args.vcs), host or "0.0.0.0", int(port))
         return 0

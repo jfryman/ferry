@@ -10,6 +10,7 @@ MemoryState is the same interface in memory, for tests and one-off runs.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import sqlite3
 import threading
@@ -64,6 +65,12 @@ class MemoryState:
             for k in keys:
                 self._seen.pop(k, None)
 
+
+    def claim(self) -> bool:
+        return True  # in memory: nobody else can use it
+
+    def release_claim(self) -> None:
+        pass
 
     def saw_head(self, pr: int, sha: str, at: float) -> None:
         """The code host said `sha` was PR `pr`'s head at `at`. Keeps when the current head *became*
@@ -157,6 +164,7 @@ class MemoryState:
 class SQLiteState(MemoryState):
     def __init__(self, path: str | Path, job_history: int = JOB_HISTORY):
         self.job_history = max(1, job_history)
+        self._claim, self._claim_mutex = None, threading.Lock()
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db:
@@ -179,6 +187,30 @@ class SQLiteState(MemoryState):
                     db.execute(f'ALTER TABLE jobs ADD COLUMN "{col}" {kind}')
             if "ack" not in existing:
                 db.execute('ALTER TABLE jobs ADD COLUMN "ack" INTEGER')
+
+    def claim(self) -> bool:
+        """Whether this ferry is the one that runs jobs on this state file. The kernel drops the claim with
+        the process, however it ends. Only contention is retryable; other lock failures are fatal."""
+        with self._claim_mutex:
+            if self._claim is not None:
+                return True
+            fh = open(f"{self.path.resolve()}.owner", "a")
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fh.close()
+                return False
+            except OSError:
+                fh.close()
+                raise
+            self._claim = fh
+            return True
+
+    def release_claim(self) -> None:
+        with self._claim_mutex:
+            if self._claim is not None:
+                self._claim.close()
+                self._claim = None
 
     def _connect(self) -> sqlite3.Connection:
         # isolation_level=None: we issue BEGIN IMMEDIATE ourselves. timeout waits out another writer.

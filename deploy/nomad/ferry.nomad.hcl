@@ -41,6 +41,10 @@ job "ferry" {
     task "ferry" {
       driver = "docker"
 
+      # How long a running plan or apply may take to finish on a stop. Longer than your longest job; the
+      # client agent's max_kill_timeout (default 30s) caps it, so raise that too.
+      kill_timeout = "30m"
+
       config {
         image = "ghcr.io/jfryman/ferry:v0.4.0"
         ports = ["http"]
@@ -101,6 +105,8 @@ job "ferry" {
     # read only its own job's SSH certificate and vault password, which the service sends per job.
     task "executor" {
       driver = "docker"
+
+      kill_timeout = "30m" # as for ferry: a playbook on the hosts finishes first
       user   = "10002"
 
       lifecycle {

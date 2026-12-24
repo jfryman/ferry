@@ -112,7 +112,8 @@ class GitLabService(Service):
             self._tell(iid, "ferry could not confirm the request. Check job history before retrying.")
             return 202, "intake failed"
         if early and result[0] >= 500:
-            self._tell(iid, "ferry queue full. Nothing queued; comment again later.")
+            why = "is stopping" if self.stopping.is_set() else "queue full"
+            self._tell(iid, f"ferry {why}. Nothing queued; comment again in a few minutes.")
         return result
 
     def _tell(self, iid, text):

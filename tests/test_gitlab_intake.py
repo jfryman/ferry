@@ -200,3 +200,22 @@ def test_a_kill_between_the_answer_and_the_ack_loses_that_request_only(world, mo
     world.svc.recover_acks()
     assert world.svc.jobs.empty() and not world.notes
     assert world.deliver("Note Hook", world.note_event("/ferry plan")) == (202, "plan queued")
+
+
+def test_a_stop_between_the_answer_and_the_queue_is_said(world, monkeypatch):
+    release, entered = stall(monkeypatch, world.svc.vcs, "get_change_request")
+    with serving(world.svc) as httpd:
+        assert post(httpd, "Note Hook", world.note_event("/ferry plan")) == (202, "received")
+        assert until(lambda: entered)
+        world.svc.stopping.set()  # SIGTERM
+        release.set()
+        assert until(lambda: world.notes and "ferry is stopping" in world.notes[-1]["body"])
+    assert world.svc.jobs.empty()
+
+
+def test_standby_refuses_before_gitlab_receipt(world):
+    world.svc.standby = True
+    with serving(world.svc) as httpd:
+        assert post(httpd, "Note Hook", world.note_event("/ferry plan"))[0] == 503
+    assert world.svc.jobs.empty() and not world.notes
+    assert 'reason="standby"} 1' in world.svc.render_metrics()

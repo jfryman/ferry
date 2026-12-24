@@ -19,6 +19,18 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   has two new reasons, `access_unavailable` and `intake_failed`; alert on them if you alert on failed
   deliveries. GitHub is unchanged.
 
+### Fixed
+
+- **Stopping ferry no longer has to cut off a running plan or apply** (#175). In a container, ferry ignored
+  the stop signal and was killed when the grace period ran out. Now the running job finishes, then ferry
+  exits. **Check your grace period:** the defaults (Docker 10 seconds, Kubernetes 30, Nomad 5) are shorter
+  than most jobs, and when they run out the job is still killed. See
+  [Stopping the service](docs/serve.md#stopping-the-service) for what to set. While ferry stops, queued jobs
+  don't start and their comments say so, new webhooks get 503 (`ferry_webhook_rejected_total`, reason
+  `stopping`), and `ferry run` keeps its lease. The executor finishes its playbook too; in Kubernetes, run it
+  as a sidecar so that it stops last. A replacement sharing the state file refuses new work (503, `standby`) until it holds
+  the `<state file>.owner` lock and finishes recovery. Stop the old version first on upgrade.
+
 ## [0.17.5] - 2026-12-22
 
 ### Changed

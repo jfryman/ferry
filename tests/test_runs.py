@@ -797,3 +797,20 @@ def test_trusted_host_ca_returned_unchanged(api):
 def test_unconfigured_host_keys_return_null(api):
     status, body = api.request()
     assert status == 201 and body['known_hosts'] is None
+
+
+def test_a_stopping_ferry_starts_no_run_and_still_renews_leases(api):
+    status, run = api.request()
+    assert status == 201
+    api.svc.stopping.set()
+    assert api.request() == (503, {'error': 'ferry is stopping, try again later'})
+    assert api.request(f"/api/runs/{run['run_id']}/lease", {})[0] == 200
+    assert api.request(f"/api/runs/{run['run_id']}/finish", {'ok': True})[0] == 200
+
+
+def test_standby_renews_but_does_not_start_runs(api):
+    status, run = api.request()
+    assert status == 201
+    api.svc.standby = True
+    assert api.request()[0] == 503
+    assert api.request(f"/api/runs/{run['run_id']}/lease", {})[0] == 200
