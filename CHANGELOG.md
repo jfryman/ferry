@@ -6,9 +6,13 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Changed
 
-- **GitLab webhooks now acknowledge receipt, not queueing.** Check the MR for the job or
-  refusal. Access checks have a shared four-second deadline; if they time out, nothing
-  runs. Comment again to retry. GitHub responses are unchanged (#137).
+- **GitLab no longer waits for ferry's own API calls** (#137), so a slow GitLab stops marking ferry's
+  webhook as failed (enough failures and GitLab switches the webhook off). ferry now answers
+  `202 received` once it knows the user has access, and the MR says what happened next. In GitLab's
+  webhook log a 202 no longer means that a job was queued. If GitLab takes more than four seconds to
+  confirm access, nothing runs and ferry says so on the MR: comment again. `ferry_webhook_rejected_total`
+  has two new reasons, `access_unavailable` and `intake_failed`; alert on them if you alert on failed
+  deliveries. GitHub is unchanged.
 
 ## [0.17.5] - 2026-12-22
 

@@ -109,11 +109,18 @@ class GitLabService(Service):
             if not early:
                 raise
             log.warning("post-response intake failed for !%s (%s)", iid, type(exc).__name__)
-            self.vcs.post_note(iid, "ferry could not confirm the request. Check job history before retrying.")
+            self._tell(iid, "ferry could not confirm the request. Check job history before retrying.")
             return 202, "intake failed"
         if early and result[0] >= 500:
-            self.vcs.post_note(iid, "ferry queue full. Nothing queued; comment again later.")
+            self._tell(iid, "ferry queue full. Nothing queued; comment again later.")
         return result
+
+    def _tell(self, iid, text):
+        """After the answer a note is all that's left; without it, the log and the reject metric."""
+        try:
+            self.vcs.post_note(iid, text)
+        except Exception as exc:
+            log.warning("couldn't tell !%s that its request didn't run (%s)", iid, type(exc).__name__)
 
     noun = "MR"
     vcs_kind = "gitlab"
@@ -139,15 +146,16 @@ class GitLabService(Service):
         try:
             return self._route(event, payload, delivery)
         except AccessUnavailable:
-            return self._refuse_access(int(payload["object_attributes"]["iid"]))
+            mr = payload["object_attributes"]  # nobody commented: say what is missing, and how to get it
+            sha = str((mr.get("last_commit") or {}).get("id") or "")[:12]
+            return self._refuse_access(int(mr["iid"]), (
+                f"ferry didn't start the automatic plan{f' of `{sha}`' if sha else ''}: GitLab didn't confirm "
+                "in time who may run it. Comment `/ferry plan` to plan it."))
 
-    def _refuse_access(self, iid):
+    def _refuse_access(self, iid, note=""):
         reason = "refused: access check timed out or unavailable"
         self._answer(reason)
-        try:
-            self.vcs.post_note(iid, f"ferry {reason}. Nothing queued; comment again later.")
-        except Exception:
-            log.warning("could not post access refusal for !%s", iid)
+        self._tell(iid, note or f"ferry {reason}. Nothing queued; comment again later.")
         return 202, reason
 
     def _route(self, event, payload, delivery):

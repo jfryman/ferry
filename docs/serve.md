@@ -342,8 +342,11 @@ and tries to post the reason. A late lookup cannot start a job. Comment again to
 For an authorized request, ferry answers before checking a command against the live MR,
 posting the ack or sending statuses. Look for the ack or refusal on the MR. A full queue
 at admission still returns 503. If the queue fills after the response, ferry tries to
-post a refusal instead. If the service stops or GitLab fails after receipt, the response
-cannot be changed. Check job history and the MR before retrying with a new comment.
+post a refusal instead. If ferry is killed between the answer and the ack, or GitLab stays down after
+receipt, the MR says nothing: no ack within a minute means comment again (check the job history first).
+GitLab does not send a failed delivery again by itself.
+
+An automatic plan whose access check timed out leaves a note on the MR too, with the command to run.
 
 **Authentication.** GitHub deliveries are verified by HMAC signature. GitLab deliveries carry the
 secret token in a header, compared in constant time.
