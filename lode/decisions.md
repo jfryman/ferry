@@ -604,3 +604,14 @@ intake: a racing worker may already have written the signed result there. Never 
 nor one with a result already out: whoever asks then may have read it. "Covers your request" is a
 promise, so the people told so ride along on the job (`Job.shares`) and are queued themselves when it
 ends without an outcome for what they asked. Not after an error: the linked comment reports that.
+
+## GitLab webhook receipt (#137)
+
+Keep authorization before enqueue and send a length-delimited HTTP response before the
+remaining work on the same bounded handler. This avoids a second job queue. Only read-only
+identity and permission calls can outlive the four-second wait, with at most one outstanding
+lookup per connection slot in aggregate. The handler alone decides whether to proceed.
+A receipt is not durable: a service killed before the ack loses it (as it did before the early
+answer, but then GitLab's log showed a failed delivery). GitLab does not retry a failed delivery,
+so a refusal after the answer has to be said on the MR and counted. Keep separate signed
+inventory results; no change to which marker an apply can trust.

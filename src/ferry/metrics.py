@@ -46,6 +46,8 @@ def reject_reason(status: int, text: str) -> str | None:
         (t == "bad json", "bad_json"),
         (t.startswith("not this service's"), "foreign_repo"),
         ("refused: no " in t, "no_access"),
+        (t.startswith("refused: access check"), "access_unavailable"),
+        (t == "intake failed", "intake_failed"),
         (t.endswith("the head isn't the one commented on"), "head_moved"),
         (t.endswith("refused: disabled") or t == "autoplan disabled", "disabled"),
         (status == 503, "queue_full"),
