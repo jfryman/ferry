@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
+import os
 import sqlite3
 import threading
 from collections import OrderedDict
@@ -161,12 +163,35 @@ class MemoryState:
             return dict(row) if row else None
 
 
+def _warn_network_storage(path: Path) -> None:
+    """Best effort on Linux. Match the device, not the spelling of a bind mount or symlink."""
+    try:
+        target = path.resolve()
+        dev = (target if target.exists() else target.parent).stat().st_dev
+        device = f"{os.major(dev)}:{os.minor(dev)}"
+        mounts = Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace")
+    except (OSError, RuntimeError):
+        return
+    for line in mounts.splitlines():
+        left, _, right = line.partition(" - ")
+        if left.split()[2:3] != [device]:
+            continue
+        fs = right.partition(" ")[0]
+        if fs in {"nfs", "nfs4", "cifs", "smb3", "ceph", "fuse.sshfs"}:
+            logging.getLogger(__name__).warning(
+                "State file on %s. Network drives are unsupported even if locking seems to work: "
+                "ferry can't tell if two machines got the same lock. "
+                "Keep the state file on local storage used by only one machine.", fs)
+            return
+
+
 class SQLiteState(MemoryState):
     def __init__(self, path: str | Path, job_history: int = JOB_HISTORY):
         self.job_history = max(1, job_history)
         self._claim, self._claim_mutex = None, threading.Lock()
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        _warn_network_storage(self.path)
         with closing(self._connect()) as db:
             db.execute("CREATE TABLE IF NOT EXISTS deliveries (key TEXT PRIMARY KEY, seen REAL NOT NULL)")
             db.execute("CREATE INDEX IF NOT EXISTS deliveries_seen ON deliveries (seen)")
