@@ -616,6 +616,8 @@ the lock. Don't remove the file. A lock error stops startup.
 
 **Keep the state file on local storage used by only one machine.** Network drives are unsupported
 even if locking seems to work: ferry can't tell if two machines got the same lock.
+On Linux, ferry warns at startup on recognized network filesystems. Silence does not prove storage is local:
+overlay or CSI volumes can hide the underlying storage.
 
 **If a replacement waits**, check the service log for “another ferry still works on this state file”.
 Health checks can pass while webhooks and new runs get HTTP 503. Look for `standby` in

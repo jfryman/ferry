@@ -16,6 +16,8 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   unsupported even if locking seems to work: ferry can't tell if two machines got the same lock.
   Ferry creates `<state file>.owner` beside the database. Lock errors stop startup. On later
   upgrades, replacements return 503 for new work until ownership and recovery are complete (#176).
+- **Linux startup warns on recognized network drives.** Move `FERRY_LOCK_DB` to local storage.
+  The warning does not block startup, and silence does not prove the drive is local (#175).
 - **Breaking: in GitLab, HTTP 202 means received, not queued.** Check the merge request for the
   result. If GitLab can't confirm access within four seconds, ferry refuses the request
   and queues nothing. If no reply arrives, check the logs before retrying. GitHub's
