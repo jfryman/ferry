@@ -1665,6 +1665,7 @@ def test_a_restart_closes_the_acks_it_left_behind(world, tmp_path):
     world.deliver("issue_comment", world.comment_event("/ferry apply"))
     world.svc.state.update_job(1, {"result": "running"})  # the first one was running
     world.svc.state = SQLiteState(tmp_path / "state.db")  # the service restarts; its queue is gone
+    world.svc._pending.clear()
     world.svc.recover_acks()
     first, second = (c["body"] for c in world.comments)
     assert "stopped (job 1)" in first and "restarted while this job ran" in first
