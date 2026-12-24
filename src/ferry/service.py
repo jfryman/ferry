@@ -42,6 +42,7 @@ import json
 import logging
 import os
 import queue
+import signal
 import re
 import threading
 import time
@@ -1699,7 +1700,7 @@ class Service:
                 job = self.jobs.get(timeout=1)
             except queue.Empty:
                 continue
-            if job is None:
+            if job is None or stop.is_set():
                 break
             self.run_job(job)
 
@@ -1996,8 +1997,10 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
     if service.live is not None:
         service.live.recover()  # live pages the last run left open (#156)
     stop = threading.Event()
+    worker = None
     if service.settings.mode == "webhook":
-        threading.Thread(target=service.worker, args=(stop,), daemon=True, name="ferry-worker").start()
+        worker = threading.Thread(target=service.worker, args=(stop,), daemon=True, name="ferry-worker")
+        worker.start()
         threading.Thread(target=service.drift_scheduler, args=(stop,), daemon=True, name="ferry-drift").start()
         threading.Thread(target=service.catchup_scheduler, args=(stop,), daemon=True, name="ferry-catchup").start()
     def expire_runs():
@@ -2019,10 +2022,21 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
         threading.Thread(target=audit_httpd.serve_forever, daemon=True, name="ferry-audit").start()
         log.info("ferry audit pages on %s:%s", host, service.settings.audit_port)
     log.info("ferry service for %s listening on %s:%s", service.settings.repo, host, port)
+    def terminate(signum, frame):
+        # shutdown waits for serve_forever, so call it on another thread.
+        stop.set()
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    previous = None
+    if threading.current_thread() is threading.main_thread():
+        previous = signal.signal(signal.SIGTERM, terminate)
     try:
         httpd.serve_forever()
     finally:
         stop.set()
-        service.jobs.put(None)
         httpd.server_close()
+        if worker is not None:
+            worker.join()  # active job only; never put a sentinel into a full queue
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
         tracing.shutdown()

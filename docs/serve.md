@@ -502,3 +502,11 @@ FERRY_WEBHOOK_SECRET_OPENBAO=secret/data/ferry#webhook_secret
 Do not also set the corresponding inline or `_FILE` source. These values stay in service
 memory, never on disk or in job environments. Restart to pick up rotated KV values.
 Use the separate executor to isolate playbooks from the service process and workload JWT.
+
+## Stopping the service
+
+SIGTERM stops webhook intake and waits for the active worker job to finish, so a running
+apply can report its result rather than being interrupted mid-change. The worker does not drain
+the queue. On restart, outstanding acknowledgements are marked interrupted, not replayed.
+Allow enough termination grace for the longest job; the container runtime can still force a kill.
+HTTP requests still in progress are not guaranteed to finish.

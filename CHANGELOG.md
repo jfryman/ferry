@@ -4,6 +4,11 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Fixed
+
+- **Container stops now wait for the active webhook job instead of ignoring SIGTERM.** Set the stop
+  grace period long enough for that job. Queued jobs do not start during shutdown (#175).
+
 ## [0.17.5] - 2026-12-22
 
 ### Changed
