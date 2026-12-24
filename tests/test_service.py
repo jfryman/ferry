@@ -1907,3 +1907,46 @@ def test_manual_plan_coverage_respects_options_and_order(world):
     assert request("plan --tags dns --skip-tags telemetry") == "plan already queued or running"
     assert request("unlock") == "unlock queued"
     assert request("plan") == "plan queued"
+
+
+def test_jobs_active_and_restart(world, http, monkeypatch, tmp_path):
+    from ferry.state import SQLiteState
+    svc = world.svc
+    path = tmp_path / "jobs.db"
+    svc.state = SQLiteState(path)
+    old = svc.state.open_job({"action": "apply", "pr": 1})
+    svc.state.update_job(old, {"result": "running"})
+    svc.state = SQLiteState(path)
+    svc.recover_acks()
+
+    def snapshot():
+        return json.loads(get(http, "/jobs?limit=1")[2])
+
+    assert snapshot()["active"] == []
+    [past] = snapshot()["jobs"]
+    assert (past["id"], past["result"]) == (old, "error")
+    svc.standby = True
+    assert snapshot()["active"] is None
+    svc.standby = False
+    with svc._enqueue_mutex:
+        assert snapshot()["active"] is None
+    monkeypatch.setattr(svc, "clock", lambda: 100)
+    first = Job("plan", 1, world.sha, pinned=True)
+    assert svc._enqueue(first)[0] == 202
+    assert snapshot()["active"][0]["since"] == 100
+    monkeypatch.setattr(svc, "clock", lambda: 110)
+    assert svc._enqueue(Job("drift"))[0] == 202
+
+    def inspect(job):
+        assert snapshot() == {"jobs": [past], "active": [
+            {"id": first.id, "action": "plan", "state": "running", "since": 120},
+            {"id": None, "action": "drift", "state": "queued", "since": 110},
+        ]}
+        return {"result": "ok", "seconds": 0}
+
+    monkeypatch.setattr(svc, "clock", lambda: 120)
+    monkeypatch.setattr(svc, "_run_job", inspect)
+    svc.run_job(svc.jobs.get_nowait())
+    assert len(snapshot()["active"]) == 1
+    svc.tell_waiting()
+    assert snapshot()["active"] == []

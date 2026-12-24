@@ -278,7 +278,18 @@ list), or let a later commit on the default branch supersede it.
 curl -s 'http://ferry:8080/jobs?limit=20'
 ```
 
-Returns the newest finished jobs as JSON: action, change number, short commit, user, inventory,
+From 0.18.0 on, `active` lists this service's running and queued jobs in queue order,
+including scheduled work but not independent `ferry run` clients. For example:
+
+```json
+{"active":[{"id":2,"action":"apply","state":"running","since":1798122354.76}],"jobs":[]}
+```
+
+`since` is the time the job entered that state in Unix seconds. The id is null without a
+history record. A standby or a busy queue lock gives `"active": null`: retry on the owner.
+Only `[]` means no active service jobs at that instant. The history limit never hides active jobs.
+
+`jobs` still lists the newest history records: action, change number, short commit, user, inventory,
 result, start time, duration, trigger and `trace_id` (when [tracing](#traces) is on). Operator runs add the subject, display name, run id,
 mode, limit, playbook, reason and certificate serial. See [`ferry run`](run.md#audit).
 

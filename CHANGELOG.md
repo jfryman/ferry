@@ -8,7 +8,7 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 - **Breaking: first upgrade from 0.17.5 or earlier: pause new work, including schedules.** Wait until
   all work finishes using the [read-only check and drain steps](docs/serve.md#first-upgrade-from-0175-or-earlier).
-  `/jobs` hides unfinished work. Stop the old service, then start the new one.
+  On 0.17.5, `/jobs` hides unfinished work. Stop the old service, then start the new one.
   Check for missed commands and comment again after restart.
   In Kubernetes, RollingUpdate can mark a job stopped while the old pod still runs it.
   Use `spec.strategy.type: Recreate` **after** waiting: Recreate alone can interrupt an apply (#176).
@@ -20,6 +20,8 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   result. If GitLab can't confirm access within four seconds, ferry refuses the request
   and queues nothing. If no reply arrives, check the logs before retrying. GitHub's
   response is unchanged (#173).
+- **From 0.18.0 on, `/jobs` shows queued and running service jobs.** Check `active` for
+  each job's state and when it began. The `jobs` history is unchanged (#175).
 - **Matching plan requests share one run.** If a plan for the same commit and options is
   queued or running, the reply links to that plan instead of posting a second result. A whole-change plan can cover a single inventory.
   If it skips that inventory, ferry tries to queue your request separately. For a fresh

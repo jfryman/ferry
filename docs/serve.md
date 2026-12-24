@@ -219,7 +219,7 @@ switched off while it waited) edits its ack to say so.
 **Restarts.** The queue is in memory. When the service starts, it edits the acks of jobs the last
 run left queued ("nothing ran") or running ("may have stopped part-way"), and records them as
 `error`. Run the command again. The ack's comment id is stored with the job in the state file;
-`/jobs` doesn't show it, and lists jobs only once they finish.
+`/jobs` never shows the ack comment id.
 
 ## Credentials from OpenBao
 
@@ -439,7 +439,7 @@ The service has one listener, plus an optional second one for [audit pages](audi
 | `/api/runs/{id}/finish` | POST | Identity JWT | Finish a run |
 | `/healthz` | GET | None | Queue depth, the last job, and the switches |
 | `/metrics` | GET | None | Prometheus metrics |
-| `/jobs` | GET | None | Job history, `?limit=N` (default 50, at most 200) |
+| `/jobs` | GET | None | Active service jobs and history, `?limit=N` for history (default 50, at most 200) |
 | `/runs/{id}` | GET | Forward-auth proxy header | An [audit page](audit.md) (with `FERRY_AUDIT_DB`); `/runs/{id}/record.json`, `events.jsonl`, `output.txt` |
 | `/runs?repo=&pr=` | GET | Forward-auth proxy header | Every recorded run of a change |
 
@@ -541,7 +541,7 @@ Use the separate executor to isolate playbooks from the service process and work
 **Breaking: pause new requests, operator runs and schedules.** Let accepted requests finish
 entering the queue. Check the old service below and wait for all work to finish. Stop the old
 service before starting the new one. **Do not use `/jobs` to decide when to stop:** it lists
-finished jobs only, both in 0.17.5 and in the code for 0.18.0.
+finished jobs only on 0.17.5.
 
 On 0.17.5, run **one** of these read-only checks in the old service container. Set `NS` and
 `POD` to its namespace and pod name (adjust `-c ferry` if renamed), or `CONTAINER` to its
@@ -573,6 +573,11 @@ service reported the job stopped while it was still running: the old version tak
 lock. If interrupted, inspect the hosts and plan again before retrying an apply.
 
 ### Shutdown from 0.18.0 onward
+
+From 0.18.0 on, `GET /jobs` shows queued and running service jobs in [`active`](operations.md#job-history).
+After pausing intake and schedules and letting accepted requests enter the queue, wait for
+`"active": []` on the owning service. A missing field, `null` or a failed request is not an
+idle signal. Check operator `ferry run` processes separately.
 
 On SIGTERM (`docker stop`, a rolling update, a drained node) ferry lets the job that is running finish
 and report, then exits. A second SIGTERM changes nothing. In the meantime:
