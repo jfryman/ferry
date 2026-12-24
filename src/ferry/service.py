@@ -181,6 +181,8 @@ class Job:
     ack: int = 0
     ack_used: bool = False  # the ack now holds a result
     posted: bool = False  # a result went to a new comment
+    answered: bool = False  # a result is out, wherever it went: too late to share this plan (#136)
+    shares: list = field(default_factory=list)  # people's requests this plan was said to cover (#136)
     tags: str | None = None
     skip_tags: str | None = None
     # For the job's trace (#134), in epoch ns: when its webhook arrived and when it was queued.
@@ -856,31 +858,59 @@ class Service:
             f"again, or name the commit you read: `/ferry {action} --sha {head[:12]}`."))
         return None
 
-    def _covering_ack(self, job: Job) -> int | None:
-        """Only the newest overlapping job counts: don't reach past an unlock or a different plan."""
+    def _covering(self, job: Job) -> Job | None:
+        """The queued or running plan that answers this request too. Only the newest overlapping job counts:
+        don't reach past an unlock or a different plan. One whose first result is already out covers nobody:
+        whoever asks now may have read it."""
         if job.action != "plan" or not job.sha:
             return None
         for other in reversed(self._pending.values()):
             if other.pr != job.pr or (other.inventory and job.inventory and other.inventory != job.inventory):
                 continue
             if (other.action == "plan" and other.sha == job.sha and other.ack
+                    and not other.answered
                     and (not other.inventory or other.inventory == job.inventory)
                     and (other.limit, other.tags, other.skip_tags) == (job.limit, job.tags, job.skip_tags)):
-                return other.ack
+                return other
             break
         return None
 
+    def _share(self, job: Job, other: Job, change_url: str) -> bool:
+        """Tell whoever asked which plan answers them. False if that can't be said: then their request is
+        queued like any other, not dropped."""
+        if not job.pinned:  # an automatic plan: nobody waits for an answer
+            return True
+        # Never edit an ack here: the worker may already have replaced it with a signed plan.
+        anchor = "note_" if self.vcs_kind == "gitlab" else "issuecomment-"
+        url = urllib.parse.quote(change_url, safe=":/%") if change_url.startswith(("https://", "http://")) else ""
+        body = f"@{render.inline(job.user)}, [this plan]({url}#{anchor}{other.ack}) also covers your request."
+        try:
+            self.vcs.post_note(job.pr, Redactor(values=list(self.startup_secret_values)).text(body))
+        except Exception as e:
+            log.warning("couldn't link a shared plan on #%s (%s); queuing the request", job.pr, type(e).__name__)
+            return False
+        other.shares.append(job)
+        return True
+
+    def _requeue_shares(self, job: Job, result: dict) -> None:
+        """People were told this plan covers them. If it ended without planning what they asked for (it
+        was skipped, or stopped at another inventory), their own request runs after all. An error is not
+        retried: the comment they were linked to says what happened."""
+        if result.get("result") == "error":
+            return
+        planned = result.get("inventories") or {}
+        for ask in job.shares:
+            if ask.inventory in planned or (not ask.inventory and planned):
+                continue
+            status, _ = self._enqueue(ask)
+            if status >= 500:
+                self._report_not_run(ask, "The plan that covered this request didn't run, and the queue is "
+                                          "full. Comment again later.")
+
     def _enqueue(self, job: Job, *, change_url: str = "") -> tuple[int, str]:
         with self._enqueue_mutex:  # the only producer section: a job and its ack go in in the same order
-            covered = self._covering_ack(job)
-            if covered:
-                if job.pinned:
-                    # Never edit an ack here: the worker may already have replaced it with a signed plan.
-                    anchor = "note_" if self.vcs_kind == "gitlab" else "issuecomment-"
-                    url = urllib.parse.quote(change_url, safe=":/%") if change_url.startswith(("https://", "http://")) else ""
-                    link = f"{url}#{anchor}{covered}"
-                    body = f"@{render.inline(job.user)}, [this plan]({link}) also covers your request."
-                    self.vcs.post_note(job.pr, Redactor(values=list(self.startup_secret_values)).text(body))
+            covering = self._covering(job)
+            if covering and self._share(job, covering, change_url):
                 return 202, "plan already queued or running"
             if self.jobs.full():
                 log.warning("queue full (%s jobs): dropped %s for #%s", self.jobs.maxsize, job.action, job.pr)
@@ -985,6 +1015,8 @@ class Service:
         """What a running job says on its change: the first result replaces the ack, unless a comment
         posted since the ack would then be newer than it (see _fence). Everything else, and an edit
         the code host refuses, is a new comment."""
+        if cr_id == job.pr:
+            job.answered = True  # before the post: whoever reads it and asks again gets a new plan
         if cr_id == job.pr and job.ack and not job.ack_used and job.seq > self._fence.get(cr_id, 0):
             if self._edit_ack(job, body):
                 job.ack_used = True
@@ -1083,7 +1115,12 @@ class Service:
             root.set_attributes({"ferry.result": result.get("result"), "ferry.seconds": result.get("seconds")})
             if result.get("result") == "error":
                 root.error("job error")
-            return result
+        if job.shares:
+            try:
+                self._requeue_shares(job, result)
+            except Exception:  # never stops the worker
+                log.exception("couldn't queue the requests that shared a plan of #%s", job.pr)
+        return result
 
     vcs_kind = "github"
 

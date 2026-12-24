@@ -600,4 +600,7 @@ the audit record. Design: docs/design/live-run-view.md (with its "As built" list
 Match after authorization and head pinning, under the producer mutex, through the end of the run.
 Only the newest overlapping job can cover a request: an older plan across an unlock or a different
 selection would leave a different record for apply. Link to the ack instead of editing it from
-intake: a racing worker may already have written the signed result there. Never reuse a finished job.
+intake: a racing worker may already have written the signed result there. Never reuse a finished job,
+nor one with a result already out: whoever asks then may have read it. "Covers your request" is a
+promise, so the people told so ride along on the job (`Job.shares`) and are queued themselves when it
+ends without an outcome for what they asked. Not after an error: the linked comment reports that.
