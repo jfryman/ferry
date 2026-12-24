@@ -169,16 +169,16 @@ def test_bad_token_duplicate_and_foreign_deliveries(world):
     other = world.mr_event(project={"id": 10, "path_with_namespace": "acme/other"})
     assert world.deliver("Merge Request Hook", other)[1] == "not this service's project"
     by_id = world.mr_event(project={"id": 9, "path_with_namespace": "acme/renamed"})
-    assert world.deliver("Merge Request Hook", by_id)[1] == "plan queued"  # the project id still matches
+    assert world.deliver("Merge Request Hook", by_id)[1] == "plan already queued or running"  # the project id still matches
     assert world.deliver("Push Hook", {"project": {"id": 9}})[1] == "ignored event Push Hook"
-    assert world.svc.jobs.qsize() == 2
+    assert world.svc.jobs.qsize() == 1
 
 
 def test_which_mr_events_plan(world):
     assert world.deliver("Merge Request Hook", world.mr_event("reopen"))[1] == "plan queued"
-    assert world.deliver("Merge Request Hook", world.mr_event("update", oldrev="a" * 40))[1] == "plan queued"
+    assert world.deliver("Merge Request Hook", world.mr_event("update", oldrev="a" * 40))[1] == "plan already queued or running"
     ready = {"draft": {"previous": True, "current": False}}
-    assert world.deliver("Merge Request Hook", world.mr_event("update", changes=ready))[1] == "plan queued"
+    assert world.deliver("Merge Request Hook", world.mr_event("update", changes=ready))[1] == "plan already queued or running"
     retitled = {"title": {"previous": "a", "current": "b"}}
     assert world.deliver("Merge Request Hook", world.mr_event("update", changes=retitled))[1] == \
         "ignored merge_request.update"
@@ -229,9 +229,9 @@ def test_apply_from_a_non_developer_is_refused_before_any_job(world):
 def test_queue_is_bounded(world):
     world.svc.settings.max_queued_jobs = 2
     world.svc.__post_init__()
-    assert world.deliver("Note Hook", world.note_event("/ferry plan"))[0] == 202
-    assert world.deliver("Note Hook", world.note_event("/ferry plan"))[0] == 202
-    assert world.deliver("Note Hook", world.note_event("/ferry plan")) == (503, "queue full, try again later")
+    assert world.deliver("Note Hook", world.note_event("/ferry apply"))[0] == 202
+    assert world.deliver("Note Hook", world.note_event("/ferry apply"))[0] == 202
+    assert world.deliver("Note Hook", world.note_event("/ferry apply")) == (503, "queue full, try again later")
     assert world.deliver("Merge Request Hook", world.mr_event("close"))[0] == 503
     assert world.svc.jobs.qsize() == 2
 
@@ -1024,3 +1024,39 @@ def test_tagged_plan_apply_and_audit(world):
     assert all((r.tags, r.skip_tags) == ("dns", "telemetry") for r in world.runner.requests)
     assert "Partial task selection" in world.notes[-1]["body"]
     assert all(row["tags"] == "dns" and row["skip_tags"] == "telemetry" for row in world.svc.state.jobs(2))
+
+
+def test_whole_plan_covers_named_request_until_done(world, monkeypatch):
+    world.deliver("Merge Request Hook", world.mr_event())
+    ack = world.notes[0]["id"]
+
+    def again():
+        return world.deliver("Note Hook", world.note_event("/ferry plan homelab"))
+
+    assert again() == (202, "plan already queued or running")
+    assert "#note_" + str(ack) in world.notes[-1]["body"]
+    run = world.svc._plan_or_apply
+
+    def during(job):
+        assert again() == (202, "plan already queued or running")
+        return run(job)
+
+    monkeypatch.setattr(world.svc, "_plan_or_apply", during)
+    [result] = world.drain()
+    assert result["ok"] and len(world.runner.requests) == 1
+    assert again() == (202, "plan queued")
+
+
+def test_manual_plan_coverage_respects_options_and_order(world):
+    def request(cmd):
+        return world.deliver("Note Hook", world.note_event("/ferry " + cmd))[1]
+
+    assert request("plan homelab") == "plan queued"
+    assert request("plan homelab") == "plan already queued or running"
+    assert request("plan") == "plan queued"
+    assert request("plan --limit foo") == "plan queued"
+    assert request("plan --tags dns") == "plan queued"
+    assert request("plan --tags dns --skip-tags telemetry") == "plan queued"
+    assert request("plan --tags dns --skip-tags telemetry") == "plan already queued or running"
+    assert request("unlock") == "unlock queued"
+    assert request("plan") == "plan queued"

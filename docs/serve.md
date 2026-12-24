@@ -339,6 +339,16 @@ is not covered by GitHub's signature, so the id alone cannot identify a replay. 
 kept in the state file for 7 days, across restarts. Comment commands are also deduplicated on the
 comment or note id, so a comment re-encoded under a fresh delivery id still runs at most once.
 
+**Repeated plans.** While a plan is queued or running, another request for the same change
+and head with identical limit, tags and skip-tags shares it. A whole-change plan covers a single
+inventory, not vice versa. A comment gets a link to the existing acknowledgement instead of
+a second job, and the job history keeps the first requester. If the shared plan ends without planning
+what was asked for (automatic plans were switched off while it waited, or it stopped at another
+inventory's lock), ferry queues the request as its own job. If it fails with an error, the linked
+comment says so: ask again. Once a plan has posted a result, a new request is a new job. So is one
+after an overlapping apply, unlock or different plan, and one whose link can't be posted. Apply
+requests are never combined.
+
 **Stale events.** Events whose own timestamps are older than `FERRY_WEBHOOK_MAX_AGE_MINUTES` (10)
 are refused, close events included. A replayed close would otherwise free a reopened change's
 locks. Timestamps more than 5 minutes in the future, and events with no readable timestamp, are
