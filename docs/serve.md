@@ -23,6 +23,9 @@ every setting see the [configuration reference](configuration.md#ferry-serve).
 
 ## Request flow
 
+The diagram shows GitHub. On GitLab, the response is **202 received**, not confirmation
+that a job was queued. See [Webhook intake](#webhook-intake).
+
 ```mermaid
 sequenceDiagram
     participant V as Code host
@@ -179,7 +182,7 @@ the help text with what ferry did not understand. Help replies are limited to on
 10 minutes.
 
 **Access is checked before a job exists.** A command from someone without write access is refused
-in the webhook handler. It costs one API call and no credential.
+in the webhook handler. It costs no job credential.
 
 ## Progress on the change
 
@@ -330,6 +333,17 @@ or another `source:`. Cache entries unused for `FERRY_COLLECTIONS_MAX_AGE_DAYS` 
 Git fetches have their own timeout (`FERRY_GIT_TIMEOUT_SECONDS`, default 300).
 
 ## Webhook intake
+
+**GitLab timing.** The handler allows four seconds in total for access checks, including
+identifying the bot or looking up an MR author and checking a different pusher. If access
+cannot be established in time, ferry answers with a refusal (HTTP 202), queues nothing
+and tries to post the reason. A late lookup cannot start a job. Comment again to retry.
+
+For an authorized request, ferry answers before checking a command against the live MR,
+posting the ack or sending statuses. Look for the ack or refusal on the MR. A full queue
+at admission still returns 503. If the queue fills after the response, ferry tries to
+post a refusal instead. If the service stops or GitLab fails after receipt, the response
+cannot be changed. Check job history and the MR before retrying with a new comment.
 
 **Authentication.** GitHub deliveries are verified by HMAC signature. GitLab deliveries carry the
 secret token in a header, compared in constant time.

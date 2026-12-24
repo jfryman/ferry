@@ -419,12 +419,14 @@ class Service:
 
     # ---- webhook (fast path: decide and enqueue) ------------------------------------------------
 
-    def receive(self, headers, body: bytes) -> tuple[int, str]:
+    def receive(self, headers, body: bytes, respond=None) -> tuple[int, str]:
         """The HTTP entry point: handle the delivery, and count it if it was refused."""
+        self._intake.respond = respond
         self._intake.t = tracing.now_ns()  # the job's trace starts here (#134)
         try:
             status, text = self.handle_request(headers, body)
         finally:
+            self._intake.respond = None
             self._intake.t = None
         self.count_reject(status, text)
         return status, text
@@ -735,6 +737,9 @@ class Service:
         if not self.vcs.can_apply(user):
             self.vcs.post_note(number, f"`/ferry unlock` needs {self.access}; @{user} doesn't have it.")
             return 202, f"unlock refused: no {self.access}"
+        return self._queue_unlock(number, user, m, delivery, comment_id)
+
+    def _queue_unlock(self, number, user, m, delivery, comment_id):
         cr = self.vcs.get_change_request(number)
         if not self._open_or_say(cr, "unlock"):
             return 202, f"unlock refused: {self.noun} is {cr.state}"
@@ -1943,8 +1948,19 @@ def make_handler(service: Service, max_body: int | None = None):
             if is_run:
                 status, data = service.runs.request(self.path, self.headers, body)
                 return self._send(status, json.dumps(data), "application/json")
-            status, text = service.receive(self.headers, body)
-            self._send(status, text)
+            answered = False
+
+            def respond(status, text):
+                nonlocal answered
+                answered = True
+                try:
+                    self._send(status, text)
+                except OSError:
+                    log.info("webhook client disconnected")
+
+            result = service.receive(self.headers, body, respond)
+            if not answered:
+                respond(*result)
 
         def log_message(self, fmt, *args):
             log.info("%s %s", self.address_string(), fmt % args)

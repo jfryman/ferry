@@ -330,7 +330,9 @@ def test_http_endpoints(world):
             "X-Gitlab-Event-UUID": "same-for-both", "Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(post("glsecret", "k1")) as resp:
-            assert resp.status == 202 and b"plan queued" in resp.read()
+            assert resp.status == 202 and b"received" in resp.read()
+        with world.svc.jobs.not_empty:
+            assert world.svc.jobs.not_empty.wait_for(lambda: bool(world.svc.jobs.queue), 3)
         with urllib.request.urlopen(post("glsecret", "k1")) as resp:  # GitLab's retry: same key
             assert b"duplicate delivery" in resp.read()
         with urllib.request.urlopen(f"{base}/healthz") as resp:
@@ -520,7 +522,16 @@ def test_a_reopened_mr_keeps_its_locks(world):
 # ---- metrics and job history (#16) ---------------------------------------------------------------
 
 
-def test_metrics_count_gitlab_rejects_and_jobs(world):
+def test_metrics_count_gitlab_rejects_and_jobs(world, monkeypatch):
+    refused = threading.Event()
+    count = world.svc.count_reject
+
+    def counted(status, text):
+        count(status, text)
+        if "no Developer access" in text:
+            refused.set()
+
+    monkeypatch.setattr(world.svc, "count_reject", counted)
     import socket
     from ferry.service import BoundedHTTPServer
     httpd = BoundedHTTPServer(("127.0.0.1", 0), make_handler(world.svc))
@@ -539,10 +550,13 @@ def test_metrics_count_gitlab_rejects_and_jobs(world):
     try:
         assert post("nope", world.note_event("/ferry plan"), "k1") == 401
         ev = world.note_event("/ferry plan")
-        assert "plan queued" in post(SECRET.decode(), ev, "k2")
+        assert "received" in post(SECRET.decode(), ev, "k2")
         assert "duplicate" in post(SECRET.decode(), ev, "k3")
         assert "stale" in post(SECRET.decode(), world.note_event("/ferry plan", at="2027-01-15 07:00:00 UTC"), "k4")
         assert "no Developer access" in post(SECRET.decode(), world.note_event("/ferry plan", user="mallory"), "k5")
+        assert refused.wait(3)
+        with world.svc.jobs.not_empty:
+            assert world.svc.jobs.not_empty.wait_for(lambda: bool(world.svc.jobs.queue), 3)
         world.drain()
         with urllib.request.urlopen(f"{base}/metrics") as resp:
             text = resp.read().decode()
@@ -1024,3 +1038,52 @@ def test_tagged_plan_apply_and_audit(world):
     assert all((r.tags, r.skip_tags) == ("dns", "telemetry") for r in world.runner.requests)
     assert "Partial task selection" in world.notes[-1]["body"]
     assert all(row["tags"] == "dns" and row["skip_tags"] == "telemetry" for row in world.svc.state.jobs(2))
+
+
+
+@pytest.mark.parametrize("stall", ["lookup", "ack", "status", "access", "denied", "author"])
+def test_gitlab_http_access_deadline_and_early_answer(world, monkeypatch, stall):
+    from concurrent.futures import ThreadPoolExecutor
+
+    svc = world.svc
+    svc.settings.commit_status = True
+    svc._inventories = ("homelab",)
+    entered, release = threading.Event(), threading.Event()
+    name = {"lookup": "get_change_request", "status": "set_status", "ack": "post_note",
+            "access": "can_apply", "denied": "post_note", "author": "plan_identity"}[stall]
+    original = getattr(svc.vcs, name)
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(svc.vcs, name, blocked)
+    monkeypatch.setattr(svc, "access_timeout", 0.2, raising=False)
+    user = "mallory" if stall == "denied" else "alice"
+    event = "Merge Request Hook" if stall == "author" else "Note Hook"
+    body = json.dumps(world.mr_event() if stall == "author" else world.note_event("/ferry plan", user=user)).encode()
+    with ThreadingHTTPServer(("127.0.0.1", 0), make_handler(svc)) as server, ThreadPoolExecutor(2) as pool:
+        server.daemon_threads = False
+        pool.submit(server.handle_request)
+        req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/webhook", data=body,
+                                     headers={"X-Gitlab-Event": event, "X-Gitlab-Token": SECRET.decode()})
+
+        def send():
+            with urllib.request.urlopen(req, timeout=6) as response:
+                return response.status, response.read()
+
+        future = pool.submit(send)
+        try:
+            assert entered.wait(2)
+            status, answer = future.result(timeout=2)
+            assert status == 202
+            if stall in ("access", "author"):
+                assert b"timed out" in answer
+            elif stall == "denied":
+                assert b"no Developer access" in answer
+        finally:
+            release.set()
+    assert svc.jobs.qsize() == (0 if stall in ("access", "denied", "author") else 1)
+    if stall in ("access", "denied", "author"):
+        assert world.notes and not world.runner.requests

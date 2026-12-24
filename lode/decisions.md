@@ -594,3 +594,12 @@ the audit record. Design: docs/design/live-run-view.md (with its "As built" list
   bar pinned (James's picks on the five open questions, 2026-12-18).
 - **ETA:** middle half of the last five sealed runs with the same action, inventory and scope; none
   under three. History starts with 0.17.0 (no backfill from old records: they don't carry a start).
+
+## GitLab webhook receipt (#137)
+
+Keep authorization before enqueue and send a length-delimited HTTP response before the
+remaining work on the same bounded handler. This avoids a second job queue. Only read-only
+identity and permission calls can outlive the four-second wait, with at most one outstanding
+lookup per connection slot in aggregate. The handler alone decides whether to proceed.
+A receipt is not durable: the service can stop before posting the ack. Keep separate signed
+inventory results; no change to which marker an apply can trust.

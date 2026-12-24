@@ -4,6 +4,12 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Changed
+
+- **GitLab webhooks now acknowledge receipt, not queueing.** Check the MR for the job or
+  refusal. Access checks have a shared four-second deadline; if they time out, nothing
+  runs. Comment again to retry. GitHub responses are unchanged (#137).
+
 ## [0.17.5] - 2026-12-22
 
 ### Changed
