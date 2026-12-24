@@ -370,6 +370,8 @@ class Service:
         self._enqueue_mutex = threading.Lock()
         self._intake = threading.local()  # when the delivery being handled arrived (tracing, #134)
         self._pending: dict[int, Job] = {}  # queued or running, protected by _enqueue_mutex
+        self.stopping = threading.Event()  # SIGTERM (#175): the running job ends, nothing else starts
+        self._active: Job | None = None  # what the worker runs, protected by _enqueue_mutex
         self._seq = 0
         self._fence: dict[int, int] = {}
         self._inventories: tuple = ()  # from the last ferry.yaml a job loaded: for "queued" statuses
@@ -404,8 +406,8 @@ class Service:
         local process cannot safely be inferred dead from a new service PID.
         """
         with self._drift_recovery_mutex:
-            if not self._drift_recovery_pending:
-                return
+            if not self._drift_recovery_pending or not self.state.claim():
+                return  # done, or another ferry still works on this state file: its drift may be running
             if not self.settings.executor_socket:
                 return
             from .executor import idle_barrier
@@ -428,7 +430,8 @@ class Service:
         """The HTTP entry point: handle the delivery, and count it if it was refused."""
         self._intake.t = tracing.now_ns()  # the job's trace starts here (#134)
         try:
-            status, text = self.handle_request(headers, body)
+            # Before the dedupe: a redelivery to the ferry that comes next must count.
+            status, text = ((503, STOPPING) if self.stopping.is_set() else self.handle_request(headers, body))
         finally:
             self._intake.t = None
         self.count_reject(status, text)
@@ -907,11 +910,14 @@ class Service:
                 continue
             status, _ = self._enqueue(ask, change_url=ask.share_url)
             if status >= 500:
-                self._report_not_run(ask, "The plan that covered this request didn't run, and the queue is "
-                                          "full. Comment again later.")
+                why = "ferry is stopping" if self.stopping.is_set() else "the queue is full"
+                self._report_not_run(ask, f"The plan that covered this request didn't run, and {why}. "
+                                          "Comment again in a few minutes.")
 
     def _enqueue(self, job: Job, *, change_url: str = "") -> tuple[int, str]:
         with self._enqueue_mutex:  # the only producer section: a job and its ack go in in the same order
+            if self.stopping.is_set():
+                return 503, STOPPING
             covering = self._covering(job)
             if covering and self._share(job, covering, change_url):
                 return 202, "plan already queued or running"
@@ -1067,7 +1073,9 @@ class Service:
         """At startup: jobs the last run of the service queued or started but never finished (it was
         stopped). Their acks say so, and their rows are closed as errors."""
         try:
-            rows = self.state.unfinished_jobs()
+            with self._enqueue_mutex:  # this ferry's own jobs, taken while it waited for the last one, are fine
+                mine = {j.id for j in self._pending.values()}
+                rows = [r for r in self.state.unfinished_jobs() if r["id"] not in mine]
         except Exception:
             log.exception("couldn't read unfinished jobs")
             return
@@ -1086,6 +1094,27 @@ class Service:
             except Exception:
                 log.exception("couldn't close job %s", job.id)
             log.warning("job %s (%s for #%s) didn't finish before the restart", job.id, job.action, job.pr)
+
+    def tell_waiting(self) -> None:
+        """On a stop (#175): the jobs in the queue won't run, and whoever waits for one hears it now, not
+        after the running job and the restart. What this doesn't get to, recover_acks() says later."""
+        with self._enqueue_mutex:  # after it, the worker takes no new job
+            waiting = [j for j in self._pending.values() if j is not self._active]
+        for job in waiting:
+            if job.ack:
+                self._edit_ack(job, self._ack_body(job, "stopped", (
+                    "ferry is stopping (an update or a restart). Nothing ran: comment "
+                    f"`/ferry {job.action}` again in a few minutes.")))
+            for inv in ([job.inventory] if job.inventory else self._inventories):
+                if job.ack and job.action in COMMANDS and inv in self._inventories:
+                    self._post_status(job.sha, job.action, inv, "canceled", "ferry stopped before this ran")
+            with self._enqueue_mutex:
+                self._pending.pop(job.seq, None)
+            if job.id:
+                try:
+                    self.state.update_job(job.id, {"result": "error"})
+                except Exception:
+                    log.exception("couldn't close job %s", job.id)
 
     def _say_waiting(self, number: int, sha: str, author: str, who: str = "authors") -> None:
         marker = f"{WAITING_MARKER} {sha} -->"
@@ -1771,8 +1800,10 @@ class Service:
                 job = self.jobs.get(timeout=1)
             except queue.Empty:
                 continue
-            if job is None or stop.is_set():
-                break
+            with self._enqueue_mutex:
+                if job is None or stop.is_set():
+                    break
+                self._active = job
             self.run_job(job)
 
     def drift_scheduler(self, stop: threading.Event) -> None:
@@ -2024,6 +2055,9 @@ def make_handler(service: Service, max_body: int | None = None):
     return Handler
 
 
+STOPPING = "ferry is stopping, try again later"
+
+
 class BoundedHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer with a cap on concurrent connections: past it, new ones are closed at once
     instead of each getting a thread."""
@@ -2031,6 +2065,7 @@ class BoundedHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, addr, handler, max_connections: int = 32):
+        self._size = max_connections
         self._slots = threading.BoundedSemaphore(max_connections)
         self._local = threading.local()
         super().__init__(addr, handler)
@@ -2054,6 +2089,14 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             if not self._local.detached:
                 self._slots.release()
 
+    def drain(self, seconds: float) -> None:
+        """Wait for the requests still being answered, at most `seconds` in all."""
+        end = time.monotonic() + seconds
+        for _ in range(self._size):
+            if not self._slots.acquire(timeout=max(0.0, end - time.monotonic())):
+                log.warning("stopped with requests still being handled")
+                return
+
     def detach(self) -> None:
         """A long-lived response (a live stream, #156) gives back its slot: the live caps bound those."""
         if not getattr(self._local, "detached", True):
@@ -2063,17 +2106,55 @@ class BoundedHTTPServer(ThreadingHTTPServer):
 
 def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
     tracing.setup()  # #134: only with an OTLP endpoint in the OTEL_* environment
-    if service.settings.mode == "webhook":
-        service.recover_acks()  # before the worker: jobs the last run left queued or running (#89)
-    if service.live is not None:
-        service.live.recover()  # live pages the last run left open (#156)
-    stop = threading.Event()
+    stop = service.stopping
+    webhook = service.settings.mode == "webhook"
+    httpd: BoundedHTTPServer | None = None
+
+    def recover():
+        if webhook:
+            service.recover_acks()  # before the worker: jobs the last run left queued or running (#89)
+        if service.live is not None:
+            service.live.recover()  # live pages the last run left open (#156)
+
+    def work():
+        """The worker, once no other ferry works on this state file: in a rolling update the old one may
+        still be finishing its job (#175). Until then webhooks are taken and queued."""
+        if not mine:
+            log.warning("another ferry still works on this state file: jobs wait until it has stopped")
+            while not service.state.claim():
+                if stop.wait(1):
+                    return
+            recover()
+        service.worker(stop)
+
+    def finish():
+        """The running job ends, however long the runtime lets it; the port stays open for operator
+        leases and the pages until then."""
+        log.info("stopping: the running job ends first, queued ones don't start")
+        if worker is not None:
+            service.tell_waiting()
+            worker.join()
+        httpd.shutdown()
+
+    def terminate(signum, frame):
+        if not stop.is_set():
+            stop.set()
+            if httpd is not None:  # shutdown() waits for serve_forever(): not on this thread
+                threading.Thread(target=finish, daemon=True, name="ferry-stop").start()
+
+    previous = None
+    if threading.current_thread() is threading.main_thread():
+        previous = signal.signal(signal.SIGTERM, terminate)
+    mine = not webhook or service.state.claim()
+    if mine:
+        recover()
     worker = None
-    if service.settings.mode == "webhook":
-        worker = threading.Thread(target=service.worker, args=(stop,), daemon=True, name="ferry-worker")
+    if webhook:
+        worker = threading.Thread(target=work, daemon=True, name="ferry-worker")
         worker.start()
         threading.Thread(target=service.drift_scheduler, args=(stop,), daemon=True, name="ferry-drift").start()
         threading.Thread(target=service.catchup_scheduler, args=(stop,), daemon=True, name="ferry-catchup").start()
+
     def expire_runs():
         while not stop.wait(1):
             try:
@@ -2093,21 +2174,16 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
         threading.Thread(target=audit_httpd.serve_forever, daemon=True, name="ferry-audit").start()
         log.info("ferry audit pages on %s:%s", host, service.settings.audit_port)
     log.info("ferry service for %s listening on %s:%s", service.settings.repo, host, port)
-    def terminate(signum, frame):
-        # shutdown waits for serve_forever, so call it on another thread.
-        stop.set()
-        threading.Thread(target=httpd.shutdown, daemon=True).start()
-
-    previous = None
-    if threading.current_thread() is threading.main_thread():
-        previous = signal.signal(signal.SIGTERM, terminate)
     try:
-        httpd.serve_forever()
+        if not stop.is_set():  # a SIGTERM while starting
+            httpd.serve_forever()
     finally:
         stop.set()
         httpd.server_close()
         if worker is not None:
-            worker.join()  # active job only; never put a sentinel into a full queue
+            worker.join()
+        httpd.drain(5)
+        service.state.release_claim()
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
         tracing.shutdown()

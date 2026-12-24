@@ -604,3 +604,13 @@ intake: a racing worker may already have written the signed result there. Never 
 nor one with a result already out: whoever asks then may have read it. "Covers your request" is a
 promise, so the people told so ride along on the job (`Job.shares`) and are queued themselves when it
 ends without an outcome for what they asked. Not after an error: the linked comment reports that.
+
+## Stopping (#175)
+
+The running job finishes, queued ones are told and dropped: draining the queue could start an apply
+during a stop. The port stays open for the wait, because `ferry run` ends its playbook when one lease
+renewal fails; webhooks get 503 before the delivery dedupe, so a redelivery counts. One ferry at a
+time runs jobs on a state file (`flock` on `<state file>.owner`, dropped by the kernel with the
+process). A second one takes webhooks but waits: refusing to start would block a rolling update that
+waits for the new container to be ready. The executor finishes its playbook on SIGTERM, because a
+Kubernetes pod signals all containers at once.

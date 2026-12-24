@@ -139,6 +139,7 @@ def test_run_only_does_not_start_webhook_workers(run_only_env, monkeypatch):
         def __init__(self, *args): pass
         def serve_forever(self): pass
         def server_close(self): pass
+        def drain(self, seconds): pass
     monkeypatch.setattr(service.threading, 'Thread', Thread)
     monkeypatch.setattr(service, 'BoundedHTTPServer', Server)
     service.serve(svc, '127.0.0.1', 0)

@@ -10,12 +10,15 @@ def test_term_finishes_only_the_active_job(tmp_path):
 from ferry.service import Service, serve
 from types import SimpleNamespace
 from pathlib import Path
-import queue, time
+import queue, threading, time
 class Stub:
     settings = SimpleNamespace(mode="webhook", request_timeout_seconds=10, max_connections=2, repo="demo", max_body_bytes=1024)
     audit = live = runs = None
     jobs = queue.Queue(1)
     worker = Service.worker
+    stopping, _enqueue_mutex = threading.Event(), threading.Lock()
+    state = SimpleNamespace(claim=lambda: True, release_claim=lambda: None)
+    def tell_waiting(self): pass
     def recover_acks(self): pass
     def recover_drift(self): pass
     def drift_scheduler(self, stop): pass
