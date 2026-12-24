@@ -611,7 +611,8 @@ The running job finishes, queued ones are told and dropped: draining the queue c
 during a stop. The port stays open for the wait, because `ferry run` ends its playbook when one lease
 renewal fails; webhooks get 503 before the delivery dedupe, so a redelivery counts. One ferry at a
 time runs jobs on a state file (`flock` on `<state file>.owner`, dropped by the kernel with the
-process). A second one takes webhooks but waits: refusing to start would block a rolling update that
+process). A second one answers health checks but refuses new work until recovery, so another
+process cannot mistake its queued work for interrupted jobs. Lock errors never grant ownership; refusing to start would block a rolling update that
 waits for the new container to be ready. The executor finishes its playbook on SIGTERM, because a
 Kubernetes pod signals all containers at once.
 

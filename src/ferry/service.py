@@ -370,6 +370,7 @@ class Service:
         self._enqueue_mutex = threading.Lock()
         self._intake = threading.local()  # when the delivery being handled arrived (tracing, #134)
         self._pending: dict[int, Job] = {}  # queued or running, protected by _enqueue_mutex
+        self.standby = False
         self.stopping = threading.Event()  # SIGTERM (#175): the running job ends, nothing else starts
         self._active: Job | None = None  # what the worker runs, protected by _enqueue_mutex
         self._seq = 0
@@ -432,7 +433,8 @@ class Service:
         self._intake.t = tracing.now_ns()  # the job's trace starts here (#134)
         try:
             # Before the dedupe: a redelivery to the ferry that comes next must count.
-            status, text = ((503, STOPPING) if self.stopping.is_set() else self.handle_request(headers, body))
+            status, text = ((503, STOPPING) if self.stopping.is_set() else
+                            (503, STANDBY) if self.standby else self.handle_request(headers, body))
         finally:
             self._intake.respond = None
             self._intake.t = None
@@ -2071,6 +2073,7 @@ def make_handler(service: Service, max_body: int | None = None):
     return Handler
 
 
+STANDBY = "another ferry owns the state file, try again later"
 STOPPING = "ferry is stopping, try again later"
 
 
@@ -2134,13 +2137,21 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
 
     def work():
         """The worker, once no other ferry works on this state file: in a rolling update the old one may
-        still be finishing its job (#175). Until then webhooks are taken and queued."""
+        still be finishing its job (#175). Until then refuse new work before deduplication."""
         if not mine:
             log.warning("another ferry still works on this state file: jobs wait until it has stopped")
-            while not service.state.claim():
+            while True:
+                try:
+                    if service.state.claim():
+                        break
+                except OSError:
+                    log.exception("cannot claim the state file; still refusing work")
                 if stop.wait(1):
                     return
             recover()
+            service.standby = False
+        threading.Thread(target=service.drift_scheduler, args=(stop,), daemon=True, name="ferry-drift").start()
+        threading.Thread(target=service.catchup_scheduler, args=(stop,), daemon=True, name="ferry-catchup").start()
         service.worker(stop)
 
     def finish():
@@ -2162,15 +2173,13 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
     if threading.current_thread() is threading.main_thread():
         previous = signal.signal(signal.SIGTERM, terminate)
     mine = not webhook or service.state.claim()
+    service.standby = not mine
     if mine:
         recover()
     worker = None
     if webhook:
         worker = threading.Thread(target=work, daemon=True, name="ferry-worker")
         worker.start()
-        threading.Thread(target=service.drift_scheduler, args=(stop,), daemon=True, name="ferry-drift").start()
-        threading.Thread(target=service.catchup_scheduler, args=(stop,), daemon=True, name="ferry-catchup").start()
-
     def expire_runs():
         while not stop.wait(1):
             try:

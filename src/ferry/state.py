@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import fcntl
 import json
-import logging
 import sqlite3
 import threading
 from collections import OrderedDict
@@ -191,19 +190,19 @@ class SQLiteState(MemoryState):
 
     def claim(self) -> bool:
         """Whether this ferry is the one that runs jobs on this state file. The kernel drops the claim with
-        the process, however it ends. A file system without locks can't tell: then as before, True."""
+        the process, however it ends. Only contention is retryable; other lock failures are fatal."""
         with self._claim_mutex:
             if self._claim is not None:
                 return True
-            fh = open(f"{self.path}.owner", "a")
+            fh = open(f"{self.path.resolve()}.owner", "a")
             try:
                 fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 fh.close()
                 return False
-            except OSError as e:
-                logging.getLogger("ferry.state").warning("can't lock %s.owner (%s): make sure only one ferry "
-                                                         "uses this state file", self.path, type(e).__name__)
+            except OSError:
+                fh.close()
+                raise
             self._claim = fh
             return True
 

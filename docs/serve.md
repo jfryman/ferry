@@ -564,6 +564,6 @@ stop ferry first (Compose: `depends_on` the executor).
 
 **Old and new side by side.** ferry runs as one instance, so prefer an update that stops the old one first
 (Kubernetes: `strategy: Recreate`). If a new ferry does start on the same state file while the old one
-finishes its job, it takes webhooks and queues them, but runs nothing and says nothing about the old one's
-job until the old process is gone. It knows from a lock on `<state file>.owner`, which needs both on the
+finishes its job, it refuses webhooks and new runs with 503 until it owns the file and finishes recovery.
+Comment again after the handover. A lock error at startup stops the service. It knows from a lock on `<state file>.owner`, which needs both on the
 same machine or a file system with working locks. Versions before this one don't take that lock.

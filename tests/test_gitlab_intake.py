@@ -211,3 +211,11 @@ def test_a_stop_between_the_answer_and_the_queue_is_said(world, monkeypatch):
         release.set()
         assert until(lambda: world.notes and "ferry is stopping" in world.notes[-1]["body"])
     assert world.svc.jobs.empty()
+
+
+def test_standby_refuses_before_gitlab_receipt(world):
+    world.svc.standby = True
+    with serving(world.svc) as httpd:
+        assert post(httpd, "Note Hook", world.note_event("/ferry plan"))[0] == 503
+    assert world.svc.jobs.empty() and not world.notes
+    assert 'reason="standby"} 1' in world.svc.render_metrics()

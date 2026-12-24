@@ -249,12 +249,14 @@ def test_a_new_ferry_waits_for_the_old_ones_job(start):
     rows = {r["id"]: r["result"] for r in SQLiteState(old.tmp / "state.db").unfinished_jobs()}
     assert rows.get(1) == "running", rows  # not "interrupted": it is on the hosts right now
     assert not any("part-way" in s for s in new.said)
-    assert new.say("/ferry plan --sha " + (new.tmp / "new.sha").read_text()[:12]) == (202, "plan queued"), new.said  # taken, not run
+    command = "/ferry plan --sha " + (new.tmp / "new.sha").read_text()[:12]
+    assert new.say(command, key=77)[0] == 503
     time.sleep(1.5)
     assert not new.running()
     old.term()
     old.release()
     assert old.proc.wait(10) == 0
+    assert until(lambda: new.say(command, key=77) == (202, "plan queued"))
     assert until(new.running), new.logs()
 
 
@@ -308,3 +310,26 @@ print("LAST TASK DONE")
         finally:
             if proc.poll() is None:
                 proc.kill()
+
+
+def test_lock_error_never_grants_ownership(tmp_path, monkeypatch):
+    import fcntl
+
+    state = SQLiteState(tmp_path / "s.db")
+    def fail(*args):
+        raise OSError("locking unavailable")
+
+    monkeypatch.setattr(fcntl, "flock", fail)
+    for _ in range(2):
+        with pytest.raises(OSError, match="locking unavailable"):
+            state.claim()
+
+
+def test_standby_does_not_publish_jobs_for_another_owner_to_recover(start):
+    old = start()
+    busy(old)
+    new = start("new")
+    state = SQLiteState(old.tmp / "state.db")
+    before = state.unfinished_jobs()
+    assert new.say("/ferry plan", key=321)[0] == 503
+    assert state.unfinished_jobs() == before

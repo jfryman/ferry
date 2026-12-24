@@ -28,8 +28,8 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   [Stopping the service](docs/serve.md#stopping-the-service) for what to set. While ferry stops, queued jobs
   don't start and their comments say so, new webhooks get 503 (`ferry_webhook_rejected_total`, reason
   `stopping`), and `ferry run` keeps its lease. The executor finishes its playbook too; in Kubernetes, run it
-  as a sidecar so that it stops last. A new ferry that starts while the old one still works waits with its
-  own jobs; it creates `<state file>.owner` for that.
+  as a sidecar so that it stops last. A replacement sharing the state file refuses new work (503, `standby`) until it holds
+  the `<state file>.owner` lock and finishes recovery. Stop the old version first on upgrade.
 
 ## [0.17.5] - 2026-12-22
 
