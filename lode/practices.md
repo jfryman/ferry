@@ -8,7 +8,7 @@
 - Never add a gate to apply without a matching refusal test (`test_apply_refusals`).
 - Keep `VCSBackend` small; anything backend-specific is computed inside the backend
   (e.g. `blocked_reasons` from GitLab's `detailed_merge_status`).
-- Local: `pip install -e . 'ansible-core~=2.20.0' pytest && python -m pytest -q`.
+- Local setup and tests: [Development](../README.md#development).
 - **The local lab is the integration test.** `deploy/local/up.sh` stands up ferry serve + OpenBao
   (Nomad-style JWT, SSH CA, vault password) + an sshd host trusting the CA + a fake GitHub; walk the
   loop with `deploy/local/lab.sh` (guide: `deploy/local/README.md`). Re-run it after any change to

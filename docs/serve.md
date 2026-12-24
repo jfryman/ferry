@@ -23,6 +23,9 @@ every setting see the [configuration reference](configuration.md#ferry-serve).
 
 ## Request flow
 
+The diagram shows GitHub. On GitLab, the response is **202 received**, not confirmation
+that a job was queued. See [Webhook intake](#webhook-intake).
+
 ```mermaid
 sequenceDiagram
     participant V as Code host
@@ -179,7 +182,7 @@ the help text with what ferry did not understand. Help replies are limited to on
 10 minutes.
 
 **Access is checked before a job exists.** A command from someone without write access is refused
-in the webhook handler. It costs one API call and no credential.
+in the webhook handler. It costs no job credential.
 
 ## Progress on the change
 
@@ -331,6 +334,20 @@ Git fetches have their own timeout (`FERRY_GIT_TIMEOUT_SECONDS`, default 300).
 
 ## Webhook intake
 
+**GitLab timing.** The handler allows four seconds in total for access checks, including
+identifying the bot or looking up an MR author and checking a different pusher. If access
+cannot be established in time, ferry answers with a refusal (HTTP 202), queues nothing
+and tries to post the reason. A late lookup cannot start a job. Comment again to retry.
+
+For an authorized request, ferry answers before checking a command against the live MR,
+posting the ack or sending statuses. Look for the ack or refusal on the MR. A full queue
+at admission still returns 503. If the queue fills after the response, ferry tries to
+post a refusal instead. If ferry is killed between the answer and the ack, or GitLab stays down after
+receipt, the MR says nothing: no ack within a minute means comment again (check the job history first).
+GitLab does not send a failed delivery again by itself.
+
+An automatic plan whose access check timed out leaves a note on the MR too, with the command to run.
+
 **Authentication.** GitHub deliveries are verified by HMAC signature. GitLab deliveries carry the
 secret token in a header, compared in constant time.
 
@@ -338,6 +355,16 @@ secret token in a header, compared in constant time.
 is not covered by GitHub's signature, so the id alone cannot identify a replay. Seen deliveries are
 kept in the state file for 7 days, across restarts. Comment commands are also deduplicated on the
 comment or note id, so a comment re-encoded under a fresh delivery id still runs at most once.
+
+**Repeated plans.** While a plan is queued or running, another request for the same change
+and head with identical limit, tags and skip-tags shares it. A whole-change plan covers a single
+inventory, not vice versa. A comment gets a link to the existing acknowledgement instead of
+a second job, and the job history keeps the first requester. If the shared plan ends without planning
+what was asked for (automatic plans were switched off while it waited, or it stopped at another
+inventory's lock), ferry queues the request as its own job. If it fails with an error, the linked
+comment says so: ask again. Once a plan has posted a result, a new request is a new job. So is one
+after an overlapping apply, unlock or different plan, and one whose link can't be posted. Apply
+requests are never combined.
 
 **Stale events.** Events whose own timestamps are older than `FERRY_WEBHOOK_MAX_AGE_MINUTES` (10)
 are refused, close events included. A replayed close would otherwise free a reopened change's

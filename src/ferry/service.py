@@ -182,6 +182,9 @@ class Job:
     ack: int = 0
     ack_used: bool = False  # the ack now holds a result
     posted: bool = False  # a result went to a new comment
+    answered: bool = False  # a result is out, wherever it went: too late to share this plan (#136)
+    shares: list = field(default_factory=list)  # people's requests this plan was said to cover (#136)
+    share_url: str = ""  # a retry can itself share another plan
     tags: str | None = None
     skip_tags: str | None = None
     # For the job's trace (#134), in epoch ns: when its webhook arrived and when it was queued.
@@ -366,6 +369,7 @@ class Service:
         # keeps "the newest plan or unlock comment" the one that ran last.
         self._enqueue_mutex = threading.Lock()
         self._intake = threading.local()  # when the delivery being handled arrived (tracing, #134)
+        self._pending: dict[int, Job] = {}  # queued or running, protected by _enqueue_mutex
         self._seq = 0
         self._fence: dict[int, int] = {}
         self._inventories: tuple = ()  # from the last ferry.yaml a job loaded: for "queued" statuses
@@ -420,12 +424,14 @@ class Service:
 
     # ---- webhook (fast path: decide and enqueue) ------------------------------------------------
 
-    def receive(self, headers, body: bytes) -> tuple[int, str]:
+    def receive(self, headers, body: bytes, respond=None) -> tuple[int, str]:
         """The HTTP entry point: handle the delivery, and count it if it was refused."""
+        self._intake.respond = respond
         self._intake.t = tracing.now_ns()  # the job's trace starts here (#134)
         try:
             status, text = self.handle_request(headers, body)
         finally:
+            self._intake.respond = None
             self._intake.t = None
         self.count_reject(status, text)
         return status, text
@@ -736,6 +742,9 @@ class Service:
         if not self.vcs.can_apply(user):
             self.vcs.post_note(number, f"`/ferry unlock` needs {self.access}; @{user} doesn't have it.")
             return 202, f"unlock refused: no {self.access}"
+        return self._queue_unlock(number, user, m, delivery, comment_id)
+
+    def _queue_unlock(self, number, user, m, delivery, comment_id):
         cr = self.vcs.get_change_request(number)
         if not self._open_or_say(cr, "unlock"):
             return 202, f"unlock refused: {self.noun} is {cr.state}"
@@ -773,7 +782,8 @@ class Service:
         if sha is None:
             return 202, f"{action} refused: the head isn't the one commented on"
         return self._enqueue(Job(action, number, sha, user, inventory, delivery, pinned=True,
-                                 comment_id=p["comment"]["id"], limit=limit, tags=tags, skip_tags=skip_tags))
+                                 comment_id=p["comment"]["id"], limit=limit, tags=tags, skip_tags=skip_tags),
+                             change_url=cr.web_url)
 
     def _tags_refusal(self, action, tags, skip_tags):
         from .run_tags import validate_tags
@@ -855,8 +865,61 @@ class Service:
             f"again, or name the commit you read: `/ferry {action} --sha {head[:12]}`."))
         return None
 
-    def _enqueue(self, job: Job) -> tuple[int, str]:
+    def _covering(self, job: Job) -> Job | None:
+        """The queued or running plan that answers this request too. Only the newest overlapping job counts:
+        don't reach past an unlock or a different plan. One whose first result is already out covers nobody:
+        whoever asks now may have read it."""
+        if job.action != "plan" or not job.sha:
+            return None
+        for other in reversed(self._pending.values()):
+            if other.pr != job.pr or (other.inventory and job.inventory and other.inventory != job.inventory):
+                continue
+            if (other.action == "plan" and other.sha == job.sha and other.ack
+                    and not other.answered
+                    and (not other.inventory or other.inventory == job.inventory)
+                    and (other.limit, other.tags, other.skip_tags) == (job.limit, job.tags, job.skip_tags)):
+                return other
+            break
+        return None
+
+    def _share(self, job: Job, other: Job, change_url: str) -> bool:
+        """Tell whoever asked which plan answers them. False if that can't be said: then their request is
+        queued like any other, not dropped."""
+        if not job.pinned:  # an automatic plan: nobody waits for an answer
+            return True
+        # Never edit an ack here: the worker may already have replaced it with a signed plan.
+        anchor = "note_" if self.vcs_kind == "gitlab" else "issuecomment-"
+        url = urllib.parse.quote(change_url, safe=":/%") if change_url.startswith(("https://", "http://")) else ""
+        body = f"@{render.inline(job.user)}, [this plan]({url}#{anchor}{other.ack}) also covers your request."
+        try:
+            self.vcs.post_note(job.pr, Redactor(values=list(self.startup_secret_values)).text(body))
+        except Exception as e:
+            log.warning("couldn't link a shared plan on #%s (%s); queuing the request", job.pr, type(e).__name__)
+            return False
+        job.share_url = change_url
+        other.shares.append(job)
+        return True
+
+    def _requeue_shares(self, job: Job, result: dict) -> None:
+        """People were told this plan covers them. If it ended without planning what they asked for (it
+        was skipped, or stopped at another inventory), their own request runs after all. An error is not
+        retried: the comment they were linked to says what happened."""
+        if result.get("result") == "error":
+            return
+        planned = result.get("inventories") or {}
+        for ask in job.shares:
+            if ask.inventory in planned or (not ask.inventory and planned):
+                continue
+            status, _ = self._enqueue(ask, change_url=ask.share_url)
+            if status >= 500:
+                self._report_not_run(ask, "The plan that covered this request didn't run, and the queue is "
+                                          "full. Comment again later.")
+
+    def _enqueue(self, job: Job, *, change_url: str = "") -> tuple[int, str]:
         with self._enqueue_mutex:  # the only producer section: a job and its ack go in in the same order
+            covering = self._covering(job)
+            if covering and self._share(job, covering, change_url):
+                return 202, "plan already queued or running"
             if self.jobs.full():
                 log.warning("queue full (%s jobs): dropped %s for #%s", self.jobs.maxsize, job.action, job.pr)
                 return 503, "queue full, try again later"
@@ -866,6 +929,8 @@ class Service:
             job.queued_ns = tracing.now_ns()
             if self._acked(job):
                 self._open_ack(job)
+            if job.pr:
+                self._pending[job.seq] = job
             self.jobs.put_nowait(job)  # not full, and only this section puts
         self.metrics.inc("ferry_jobs_queued_total", action=job.action)
         if job.ack:
@@ -958,6 +1023,8 @@ class Service:
         """What a running job says on its change: the first result replaces the ack, unless a comment
         posted since the ack would then be newer than it (see _fence). Everything else, and an edit
         the code host refuses, is a new comment."""
+        if cr_id == job.pr:
+            job.answered = True  # before the post: whoever reads it and asks again gets a new plan
         if cr_id == job.pr and job.ack and not job.ack_used and job.seq > self._fence.get(cr_id, 0):
             if self._edit_ack(job, body):
                 job.ack_used = True
@@ -1048,11 +1115,20 @@ class Service:
                 tracing.timed("ferry.intake", job.received_ns, job.queued_ns)
             if job.queued_ns:
                 tracing.timed("ferry.queue_wait", job.queued_ns, started_ns)
-            result = self._run_job(job)
+            try:
+                result = self._run_job(job)
+            finally:
+                with self._enqueue_mutex:
+                    self._pending.pop(job.seq, None)
             root.set_attributes({"ferry.result": result.get("result"), "ferry.seconds": result.get("seconds")})
             if result.get("result") == "error":
                 root.error("job error")
-            return result
+        if job.shares:
+            try:
+                self._requeue_shares(job, result)
+            except Exception:  # never stops the worker
+                log.exception("couldn't queue the requests that shared a plan of #%s", job.pr)
+        return result
 
     vcs_kind = "github"
 
@@ -1944,8 +2020,19 @@ def make_handler(service: Service, max_body: int | None = None):
             if is_run:
                 status, data = service.runs.request(self.path, self.headers, body)
                 return self._send(status, json.dumps(data), "application/json")
-            status, text = service.receive(self.headers, body)
-            self._send(status, text)
+            answered = False
+
+            def respond(status, text):
+                nonlocal answered
+                answered = True
+                try:
+                    self._send(status, text)
+                except OSError:
+                    log.info("webhook client disconnected")
+
+            result = service.receive(self.headers, body, respond)
+            if not answered:
+                respond(*result)
 
         def log_message(self, fmt, *args):
             log.info("%s %s", self.address_string(), fmt % args)

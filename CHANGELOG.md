@@ -9,6 +9,21 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 - **Container stops now wait for the active webhook job instead of ignoring SIGTERM.** Set the stop
   grace period long enough for that job. Queued jobs do not start during shutdown (#175).
 
+### Changed
+
+- **Asking for a plan that is already queued or running no longer runs it twice** (#136): if someone
+  comments `/ferry plan` while a plan of the same commit with the same options is waiting or running,
+  ferry replies with a link to that plan. `/ferry plan INVENTORY` is covered by a plan of the whole
+  change. If that plan ends without planning what was asked for, ferry runs the request on its own.
+  For a fresh plan, ask again once a result is posted. Nothing to configure.
+- **GitLab no longer waits for ferry's own API calls** (#137), so a slow GitLab stops marking ferry's
+  webhook as failed (enough failures and GitLab switches the webhook off). ferry now answers
+  `202 received` once it knows the user has access, and the MR says what happened next. In GitLab's
+  webhook log a 202 no longer means that a job was queued. If GitLab takes more than four seconds to
+  confirm access, nothing runs and ferry says so on the MR: comment again. `ferry_webhook_rejected_total`
+  has two new reasons, `access_unavailable` and `intake_failed`; alert on them if you alert on failed
+  deliveries. GitHub is unchanged.
+
 ## [0.17.5] - 2026-12-22
 
 ### Changed

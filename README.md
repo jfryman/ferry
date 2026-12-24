@@ -82,6 +82,13 @@ against your own repository, start with [Drivers](docs/drivers.md).
 | [AGENTS.md](AGENTS.md) | For coding agents: repository layout, invariants, where things are |
 | [Changelog](CHANGELOG.md) | Release notes |
 
+## Development
+
+From a clean checkout, follow [Set up](docs/development.md#set-up) for the
+Python version, system tools, dependency install and full test command.
+Activate your virtual environment before running pytest: the suite looks up
+`ansible-playbook` on `PATH`. No running lab is required.
+
 ## Commands
 
 ```text
