@@ -557,6 +557,11 @@ def test_metrics_count_gitlab_rejects_and_jobs(world, monkeypatch):
         assert refused.wait(3)
         with world.svc.jobs.not_empty:
             assert world.svc.jobs.not_empty.wait_for(lambda: bool(world.svc.jobs.queue), 3)
+        with world.svc._enqueue_mutex:  # queue notification precedes the end of intake
+            pass
+        with urllib.request.urlopen(f"{base}/jobs") as resp:
+            [active] = json.loads(resp.read())["active"]
+        assert (active["action"], active["state"]) == ("plan", "queued")
         world.drain()
         with urllib.request.urlopen(f"{base}/metrics") as resp:
             text = resp.read().decode()

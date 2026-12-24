@@ -193,6 +193,8 @@ class Job:
     # #156: (inventory, url, LiveRun) of each run this job started, and the first host that failed.
     live: list = field(default_factory=list)
     live_failed: str = ""
+    queued_at: float = 0
+    running_at: float | None = None
 
 
 class _JobVCS:
@@ -937,8 +939,8 @@ class Service:
             job.queued_ns = tracing.now_ns()
             if self._acked(job):
                 self._open_ack(job)
-            if job.pr:
-                self._pending[job.seq] = job
+            job.queued_at = self.clock()
+            self._pending[job.seq] = job
             self.jobs.put_nowait(job)  # not full, and only this section puts
         self.metrics.inc("ferry_jobs_queued_total", action=job.action)
         if job.ack:
@@ -1102,6 +1104,18 @@ class Service:
                 log.exception("couldn't close job %s", job.id)
             log.warning("job %s (%s for #%s) didn't finish before the restart", job.id, job.action, job.pr)
 
+    def active_jobs(self) -> list[dict] | None:
+        """Snapshot the worker and queue, not the bounded history. Never wait on a forge call."""
+        if self.standby or not self._enqueue_mutex.acquire(blocking=False):
+            return None
+        try:
+            return [{"id": j.id or None, "action": j.action,
+                     "state": "queued" if j.running_at is None else "running",
+                     "since": j.queued_at if j.running_at is None else j.running_at}
+                    for j in self._pending.values()]
+        finally:
+            self._enqueue_mutex.release()
+
     def tell_waiting(self) -> None:
         """On a stop (#175): the jobs in the queue won't run, and whoever waits for one hears it now, not
         after the running job and the restart. What this doesn't get to, recover_acks() says later."""
@@ -1147,6 +1161,8 @@ class Service:
             if job.queued_ns:
                 tracing.timed("ferry.queue_wait", job.queued_ns, started_ns)
             try:
+                with self._enqueue_mutex:
+                    job.running_at = self.clock()
                 result = self._run_job(job)
             finally:
                 with self._enqueue_mutex:
@@ -2022,7 +2038,8 @@ def make_handler(service: Service, max_body: int | None = None):
                     limit = min(max(int((query.get("limit") or ["50"])[0]), 1), 200)
                 except ValueError:
                     return self._send(400, "bad limit")
-                self._send(200, json.dumps({"jobs": service.state.jobs(limit)}), "application/json")
+                self._send(200, json.dumps({"jobs": service.state.jobs(limit),
+                                            "active": service.active_jobs()}), "application/json")
             elif (path == "/runs" or path.startswith("/runs/")) and service.audit and not service.settings.audit_port:
                 _audit_get(self, service, path, query)
             else:

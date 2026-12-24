@@ -626,3 +626,10 @@ A receipt is not durable: a service killed before the ack loses it (as it did be
 answer, but then GitLab's log showed a failed delivery). GitLab does not retry a failed delivery,
 so a refusal after the answer has to be said on the MR and counted. Keep separate signed
 inventory results; no change to which marker an apply can trust.
+
+## Separate active work from job history
+Keep the finished-history contract of #90: the local lab polls the newest result with
+`/jobs?limit=1`. The sibling `active` array comes from the worker queue, not SQLite:
+history is bounded, writes are best effort and scheduled work need not have an ack.
+Report only id, action, state and the state transition time. Return null rather than
+claiming idle on standby or blocking a history reader behind a forge request.
