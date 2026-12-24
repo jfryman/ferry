@@ -143,6 +143,11 @@ class GitLabBackend:
     def _p(self) -> str:
         return f"/projects/{self.project}"
 
+    def plan_identity(self, cr_id: int) -> tuple[str, str, str]:
+        """The hook has only author_id. Don't fetch pipeline statuses for an access check."""
+        mr = self.client.request("GET", f"{self._p}/merge_requests/{cr_id}")
+        return mr["author"]["username"], mr["sha"], mr["target_branch"]
+
     def get_change_request(self, cr_id: int) -> ChangeRequest:
         mr = self.client.request("GET", f"{self._p}/merge_requests/{cr_id}")
         status = mr.get("detailed_merge_status") or mr.get("merge_status") or ""

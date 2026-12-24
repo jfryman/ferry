@@ -167,7 +167,9 @@ Job results:
 | `error` | ferry could not finish. The service log says why. For a CLI run: the lease expired. |
 
 Webhook reject reasons: `bad_auth`, `duplicate`, `stale`, `future`, `undated`, `bad_json`,
-`foreign_repo`, `no_access`, `head_moved`, `disabled`, `queue_full`, `too_large`, `bad_request`.
+`foreign_repo`, `no_access`, `access_unavailable` (GitLab: the access check timed out or
+failed), `intake_failed` (GitLab: ferry answered, then couldn't queue the job), `head_moved`,
+`disabled`, `queue_full`, `too_large`, `bad_request`.
 
 Every label value comes from a fixed set. Usernames, commits, branches, error text, URLs and
 credentials never appear in `/metrics`.
