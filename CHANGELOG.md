@@ -4,6 +4,14 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Changed
+
+- **Asking for a plan that is already queued or running no longer runs it twice** (#136): if someone
+  comments `/ferry plan` while a plan of the same commit with the same options is waiting or running,
+  ferry replies with a link to that plan. `/ferry plan INVENTORY` is covered by a plan of the whole
+  change. If that plan ends without planning what was asked for, ferry runs the request on its own.
+  For a fresh plan, ask again once a result is posted. Nothing to configure.
+
 ## [0.17.5] - 2026-12-22
 
 ### Changed
