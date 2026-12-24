@@ -183,6 +183,7 @@ class Job:
     posted: bool = False  # a result went to a new comment
     answered: bool = False  # a result is out, wherever it went: too late to share this plan (#136)
     shares: list = field(default_factory=list)  # people's requests this plan was said to cover (#136)
+    share_url: str = ""  # a retry can itself share another plan
     tags: str | None = None
     skip_tags: str | None = None
     # For the job's trace (#134), in epoch ns: when its webhook arrived and when it was queued.
@@ -889,6 +890,7 @@ class Service:
         except Exception as e:
             log.warning("couldn't link a shared plan on #%s (%s); queuing the request", job.pr, type(e).__name__)
             return False
+        job.share_url = change_url
         other.shares.append(job)
         return True
 
@@ -902,7 +904,7 @@ class Service:
         for ask in job.shares:
             if ask.inventory in planned or (not ask.inventory and planned):
                 continue
-            status, _ = self._enqueue(ask)
+            status, _ = self._enqueue(ask, change_url=ask.share_url)
             if status >= 500:
                 self._report_not_run(ask, "The plan that covered this request didn't run, and the queue is "
                                           "full. Comment again later.")

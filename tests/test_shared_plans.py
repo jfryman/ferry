@@ -317,3 +317,34 @@ def test_a_full_queue_after_a_skipped_plan_is_said(side, tmp_path):
     side.say("/ferry unlock"), side.say("/ferry unlock")  # every place is taken
     side.svc.run_job(waiting)
     assert "queue is full" in side.said[-1]["body"]
+
+
+@pytest.mark.parametrize("end", ["retry", "moved", "full"])
+def test_three_waiters_after_a_skipped_plan(side, tmp_path, end):
+    side.svc.settings.max_queued_jobs = 2
+    side.svc.settings.switch_dir = str(tmp_path / "switch")
+    (tmp_path / "switch").mkdir()
+    side.svc.__post_init__()
+    side.push_event()
+    for user in (side.first, side.second, side.first):
+        assert side.say("/ferry plan", user=user) == SHARED
+    waiting = side.svc.jobs.get_nowait()
+    if end == "moved":
+        side.force_push()
+    else:
+        (tmp_path / "switch/disable-autoplan").write_text("")
+    if end == "full":
+        for _ in range(2):
+            side.say("/ferry unlock")
+    side.svc.run_job(waiting)
+    if end == "full":
+        assert sum("queue is full" in c["body"] for c in side.said) == 3
+        return
+    assert side.svc.jobs.qsize() == (2 if end == "moved" else 1)
+    for _ in range(4):
+        if side.svc.jobs.empty():
+            break
+        side.one()
+    assert side.svc.jobs.empty()
+    assert len(side.runner.requests) == 1
+    assert all("](http" in c["body"] for c in side.said if "also covers" in c["body"])
