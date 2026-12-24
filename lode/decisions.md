@@ -594,3 +594,24 @@ the audit record. Design: docs/design/live-run-view.md (with its "As built" list
   bar pinned (James's picks on the five open questions, 2026-12-18).
 - **ETA:** middle half of the last five sealed runs with the same action, inventory and scope; none
   under three. History starts with 0.17.0 (no backfill from old records: they don't carry a start).
+
+## In-flight plans (#136)
+
+Match after authorization and head pinning, under the producer mutex, through the end of the run.
+Only the newest overlapping job can cover a request: an older plan across an unlock or a different
+selection would leave a different record for apply. Link to the ack instead of editing it from
+intake: a racing worker may already have written the signed result there. Never reuse a finished job,
+nor one with a result already out: whoever asks then may have read it. "Covers your request" is a
+promise, so the people told so ride along on the job (`Job.shares`) and are queued themselves when it
+ends without an outcome for what they asked. Not after an error: the linked comment reports that.
+
+## GitLab webhook receipt (#137)
+
+Keep authorization before enqueue and send a length-delimited HTTP response before the
+remaining work on the same bounded handler. This avoids a second job queue. Only read-only
+identity and permission calls can outlive the four-second wait, with at most one outstanding
+lookup per connection slot in aggregate. The handler alone decides whether to proceed.
+A receipt is not durable: a service killed before the ack loses it (as it did before the early
+answer, but then GitLab's log showed a failed delivery). GitLab does not retry a failed delivery,
+so a refusal after the answer has to be said on the MR and counted. Keep separate signed
+inventory results; no change to which marker an apply can trust.

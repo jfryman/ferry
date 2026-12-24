@@ -224,9 +224,9 @@ def test_apply_from_a_non_writer_is_refused_before_any_job(world):
 def test_queue_is_bounded(world):
     world.svc.settings.max_queued_jobs = 2
     world.svc.__post_init__()
-    assert world.deliver("issue_comment", world.comment_event("/ferry plan"))[0] == 202
-    assert world.deliver("issue_comment", world.comment_event("/ferry plan"))[0] == 202
-    assert world.deliver("issue_comment", world.comment_event("/ferry plan")) == (503, "queue full, try again later")
+    assert world.deliver("issue_comment", world.comment_event("/ferry apply"))[0] == 202
+    assert world.deliver("issue_comment", world.comment_event("/ferry apply"))[0] == 202
+    assert world.deliver("issue_comment", world.comment_event("/ferry apply")) == (503, "queue full, try again later")
     assert world.svc.jobs.qsize() == 2
 
 
@@ -476,15 +476,15 @@ def test_a_head_pushed_after_the_comment_is_refused(world):
     old = world.sha
     world.sha = "b" * 40
     world.deliver("pull_request", world.pr_event("synchronize", at="2027-01-15T07:59:30Z"))
-    world.svc.jobs.queue.clear()
+    assert world.svc.jobs.qsize() == 1
     assert world.deliver("issue_comment", world.comment_event("/ferry plan", at="2027-01-15T07:59:00Z"))[1] == \
         "plan refused: the head isn't the one commented on"
     assert "arrived after the comment" in world.comments[-1]["body"]
-    assert world.svc.jobs.empty() and old != world.sha
+    assert world.svc.jobs.qsize() == 1 and old != world.sha
     # A comment after the push, or one naming the new commit, is about it.
-    assert world.deliver("issue_comment", world.comment_event("/ferry plan"))[1] == "plan queued"
+    assert world.deliver("issue_comment", world.comment_event("/ferry plan"))[1] == "plan already queued or running"
     assert world.deliver("issue_comment", world.comment_event(f"/ferry plan --sha {'b' * 12}",
-                                                              at="2027-01-15T07:59:00Z"))[1] == "plan queued"
+                                                              at="2027-01-15T07:59:00Z"))[1] == "plan already queued or running"
 
 
 def test_a_head_ferry_never_saw_arrive_is_refused(world):
@@ -805,9 +805,9 @@ def test_a_comment_replayed_with_a_fresh_delivery_id_and_new_bytes_is_refused(wo
     assert world.svc.jobs.qsize() == 1
 
 
-def test_two_comments_with_the_same_text_are_two_commands(world):
-    assert world.deliver("issue_comment", world.comment_event("/ferry plan"))[1] == "plan queued"
-    assert world.deliver("issue_comment", world.comment_event("/ferry plan"))[1] == "plan queued"
+def test_two_apply_comments_with_the_same_text_are_two_commands(world):
+    assert world.deliver("issue_comment", world.comment_event("/ferry apply"))[1] == "apply queued"
+    assert world.deliver("issue_comment", world.comment_event("/ferry apply"))[1] == "apply queued"
 
 
 def test_the_comment_id_survives_a_restart(world, tmp_path):
@@ -1870,3 +1870,39 @@ def test_require_inventory_ends_the_statuses_of_a_bare_apply(repo, tmp_path):
     for inv in ("homelab", "prod"):
         state, why = states(posted, f"ferry/apply: {inv}")[-1]
         assert state == "failure" and why.startswith("refused: name the inventory to apply"), (state, why)
+
+
+def test_whole_plan_covers_named_request_until_done(world, monkeypatch):
+    world.deliver("pull_request", world.pr_event())
+    ack = world.comments[0]["id"]
+
+    def again():
+        return world.deliver("issue_comment", world.comment_event("/ferry plan homelab"))
+
+    assert again() == (202, "plan already queued or running")
+    assert "#issuecomment-" + str(ack) in world.comments[-1]["body"]
+    run = world.svc._plan_or_apply
+
+    def during(job):
+        assert again() == (202, "plan already queued or running")
+        return run(job)
+
+    monkeypatch.setattr(world.svc, "_plan_or_apply", during)
+    [result] = world.drain()
+    assert result["ok"] and len(world.runner.requests) == 1
+    assert again() == (202, "plan queued")
+
+
+def test_manual_plan_coverage_respects_options_and_order(world):
+    def request(cmd):
+        return world.deliver("issue_comment", world.comment_event("/ferry " + cmd))[1]
+
+    assert request("plan homelab") == "plan queued"
+    assert request("plan homelab") == "plan already queued or running"
+    assert request("plan") == "plan queued"
+    assert request("plan --limit foo") == "plan queued"
+    assert request("plan --tags dns") == "plan queued"
+    assert request("plan --tags dns --skip-tags telemetry") == "plan queued"
+    assert request("plan --tags dns --skip-tags telemetry") == "plan already queued or running"
+    assert request("unlock") == "unlock queued"
+    assert request("plan") == "plan queued"
