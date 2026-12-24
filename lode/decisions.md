@@ -594,3 +594,10 @@ the audit record. Design: docs/design/live-run-view.md (with its "As built" list
   bar pinned (James's picks on the five open questions, 2026-12-18).
 - **ETA:** middle half of the last five sealed runs with the same action, inventory and scope; none
   under three. History starts with 0.17.0 (no backfill from old records: they don't carry a start).
+
+## In-flight plans (#136)
+
+Match after authorization and head pinning, under the producer mutex, through the end of the run.
+Only the newest overlapping job can cover a request: an older plan across an unlock or a different
+selection would leave a different record for apply. Link to the ack instead of editing it from
+intake: a racing worker may already have written the signed result there. Never reuse a finished job.

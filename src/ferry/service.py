@@ -365,6 +365,7 @@ class Service:
         # keeps "the newest plan or unlock comment" the one that ran last.
         self._enqueue_mutex = threading.Lock()
         self._intake = threading.local()  # when the delivery being handled arrived (tracing, #134)
+        self._pending: dict[int, Job] = {}  # queued or running, protected by _enqueue_mutex
         self._seq = 0
         self._fence: dict[int, int] = {}
         self._inventories: tuple = ()  # from the last ferry.yaml a job loaded: for "queued" statuses
@@ -772,7 +773,8 @@ class Service:
         if sha is None:
             return 202, f"{action} refused: the head isn't the one commented on"
         return self._enqueue(Job(action, number, sha, user, inventory, delivery, pinned=True,
-                                 comment_id=p["comment"]["id"], limit=limit, tags=tags, skip_tags=skip_tags))
+                                 comment_id=p["comment"]["id"], limit=limit, tags=tags, skip_tags=skip_tags),
+                             change_url=cr.web_url)
 
     def _tags_refusal(self, action, tags, skip_tags):
         from .run_tags import validate_tags
@@ -854,8 +856,32 @@ class Service:
             f"again, or name the commit you read: `/ferry {action} --sha {head[:12]}`."))
         return None
 
-    def _enqueue(self, job: Job) -> tuple[int, str]:
+    def _covering_ack(self, job: Job) -> int | None:
+        """Only the newest overlapping job counts: don't reach past an unlock or a different plan."""
+        if job.action != "plan" or not job.sha:
+            return None
+        for other in reversed(self._pending.values()):
+            if other.pr != job.pr or (other.inventory and job.inventory and other.inventory != job.inventory):
+                continue
+            if (other.action == "plan" and other.sha == job.sha and other.ack
+                    and (not other.inventory or other.inventory == job.inventory)
+                    and (other.limit, other.tags, other.skip_tags) == (job.limit, job.tags, job.skip_tags)):
+                return other.ack
+            break
+        return None
+
+    def _enqueue(self, job: Job, *, change_url: str = "") -> tuple[int, str]:
         with self._enqueue_mutex:  # the only producer section: a job and its ack go in in the same order
+            covered = self._covering_ack(job)
+            if covered:
+                if job.pinned:
+                    # Never edit an ack here: the worker may already have replaced it with a signed plan.
+                    anchor = "note_" if self.vcs_kind == "gitlab" else "issuecomment-"
+                    url = urllib.parse.quote(change_url, safe=":/%") if change_url.startswith(("https://", "http://")) else ""
+                    link = f"{url}#{anchor}{covered}"
+                    body = f"@{render.inline(job.user)}, [this plan]({link}) also covers your request."
+                    self.vcs.post_note(job.pr, Redactor(values=list(self.startup_secret_values)).text(body))
+                return 202, "plan already queued or running"
             if self.jobs.full():
                 log.warning("queue full (%s jobs): dropped %s for #%s", self.jobs.maxsize, job.action, job.pr)
                 return 503, "queue full, try again later"
@@ -865,6 +891,8 @@ class Service:
             job.queued_ns = tracing.now_ns()
             if self._acked(job):
                 self._open_ack(job)
+            if job.pr:
+                self._pending[job.seq] = job
             self.jobs.put_nowait(job)  # not full, and only this section puts
         self.metrics.inc("ferry_jobs_queued_total", action=job.action)
         if job.ack:
@@ -1047,7 +1075,11 @@ class Service:
                 tracing.timed("ferry.intake", job.received_ns, job.queued_ns)
             if job.queued_ns:
                 tracing.timed("ferry.queue_wait", job.queued_ns, started_ns)
-            result = self._run_job(job)
+            try:
+                result = self._run_job(job)
+            finally:
+                with self._enqueue_mutex:
+                    self._pending.pop(job.seq, None)
             root.set_attributes({"ferry.result": result.get("result"), "ferry.seconds": result.get("seconds")})
             if result.get("result") == "error":
                 root.error("job error")

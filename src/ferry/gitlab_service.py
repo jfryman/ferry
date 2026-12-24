@@ -180,7 +180,8 @@ class GitLabService(Service):
         if sha is None:
             return 202, f"{action} refused: the head isn't the one commented on"
         return self._enqueue(Job(action, iid, sha, user, inventory, delivery, pinned=True,
-                                 comment_id=note["id"], limit=limit, tags=tags, skip_tags=skip_tags))
+                                 comment_id=note["id"], limit=limit, tags=tags, skip_tags=skip_tags),
+                             change_url=cr.web_url)
 
     def _head_since(self, number: int, sha: str) -> float | None:
         try:

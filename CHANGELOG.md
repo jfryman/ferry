@@ -4,6 +4,12 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Changed
+
+- **A repeated plan request links to the queued or running plan** instead of starting another
+  run for the same head, inventory coverage and options. To force a fresh plan, ask again after
+  it finishes. No configuration change is needed (#136).
+
 ## [0.17.5] - 2026-12-22
 
 ### Changed
