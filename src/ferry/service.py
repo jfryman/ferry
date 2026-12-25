@@ -1411,6 +1411,21 @@ class Service:
                         break  # in order: what comes after a refused inventory doesn't run (#27)
             todo = [i for i in (invs[: invs.index(culprit)] if culprit else invs) if i not in outcomes]
             if todo and job.action == "plan":
+                # #84: policy is static and needs no lock and no credential. Refusing here, before the
+                # pre-lock loop, leaves a free inventory free and does not take, release, or steal a
+                # lock (this PR, another PR, or a holder the code host no longer has). Credentials are
+                # not fetched either. The comment and plan status match a refusal from plan().
+                probe = Engine(cfg, checkout, _NoRunner(), clock=self.clock,
+                               config_from_default_branch=True)
+                violations = probe.policy_check()
+                if violations:
+                    reasons = ["policy check failed:"] + violations
+                    eng = self._engine(cfg, checkout, env, job)
+                    for inv in todo:
+                        out = eng._refuse("plan", job.pr, inv, job.sha, reasons)
+                        self._plan_status(job.sha, inv, out, cfg.apply_for(inv), job.pr)
+                        outcomes[inv] = {"ok": False, "reasons": out.reasons}
+                    return {"ok": False, "inventories": {inv: outcomes[inv] for inv in invs}}
                 # Plans also must acquire before credentials: a CLI holder is never a PR to query.
                 # Only where the plan reaches a host (#123): a no-host plan takes no lock and waits
                 # on nobody's. Telling may resolve play patterns (#120), which needs no credential.

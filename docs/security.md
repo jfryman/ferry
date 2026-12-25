@@ -176,6 +176,11 @@ Write access is checked in the webhook handler, before a job exists. All apply g
 any credential is minted, so a refused apply costs no OpenBao login and no certificate
 ([#13](https://github.com/jfryman/ferry/issues/13)).
 
+A plan that fails the static policy check is refused the same way, before inventory locks and
+before credentials ([#84](https://github.com/jfryman/ferry/issues/84)). A free inventory stays
+free. A lock already held by this change, by another change, or by a holder the code host no
+longer has is left as it is. The refusal comment and `ferry/plan` status are still posted.
+
 ### An attacker impersonates a host
 
 SSH host keys are checked by default in the image. Without that, anything answering on a host's
