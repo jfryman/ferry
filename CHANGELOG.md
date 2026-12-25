@@ -7,6 +7,8 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 ### Fixed
 
 - Plans refused by static policy now report the refusal before taking inventory locks or fetching credentials. Existing locks are left untouched (#84).
+- Timed-out plans now show the timeout duration even when some hosts already reported results (#182).
+- When an upgrade changes effective defaults, the refusal message now explains why a new plan is needed even if ferry.yaml is unchanged (#183).
 
 ## [0.18.0] - 2026-12-24
 
