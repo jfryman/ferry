@@ -4,11 +4,22 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-25
+
+Fixes only. Nothing to change when you upgrade from 0.18.0: no new setting, and plans made by 0.18.0
+stay valid. Coming from 0.17.5 or earlier, follow the
+[first upgrade steps](docs/serve.md#first-upgrade-from-0175-or-earlier) of 0.18.0.
+
 ### Fixed
 
-- Plans refused by static policy now report the refusal before taking inventory locks or fetching credentials. Existing locks are left untouched (#84).
-- Timed-out plans now show the timeout duration even when some hosts already reported results (#182).
-- When an upgrade changes effective defaults, the refusal message now explains why a new plan is needed even if ferry.yaml is unchanged (#183).
+- **A plan that the static policy refuses no longer takes the inventory lock or fetches credentials
+  first** (#84). A free inventory stays free for other changes, and a lock that is already held is
+  left as it is. The refusal comment and the `ferry/plan` status are the same as before.
+- **A plan that hits the job timeout now says so, with the time limit, even when some hosts had
+  already reported** (#165). Before, the comment said the plan wasn't clean and gave no reason.
+- **When an upgrade changes ferry's defaults, the refused apply now says that this can be the reason**
+  (#81): "effective config changed since the plan (ferry.yaml or upgrade defaults): re-run the plan".
+  It used to blame `ferry.yaml` alone. If you match this text in a script, update it.
 
 ## [0.18.0] - 2026-12-24
 
@@ -778,7 +789,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.18.1...HEAD
+[0.18.1]: https://github.com/jfryman/ferry/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/jfryman/ferry/compare/v0.17.5...v0.18.0
 [0.17.5]: https://github.com/jfryman/ferry/compare/v0.17.4...v0.17.5
 [0.17.4]: https://github.com/jfryman/ferry/compare/v0.17.3...v0.17.4

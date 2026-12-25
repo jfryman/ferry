@@ -7,7 +7,14 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.17.5; per-release detail in CHANGELOG.md)
+## State (0.18.1; per-release detail in CHANGELOG.md)
+
+- 0.18.1: fixes only. A plan refused by the static policy takes no lock and no credential (#84); a
+  timed-out plan names the limit even with partial host results (#165); the config-digest refusal
+  names upgrade defaults too (#81). The digest itself has not changed since 0.16.0.
+
+- 0.18.0: a stop waits for the running job, one owner per state file, matching plan requests share a
+  run, GitLab webhooks answer before the access check ends. [decisions](decisions.md) "Stopping".
 
 - 0.17.5: the image includes `hvac` (the `vault` extra) for `community.hashi_vault` lookups; higher
   PyYAML and OpenTelemetry floors.
