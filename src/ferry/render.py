@@ -151,6 +151,24 @@ def _excluded_line(excluded, red: Redactor) -> str:
             f"them): {names}{more}")
 
 
+# Last line the runner/executor append when they kill a job (not host-controlled log text).
+_JOB_TIMEOUT_LINE_RE = re.compile(r"ferry: killed after (\d+)s \(job timeout\)")
+
+
+def _job_timeout_seconds(run: RunResult) -> str | None:
+    """Duration from the runner timeout marker when this plan already has host results and ansible's
+    rc is neither success nor "hosts failed" (0/2). None otherwise, so a normal plan, a no-host
+    failure, and any other log that merely mentions the marker stay as they are. The rest of
+    log_tail is never returned: it is untrusted."""
+    if run.rc in (0, 2) or not run.hosts:
+        return None
+    lines = (run.log_tail or "").splitlines()
+    if not lines:
+        return None
+    m = _JOB_TIMEOUT_LINE_RE.fullmatch(lines[-1].strip())
+    return m.group(1) if m else None
+
+
 def plan_comment(
     inventory: str, sha: str, scope: Scope, run: RunResult | None, meta: dict, red: Redactor,
     max_chars: int, job_url: str = "", apply_how: str = "run the manual `ferry:apply` job in this MR's pipeline",
@@ -188,6 +206,11 @@ def plan_comment(
         head += "\n\n" + _excluded_line(excl, red)
     if run.rc not in (0, 2) and not run.hosts:
         head += "\n\nansible-playbook failed before any host ran:\n\n" + _fence((red.text(run.log_tail) or "")[-2000:])
+    else:
+        timed = _job_timeout_seconds(run)
+        if timed is not None:
+            # Partial host results still render below. Only the timeout and its duration — never the log.
+            head += f"\n\n⏱️ **Job timed out after {timed}s.**"
     scope_md = report_mod.scope_line(scope, red, limit_md)
     limit_chars = min(budget or max_chars, max_chars)
     body = report_mod.comment(rep, head, "", limit_chars - len(tail), red, scope_md, report_link, "plan", audit_link)
