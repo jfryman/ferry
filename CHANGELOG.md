@@ -4,6 +4,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Fixed
+
+- Plans refused by static policy now report the refusal before taking inventory locks or fetching credentials. Existing locks are left untouched (#84).
+
 ## [0.18.0] - 2026-12-24
 
 ### Changed

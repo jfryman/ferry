@@ -1126,3 +1126,44 @@ def test_gitlab_http_access_deadline_and_early_answer(world, monkeypatch, stall)
     assert svc.jobs.qsize() == (0 if stall in ("access", "denied", "author") else 1)
     if stall in ("access", "denied", "author"):
         assert world.notes and not world.runner.requests
+
+
+def test_gitlab_policy_refusal_preserves_locks_and_skips_credentials(repo, tmp_path, monkeypatch):
+    from test_catchup import _three_inventories
+    from ferry.engine import Engine
+
+    _three_inventories(repo)
+    w = World(repo, tmp_path)
+    w.locks.try_acquire(new_lock("homelab", 7, "c" * 40, "alice"))
+    w.gl.routes[("GET", f"{P}/merge_requests/7")] = dict(w.mr_json(), iid=7, sha="c" * 40)
+    w.locks.try_acquire(new_lock("edge", 99, "d" * 40, "gone"))  # missing MR
+    assert w.locks.get("lab") is None
+    minted = count_credentials_gl(monkeypatch)
+    held, posted = gitlab_statuses(w)
+    with monkeypatch.context() as policy:
+        policy.setattr(Engine, "policy_check", lambda self: ["static policy violation"])
+        w.deliver("Merge Request Hook", w.mr_event())
+        [plan] = w.drain()
+    assert not plan["ok"] and not minted
+    assert set(plan["inventories"]) == {"homelab", "edge", "lab"}
+    for inv, result in plan["inventories"].items():
+        assert not result["ok"] and result["reasons"][0] == "policy check failed:"
+        assert any("policy check failed" in n["body"] and f"`{inv}`" in n["body"] for n in w.notes)
+        assert held[f"ferry/plan: {inv}"] == "failed"
+        assert any(s["name"] == f"ferry/plan: {inv}" and s["description"] == "plan refused" for s in posted)
+    assert w.locks.get("homelab").holder == 7
+    assert w.locks.get("edge").holder == 99
+    assert w.locks.get("lab") is None
+
+    git(tmp_path / "remote.git", "update-ref", "refs/merge-requests/2/head", w.sha)
+    mr2 = f"{P}/merge_requests/2"
+    routes = w.gl.routes
+    routes[("GET", mr2)] = dict(w.mr_json(), iid=2)
+    routes[("GET", f"{mr2}/diffs")] = routes[("GET", f"{MR}/diffs")]
+    routes[("GET", f"{mr2}/notes")] = []
+    routes[("POST", f"{mr2}/notes")] = w._post
+    later = w.svc.run_job(Job("plan", 2, w.sha, "bob", inventory="lab"))
+    assert later["ok"], later
+    assert minted and w.locks.get("lab").holder == 2
+    assert w.locks.get("homelab").holder == 7
+    assert w.locks.get("edge").holder == 99
