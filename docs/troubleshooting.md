@@ -87,7 +87,7 @@ Rebase or merge the base branch into the change, then plan again. Apply will ref
 | "latest plan is for `...`, not the MR head" | A push came after the plan. Plan the new head. |
 | "this run is for `...` but the MR head is `...`" | The apply was for an older commit. Run it for the newest. |
 | "latest plan is N h old" | Plans expire after `apply.max_plan_age_hours`. Plan again. |
-| "ferry.yaml changed since the plan" | Plan again |
+| "effective config changed since the plan (ferry.yaml or upgrade defaults)" | Plan again |
 | "scope differs from the plan's" | Plan again |
 | "latest plan was not clean" | Fix the failing hosts and plan again, or plan without a host that is down on purpose: `/ferry plan --limit 'all:!HOST'` |
 | "latest plan's limit can't be read" | Plan again |
