@@ -13,8 +13,10 @@ from fakes import ev_result, ev_stats, stats
 from test_github import R, pr as pr_json
 from test_service import NOW, World, git
 
+import ferry.service as service_mod
 from ferry.audit import AuditSink, AuditStore, render_run
 from ferry.engine import Engine
+from ferry.locks import new_lock
 from ferry.service import Job
 
 UNTIL = "2027-01-15T10:00:00Z"  # NOW + 2h
@@ -358,3 +360,68 @@ def test_a_refused_plan_keeps_a_lock_the_pr_already_held(world, monkeypatch):
     [plan] = world.drain()
     assert not plan["ok"]
     assert world.locks.get("homelab").holder == 1  # held from the earlier plan: not this refusal's to drop
+
+
+def _three_inventories(repo):
+    text = (repo / "ferry.yaml").read_text()
+    text = text.replace(
+        "- {name: homelab, path: inventories/homelab}",
+        "- {name: homelab, path: inventories/homelab}\n"
+        "  - {name: edge, path: inventories/homelab}\n"
+        "  - {name: lab, path: inventories/homelab}",
+    )
+    (repo / "ferry.yaml").write_text(text)
+
+
+def test_policy_refusal_preserves_locks_skips_credentials_and_frees_a_later_plan(repo, tmp_path, monkeypatch):
+    """#84: policy refusal is before locks and credentials. A foreign lock, a missing holder, and a
+    free inventory stay as they are; the refusal is still reported; another PR can then plan the free one."""
+    _three_inventories(repo)
+    world = World(repo, tmp_path / "policy-locks", runs=())
+    world.locks.try_acquire(new_lock("homelab", 7, "c" * 40, "pip"))
+    world.gh.routes[("GET", f"{R}/pulls/7")] = pr_json(number=7, sha="c" * 40)
+    world.locks.try_acquire(new_lock("edge", 99, "d" * 40, "gone"))  # no PR route: the holder is missing
+    assert world.locks.get("lab") is None
+    statuses = []
+    world.gh.routes[("POST", f"{R}/statuses/{world.sha}")] = lambda q, d: (statuses.append(d), (201, d))[1]
+    world.svc.settings.commit_status = True
+    minted = []
+    real_creds = service_mod.job_credentials
+
+    def spy(*a, **k):
+        minted.append(True)
+        return real_creds(*a, **k)
+
+    monkeypatch.setattr(service_mod, "job_credentials", spy)
+    real_policy = Engine.policy_check
+    monkeypatch.setattr(Engine, "policy_check", lambda self: ["roles/x.yml:1: `check_mode: false` outside ..."])
+    world.deliver("pull_request", world.pr_event())
+    [plan] = world.drain()
+    assert not plan["ok"] and set(plan["inventories"]) == {"homelab", "edge", "lab"}
+    assert all(not o["ok"] and o["reasons"][0] == "policy check failed:" for o in plan["inventories"].values())
+    assert minted == []
+    assert world.locks.get("homelab").holder == 7
+    assert world.locks.get("edge").holder == 99
+    assert world.locks.get("lab") is None
+    bodies = [c["body"] for c in world.comments]
+    assert all(any("policy check failed" in b and f"`{inv}`" in b for b in bodies) for inv in ("homelab", "edge", "lab"))
+    refused = [(s["context"], s["state"], s["description"]) for s in statuses]
+    assert ("ferry/plan: homelab", "failure", "plan refused") in refused
+    assert ("ferry/plan: edge", "failure", "plan refused") in refused
+    assert ("ferry/plan: lab", "failure", "plan refused") in refused
+
+    # The free inventory can be planned by another PR; the other locks stay put.
+    monkeypatch.setattr(Engine, "policy_check", real_policy)
+    git(world.tmp / "remote.git", "update-ref", "refs/pull/2/head", world.sha)
+    world.gh.routes[("GET", f"{R}/pulls/2")] = lambda q, d: (200, pr_json(number=2, sha=world.sha))
+    world.gh.routes[("GET", f"{R}/pulls/2/files")] = [{"filename": "inventories/homelab/host_vars/ntp-1.yml"}]
+    world.comments2 = []
+    world.gh.routes[("GET", f"{R}/issues/2/comments")] = lambda q, d: (200, world.comments2)
+    world.gh.routes[("POST", f"{R}/issues/2/comments")] = lambda q, d: (
+        world.comments2.append({"id": 1, "user": {"login": "ferry-acme[bot]"}, "body": d["body"]}), (201, world.comments2[-1]))[1]
+    later = world.svc.run_job(Job("plan", 2, world.sha, "james", inventory="lab"))
+    assert later["ok"], later
+    assert world.locks.get("lab").holder == 2
+    assert world.locks.get("homelab").holder == 7
+    assert world.locks.get("edge").holder == 99
+    assert minted  # a normal plan still fetches credentials
