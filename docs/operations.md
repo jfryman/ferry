@@ -145,6 +145,8 @@ the volume too; ferry never prunes it.
 | `ferry_jobs_total` | counter | `action` (plan, apply, unlock, drift, catchup), `result` (ok, failed, refused, skipped, error) |
 | `ferry_jobs_by_trigger_total` | counter | `trigger` (webhook, schedule, cli), `action`, `result` |
 | `ferry_job_duration_seconds` | histogram | `action` |
+| `ferry_drift_run_seconds` | gauge | `inventory` (from `ferry.yaml` on the default branch): how long the last drift run took |
+| `ferry_job_timeout_seconds` | gauge | the limit for one Ansible run (`FERRY_JOB_TIMEOUT_MINUTES`); absent without one |
 | `ferry_jobs_queued_total` | counter | `action` |
 | `ferry_webhook_rejected_total` | counter | `reason` |
 | `ferry_last_job_timestamp_seconds` | gauge | `action` |
@@ -252,6 +254,9 @@ ferry_enabled{switch="apply"} == 0
 
 # a host has drifted from the default branch
 ansible_drift_changed_tasks > 0
+
+# a drift run gets near the time limit; applies run the same playbook and take a little longer
+ferry_drift_run_seconds / on (instance) group_left ferry_job_timeout_seconds > 0.85
 
 # the drift check has not run on a host for two days
 time() - ansible_drift_last_run_timestamp_seconds > 172800

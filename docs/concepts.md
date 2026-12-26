@@ -327,8 +327,10 @@ ferry scope roles/chrony/tasks/main.yml inventory/host_vars/web1.yml
 
 A drift run is check mode over every host of an inventory at the default branch. ferry then writes
 one file, `ansible_drift.prom`, into each host's node_exporter textfile directory. That is its only
-write during a drift run. Unreachable and blocked hosts are skipped, so their file goes stale,
-which is the signal that the check did not run there.
+write during a drift run. Unreachable, blocked and deferred hosts are skipped, so their file goes stale,
+which is the signal that the check did not run there. A run that is killed at the
+[time limit](configuration.md#core) writes to no host at all, for the same reason: it doesn't know what
+it didn't get to. The job is then `failed`, as it is when ferry can't write a host's file.
 
 | Metric | Meaning |
 |---|---|

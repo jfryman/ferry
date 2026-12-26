@@ -4,6 +4,28 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Fixed
+
+- **A drift run killed at the time limit no longer looks like "no drift".** ferry wrote `0` changed tasks
+  and a fresh time to every host it had reached, and called the job `ok`. Now it writes nothing, so the
+  hosts' files go stale, the hosts are `unfinished` and the job is `failed`. The same goes for a run in
+  which Ansible itself died.
+- **A drift report that can't be written is no longer silent.** The log and the job's result name the hosts
+  under `unreported`, and the job is `failed`. `ferry drift` in CI exits 1 in that case; it used to exit 0.
+  A host that a guard defers or blocks is not a failure, and ferry no longer tries to write there.
+- **A scheduled drift job is `failed` when the check failed on a host or couldn't reach one**, as the
+  documentation says and as `ferry drift` always exited. Until now the job was `ok` whatever happened. If
+  you alert on `ferry_jobs_total{result="failed"}`, it now counts such drift runs.
+- **The drift report works on hosts where root's group isn't `root`** (macOS, the BSDs). ferry no longer
+  names a group.
+
+### Added
+
+- `drift.textfile_dir` may use the host's own variables, for an inventory whose hosts keep node_exporter's
+  textfile directory in different places. It always did; now it is documented and tested.
+- Metrics `ferry_drift_run_seconds{inventory}` and `ferry_job_timeout_seconds`, to warn before a run reaches
+  the limit. An example alert is in [docs/operations.md](docs/operations.md#alerts).
+
 ## [0.18.1] - 2026-12-25
 
 Fixes only. Nothing to change when you upgrade from 0.18.0: no new setting, and plans made by 0.18.0

@@ -16,7 +16,8 @@
     - name: Write the drift textfile
       ansible.builtin.copy:
         content: "{{ ferry_drift_metrics[inventory_hostname] }}"
+        # ferry_textfile_dir (drift.textfile_dir) may use the host's own variables: not every host in an
+        # inventory keeps the directory in the same place. No `group`: root's group isn't called root everywhere.
         dest: "{{ ferry_textfile_dir }}/{{ ferry_textfile_name }}"
         owner: root
-        group: root
         mode: "0644"

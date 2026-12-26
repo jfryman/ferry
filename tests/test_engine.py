@@ -258,6 +258,81 @@ def test_drift_writes_metrics_for_reachable_hosts_only(env, tmp_path):
     assert 'ansible_drift_host_state{inventory="homelab",host="voron",state="blocked"} 1' in prom
 
 
+def cut_run():
+    """What the time limit leaves behind: results up to the kill, no final stats."""
+    return ([ev_result("dns-1", "chrony.conf", "changed"), ev_result("ntp-1", "Gathering Facts", "ok"),
+             ev_result("adsb-1", "Gathering Facts", "unreachable", msg="ssh: timeout")], -9)
+
+
+def test_a_cut_drift_run_is_not_reported_as_no_drift(env, tmp_path):
+    cfg, vcs, locks, clock, make = env
+    eng, runner = make(cut_run())
+    out = eng.drift("abc123def456", out_dir=tmp_path / "out")
+    assert len(runner.requests) == 1  # no host gets a fresh "0 changed": its file goes stale instead
+    assert not out.ok and out.extra["finished"] is False
+    assert {n: h["state"] for n, h in out.extra["hosts"].items()} == {
+        "dns-1": "unfinished", "ntp-1": "unfinished", "adsb-1": "unreachable"}
+    assert out.extra["unreported"] == ["adsb-1", "dns-1", "ntp-1"]
+    prom = (tmp_path / "out/drift.prom").read_text()
+    assert 'host="dns-1",state="unfinished"} 1' in prom and "ansible_drift_changed_tasks{" not in prom
+
+
+def test_a_drift_report_that_fails_on_a_host_names_it_and_is_not_ok(env):
+    cfg, vcs, locks, clock, make = env
+    check = ([ev_stats(**{"dns-1": stats(ok=9), "ntp-1": stats(ok=9)})], 0)
+    report = ([ev_result("ntp-1", "Write the drift textfile", "failed", msg="Destination directory does not exist"),
+               ev_stats(**{"dns-1": stats(ok=1, changed=1), "ntp-1": stats(failures=1)})], 2)
+    out = make(check, report)[0].drift("abc123def456")
+    assert not out.ok
+    assert out.extra["unreported"] == ["ntp-1"] and out.extra["report_rc"] == 2
+
+
+def test_a_busy_host_is_left_alone_and_is_no_failed_drift_run(env):
+    cfg, vcs, locks, clock, make = env
+    import json
+    busy = json.dumps({**json.loads(ev_result("voron", "guard", "failed", msg="busy")),
+                       "defer": {"reasons": ["printing"], "until": None}})
+    check = ([busy, ev_stats(**{"dns-1": stats(ok=9), "ntp-1": stats(ok=9), "voron": stats(failures=1)})], 2)
+    # ntp-1 got busy between the check and the report: its guard refuses there.
+    late = ([ev_result("ntp-1", "guard", "failed", msg="FERRY_HOST_BUSY: printing"),
+             ev_stats(**{"dns-1": stats(ok=1, changed=1), "ntp-1": stats(failures=1)})], 2)
+    eng, runner = make(check, late)
+    out = eng.drift("abc123def456")
+    assert runner.requests[1].limit == "dns-1,ntp-1"
+    assert out.ok and out.extra["unreported"] == ["ntp-1", "voron"]
+
+
+def test_the_drift_report_goes_where_each_host_keeps_it(tmp_path):
+    """drift.textfile_dir may use the host's own variables (real ansible, check mode, two local hosts)."""
+    import json
+    from ferry.engine import PLAYBOOK_DIR
+    from ferry.runner import AnsibleRunner, RunRequest
+    for d in ("one", "two"):
+        (tmp_path / d).mkdir()
+    (tmp_path / "hosts.yml").write_text(
+        "all:\n  vars: {ansible_connection: local, ansible_python_interpreter: '{{ ansible_playbook_python }}'}\n"
+        f"  hosts:\n    a: {{}}\n    b: {{textfiles: {tmp_path}/two}}\n")
+    (tmp_path / "vars.json").write_text(json.dumps({
+        "ferry_report_hosts": "a,b", "ferry_drift_metrics": {"a": "a 1\n", "b": "b 1\n"},
+        "ferry_textfile_dir": "{{ textfiles | default('%s/one') }}" % tmp_path,
+        "ferry_textfile_name": "drift.prom", "ferry_report_pre_role": "", "ferry_report_become": False}))
+    run = AnsibleRunner(tmp_path, "FERRY_HOST_BUSY").run(RunRequest(
+        str(PLAYBOOK_DIR / "drift_report.yml"), "hosts.yml", "a,b", check=True, diff=False,
+        extra_vars_file=str(tmp_path / "vars.json")))
+    assert run.rc == 0, run.log_tail
+    assert {c.host: c.target for c in run.changes} == {
+        "a": f"{tmp_path}/one/drift.prom", "b": f"{tmp_path}/two/drift.prom"}
+
+
+def test_the_drift_report_names_no_group():
+    """root's group is `wheel` on macOS and the BSDs: `group: root` fails there."""
+    import yaml
+    from ferry.engine import PLAYBOOK_DIR
+    [play] = yaml.safe_load((PLAYBOOK_DIR / "drift_report.yml").read_text())
+    [copy] = [t["ansible.builtin.copy"] for t in play["tasks"] if "ansible.builtin.copy" in t]
+    assert copy["owner"] == "root" and "group" not in copy
+
+
 # ---- #21: the lock fails closed; closed PRs aren't planned ------------------------------------
 
 from ferry.vcs.base import NotFound  # noqa: E402
