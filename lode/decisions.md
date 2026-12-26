@@ -52,6 +52,8 @@ plan with a blocked host is not clean (strict: re-plan when the printer is idle)
 No Pushgateway assumed. Managed hosts usually already run node_exporter, so ferry
 writes one textfile per host; staleness of that file is the "drift check didn't run" signal and
 needs no extra component. Cost: one write per host per drift run, skipped on blocked hosts.
+A run without its final stats (the time limit, a crash) writes nowhere: "0 changed" would be a claim about tasks
+it never got to, and staleness already says it. A failed write names its hosts and fails the job.
 
 ## Alert, don't remediate
 Drift raises alerts; auto-apply of main is not implemented (James to decide).

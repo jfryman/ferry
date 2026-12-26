@@ -617,6 +617,8 @@ class Service:
                 self.metrics.set("ferry_enabled", 1.0 if sw[k] else 0.0, switch=k)
         except Exception:  # never fail the endpoint
             log.exception("couldn't read the switches")
+        if self.settings.job_timeout_minutes > 0:
+            self.metrics.set("ferry_job_timeout_seconds", self.settings.job_timeout_minutes * 60)
         count = getattr(self.locks, "count", None)
         live = {"ferry_queue_depth": self.jobs.qsize}
         if count is not None:
@@ -1521,6 +1523,7 @@ class Service:
         host_env = host_key_env(known_hosts(cfg, main_dir)[0])
         env = {**self._collections(main_dir), **host_env}
         results = {}
+        oks = []
         for inv in cfg.inventories:
             held = self.locks.try_acquire(Lock(inv.name, "drift", sha, "schedule", self.clock()))
             if held:
@@ -1537,9 +1540,15 @@ class Service:
                     out = eng.drift(sha, inv.name, write_report=self.settings.drift_write_report,
                                     out_dir=self.workspace.root / "drift" / inv.name)
                     results[inv.name] = out.extra
+                    oks.append(out.ok)
+                    self.metrics.set("ferry_drift_run_seconds", out.extra["seconds"], inventory=inv.name)
+                    if out.extra["unreported"]:
+                        log.warning("drift of %s: no result written for %s%s", inv.name,
+                                    ", ".join(out.extra["unreported"]),
+                                    "" if out.extra["finished"] else " (the run did not finish)")
             finally:
                 self.locks.release(inv.name, "drift")
-        return {"ok": True, "sha": sha[:12], "drift": results}
+        return {"ok": all(oks), "sha": sha[:12], "drift": results}
 
     # ---- catch-up of deferred hosts (#154) --------------------------------------------------------
     # An apply that skipped hosts a guard deferred leaves them behind the change. ferry tracks them

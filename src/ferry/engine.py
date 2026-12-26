@@ -756,6 +756,7 @@ class Engine:
         """Check-mode run over every host at `sha` (main). Writes per-host metrics to each host's
         textfile collector (via ferry's drift_report playbook) and a combined .prom/.json locally."""
         inv = self.cfg.inventory(inventory)
+        started = self.clock()
         run = tracing.run(self.runner, RunRequest(self.cfg.playbook, inv.path, None, check=True, diff=True),
                           redact=self.red.text)
         now = self.clock()
@@ -763,9 +764,9 @@ class Engine:
         report_hosts = []
         summary = {}
         for name, h in sorted(run.hosts.items()):
-            summary[name] = {"state": h.state, "changed": h.changed, "failed": h.failed, "blocked": h.blocked}
-            if h.unreachable or h.blocked:
-                continue  # can't (or mustn't) write there; its textfile goes stale -> alert
+            summary[name] = {"state": drift_state(run, h), "changed": h.changed, "failed": h.failed, "blocked": h.blocked}
+            if h.unreachable or h.blocked or h.deferred or not run.finished:
+                continue  # can't (or mustn't) write there, or nothing to say; its textfile goes stale -> alert
             metrics[name] = drift_textfile(inv.name, sha, now, h.changed, h.failed)
             report_hosts.append(name)
         out = Path(out_dir) if out_dir else None
@@ -775,6 +776,8 @@ class Engine:
                                                         "hosts": summary}, indent=2, sort_keys=True))
             (out / "drift.prom").write_text(drift_combined(inv.name, sha, now, run))
         report_rc = None
+        lost = []  # hosts the report step failed on: a result exists, and nobody will see it
+        unreported = [n for n in summary if n not in report_hosts]
         if write_report and report_hosts:
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
                 json.dump({
@@ -792,11 +795,18 @@ class Engine:
                                                  extra_vars_file=vars_file,
                                                  extra_env={"ANSIBLE_ROLES_PATH": str(self.repo / self.cfg.scope.roles_dir)}))
                 report_rc = rep.rc
+                if report_rc != 0:
+                    states = {n: rep.hosts[n].state if n in rep.hosts and rep.finished else "failed" for n in report_hosts}
+                    unreported += [n for n, st in states.items() if st not in ("ok", "changed")]
+                    lost = [n for n, st in states.items() if st in ("failed", "unreachable")]  # busy by now is no fault
             finally:
                 Path(vars_file).unlink(missing_ok=True)
         drifted = [n for n, s in summary.items() if s["changed"]]
-        ok = run.rc in (0, 2) and not any(s["state"] in ("failed", "unreachable") for s in summary.values())
-        return Outcome(ok, "drift", run=run, extra={"drifted": drifted, "hosts": summary, "report_rc": report_rc})
+        ok = (run.rc in (0, 2) and run.finished and not lost
+              and not any(s["state"] in ("failed", "unreachable") for s in summary.values()))
+        return Outcome(ok, "drift", run=run, extra={
+            "drifted": drifted, "hosts": summary, "report_rc": report_rc, "finished": run.finished,
+            "unreported": sorted(unreported), "seconds": round(now - started, 1)})
 
 
 def matched_no_hosts(plan: dict) -> bool:
@@ -854,13 +864,21 @@ def drift_textfile(inventory: str, sha: str, now: float, changed: int, failed: i
     ])
 
 
+def drift_state(run: RunResult, h) -> str:
+    """A host's state after a drift run. A run without its final stats (killed at the time limit, or ansible
+    died) knows only the tasks it got to: what looks clean so far is "unfinished", not "no drift"."""
+    return h.state if run.finished or h.state not in ("ok", "changed") else "unfinished"
+
+
 def drift_combined(inventory: str, sha: str, now: float, run: RunResult) -> str:
     """All hosts in one file (CI artifact / Pushgateway-style consumers); labelled by host."""
     lines = [
         "# TYPE ansible_drift_host_state gauge",
     ]
     for name, h in sorted(run.hosts.items()):
-        lines.append(f'ansible_drift_host_state{{inventory="{inventory}",host="{name}",state="{h.state}"}} 1')
+        lines.append(f'ansible_drift_host_state{{inventory="{inventory}",host="{name}",state="{drift_state(run, h)}"}} 1')
+        if not run.finished:
+            continue  # the count comes with the stats: a cut run has none, and 0 would say "no drift"
         lines.append(f'ansible_drift_changed_tasks{{inventory="{inventory}",host="{name}"}} {h.changed}')
     lines.append(f'ansible_drift_run_timestamp_seconds{{inventory="{inventory}",commit="{sha[:12]}"}} {now:.0f}')
     return "\n".join(lines) + "\n"

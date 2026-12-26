@@ -20,6 +20,8 @@ HELP = {
     "ferry_jobs_by_trigger_total": ("counter", "Finished jobs by trigger (webhook, schedule, cli)."),
     "ferry_jobs_total": ("counter", "Jobs finished, by action and result (ok, failed, refused, skipped, error)."),
     "ferry_job_duration_seconds": ("histogram", "How long finished jobs took, by action."),
+    "ferry_drift_run_seconds": ("gauge", "How long the last drift run of each inventory took."),
+    "ferry_job_timeout_seconds": ("gauge", "The limit for one Ansible run (FERRY_JOB_TIMEOUT_MINUTES); absent without one."),
     "ferry_jobs_queued_total": ("counter", "Jobs queued from webhooks and the drift schedule, by action."),
     "ferry_rebases_total": ("counter", "Changes ferry rebased onto their base (apply.auto_rebase)."),
     "ferry_webhook_rejected_total": ("counter", "Webhook deliveries refused, by reason."),

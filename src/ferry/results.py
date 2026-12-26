@@ -67,6 +67,12 @@ class RunResult:
     timeline: list[dict] = field(default_factory=list)
 
     @property
+    def finished(self) -> bool:
+        """Ansible got to its final stats. False when the run was killed (the job timeout) or died: then the
+        per-host counts are those of the tasks it got to, and `changed` (taken from the stats) is 0."""
+        return any(ev.get("type") == "stats" for ev in self.events)
+
+    @property
     def clean(self) -> bool:
         """No host failed, was unreachable or was blocked, and ansible itself exited cleanly. A deferred
         host (#154) keeps the run clean: apply skips it and a later plan picks it up."""
