@@ -247,11 +247,12 @@ def test_drift_writes_metrics_for_reachable_hosts_only(env, tmp_path):
         ev_stats(**{"dns-1": stats(changed=1), "voron": stats(failures=1), "adsb-1": stats(unreachable=1),
                     "ntp-1": stats(ok=9)}),
     ], 2)
-    eng, runner = make(check, ([ev_stats()], 0))
+    eng, runner = make(check, ([], 0, "      hosts (4):\n        dns-1\n        voron\n        adsb-1\n        ntp-1\n"),
+                       ([ev_stats()], 0))
     out = eng.drift("abc123def456", out_dir=tmp_path / "out")
     assert out.extra["drifted"] == ["dns-1"]
     assert not out.ok  # adsb-1 unreachable
-    report = runner.requests[1]
+    report = runner.requests[2]
     assert report.check is False and report.limit == "dns-1,ntp-1"
     assert report.playbook.endswith("drift_report.yml")
     prom = (tmp_path / "out/drift.prom").read_text()

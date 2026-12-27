@@ -20,3 +20,7 @@
 - **Expected**: the roles/hosts/groups the change's files touch (`Scope.roles/hosts/groups`), or the PR description's `ferry-expect:` line, which replaces each key it names and can narrow `classes`.
 - **Unexpected**: failed/unreachable/blocked; outside the expected classes; not from this change (drift, side effects); divergent (differs from the class majority); gap (missing on class peers). Ranked in that order.
 - **Cohort**: hosts of one class with identical plans (same changes, same variants, same state).
+
+After a failed drift run, Ferry lists the playbook's intended hosts without
+running tasks. Hosts absent from the result are marked `not_reached`, without
+a new per-host drift timestamp. If listing fails, coverage is `unknown`.
