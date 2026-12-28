@@ -3,9 +3,9 @@
 
 Why: leases need a winner that knows it won, even when the PUT reply disappears.
 Who: maintainers, with Docker and this repository's test environment.
-Usage: python deploy/local/s3-client-lab.py --harness-directory /path/to/harness
+Usage: python deploy/local/s3-client-lab.py --ceph
        python deploy/local/s3-client-lab.py --mutations
-The harness directory contains start-ceph.sh and lossy_proxy.py. Changes: creates
+Its helpers are in s3/: start-ceph.sh and lossy_proxy.py. Changes: creates
 one disposable local Ceph container and random test keys, then removes it. Races
 run inside that container, without published ports. Reads no credential files.
 Lossy runs also inject one bounded read-back outage per writer after a dropped
@@ -206,7 +206,7 @@ def run_ceph(harness, rounds):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--harness-directory", type=Path)
+    parser.add_argument("--ceph", action="store_true")
     parser.add_argument("--rounds", type=int, default=200)
     parser.add_argument("--mutations", action="store_true")
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
@@ -215,10 +215,10 @@ def main():
         run_mutations()
     elif args.inside and args.rounds > 0:
         run_inside(args.rounds)
-    elif args.harness_directory and args.rounds > 0:
-        run_ceph(args.harness_directory, args.rounds)
+    elif args.ceph and args.rounds > 0:
+        run_ceph(Path(__file__).resolve().parent / "s3", args.rounds)
     else:
-        parser.error("give --harness-directory or --mutations")
+        parser.error("give --ceph or --mutations")
 
 
 if __name__ == "__main__":
