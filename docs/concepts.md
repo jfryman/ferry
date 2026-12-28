@@ -281,7 +281,7 @@ of them lets anything change a host that wasn't approved on that exact diff.
 
 - **`auto_pass_unchanged`**: a plan that changes nothing has nothing to apply. When the newest plan
   of the head is clean, covers the whole project (no `--limit`, `--tags` or `--skip-tags`), reached
-  at least one host, reported 0 changed and 0 failed tasks, and the head was neither behind its base
+  at least one host, reported 0 changed and 0 failed tasks and no deferred hosts, and the head was neither behind its base
   nor moved on while it ran, ferry counts that project as nothing to apply ("no changes, nothing
   to apply (auto)") and a bare `/ferry apply` skips it. The inventory status succeeds only when
   every affected project is complete. Nothing runs. A named

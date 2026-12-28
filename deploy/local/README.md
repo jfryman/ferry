@@ -117,6 +117,8 @@ Each `lab.sh` command delivers what GitHub would, then waits for ferry's job and
     rerun `up.sh` before scenarios that assume the legacy single-playbook workflow. It does not
     verify multi-inventory order, failure interruption, manual-only projects, drift or catch-up.
 
+11. **`lab.sh restart`**: kills ferry with SIGKILL and starts it again (#194, #197): after an apply's result was posted (it stays, with its status and history), in the middle of an apply ("may have stopped part-way"), and it makes the state file unwritable before an apply starts (nothing runs, and the PR says so) and while one runs (the result says that it wasn't saved, also after a restart).
+
 ## Finding from the first run (fixed in this PR)
 
 **SSH connection sharing leaked across jobs.** With Ansible's default ControlPath (`~/.ansible/cp`) and `ControlPersist`, the next job reused the previous job's still-open master connection. `sshlog` showed **one** certificate login for three jobs: jobs 2 and 3 ran under job 1's certificate after its credentials were deleted, and sshd's log attributed them wrongly. Now each job's ControlPath lives in its own temporary directory (`ANSIBLE_SSH_CONTROL_PATH_DIR`), and the check shows one login and one certificate serial per job:

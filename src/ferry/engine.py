@@ -72,6 +72,7 @@ class Engine:
         config_from_default_branch: bool = False,
         audit=None,
         live=None,
+        stamp=None,
     ):
         self.cfg = cfg
         self.repo = Path(repo_dir)
@@ -100,6 +101,9 @@ class Engine:
         # #156: starts a run's live page (service.JobLive: `begin(**kw) -> live.LiveRun`), or None. Only
         # with an audit sink: the live page becomes the run's audit record.
         self.live = live
+        # #194: `stamp(inventory, ok) -> dict`, what the driver adds to a result's signed marker to know
+        # it again after a restart (the job it belongs to), or None.
+        self.stamp = stamp
 
     # ---- helpers -------------------------------------------------------------------------------
 
@@ -177,6 +181,10 @@ class Engine:
         explicit = report_mod.parse_expect(getattr(cr, "description", "") or "") if cr is not None else None
         return report_mod.expect_dict(report_mod.expectation(sc, explicit)) | ({"groups": ["all"]} if sc is None and
                                                                                  explicit is None else {})
+
+    def _stamp(self, meta: dict, ok: bool) -> None:
+        if self.stamp is not None:
+            meta.update(self.stamp(meta["inventory"], ok))
 
     def _post(self, cr_id: int, body: str) -> None:
         if self.vcs is not None:
@@ -648,6 +656,7 @@ class Engine:
             else:
                 base = sorted(sc.patterns) if (sc.patterns and not sc.everything) else ["all"]
             meta["apply_limit"] = ",".join(base + [f"!{h}" for h in sorted(run.deferred)])
+        self._stamp(meta, run.clean)
         body = render.plan_comment(inv.name, sha, sc, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
                                    warnings=warnings, marker_key=self.marker_key, excluded=excluded,
                                    trace_id=tracing.trace_id(), **self._apply_how(),
@@ -657,6 +666,7 @@ class Engine:
 
     def _noop_plan(self, cr_id: int, inventory: str, sha: str, sc, meta: dict, warnings: list[str]) -> Outcome:
         meta["clean"] = True
+        self._stamp(meta, True)
         body = render.plan_comment(inventory, sha, sc, None, meta, self.red, self.cfg.max_comment_chars, self.job_url,
                                    warnings=warnings, marker_key=self.marker_key, trace_id=tracing.trace_id(),
                                    **self._apply_how())
@@ -824,7 +834,10 @@ class Engine:
         return self._refuse("apply", cr_id, inv.name, sha, reasons) if reasons else None
 
     def apply(self, cr_id: int, sha: str, user: str, inventory: str | None = None,
-              expected_plan: dict | None = None, playbook: str | None = None) -> Outcome:
+              expected_plan: dict | None = None, playbook: str | None = None, ran=None) -> Outcome:
+        """`ran(outcome)`: called once Ansible has run, before the result is posted (#194), so what the
+        driver keeps of an apply is saved by the time its comment says that it is done. It returns None, or
+        the hosts it couldn't save: then the result says so, and the outcome isn't ok."""
         assert self.vcs is not None
         inv = self.cfg.inventory(inventory)
         try:
@@ -862,11 +875,11 @@ class Engine:
         live = self._live_begin("apply", cr_id, inv.name, sha, user, run_limit, expect,
                                 plan_run=(plan.get("audit") or {}).get("id"))
         try:
-            return self._apply_run(cr_id, inv, sha, user, plan, run_limit, live)
+            return self._apply_run(cr_id, inv, sha, user, plan, run_limit, live, ran)
         finally:
             self._live_close(live)
 
-    def _apply_run(self, cr_id, inv, sha, user, plan, run_limit, live) -> Outcome:
+    def _apply_run(self, cr_id, inv, sha, user, plan, run_limit, live, ran=None) -> Outcome:
         if self.cfg.playbooks:
             # Persist uncertainty before the runner can mutate anything. An interrupted retry
             # must invalidate an older success, even when no final result can be posted.
@@ -897,12 +910,18 @@ class Engine:
             cr, sc = None, None
         extra = (self._report("apply", cr, inv.name, sha, sc, run, user, meta, cr_id, live=live)
                  if cr is not None or self.audit is not None else {})
-        body = render.apply_comment(inv.name, sha, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
-                                    marker_key=self.marker_key, trace_id=tracing.trace_id(), scope=sc, **extra)
-        self._post(cr_id, body)
         rep = extra.get("rep")
-        return Outcome(run.clean, "apply", run=run, note_body=body, extra=meta,
-                       expect=report_mod.expect_dict(rep.expect) if rep is not None else None)
+        out = Outcome(run.clean, "apply", run=run, extra=meta,
+                      expect=report_mod.expect_dict(rep.expect) if rep is not None else None)
+        unsaved = ran(out) if ran is not None else None
+        if unsaved is not None:
+            meta["unsaved"], out.ok = unsaved, False
+        self._stamp(meta, out.ok)
+        out.note_body = render.apply_comment(
+            inv.name, sha, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
+            marker_key=self.marker_key, trace_id=tracing.trace_id(), scope=sc, **extra)
+        self._post(cr_id, out.note_body)
+        return out
 
     def catchup(self, sha: str, inventory: str, hosts: list[str], *, check: bool, change: int | None = None,
                 catchup_of: str | None = None, user: str = "ferry catch-up",
@@ -1010,12 +1029,13 @@ def matched_no_hosts(plan: dict) -> bool:
 
 
 def unchanged(plan: dict) -> bool:
-    """apply.auto_pass_unchanged: a clean check-mode run of the whole change (no --limit, --tags,
-    --skip-tags) that reached at least one host, changed nothing and failed nothing, of a head that
-    wasn't behind its base (or unknown). Applying it would change nothing on any host."""
+    """apply.auto_pass_unchanged: a clean check-mode run of the whole change (no --limit, --tags or
+    --skip-tags) that reached at least one host, changed nothing, failed nothing and was deferred by none, of
+    a head that wasn't behind its base (or unknown). Applying it would change nothing on any host."""
     if not plan.get("clean") or plan.get("noop"):
         return False
-    if any(k in plan for k in ("user_limit", "run_limit", "tags", "skip_tags", "behind")):
+    # What a deferred host would change isn't known, and only an apply notes it for catch-up (#154).
+    if plan.get("deferred") or any(k in plan for k in ("user_limit", "run_limit", "tags", "skip_tags", "behind")):
         return False
     counts = plan.get("counts")
     if not isinstance(counts, dict):

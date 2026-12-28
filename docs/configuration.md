@@ -151,7 +151,7 @@ Each entry in `inventories`:
 | `require_up_to_date` | `true` | Refuse to apply a change that is behind its base branch |
 | `require_inventory` | `false` | With several inventories, refuse a bare apply. Each inventory must be named. Not needed for an inventory whose plan matched no hosts: a bare apply skips it. |
 | `run_allowed` | `[]` | Subjects or groups that may use [`ferry run`](run.md#authorization) on an inventory. Empty refuses all. |
-| `auto_pass_unchanged` | `false` | A qualifying clean unchanged plan counts its project as nothing to apply ("no changes, nothing to apply (auto)"), and bare apply skips it. The inventory status succeeds only when every affected project is complete. Only a whole-project plan (no `--limit`, `--tags` or `--skip-tags`) that reached at least one host, with 0 changed and 0 failed tasks, of a head that is still the head and not behind its base. See [Fewer round trips](concepts.md#fewer-round-trips). |
+| `auto_pass_unchanged` | `false` | A qualifying clean unchanged plan counts its project as nothing to apply ("no changes, nothing to apply (auto)"), and bare apply skips it. The inventory status succeeds only when every affected project is complete. Only a whole-project plan (no `--limit`, `--tags` or `--skip-tags`) that reached at least one host, with 0 changed and 0 failed tasks and no deferred hosts, of a head that is still the head and not behind its base. See [Fewer round trips](concepts.md#fewer-round-trips). |
 | `auto_rebase` | `false` | GitLab: a change behind its base is rebased with GitLab's rebase API instead of being refused or planned stale. This rewrites the branch's commits; ferry does not run a local force-push. The new head is planned again by its push event. A conflicting rebase falls back to the usual refusal. Top level only. |
 | `keep_approval_on_same_diff` | `false` | GitLab: an approval of an earlier head still counts when the change's diff is unchanged since (a pure rebase): GitLab's patch-id and ferry's verbatim diff fingerprint must both match. Any change to the diff needs a fresh approval. Top level only. |
 
@@ -213,7 +213,7 @@ Each entry in `inventories`:
 | `FERRY_DEFAULT_BRANCH` | GitHub: `main`. GitLab: the project's default branch. | The branch `ferry.yaml` is read from; explicitly required in run-only mode (set the actual default branch) |
 | `FERRY_SSH_USER` | unset | The remote user for Ansible, for example `root` |
 | `FERRY_STARTUP_ATTEMPTS` | `8` | Attempts to reach the code host at start, with backoff |
-| `FERRY_JOB_HISTORY` | `200` | Finished jobs kept for `GET /jobs` |
+| `FERRY_JOB_HISTORY` | `200` | Finished jobs kept for `GET /jobs`. Jobs that wait or run are always kept |
 | `FERRY_JOB_TIMEOUT_MINUTES` | `0` (no limit) | Kill a plan, apply or drift run after this long |
 | `FERRY_DRIFT_INTERVAL_HOURS` | `0` (disabled) | Run drift this often |
 | `FERRY_CATCHUP_INTERVAL_MINUTES` | `15` | Re-check [deferred hosts](concepts.md#deferred-hosts) waiting for catch-up this often when they gave no ETA; `0` stops re-checks (they stay pending and become overdue) |
