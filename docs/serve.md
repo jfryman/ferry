@@ -246,8 +246,10 @@ saves it and runs it after the restart, before other jobs. It first reads the ch
 reopened in the meantime keeps its locks. So does one that can't be read, until it can: ferry asks again
 every minute. Locks that another change holds by then are never touched.
 
-No lock is freed while a plan or apply from before the restart may still be going on the hosts: it is the
-lock that keeps an operator's run away from them. With an executor (`FERRY_EXECUTOR_SOCKET`) ferry waits
+Neither this unlock nor `/ferry unlock` frees a lock while a plan or apply from before the restart may still be
+going on the hosts: it is the lock that keeps an operator's run away from them. Three other ways don't wait for
+that yet: another change's plan that takes over the lock of a closed one, catch-up that does the same, and the
+new plan of a reopened change that reaches no host. With an executor (`FERRY_EXECUTOR_SOCKET`) ferry waits
 until the executor is idle, also for a change that is closed after the restart, and refuses `/ferry unlock`
 until then. Without one it can't tell. The lock then stays, and the service log names the change and the
 inventory: see [Release a stuck lock](operations.md#release-a-stuck-lock).
