@@ -2818,8 +2818,8 @@ def make_handler(service: Service, max_body: int | None = None):
 
 NO_RESULT = "ferry didn't report a result; check the service log."
 # On a job's page after a restart (#198): while the change can't be read or told, and when only the page is behind.
-CHECKING = ("ferry restarted, and can't read yet how this job ended, or can't tell the change. Until then its comment "
-            "may be out of date. ferry tries again every minute.")
+CHECKING = ("ferry restarted, and can't read yet how this job ended, or can't tell the change. It tries again every "
+            "minute.")
 PAGE_LOST = "ferry stopped before it saved the end of this page. The comment on the change says how the job ended."
 STANDBY = "another ferry owns the state file, try again later"
 STOPPING = "ferry is stopping, try again later"

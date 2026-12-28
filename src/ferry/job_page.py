@@ -285,7 +285,7 @@ def _now_line(page: JobPage) -> str:
             return "It never started."
         return f"took {_e(duration(s['ended'] - s['started']))}"
     if s["held"]:
-        return _e(s["held"][1])
+        return "Its comment may be out of date."
     if s["started"] is None:
         running, waiting = page.ahead
         if not running + waiting:
@@ -334,7 +334,7 @@ def render_body(page: JobPage) -> str:
     """What stands under the bar: the reason it ended, the inventories, the steps so far."""
     s = page.state
     parts = ["<div id=job>"]
-    parts += [f"<div class=card>{_md(text)}</div>" for text in (s["reason"], s["note"]) if text]
+    parts += [f"<div class=card>{_md(text)}</div>" for text in ((s["held"] or ["", ""])[1], s["reason"], s["note"]) if text]
     if len(s["invs"]) == 1:
         [i] = s["invs"]
         if i["reasons"]:

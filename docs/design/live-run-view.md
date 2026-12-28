@@ -298,7 +298,8 @@ page as soon as there is one. The run id is still handed out late, so the first 
 run's page only. See [audit pages](../audit.md#from-the-first-comment-on-the-jobs-page).
 Pictures: [waiting](job-page/waiting.png), [preparing](job-page/preparing.png),
 [refused](job-page/refused.png), [several inventories](job-page/overview.png),
-[cut off by a restart](job-page/interrupted.png).
+[cut off by a restart](job-page/interrupted.png), [change not read yet after one](job-page/checking.png),
+[applied, but not all saved](job-page/unsaved.png).
 
 0.17.0 follows this design, with these differences:
 
