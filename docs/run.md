@@ -402,3 +402,12 @@ system/user known-hosts behavior. `--no-host-key-checking` cannot override confi
 the CLI refuses before launching Ansible (a short-lived certificate may already be issued).
 Upgrade the service to API 5 (`run.known_hosts`) before using this CLI; base runs also require
 that feature so an old service cannot silently omit a configured trust policy.
+
+### Missing finish report
+
+If an active operator apply's lease expires without a finish report, the service records a durable
+inventory block before releasing the ordinary lock. New `ferry run --apply`, comment applies and
+catch-up refuse before credentials; check-mode requests remain available. A failed explicit finish
+report is not a missing report and does not itself create a block. Release requires host checks and
+a human's `/ferry release INVENTORY REASON` comment, after the recorded certificate expiry;
+see [the recovery runbook](operations.md#inventory-blocked-after-a-cut-off-apply).

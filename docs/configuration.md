@@ -388,3 +388,16 @@ GitLab token files retain their existing per-request reread behavior. Transport/
 use `FERRY_STARTUP_ATTEMPTS`; auth/permission and configuration failures are fatal.
 Memory-only values are included in service output/error redaction; upstream startup error bodies
 are withheld. Grant the workload role read access only to the required KV v2 data paths.
+
+### Cut-off inventory blocks
+
+The service records each apply's `FERRY_JOB_TIMEOUT_MINUTES` deadline before dispatch. A cut-off
+apply creates a durable block independent of `FERRY_JOB_HISTORY` and inventory locks. No new
+setting disables this gate. Without a recorded positive limit, comment release is refused;
+changing the setting later does not bound the earlier run. Operator applies use their recorded
+certificate expiry as the conservative release deadline after a missing finish report.
+
+`GET /jobs` adds `inventory_blocks` (inventory, run id, job, time). `GET /metrics` adds the
+unlabelled `ferry_inventory_blocks` gauge. `/ferry release INVENTORY REASON` requires an open
+change, a non-bot account with live apply access, and the trusted inventory's
+`apply.allowed_users`, when set. See [recovery](operations.md#inventory-blocked-after-a-cut-off-apply).

@@ -4,6 +4,16 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Security
+
+- **Cut-off applies quarantine their inventory**: service applies killed at the job limit or found
+  unfinished after restart now block further comment, catch-up and operator applies before credentials.
+  The block survives unlocks, change closure and history pruning. A human with inventory apply access
+  must check the hosts and use `/ferry release INVENTORY REASON` after the recorded limit; an exact
+  signed clean late result may also clear it. Expired operator apply leases block too. Older unfinished
+  applies without a recorded limit require reviewed offline recovery. Upgrade the service and executor
+  together. See [the recovery runbook](docs/operations.md#inventory-blocked-after-a-cut-off-apply).
+
 ### Fixed
 
 - **A restart no longer writes over a result that was already posted** (#194). If ferry was killed between

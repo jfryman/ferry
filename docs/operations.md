@@ -324,3 +324,46 @@ the code host to retry deliveries that arrive while it is down, and a manual red
 A job that is running gets to finish if the runtime's grace period is long enough, and the defaults
 usually are not: see [Stopping the service](serve.md#stopping-the-service). A job that was cut off does
 not resume.
+
+## Inventory blocked after a cut-off apply
+
+A killed-at-limit apply or an apply found unfinished after a restart may have left a task running
+on a remote host. ferry keeps a separate durable inventory block. Closing the change, `/ferry unlock`,
+restarting, or pruning job history does not remove it. Applies from comments, catch-up, and
+`ferry run --apply` refuse before credentials. Plans and scheduled drift remain available; check
+mode is not a sandbox. Losing storage access alone does not create a block or stop an existing apply.
+
+Before releasing, check the old controller/executor is stopped or has finished, and inspect the
+named hosts for child processes, active service operations, package-manager locks, and partial
+changes. Wait for the recorded job limit to pass; this waiting period alone is not proof that remote
+tasks ended. Then a human account with apply access for that inventory comments on **any open change**:
+
+```text
+/ferry release staging verified controller stopped and all remote tasks ended
+```
+
+The reason is required and recorded with the account, time, and cut-off run. Inventory
+`apply.allowed_users` applies. Bot accounts are refused. ferry sees the account, not whether a
+person or an agent is using it: an agent using a person's login is indistinguishable. Agents must
+not use this command. A verified clean late result for exactly the run, job, inventory and full
+commit clears the block automatically; failed or killed-at-limit results never do.
+
+With no recorded job limit (including older unfinished jobs), comment release is unavailable.
+Setting a new timeout does not put a bound on an old run. An administrator must stop the old
+controller/executor, verify the remote tasks have ended, and arrange reviewed offline state
+recovery. Do not delete the state file or treat an inventory unlock as recovery.
+
+An operator apply whose renewable lease expires without a finish report also blocks its inventory.
+Its recorded certificate expiry is the conservative release deadline; lease expiry or certificate
+expiry cannot recall a remote task. An explicit finish report is a client assertion, not execution
+attestation. A pending operator request that never returned credentials does not set a block.
+
+`GET /jobs` includes `inventory_blocks`, with inventory, run id, job and time only (no hosts or
+free-text reason on this unauthenticated endpoint). `ferry_inventory_blocks` is an unlabelled gauge
+counting active blocks. Private logs and the refusal comment identify the run and known hosts;
+unknown hosts are reported as unknown. Release records live in the state database independently
+of job-history retention. Preserve this database in backups.
+
+These blocks belong to `ferry serve`'s state. The standalone GitLab CI driver uses code-host tag
+locks, not this database, and does not gain cross-driver quarantine. Do not mix independent CI
+applies with a service-managed inventory.

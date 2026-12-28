@@ -1940,7 +1940,8 @@ def test_jobs_active_and_restart(world, http, monkeypatch, tmp_path):
     assert svc._enqueue(Job("drift"))[0] == 202
 
     def inspect(job):
-        assert snapshot() == {"jobs": [past], "active": [
+        assert snapshot() == {"jobs": [past], "inventory_blocks": [
+            {"inventory": "homelab", "run_id": f"legacy-job-{old}-homelab", "job": old, "at": NOW}], "active": [
             {"id": first.id, "action": "plan", "state": "running", "since": 120},
             {"id": None, "action": "drift", "state": "queued", "since": 110},
         ]}
