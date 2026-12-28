@@ -1,0 +1,263 @@
+"""Small S3 transport; conditional PUTs only, deliberately no DELETE operation.
+
+Call probe() before replace(). Each save carries a fresh metadata id, independent
+of its body or writer. Keep Undecided.save and pass it to retry() to resume that
+same save. An unresolved request must never be treated as a refusal. Every body
+must be unique (include a counter and writer): a repeated body can repeat an etag
+and make an old If-Match valid again; the transport cannot prevent that ABA case.
+
+This four-operation client avoids adding botocore to ferry's PyYAML runtime
+baseline and keeps save identity explicit instead of hiding writes behind SDK
+retries. The cost is maintaining our own signer; published AWS SigV4 fixtures
+check it. Credentials are supplied by the caller: no lookup or refresh happens
+here. Expired credentials (403) raise StoreError, or Undecided when reconciling a
+possibly completed write, never Written or Lost. Reads do not retry a 403.
+"""
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import http.client
+import ssl
+import time
+from urllib.parse import quote, urlsplit
+import uuid
+import xml.etree.ElementTree as ET
+
+
+class StoreError(RuntimeError):
+    """Sanitized transport or protocol failure."""
+
+
+class Undecided(StoreError):
+    """A write may have happened; retain save and resume with store.retry(save)."""
+
+    def __init__(self, save):
+        super().__init__("S3 write outcome undecided")
+        self.save = save
+
+
+@dataclass(frozen=True, repr=False)
+class Save:
+    """One immutable write, including its original condition and identity."""
+    key: str
+    body: bytes
+    condition: tuple
+    save_id: str
+
+
+@dataclass(frozen=True)
+class Written:
+    etag: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class Lost:
+    pass
+
+
+LOST = Lost()
+
+
+@dataclass(frozen=True)
+class Object:
+    body: bytes = field(repr=False)
+    etag: str = field(repr=False)
+
+
+def sign(method, path, query, headers, body, access, secret, region, stamp):
+    """Return SigV4 headers. Paths are already S3-encoded, never normalized."""
+    headers = {k.lower(): " ".join(v.split()) for k, v in headers.items()}
+    digest = hashlib.sha256(body).hexdigest()
+    headers["x-amz-date"] = stamp
+    headers["x-amz-content-sha256"] = digest
+    names = ";".join(sorted(headers))
+    canonical_headers = "".join(f"{k}:{headers[k]}\n" for k in sorted(headers))
+    canonical = "\n".join((method, path, query, canonical_headers, names, digest))
+    date = stamp[:8]
+    scope = f"{date}/{region}/s3/aws4_request"
+    message = "\n".join(("AWS4-HMAC-SHA256", stamp, scope,
+                          hashlib.sha256(canonical.encode()).hexdigest()))
+    key = ("AWS4" + secret).encode()
+    for value in (date, region, "s3", "aws4_request"):
+        key = hmac.new(key, value.encode(), hashlib.sha256).digest()
+    signature = hmac.new(key, message.encode(), hashlib.sha256).hexdigest()
+    headers["authorization"] = (f"AWS4-HMAC-SHA256 Credential={access}/{scope}, "
+                                f"SignedHeaders={names}, Signature={signature}")
+    return headers
+
+
+class S3Store:
+    def __init__(self, endpoint, bucket, access, secret, *, region="us-east-1",
+                 virtual_hosted=False, ca_file=None, connect_timeout=5, read_timeout=10):
+        # No implicit plaintext, URL credentials, query strings, or proxy redirects.
+        endpoint = endpoint if "://" in endpoint else "https://" + endpoint
+        parsed = urlsplit(endpoint)
+        if (parsed.scheme not in ("https", "http") or not parsed.hostname
+                or parsed.username or parsed.password or parsed.query or parsed.fragment
+                or parsed.path not in ("", "/") or not bucket
+                or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789.-" for c in bucket)
+                or connect_timeout <= 0 or read_timeout <= 0):
+            raise StoreError("invalid S3 configuration")
+        self.host = f"{bucket}.{parsed.hostname}" if virtual_hosted else parsed.hostname
+        self.port = parsed.port
+        self.base = "/" if virtual_hosted else "/" + bucket + "/"
+        self.tls = parsed.scheme == "https"
+        try:
+            self.context = ssl.create_default_context(cafile=ca_file) if self.tls else None
+        except (OSError, ValueError):
+            raise StoreError("S3 CA configuration failed") from None
+        self.access, self.secret, self.region = access, secret, region
+        self.connect_timeout, self.read_timeout = connect_timeout, read_timeout
+        self._quoted = None
+
+    def _request(self, method, key, body=b"", headers=None, query=None):
+        path = self.base + quote(key, safe="/-_.~")
+        query = "&".join(f"{quote(k, safe='-_.~')}={quote(v, safe='-_.~')}"
+                         for k, v in sorted((query or {}).items()))
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        if self.port is not None:
+            host += f":{self.port}"
+        headers = sign(method, path, query, {"host": host, **(headers or {})}, body,
+                       self.access, self.secret, self.region,
+                       datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+        connection = None
+        try:
+            if self.tls:
+                connection = http.client.HTTPSConnection(self.host, self.port,
+                    timeout=self.connect_timeout, context=self.context)
+            else:
+                connection = http.client.HTTPConnection(self.host, self.port,
+                    timeout=self.connect_timeout)
+            connection.connect()
+            connection.sock.settimeout(self.read_timeout)
+            connection.request(method, path + ("?" + query if query else ""), body, headers)
+            response = connection.getresponse()
+            data = response.read()  # IncompleteRead is an uncertainty, not a successful GET.
+            return response.status, dict(response.getheaders()), data
+        except (OSError, http.client.HTTPException, ValueError):
+            raise StoreError("S3 request failed") from None
+        finally:
+            if connection is not None:
+                connection.close()
+
+    def _read(self, key, query=None):
+        # Only reads are safe to repeat silently. A 4xx is always final.
+        for attempt in range(3):
+            try:
+                response = self._request("GET", key, query=query)
+                if response[0] < 500:
+                    return response
+            except StoreError:
+                pass
+            if attempt < 2:
+                time.sleep(0.05)
+        raise StoreError("S3 read retries exhausted")
+
+    def _get(self, key):
+        status, headers, body = self._read(key)
+        headers = {k.lower(): v for k, v in headers.items()}
+        if status == 404:
+            return None
+        if status != 200 or not headers.get("etag"):
+            raise StoreError("S3 read failed")
+        return Object(body, headers["etag"]), headers.get("x-amz-meta-ferry-save-id")
+
+    def get(self, key):
+        result = self._get(key)
+        return result[0] if result else None
+
+    def create(self, key, body):
+        return self._save(key, body, ("if-none-match", "*"))
+
+    def replace(self, key, body, etag):
+        if self._quoted is None:
+            raise StoreError("S3 conditional-write probe required")
+        bare = etag.strip('"')
+        match = f'"{bare}"' if self._quoted else bare
+        return self._save(key, body, ("if-match", match))
+
+    def _save(self, key, body, condition):
+        save = Save(key, body, condition, uuid.uuid4().hex)
+        return self._send(save)
+
+    def retry(self, save):
+        """Resume exactly one undecided save, reading before repeating its PUT."""
+        try:
+            observed = self._get(save.key)
+        except StoreError:
+            raise Undecided(save) from None
+        if observed and observed[1] == save.save_id:
+            return Written(observed[0].etag)
+        return self._send(save)
+
+    def _send(self, save):
+        headers = {save.condition[0]: save.condition[1], "x-amz-meta-ferry-save-id": save.save_id}
+        status = None
+        try:
+            status, response, _ = self._request("PUT", save.key, save.body, headers)
+        except StoreError:
+            pass  # The request may still be in flight; only its own id confirms it.
+        else:
+            response = {k.lower(): v for k, v in response.items()}
+            if status in (200, 201) and response.get("etag"):
+                return Written(response["etag"])
+            if status not in (200, 201, 409, 412) and status < 500:
+                raise StoreError("S3 write refused")
+        try:
+            observed = self._get(save.key)
+        except StoreError:
+            raise Undecided(save) from None
+        if observed and observed[1] == save.save_id:
+            return Written(observed[0].etag)
+        if status in (409, 412):
+            return LOST
+        # A read of an older version cannot prove an in-flight PUT was refused.
+        raise Undecided(save)
+
+    def probe(self, prefix=".ferry-probe/"):
+        """Prove both conditions on throwaway keys; leave them for lifecycle expiry."""
+        self._quoted = None
+        key = prefix + uuid.uuid4().hex
+        try:
+            first = self.create(key, b"probe-1")
+            if not isinstance(first, Written) or self.create(key, b"probe-2") != LOST:
+                raise StoreError("S3 probe: create condition not enforced")
+            for quoted in (True, False):
+                self._quoted = quoted
+                trial = self.replace(key, b"probe-3", first.etag)
+                if isinstance(trial, Written):
+                    wrong = self.replace(key, b"probe-4", "0" * 32)
+                    if wrong != LOST:
+                        raise StoreError("S3 probe: wrong etag not refused")
+                    return
+            raise StoreError("S3 probe: no supported If-Match form")
+        except StoreError:
+            self._quoted = None
+            raise StoreError("S3 conditional-write probe failed") from None
+
+    def list(self, prefix):
+        """Return keys from every ListObjectsV2 page; malformed pages fail closed."""
+        keys, token, seen = [], None, set()
+        while True:
+            query = {"list-type": "2", "prefix": prefix}
+            if token is not None:
+                query["continuation-token"] = token
+            status, _, body = self._read("", query=query)
+            if status != 200:
+                raise StoreError("S3 list failed")
+            try:
+                root = ET.fromstring(body)
+                ns = "{http://s3.amazonaws.com/doc/2006-03-01/}"
+                if root.tag != ns + "ListBucketResult":
+                    raise ValueError
+                keys.extend(item.findtext(ns + "Key") for item in root.findall(ns + "Contents"))
+                truncated = root.findtext(ns + "IsTruncated")
+                if truncated == "false" and all(isinstance(k, str) for k in keys):
+                    return keys
+                token = root.findtext(ns + "NextContinuationToken")
+                if truncated != "true" or not token or token in seen:
+                    raise ValueError
+                seen.add(token)
+            except (ET.ParseError, ValueError):
+                raise StoreError("S3 list response invalid") from None

@@ -1,0 +1,438 @@
+"""S3 transport contract, including servers that lie or lose write replies."""
+from contextlib import contextmanager
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
+import ssl
+import threading
+import time
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from ferry.s3store import LOST, S3Store, StoreError, Undecided, Written, sign
+
+
+@contextmanager
+def server():
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def answer(self, status, body=b"", headers=None, truncated=False):
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body) + int(truncated)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = True
+
+        def do_PUT(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            state["put_requests"].append((body, self.headers.get("x-amz-meta-ferry-save-id"),
+                                           self.headers.get("If-Match"), self.headers.get("If-None-Match")))
+            mode = state["modes"].pop(0) if state["modes"] else "normal"
+            if isinstance(mode, int):
+                return self.answer(mode)
+            if mode == "before":
+                self.close_connection = True
+                return
+            if mode == "timeout":
+                time.sleep(0.15)
+                self.close_connection = True
+                return
+            if mode == "5xx-before":
+                return self.answer(503)
+            old = state["objects"].get(self.path)
+            match = self.headers.get("If-Match")
+            refuse = bool(old and self.headers.get("If-None-Match") == "*")
+            expected = old[1] if old else "missing"
+            if state["quoted"]:
+                expected = '"' + expected + '"'
+            if match is not None and match != expected and not state["ignore_match"]:
+                refuse = True
+            if state["ignore_create"]:
+                refuse = False
+            if refuse:
+                return self.answer(state["conflict"])
+            etag = hashlib.md5(body).hexdigest()
+            save_id = self.headers.get("x-amz-meta-ferry-save-id")
+            state["ids"].append(save_id)
+            if mode == "earlier":
+                # An earlier save from this same client arrives instead of this one.
+                body, etag, save_id = state["earlier"]
+            if mode == "5xx-late":
+                state["pending"] = self.path, (body, etag, save_id)
+                return self.answer(503)
+            state["objects"][self.path] = body, etag, save_id
+            if mode in ("after", "earlier"):
+                self.close_connection = True
+                return
+            status = {"own412": 412, "5xx": 503}.get(mode, 200)
+            self.answer(status, headers={"ETag": '"' + etag + '"'}, truncated=mode == "truncated")
+
+        def do_GET(self):
+            state["get_calls"] += 1
+            if state["late_ready"]:
+                path, obj = state.pop("pending")
+                state["objects"][path] = obj
+                state["late_ready"] = False
+            mode = state["get_modes"].pop(0) if state["get_modes"] else "normal"
+            if mode == "drop":
+                self.close_connection = True
+                return
+            if isinstance(mode, int):
+                return self.answer(mode)
+            if state["get_fail"]:
+                return self.answer(503)
+            if "list-type=" in self.path:
+                query = parse_qs(urlsplit(self.path).query)
+                state["queries"].append(query)
+                second = "continuation-token" in query
+                page = ('<IsTruncated>false</IsTruncated><Contents><Key>p/2</Key></Contents>'
+                        if second else '<IsTruncated>true</IsTruncated><Contents><Key>p/1</Key>'
+                        '</Contents><NextContinuationToken>a+/=</NextContinuationToken>')
+                return self.answer(200, ('<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                                         + page + '</ListBucketResult>').encode())
+            obj = state["objects"].get(self.path)
+            if obj is None:
+                return self.answer(404)
+            body, etag, save_id = obj
+            self.answer(200, body, {"ETag": '"' + etag + '"',
+                                   "x-amz-meta-ferry-save-id": save_id}, state["truncated"])
+
+    state = dict(objects={}, modes=[], ids=[], quoted=False, ignore_match=False,
+                 ignore_create=False, conflict=412, get_fail=False, truncated=False, queries=[],
+                 get_modes=[], get_calls=0, put_requests=[], late_ready=False)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    client = S3Store(f"http://127.0.0.1:{httpd.server_port}", "test", "access", "secret",
+                     read_timeout=0.05)
+    try:
+        yield client, state, httpd
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join()
+
+
+def test_create_get_replace_and_stale_refusal():
+    with server() as (client, state, _):
+        assert client.get("missing") is None
+        with pytest.raises(StoreError, match="probe required"):
+            client.replace("k", b"x", "x")
+        client.probe()
+        first = client.create("k", b"one")
+        assert isinstance(first, Written)
+        assert client.create("k", b"two") == LOST
+        second = client.replace("k", b"two", first.etag)
+        assert isinstance(second, Written)
+        assert second.etag != first.etag
+        assert client.replace("k", b"three", first.etag) == LOST
+        assert client.get("k").body == b"two"
+        assert not hasattr(client, "delete")
+
+
+@pytest.mark.parametrize("quoted", [True, False])
+def test_probe_forms(quoted):
+    with server() as (client, state, _):
+        state["quoted"] = quoted
+        client.probe()
+        assert client._quoted is quoted
+
+
+@pytest.mark.parametrize("fault", ["ignore_match", "ignore_create"])
+def test_probe_rejects_unsafe_server(fault):
+    with server() as (client, state, _):
+        state[fault] = True
+        with pytest.raises(StoreError, match="probe failed"):
+            client.probe()
+        assert client._quoted is None
+
+
+@pytest.mark.parametrize("mode", ["after", "own412", "5xx", "truncated"])
+def test_own_success_resolved_by_save_id(mode):
+    with server() as (client, state, _):
+        state["modes"] = [mode]
+        assert isinstance(client.create("secret-key", b"secret-body"), Written)
+        assert client.get("secret-key").body == b"secret-body"
+
+
+@pytest.mark.parametrize("mode", ["before", "timeout", "5xx-before"])
+def test_no_answer_before_write_is_undecided(mode):
+    with server() as (client, state, _):
+        state["modes"] = [mode]
+        with pytest.raises(Undecided):
+            client.create("k", b"body")
+
+
+def test_readback_failure_is_undecided_even_for_412():
+    with server() as (client, state, _):
+        client.create("k", b"one")
+        state["get_fail"] = True
+        with pytest.raises(Undecided):
+            client.create("k", b"two")
+
+
+def test_earlier_own_save_cannot_confirm_current_save():
+    with server() as (client, state, _):
+        client.create("k", b"same body")
+        state["earlier"] = state["objects"]["/test/k"]
+        state["objects"].clear()
+        state["modes"] = ["earlier"]
+        with pytest.raises(Undecided):
+            client.create("k", b"same body")
+        assert len(set(state["ids"])) == 2
+
+
+@pytest.mark.parametrize("status", [409, 412])
+def test_conflicts_are_lost_only_after_readback(status):
+    with server() as (client, state, _):
+        client.create("k", b"one")
+        state["conflict"] = status
+        assert client.create("k", b"two") == LOST
+
+
+def test_truncated_get_and_write_readback():
+    with server() as (client, state, _):
+        client.create("k", b"one")
+        state["truncated"] = True
+        with pytest.raises(StoreError):
+            client.get("k")
+        with pytest.raises(Undecided):
+            client.create("k", b"two")
+
+
+def test_pagination_and_encoded_token():
+    with server() as (client, state, _):
+        assert client.list("p/") == ["p/1", "p/2"]
+        assert state["queries"][1]["continuation-token"] == ["a+/="]
+        assert state["queries"][0]["prefix"] == ["p/"]
+
+
+@pytest.mark.parametrize("method,path,query,extra,body,signature", [
+    pytest.param("GET", "/test.txt", "", {"range": "bytes=0-9"}, b"",
+                 "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41",
+                 id="AWS-GET-Object"),
+    pytest.param("PUT", "/test%24file.text", "",
+                 {"Date": "Fri, 24 May 2013 00:00:00 GMT", "x-amz-storage-class": "REDUCED_REDUNDANCY"},
+                 b"Welcome to Amazon S3.",
+                 "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd",
+                 id="AWS-PUT-Object"),
+    pytest.param("GET", "/", "lifecycle=", {}, b"",
+                 "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543",
+                 id="AWS-GET-Bucket-Lifecycle"),
+    pytest.param("GET", "/", "max-keys=2&prefix=J", {}, b"",
+                 "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7",
+                 id="AWS-List-Objects"),
+])
+def test_aws_published_s3_sigv4_vectors(method, path, query, extra, body, signature):
+    # AWS S3 API, "Signature Calculations for the Authorization Header":
+    # https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html
+    # Also published as SignGetObject/SignPutObject/SignGetBucketLifecycle/SignListObjects:
+    # https://github.com/ytsaurus/ytsaurus/blob/34bdabf0a13827425a32fa3dc2745865e3edf0d8/yt/yt/library/s3/unittests/http_ut.cpp
+    headers = sign(method, path, query, {"host": "examplebucket.s3.amazonaws.com", **extra},
+                   body, "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                   "us-east-1", "20130524T000000Z")
+    assert headers["x-amz-content-sha256"] == hashlib.sha256(body).hexdigest()
+    assert headers["authorization"].split("Signature=")[1] == signature
+
+
+def test_default_https_virtual_host_and_safe_errors(tmp_path):
+    client = S3Store("s3.example.com", "bucket", "access", "secret", virtual_hosted=True)
+    assert client.tls and client.host == "bucket.s3.example.com" and client.base == "/"
+    with pytest.raises(StoreError, match="CA configuration failed"):
+        S3Store("https://example.com", "bucket", "access", "secret", ca_file=str(tmp_path / "absent"))
+
+
+def test_no_redirects_or_sensitive_error_text():
+    with server() as (client, state, _):
+        original = client._request
+        client._request = lambda *a, **kw: (307, {"Location": "https://example.com"}, b"secret-body")
+        with pytest.raises(StoreError) as failure:
+            client.create("secret-key", b"secret-body")
+        assert str(failure.value) == "S3 write refused"
+        client._request = original
+
+
+def test_wrong_ca_tls_handshake(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    def certificate(name):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+        now = datetime.now(timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject)
+                .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=1))
+                .sign(key, hashes.SHA256()))
+        return key, cert
+
+    key, cert = certificate("localhost")
+    _, other = certificate("other")
+    cert_path, key_path, other_path = [tmp_path / n for n in ("cert", "key", "other")]
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                            serialization.NoEncryption()))
+    other_path.write_bytes(other.public_bytes(serialization.Encoding.PEM))
+    with server() as (_, state, httpd):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert_path, key_path)
+        httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+        client = S3Store(f"https://localhost:{httpd.server_port}", "test", "access", "secret",
+                         ca_file=str(other_path))
+        with pytest.raises(StoreError, match="read retries exhausted"):
+            client.get("sensitive-key")
+
+
+def test_retry_retains_save_after_lost_reply_and_failed_readback(monkeypatch):
+    with server() as (client, state, _):
+        state["modes"] = ["after"]
+        state["get_fail"] = True
+        with pytest.raises(Undecided) as failure:
+            client.create("private-key", b"private-body")
+        save = failure.value.save
+        assert state["objects"]["/test/private-key"][2] == save.save_id
+        assert state["get_calls"] == 3
+        assert "private" not in repr(failure.value) + repr(save)
+        state["get_fail"] = False
+        original_id = save.save_id
+        monkeypatch.setattr("ferry.s3store.uuid.uuid4", lambda: pytest.fail("retry allocated a new id"))
+        answer = client.retry(save)
+        assert isinstance(answer, Written)
+        assert answer.etag == client.get("private-key").etag
+        assert save.save_id == original_id
+        assert len(state["put_requests"]) == 1, "read-back must precede a repeated PUT"
+
+
+def test_retry_when_someone_else_won_is_lost():
+    with server() as (client, state, _):
+        state["modes"] = ["before"]
+        with pytest.raises(Undecided) as failure:
+            client.create("k", b"one")
+        save = failure.value.save
+        assert isinstance(client.create("k", b"someone else"), Written)
+        assert client.retry(save) == LOST
+        assert state["put_requests"][-1] == state["put_requests"][0]
+        assert client.get("k").body == b"someone else"
+
+
+def test_retry_sends_original_replace_condition_and_id():
+    with server() as (client, state, _):
+        client.probe()
+        first = client.create("k", b"initial")
+        state["modes"] = ["before"]
+        with pytest.raises(Undecided) as failure:
+            client.replace("k", b"next", first.etag)
+        original = state["put_requests"][-1]
+        assert isinstance(client.retry(failure.value.save), Written)
+        assert state["put_requests"][-1] == original
+        assert client.get("k").body == b"next"
+
+
+def test_retry_read_failure_retains_same_save_without_sending_again():
+    with server() as (client, state, _):
+        state["modes"] = ["before"]
+        with pytest.raises(Undecided) as first:
+            client.create("k", b"one")
+        state["get_fail"] = True
+        with pytest.raises(Undecided) as second:
+            client.retry(first.value.save)
+        assert second.value.save is first.value.save
+        assert len(state["put_requests"]) == 1
+
+
+def test_5xx_write_lands_late_and_retry_recognizes_it():
+    with server() as (client, state, _):
+        state["modes"] = ["5xx-late"]
+        with pytest.raises(Undecided) as failure:
+            client.create("k", b"late")
+        assert client.get("k") is None
+        state["late_ready"] = True
+        assert isinstance(client.retry(failure.value.save), Written)
+        assert client.get("k").body == b"late"
+        assert len(state["put_requests"]) == 1
+
+
+def test_retry_412_after_first_read_missed_late_own_write(monkeypatch):
+    with server() as (client, state, _):
+        state["modes"] = ["5xx-late"]
+        with pytest.raises(Undecided) as failure:
+            client.create("k", b"late")
+        original_get = client._get
+
+        def observe_then_land(key):
+            observed = original_get(key)
+            path, obj = state.pop("pending")
+            state["objects"][path] = obj
+            monkeypatch.setattr(client, "_get", original_get)
+            return observed
+
+        monkeypatch.setattr(client, "_get", observe_then_land)
+        assert isinstance(client.retry(failure.value.save), Written)
+        assert state["put_requests"][0] == state["put_requests"][1]
+
+
+@pytest.mark.parametrize("operation", ["get", "list"])
+@pytest.mark.parametrize("fault", ["drop", 503])
+def test_reads_retry_transport_and_5xx(operation, fault):
+    with server() as (client, state, _):
+        client.create("k", b"one")
+        state["get_modes"] = [fault, fault]
+        answer = getattr(client, operation)("k" if operation == "get" else "p/")
+        assert answer.body == b"one" if operation == "get" else answer == ["p/1", "p/2"]
+        assert state["get_calls"] == (3 if operation == "get" else 4)
+
+
+@pytest.mark.parametrize("operation", ["get", "list"])
+def test_reads_do_not_retry_403(operation):
+    with server() as (client, state, _):
+        state["get_modes"] = [403]
+        with pytest.raises(StoreError):
+            getattr(client, operation)("k")
+        assert state["get_calls"] == 1
+
+
+def test_readback_retries_without_repeating_write():
+    with server() as (client, state, _):
+        state["modes"] = ["after"]
+        state["get_modes"] = ["drop", 503]
+        assert isinstance(client.create("k", b"one"), Written)
+        assert state["get_calls"] == 3
+        assert len(state["put_requests"]) == 1
+
+
+@pytest.mark.parametrize("operation", ["create", "replace"])
+def test_expired_credentials_403_never_written_or_lost(operation):
+    with server() as (client, state, _):
+        client.probe()
+        state["modes"] = [403]
+        before_put, before_get = len(state["put_requests"]), state["get_calls"]
+        with pytest.raises(StoreError, match="S3 write refused") as failure:
+            if operation == "create":
+                client.create("k", b"one")
+            else:
+                client.replace("k", b"one", "0" * 32)
+        assert not isinstance(failure.value, Undecided)
+        assert len(state["put_requests"]) == before_put + 1
+        assert state["get_calls"] == before_get
+
+
+def test_expired_credentials_while_reconciling_preserve_uncertainty():
+    with server() as (client, state, _):
+        state["modes"] = ["before"]
+        with pytest.raises(Undecided) as first:
+            client.create("k", b"one")
+        state["get_modes"] = [403]
+        before_get = state["get_calls"]
+        with pytest.raises(Undecided) as second:
+            client.retry(first.value.save)
+        assert second.value.save is first.value.save
+        assert len(state["put_requests"]) == 1
+        assert state["get_calls"] == before_get + 1
