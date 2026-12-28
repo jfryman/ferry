@@ -655,13 +655,30 @@ class Service:
 
     def _deduped(self, delivery: str, body: bytes, dispatch) -> tuple[int, str]:
         """Run dispatch() once per delivery (by id and by body digest), persisted across restarts."""
-        keys = delivery_keys(delivery, body)
+        self._intake.failed = self._intake.queued = False
+        return self._sighted(delivery_keys(delivery, body), "duplicate delivery", dispatch)
+
+    def _sighted(self, keys: list[str], duplicate: str, dispatch) -> tuple[int, str]:
+        """dispatch(), unless one of these keys was seen before. If it wasn't acted on (the queue is full, or
+        something failed on the way, #195), the keys are forgotten and the same event may come again."""
         if not self.state.first_sight(keys, self.clock()):
-            return 200, "duplicate delivery"
-        status, text = dispatch()
-        if status >= 500:  # not acted on: let the code host's retry through
-            self.state.forget(keys)
+            return 200, duplicate
+        try:
+            status, text = dispatch()
+        except BaseException:
+            self._forget(keys)
+            raise
+        if status >= 500 or self._intake.failed:
+            self._forget(keys)
         return status, text
+
+    def _forget(self, keys: list[str]) -> None:
+        if self._intake.queued:  # its job is in the queue, whatever failed after that
+            return
+        try:
+            self.state.forget(keys)
+        except Exception:
+            log.exception("couldn't forget a delivery that failed: sending it again will be a duplicate")
 
     def _stale(self, *stamps) -> str | None:
         """Why an event's own timestamps make it unacceptable (too old, in the future, missing)."""
@@ -761,7 +778,11 @@ class Service:
             key = f"help:{self.settings.repo.lower()}:{number}:{int(now // self.HELP_INTERVAL)}"
             if not self.state.first_sight([key], now):
                 return 202, "help already posted recently"
-            self.vcs.post_note(number, render.help_comment(first_line if kind == "bad" else None))
+            try:
+                self.vcs.post_note(number, render.help_comment(first_line if kind == "bad" else None))
+            except BaseException:
+                self._forget([key])
+                raise
             return 202, "help posted" if kind == "help" else "not understood: help posted"
         # unlock: frees a lock other changes wait on, so it needs write access like plan and apply.
         if not self.vcs.can_apply(user):
@@ -845,16 +866,7 @@ class Service:
     def _once(self, key: str, dispatch) -> tuple[int, str]:
         """A comment triggers at most one job, whatever delivery id or bytes it arrives with (#37): a
         replay re-encoded under a fresh delivery id gets past the delivery dedupe, not this one."""
-        if not self.state.first_sight([key], self.clock()):
-            return 200, "duplicate comment"
-        try:
-            status, text = dispatch()
-        except BaseException:  # not acted on (the code host failed mid-check): retryable
-            self.state.forget([key])
-            raise
-        if status >= 500:  # not acted on (queue full): the same comment may be retried
-            self.state.forget([key])
-        return status, text
+        return self._sighted([key], "duplicate comment", dispatch)
 
     def _open_or_say(self, cr, action: str) -> bool:
         """Commands run on open PRs only (as Atlantis): a closed one never sends another close event,
@@ -960,6 +972,7 @@ class Service:
             job.queued_at = self.clock()
             self._pending[job.seq] = job
             self.jobs.put_nowait(job)  # not full, and only this section puts
+            self._intake.queued = True
         self.metrics.inc("ferry_jobs_queued_total", action=job.action)
         if job.ack:
             self._queued_statuses(job)

@@ -4,6 +4,12 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Fixed
+
+- **A webhook that failed can be redelivered** (#195). If the code host's API failed while ferry checked who
+  may plan, for example, ferry still counted the delivery as seen: a redelivery got "duplicate delivery", and
+  nothing ran. Now it runs, on GitHub and GitLab. A delivery whose job was queued still runs only once.
+
 ## [0.18.2] - 2026-12-28
 
 One fix. No new setting, and plans made by 0.18.1 stay valid. This upgrade needs a full stop: drain, stop

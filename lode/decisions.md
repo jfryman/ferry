@@ -667,3 +667,11 @@ Keep the finished-history contract of #90: the local lab polls the newest result
 history is bounded, writes are best effort and scheduled work need not have an ack.
 Report only id, action, state and the state transition time. Return null rather than
 claiming idle on standby or blocking a history reader behind a forge request.
+
+## A failed delivery is unseen again (#195)
+A delivery's keys are saved before it is handled, so that two copies at the same time are one job. If
+handling fails, they are forgotten: on an exception, on a 5xx, and on GitLab also when the failure comes after
+the early answer or an access check gave none in time (`_intake.failed`). The one test for "handled" is
+whether the job went into the queue (`_intake.queued`): then the keys stay, whatever fails after it.
+Not covered: a kill between saving the keys and queuing. For that, the keys and the job's row would have to
+be saved together; the queue is in memory, so the job is lost then anyway, and a new comment is the way on.
