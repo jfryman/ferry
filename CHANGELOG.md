@@ -4,6 +4,12 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-12-28
+
+One fix. No new setting, and plans made by 0.18.1 stay valid. This upgrade needs a full stop: drain, stop
+every old copy, then start the new one. Follow
+[the upgrade steps from 0.18.0 or 0.18.1](docs/serve.md#upgrade-from-0180-or-0181).
+
 ### Security
 
 - **Only the state owner opens either database** (#192). Replacements wait without reading, migrating or
@@ -806,7 +812,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.18.1...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.18.2...HEAD
+[0.18.2]: https://github.com/jfryman/ferry/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/jfryman/ferry/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/jfryman/ferry/compare/v0.17.5...v0.18.0
 [0.17.5]: https://github.com/jfryman/ferry/compare/v0.17.4...v0.17.5
