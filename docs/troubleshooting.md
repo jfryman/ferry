@@ -91,6 +91,7 @@ Rebase or merge the base branch into the change, then plan again. Apply will ref
 | "scope differs from the plan's" | Plan again |
 | "latest plan was not clean" | Fix the failing hosts and plan again, or plan without a host that is down on purpose: `/ferry plan --limit 'all:!HOST'` |
 | "latest plan's limit can't be read" | Plan again |
+| "no task matched, planned only with `...`" | The plan's `--limit`, `--tags` or `--skip-tags` left nothing to run. Check the spelling, or plan the whole change. See [A selection that matches nothing](concepts.md#a-selection-that-matches-nothing). |
 | "the lock was released with `/ferry unlock` ... re-run the plan" | Plan again |
 | "needs N approval(s) ..., has M" | Get an approval of the current head from someone with write access who did not contribute to the change |
 | "the approval from `X` doesn't count: `X` pushed or authored commits" | Get an approval from someone else |

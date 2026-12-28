@@ -469,6 +469,8 @@ class Engine:
             return self._noop_plan(cr_id, inv.name, sha, sc, meta, warnings)
         meta["clean"] = run.clean
         meta["counts"] = run.counts()
+        if partial(meta) and run.clean and not run.ran_task:
+            meta["no_task"] = True  # #203: facts at most; apply_checks refuses it
         if run.deferred:
             # #154: hosts a guard deferred. The plan stays clean; apply runs on the plan's hosts minus
             # these (a comma-separated limit, so it composes with the scope or a --limit).
@@ -483,7 +485,9 @@ class Engine:
                                    trace_id=tracing.trace_id(), **self._apply_how(),
                                    **self._report("plan", cr, inv.name, sha, sc, run, user, meta, live=live))
         self._post(cr_id, body)
-        return Outcome(run.clean, "plan", run=run, note_body=body, extra=meta)
+        # #203: why this clean plan leaves `ferry/apply` pending although it found nothing to do.
+        reasons = [render.partial_reason(meta, self.red)] if matched_nothing(meta) else []
+        return Outcome(run.clean, "plan", reasons, run=run, note_body=body, extra=meta)
 
     def _noop_plan(self, cr_id: int, inventory: str, sha: str, sc, meta: dict, warnings: list[str]) -> Outcome:
         meta["clean"] = True
@@ -604,6 +608,9 @@ class Engine:
             age_h = (self.clock() - float(plan.get("at", 0))) / 3600
             if age_h > rules.max_plan_age_hours:
                 reasons.append(f"latest plan is {age_h:.1f}h old (max {rules.max_plan_age_hours}h): re-run the plan")
+            if matched_nothing(plan):
+                # #203: applying it would run nothing and still end `ferry/apply` as applied.
+                reasons.append(render.partial_reason(plan, self.red))
         return reasons, plan
 
     def _apply_blockers(self, cr_id: int, sha: str, user: str, inventory: str) -> tuple[list[str], dict | None]:
@@ -804,8 +811,10 @@ def matched_no_hosts(plan: dict) -> bool:
     or one with no host in scope (noop): applying it would run against nothing (#117)."""
     if not plan.get("clean"):
         return False
-    if plan.get("noop"):
+    if plan.get("noop"):  # from the changed files alone, so it holds whatever the selection
         return True
+    if partial(plan):  # #203: says nothing about the rest of the change (matched_nothing)
+        return False
     counts = plan.get("counts")
     hosts = counts.get("hosts") if isinstance(counts, dict) else None
     return type(hosts) is int and hosts == 0
@@ -833,6 +842,21 @@ def nothing_to_apply(plan: dict | None, sha: str, config_digest: str, auto_pass_
     of checking (and refusing) it. Anything older is checked."""
     return (isinstance(plan, dict) and plan.get("sha") == sha and plan.get("config") == config_digest
             and (matched_no_hosts(plan) or (auto_pass_unchanged and unchanged(plan))))
+
+
+def partial(plan: dict) -> bool:
+    """A plan with a selection (`--limit`, `--tags`, `--skip-tags`): it may not cover the whole change."""
+    return any(k in plan for k in ("user_limit", "run_limit", "tags", "skip_tags"))
+
+
+def matched_nothing(plan: dict) -> bool:
+    """#203: a clean plan with a selection that reached no host or ran no task, e.g. a mistyped tag,
+    where the change does have hosts. Plans of older versions have no `no_task`; their hosts count."""
+    if not plan.get("clean") or plan.get("noop") or not partial(plan):
+        return False
+    counts = plan.get("counts")
+    hosts = counts.get("hosts") if isinstance(counts, dict) else None
+    return bool(plan.get("no_task")) or (type(hosts) is int and hosts == 0)
 
 
 def drift_textfile(inventory: str, sha: str, now: float, changed: int, failed: int) -> str:

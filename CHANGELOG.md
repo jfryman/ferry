@@ -4,6 +4,16 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Fixed
+
+- **A mistyped tag no longer reads as "nothing to apply"** (#203). A plan with `--tags`, `--skip-tags`
+  or `--limit` that reached no host set `ferry/apply` to success and was skipped by a bare apply. Now
+  the status stays pending and says so, the comment names the selection, and an apply is refused, also
+  when only fact gathering ran. The CI driver prints the reason, and its apply job fails. An inventory
+  where the change has no host still has nothing to apply, whatever the selection. Plans stay valid,
+  except those whose selection matched nothing. A status such a plan already turned green stays green:
+  after the upgrade, plan open changes again that were last planned with a selection.
+
 ## [0.18.2] - 2026-12-28
 
 One fix. No new setting, and plans made by 0.18.1 stay valid. This upgrade needs a full stop: drain, stop

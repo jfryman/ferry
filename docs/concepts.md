@@ -121,6 +121,8 @@ example `all:!printer-2` when one host is down on purpose and would make every p
   what was reviewed. To change the limit, plan again.
 - **A push drops back to every host.** The automatic plan for the new head has no limit, and it is
   the plan of record until someone plans that head with `--limit` again.
+- **A limit that leaves no host for any play settles nothing.** See
+  [A selection that matches nothing](#a-selection-that-matches-nothing).
 - [Drift](#drift) runs ignore plan limits: they always check every host.
 
 Check mode is not a sandbox. A plan runs the change's own playbooks with real SSH access. See the
@@ -155,6 +157,22 @@ and `--skip-tags=LIST`; the GitLab CI driver uses `ferry plan --tags/--skip-tags
   task. `--skip-tags` still excludes matching tasks. No additional ferry policy is imposed.
   Dynamic includes follow Ansible's tag inheritance rules; select/tag them appropriately.
   Check mode is not a sandbox and tags can skip guard tasks; credentials are not narrowed.
+
+### A selection that matches nothing
+
+A plan with `--limit`, `--tags` or `--skip-tags` that reaches no host, or runs no task but the plays'
+own fact gathering, may only mean a mistyped tag. It says nothing about the rest of the change:
+
+- The plan comment says that no task matched and names the selection. `ferry/apply: <inventory>`
+  is `pending` with the reason, never "nothing to apply".
+- An apply of that plan is refused with the same reason, bare or with the inventory named. In the CI
+  driver, `ferry plan` prints it and exits 0, and `ferry apply` exits 1.
+- To go on, correct the selection, or plan the whole change. Without a selection, a plan that matches
+  no host still means "nothing to apply".
+
+An inventory where the change itself has no host has nothing to apply whatever the selection, because
+the [scope](#scope) comes from the changed files. ferry can't see that a tag matched nothing when other
+tasks run anyway, for example those tagged `always`: read what the plan ran.
 
 ## Apply gates
 
@@ -210,7 +228,8 @@ gates run twice: once before any credential is minted, and again with the creden
 A bare apply (no inventory named) applies each inventory in `ferry.yaml` order and stops at the
 first one that is refused or does not apply cleanly. The rest are reported as not run. An inventory
 whose plan of this head matched no hosts has nothing to apply: a bare apply skips it, so an empty
-or stricter inventory doesn't hold up the others. With
+or stricter inventory doesn't hold up the others. It is refused, not skipped, if only
+[the plan's selection matched nothing](#a-selection-that-matches-nothing). With
 `apply.require_inventory: true`, a bare apply is refused and each inventory must be named. An
 inventory can override `allowed_users`, `min_approvals`, `run_allowed` and `auto_pass_unchanged`
 for itself. See the

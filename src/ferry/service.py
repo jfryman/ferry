@@ -58,7 +58,7 @@ from . import config as config_mod
 from . import limits as limits_mod, render, tracing
 from .credentials import OpenBao, job_credentials
 from .ssh import known_hosts, host_key_env
-from .engine import Engine, matched_no_hosts, nothing_to_apply, unchanged
+from .engine import Engine, matched_no_hosts, matched_nothing, nothing_to_apply, unchanged
 from .locks import LockStore, Lock
 from .runner import AnsibleRunner
 from .sanitize import Redactor
@@ -554,6 +554,11 @@ class Service:
         elif out.ok and matched_no_hosts(out.extra or {}):  # #117: an empty inventory blocks nothing
             self._status(sha, "plan", inv, "success", "no host matched")
             self._status(sha, "apply", inv, "success", "nothing to apply")
+        elif out.ok and matched_nothing(out.extra or {}):  # #203: that settles nothing
+            self._status(sha, "plan", inv, "success", "no task matched the selection")
+            # An outcome rebuilt from its record alone has no reasons.
+            self._status(sha, "apply", inv, "pending", out.reasons[0] if out.reasons else
+                         "no task matched the plan's selection; plan the whole change to see that nothing is left")
         elif out.ok:
             self._status(sha, "plan", inv, "success", "plan is clean")
             if (rules is not None and rules.auto_pass_unchanged and unchanged(out.extra or {})

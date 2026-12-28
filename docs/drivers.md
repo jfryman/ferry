@@ -109,6 +109,9 @@ Notes:
 
 - The plan comment tells the reader to run the manual `ferry:apply` job, so keep that job name.
 - With several inventories, pass `--inventory NAME` to each command.
+- A plan whose `--limit`, `--tags` or `--skip-tags` matched nothing prints the reason and exits 0; the
+  apply job is refused (exit 1) until a plan covers something. See
+  [A selection that matches nothing](concepts.md#a-selection-that-matches-nothing).
 - `ferry unlock` releases the locks held by the merge requests that contained the merged commit.
   Until that pipeline runs, a merged merge request still holds its tag. The engine treats a merged
   holder as stale and takes the lock over, but
