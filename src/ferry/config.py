@@ -23,6 +23,14 @@ INVENTORY_APPLY_KEYS = ("allowed_users", "min_approvals", "run_allowed", "auto_p
 
 
 @dataclass
+class PlaybookConfig:
+    name: str | None
+    path: str
+    inventory: str | None = None
+    autoplan: bool = True
+
+
+@dataclass
 class InventoryConfig:
     name: str
     path: str  # directory (or file) relative to the repo root, passed to ansible -i
@@ -160,8 +168,8 @@ class SSHConfig:
 class Config:
     ssh: SSHConfig = field(default_factory=SSHConfig)
     playbook: str = "site.yml"
-    # More playbooks a plan may name with `--playbook`. Drift and catch-up always run `playbook`.
-    playbooks: list[str] = field(default_factory=list)
+    # Named projects replace the legacy single playbook; the first remains the drift default.
+    playbooks: list[PlaybookConfig] = field(default_factory=list)
     inventories: list[InventoryConfig] = field(
         default_factory=lambda: [InventoryConfig("default", "inventory")]
     )
@@ -186,15 +194,26 @@ class Config:
                 return inv
         raise KeyError(f"unknown inventory {name!r}; known: {[i.name for i in self.inventories]}")
 
+    def projects(self, inventory: str | None = None) -> list[PlaybookConfig]:
+        """Configured projects, optionally restricted to one inventory's name."""
+        projects = self.playbooks or [PlaybookConfig(None, self.playbook)]
+        return [p for p in projects if inventory is None or p.inventory in (None, inventory)]
+
     def select_playbook(self, name: str | None) -> str | None:
-        """The extra playbook `--playbook NAME` selects, or None for the default one. ValueError when
-        ferry.yaml doesn't list it."""
-        if name is None or name == self.playbook:
+        """Normalize a selection to its project name (None only in legacy mode)."""
+        if name is None:
+            return self.playbooks[0].name if self.playbooks else None
+        if not self.playbooks and name == self.playbook:
             return None
-        if isinstance(name, str) and name in self.playbooks:
+        if isinstance(name, str) and any(p.name == name for p in self.playbooks):
             return name
-        names = ", ".join([self.playbook, *self.playbooks])
+        names = ", ".join(str(p.name or p.path) for p in self.projects())
         raise ValueError(f"that playbook isn't in ferry.yaml's `playbooks`; ferry can run: {names}")
+
+    def playbook_path(self, identity: str | None) -> str:
+        """Resolve a normalized project identity to the Ansible playbook path."""
+        selected = self.select_playbook(identity)
+        return next(p.path for p in self.projects() if p.name == selected)
 
     def apply_for(self, inventory: str | None) -> ApplyConfig:
         """The apply rules for one inventory: the top-level ones with its overrides."""
@@ -264,7 +283,7 @@ def load(path: str | Path) -> Config:
         elif key in ("scope", "redact", "apply", "guard", "drift", "policy", "ssh", "report"):
             sub = getattr(cfg, key)
             setattr(cfg, key, _merge(type(sub), value))
-        elif hasattr(cfg, key):
+        elif key in Config.__dataclass_fields__:
             setattr(cfg, key, value)
         else:
             raise ValueError(f"ferry.yaml: unknown key {key!r}")
@@ -273,16 +292,33 @@ def load(path: str | Path) -> Config:
             or "\\" in known or PurePosixPath(known).is_absolute()
             or any(ord(c) < 32 for c in known) or ".." in PurePosixPath(known).parts):
         raise ValueError("ferry.yaml: ssh.known_hosts must be a repository-relative path without traversal")
-    if not isinstance(cfg.playbooks, list):
-        raise ValueError("ferry.yaml: playbooks must be a list of playbook paths")
-    for name in cfg.playbooks:
-        bad = playbook_problem(name)
-        if bad:
-            raise ValueError(f"ferry.yaml: playbooks: {name!r} {bad}")
-    if len({cfg.playbook, *cfg.playbooks}) != len(cfg.playbooks) + 1:
-        raise ValueError("ferry.yaml: playbooks must not repeat a playbook or list the default one (`playbook`)")
     if not cfg.inventories:
         raise ValueError("ferry.yaml: at least one inventory is required")
+    if not isinstance(cfg.playbooks, list) or ("playbooks" in raw and not cfg.playbooks):
+        raise ValueError("ferry.yaml: playbooks must be a nonempty list of named project mappings")
+    if "playbooks" in raw and "playbook" in raw:
+        raise ValueError("ferry.yaml: use playbooks or playbook, not both")
+    projects = []
+    for entry in cfg.playbooks:
+        if not isinstance(entry, dict) or set(entry) - {"name", "path", "inventory", "autoplan"}:
+            raise ValueError("ferry.yaml: playbooks entries must be named project mappings with name, path, inventory, autoplan")
+        name = entry.get("name")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}", name):
+            raise ValueError("ferry.yaml: playbooks name must be a plain project name")
+        bad = playbook_problem(entry.get("path"))
+        if bad:
+            raise ValueError(f"ferry.yaml: playbooks path {bad}")
+        inventory = entry.get("inventory")
+        if inventory is not None and (not isinstance(inventory, str) or inventory not in [i.name for i in cfg.inventories]):
+            raise ValueError("ferry.yaml: playbooks inventory must name a configured inventory")
+        if not isinstance(entry.get("autoplan", True), bool):
+            raise ValueError("ferry.yaml: playbooks autoplan must be true or false")
+        projects.append(PlaybookConfig(**entry))
+    if len({p.name for p in projects}) != len(projects):
+        raise ValueError("ferry.yaml: playbooks names must be unique")
+    cfg.playbooks = projects
+    if projects:
+        cfg.playbook = projects[0].path
     for inv in cfg.inventories:
         _check_inventory_apply(inv)
     if not isinstance(cfg.apply.run_allowed, list) or not all(
