@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from ferry.s3store import LOST, S3Store, StoreError, Undecided, Written, sign
+from ferry.s3store import AccessDenied, LOST, S3Store, StoreError, Undecided, Written, sign
 
 
 @contextmanager
@@ -29,6 +29,7 @@ def server():
             self.close_connection = True
 
         def do_PUT(self):
+            state["auth"].append(dict(self.headers))
             body = self.rfile.read(int(self.headers["Content-Length"]))
             state["put_requests"].append((body, self.headers.get("x-amz-meta-ferry-save-id"),
                                            self.headers.get("If-Match"), self.headers.get("If-None-Match")))
@@ -48,6 +49,8 @@ def server():
             match = self.headers.get("If-Match")
             refuse = bool(old and self.headers.get("If-None-Match") == "*")
             expected = old[1] if old else "missing"
+            if state["quoted"] is None and match is not None:
+                return self.answer(412)
             if state["quoted"]:
                 expected = '"' + expected + '"'
             if match is not None and match != expected and not state["ignore_match"]:
@@ -73,6 +76,7 @@ def server():
             self.answer(status, headers={"ETag": '"' + etag + '"'}, truncated=mode == "truncated")
 
         def do_GET(self):
+            state["auth"].append(dict(self.headers))
             state["get_calls"] += 1
             if state["late_ready"]:
                 path, obj = state.pop("pending")
@@ -102,13 +106,13 @@ def server():
             self.answer(200, body, {"ETag": '"' + etag + '"',
                                    "x-amz-meta-ferry-save-id": save_id}, state["truncated"])
 
-    state = dict(objects={}, modes=[], ids=[], quoted=False, ignore_match=False,
+    state = dict(auth=[], objects={}, modes=[], ids=[], quoted=False, ignore_match=False,
                  ignore_create=False, conflict=412, get_fail=False, truncated=False, queries=[],
                  get_modes=[], get_calls=0, put_requests=[], late_ready=False)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
-    client = S3Store(f"http://127.0.0.1:{httpd.server_port}", "test", "access", "secret",
+    client = S3Store(f"http://127.0.0.1:{httpd.server_port}", "test", lambda: ("access", "secret", None),
                      read_timeout=0.05)
     try:
         yield client, state, httpd
@@ -241,10 +245,10 @@ def test_aws_published_s3_sigv4_vectors(method, path, query, extra, body, signat
 
 
 def test_default_https_virtual_host_and_safe_errors(tmp_path):
-    client = S3Store("s3.example.com", "bucket", "access", "secret", virtual_hosted=True)
+    client = S3Store("s3.example.com", "bucket", lambda: ("access", "secret", None), virtual_hosted=True)
     assert client.tls and client.host == "bucket.s3.example.com" and client.base == "/"
     with pytest.raises(StoreError, match="CA configuration failed"):
-        S3Store("https://example.com", "bucket", "access", "secret", ca_file=str(tmp_path / "absent"))
+        S3Store("https://example.com", "bucket", lambda: ("access", "secret", None), ca_file=str(tmp_path / "absent"))
 
 
 def test_no_redirects_or_sensitive_error_text():
@@ -285,7 +289,7 @@ def test_wrong_ca_tls_handshake(tmp_path):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert_path, key_path)
         httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
-        client = S3Store(f"https://localhost:{httpd.server_port}", "test", "access", "secret",
+        client = S3Store(f"https://localhost:{httpd.server_port}", "test", lambda: ("access", "secret", None),
                          ca_file=str(other_path))
         with pytest.raises(StoreError, match="read retries exhausted"):
             client.get("sensitive-key")
@@ -414,12 +418,12 @@ def test_expired_credentials_403_never_written_or_lost(operation):
         client.probe()
         state["modes"] = [403]
         before_put, before_get = len(state["put_requests"]), state["get_calls"]
-        with pytest.raises(StoreError, match="S3 write refused") as failure:
+        with pytest.raises(StoreError, match="S3 access denied") as failure:
             if operation == "create":
                 client.create("k", b"one")
             else:
                 client.replace("k", b"one", "0" * 32)
-        assert not isinstance(failure.value, Undecided)
+        assert isinstance(failure.value, AccessDenied)
         assert len(state["put_requests"]) == before_put + 1
         assert state["get_calls"] == before_get
 
@@ -436,3 +440,136 @@ def test_expired_credentials_while_reconciling_preserve_uncertainty():
         assert second.value.save is first.value.save
         assert len(state["put_requests"]) == 1
         assert state["get_calls"] == before_get + 1
+
+
+@pytest.mark.parametrize("status", [409, 412])
+@pytest.mark.parametrize("operation", ["create", "replace"])
+@pytest.mark.parametrize("observed", ["absent", "unchanged", "other", "own"])
+@pytest.mark.parametrize("quoted", [False, True])
+def test_conflict_requires_readback_proof(status, operation, observed, quoted):
+    from ferry.s3store import Save
+    with server() as (client, state, _):
+        condition = ("if-none-match", "*") if operation == "create" else (
+            "if-match", '"initial"' if quoted else "initial")
+        save = Save("k", b"next", condition, "this-save")
+        if observed != "absent":
+            state["objects"]["/test/k"] = (b"old", "initial" if observed == "unchanged" else "new",
+                                                "this-save" if observed == "own" else "other-save")
+        state["modes"] = [status]
+        if observed == "absent" or (observed == "unchanged" and operation == "replace"):
+            with pytest.raises(Undecided) as error:
+                client._send(save)
+            assert error.value.save is save
+        elif observed == "own":
+            answer = client._send(save)
+            assert isinstance(answer, Written) and answer.etag == '"new"'
+        else:
+            assert client._send(save) == LOST
+        assert state["get_calls"] == 1
+
+
+def test_409_then_success_reuses_save_id():
+    with server() as (client, state, _):
+        state["modes"] = [409]
+        with pytest.raises(Undecided) as error:
+            client.create("k", b"one")
+        assert isinstance(client.retry(error.value.save), Written)
+        assert state["put_requests"][0] == state["put_requests"][1]
+
+
+def test_probe_rejects_neither_form():
+    with server() as (client, state, _):
+        state["quoted"] = None
+        with pytest.raises(StoreError, match="probe failed"):
+            client.probe()
+        assert client._quoted is None
+        assert [request[2] for request in state["put_requests"]][-2:] == [
+            '"' + hashlib.md5(b"probe-1").hexdigest() + '"', hashlib.md5(b"probe-1").hexdigest()]
+
+
+@pytest.mark.parametrize("failure", [409, 400, 403, "before"])
+def test_probe_real_failure_does_not_fall_back(failure):
+    with server() as (client, state, _):
+        state["modes"] = ["normal", "normal", failure]
+        with pytest.raises(StoreError):
+            client.probe()
+        assert len(state["put_requests"]) == 3
+        assert client._quoted is None
+
+
+def test_credentials_change_and_session_token_is_signed():
+    with server() as (client, state, _):
+        credentials = iter([("first", "secret-one", "token-one"), ("second", "secret-two", "token-two")])
+        client.credentials = lambda: next(credentials)
+        assert client.get("k") is None
+        assert client.get("k") is None
+        for headers, access, secret, token in zip(state["auth"], ["first", "second"],
+                                                  ["secret-one", "secret-two"], ["token-one", "token-two"]):
+            assert headers["x-amz-security-token"] == token
+            assert "x-amz-security-token" in headers["authorization"].split("SignedHeaders=")[1].split(",")[0]
+            expected = sign("GET", "/test/k", "", {"host": headers["host"], "x-amz-security-token": token},
+                            b"", access, secret, "us-east-1", headers["x-amz-date"])
+            assert headers["authorization"] == expected["authorization"]
+
+
+def test_credentials_failure_before_first_send_is_sanitized_store_error():
+    with server() as (client, state, _):
+        def unavailable():
+            raise RuntimeError("private credential text")
+        client.credentials = unavailable
+        with pytest.raises(StoreError, match="S3 credentials unavailable") as failure:
+            client.create("k", b"one")
+        assert not isinstance(failure.value, (Undecided, AccessDenied))
+        assert failure.value.__suppress_context__
+        assert "private" not in str(failure.value)
+        assert state["put_requests"] == [] and state["get_calls"] == 0
+
+
+@pytest.mark.parametrize("fail_on", [1, 2])
+def test_credentials_failure_in_retry_preserves_save(fail_on):
+    with server() as (client, state, _):
+        state["modes"] = ["before"]
+        with pytest.raises(Undecided) as first:
+            client.create("k", b"one")
+        calls = []
+        def credentials():
+            calls.append(None)
+            if len(calls) == fail_on:
+                raise RuntimeError("private credential text")
+            return "new", "new-secret", None
+        client.credentials = credentials
+        with pytest.raises(Undecided) as retry:
+            client.retry(first.value.save)
+        assert retry.value.save is first.value.save
+        assert len(state["put_requests"]) == 1
+        assert len(calls) == fail_on
+        assert "private" not in str(retry.value)
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_access_denied_retry_with_new_credentials_keeps_save(status):
+    with server() as (client, state, _):
+        state["modes"] = [status]
+        with pytest.raises(AccessDenied) as failure:
+            client.create("k", b"one")
+        client.credentials = lambda: ("new-access", "new-secret", "new-token")
+        assert isinstance(client.retry(failure.value.save), Written)
+        assert state["put_requests"][0] == state["put_requests"][1]
+        assert failure.value.save.save_id == state["put_requests"][1][1]
+        assert "Credential=new-access/" in state["auth"][-1]["authorization"]
+
+
+@pytest.mark.parametrize("status", [409, 412])
+def test_probe_proven_other_winner_stops_without_fallback(monkeypatch, status):
+    with server() as (client, state, _):
+        request = client._request
+        def replace_during_probe(method, key, body=b"", headers=None, query=None):
+            if method == "PUT" and headers and "if-match" in headers:
+                state["objects"]["/test/" + key] = (b"other", "changed", "other-save")
+                state["modes"] = [status]
+            return request(method, key, body, headers, query)
+        monkeypatch.setattr(client, "_request", replace_during_probe)
+        with pytest.raises(StoreError, match="probe failed"):
+            client.probe()
+        assert len(state["put_requests"]) == 3
+        assert client._quoted is None

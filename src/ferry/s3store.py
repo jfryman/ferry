@@ -5,13 +5,19 @@ of its body or writer. Keep Undecided.save and pass it to retry() to resume that
 same save. An unresolved request must never be treated as a refusal. Every body
 must be unique (include a counter and writer): a repeated body can repeat an etag
 and make an old If-Match valid again; the transport cannot prevent that ABA case.
+Resolve an Undecided save before starting another save of the same key, or your
+own earlier write may look like another writer's. Lost means not the current
+version: a save may have been written and replaced before it was confirmed.
+Timeouts apply per connect and per read, not to the whole call; callers with a
+deadline must check their own clock.
 
 This four-operation client avoids adding botocore to ferry's PyYAML runtime
 baseline and keeps save identity explicit instead of hiding writes behind SDK
 retries. The cost is maintaining our own signer; published AWS SigV4 fixtures
-check it. Credentials are supplied by the caller: no lookup or refresh happens
-here. Expired credentials (403) raise StoreError, or Undecided when reconciling a
-possibly completed write, never Written or Lost. Reads do not retry a 403.
+check it. The caller supplies a credentials function returning (access, secret,
+session token or None), called for every request; no lookup, caching or refresh
+happens here. Write 401/403 raises AccessDenied carrying the save for retry with
+new credentials, never Written or Lost. Reads do not retry a 401/403.
 """
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -29,12 +35,25 @@ class StoreError(RuntimeError):
     """Sanitized transport or protocol failure."""
 
 
+class _CredentialsError(StoreError):
+    """Credentials could not be obtained; no request was sent."""
+
+
+class AccessDenied(StoreError):
+    """Write authentication failed; retain save for retry with new credentials."""
+
+    def __init__(self, save):
+        super().__init__("S3 access denied")
+        self.save = save
+
+
 class Undecided(StoreError):
     """A write may have happened; retain save and resume with store.retry(save)."""
 
-    def __init__(self, save):
+    def __init__(self, save, *, rejected_match=False):
         super().__init__("S3 write outcome undecided")
         self.save = save
+        self._rejected_match = rejected_match
 
 
 @dataclass(frozen=True, repr=False)
@@ -88,7 +107,7 @@ def sign(method, path, query, headers, body, access, secret, region, stamp):
 
 
 class S3Store:
-    def __init__(self, endpoint, bucket, access, secret, *, region="us-east-1",
+    def __init__(self, endpoint, bucket, credentials, *, region="us-east-1",
                  virtual_hosted=False, ca_file=None, connect_timeout=5, read_timeout=10):
         # No implicit plaintext, URL credentials, query strings, or proxy redirects.
         endpoint = endpoint if "://" in endpoint else "https://" + endpoint
@@ -107,7 +126,7 @@ class S3Store:
             self.context = ssl.create_default_context(cafile=ca_file) if self.tls else None
         except (OSError, ValueError):
             raise StoreError("S3 CA configuration failed") from None
-        self.access, self.secret, self.region = access, secret, region
+        self.credentials, self.region = credentials, region
         self.connect_timeout, self.read_timeout = connect_timeout, read_timeout
         self._quoted = None
 
@@ -118,9 +137,15 @@ class S3Store:
         host = f"[{self.host}]" if ":" in self.host else self.host
         if self.port is not None:
             host += f":{self.port}"
-        headers = sign(method, path, query, {"host": host, **(headers or {})}, body,
-                       self.access, self.secret, self.region,
-                       datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+        try:
+            access, secret, token = self.credentials()
+            headers = {"host": host, **(headers or {})}
+            if token is not None:
+                headers["x-amz-security-token"] = token
+            headers = sign(method, path, query, headers, body, access, secret, self.region,
+                           datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+        except Exception:
+            raise _CredentialsError("S3 credentials unavailable") from None
         connection = None
         try:
             if self.tls:
@@ -148,6 +173,8 @@ class S3Store:
                 response = self._request("GET", key, query=query)
                 if response[0] < 500:
                     return response
+            except _CredentialsError:
+                raise
             except StoreError:
                 pass
             if attempt < 2:
@@ -189,17 +216,23 @@ class S3Store:
             raise Undecided(save) from None
         if observed and observed[1] == save.save_id:
             return Written(observed[0].etag)
-        return self._send(save)
+        return self._send(save, resuming=True)
 
-    def _send(self, save):
+    def _send(self, save, resuming=False):
         headers = {save.condition[0]: save.condition[1], "x-amz-meta-ferry-save-id": save.save_id}
         status = None
         try:
             status, response, _ = self._request("PUT", save.key, save.body, headers)
+        except _CredentialsError:
+            if resuming:
+                raise Undecided(save) from None
+            raise
         except StoreError:
             pass  # The request may still be in flight; only its own id confirms it.
         else:
             response = {k.lower(): v for k, v in response.items()}
+            if status in (401, 403):
+                raise AccessDenied(save)
             if status in (200, 201) and response.get("etag"):
                 return Written(response["etag"])
             if status not in (200, 201, 409, 412) and status < 500:
@@ -210,10 +243,13 @@ class S3Store:
             raise Undecided(save) from None
         if observed and observed[1] == save.save_id:
             return Written(observed[0].etag)
-        if status in (409, 412):
+        unchanged = (observed is not None and save.condition[0] == "if-match"
+                     and observed[0].etag.strip('"') == save.condition[1].strip('"'))
+        if status in (409, 412) and observed and not unchanged:
             return LOST
-        # A read of an older version cannot prove an in-flight PUT was refused.
-        raise Undecided(save)
+        # Absence or an unchanged version does not prove another writer won.
+        # Only an explicit 412 with unchanged content permits probe fallback.
+        raise Undecided(save, rejected_match=status == 412 and unchanged)
 
     def probe(self, prefix=".ferry-probe/"):
         """Prove both conditions on throwaway keys; leave them for lifecycle expiry."""
@@ -225,13 +261,22 @@ class S3Store:
                 raise StoreError("S3 probe: create condition not enforced")
             for quoted in (True, False):
                 self._quoted = quoted
-                trial = self.replace(key, b"probe-3", first.etag)
+                try:
+                    trial = self.replace(key, b"probe-3", first.etag)
+                except Undecided as error:
+                    if error._rejected_match:
+                        continue
+                    raise
                 if isinstance(trial, Written):
                     wrong = self.replace(key, b"probe-4", "0" * 32)
                     if wrong != LOST:
                         raise StoreError("S3 probe: wrong etag not refused")
                     return
+                raise StoreError("S3 probe: version changed during probe")
             raise StoreError("S3 probe: no supported If-Match form")
+        except AccessDenied:
+            self._quoted = None
+            raise
         except StoreError:
             self._quoted = None
             raise StoreError("S3 conditional-write probe failed") from None

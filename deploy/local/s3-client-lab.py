@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise conditional S3 saves and show that six safety mutations fail tests.
+"""Exercise conditional S3 saves and show that seven safety mutations fail tests.
 
 Why: leases need a winner that knows it won, even when the PUT reply disappears.
 Who: maintainers, with Docker and this repository's test environment.
@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 
-from ferry.s3store import LOST, S3Store, StoreError, Undecided, Written
+from ferry.s3store import AccessDenied, LOST, S3Store, StoreError, Undecided, Written
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,22 +30,25 @@ ROOT = Path(__file__).resolve().parents[2]
 def run_mutations():
     """Patch only the child interpreter's module; the worktree stays untouched."""
     mutations = {
+        "Lost without etag comparison": (
+            'and observed[0].etag.strip(\'"\') == save.condition[1].strip(\'"\'))',
+            "and False)"),
         "drop If-Match": (
             'headers = {save.condition[0]: save.condition[1], "x-amz-meta-ferry-save-id": save.save_id}',
             'headers = {"x-amz-meta-ferry-save-id": save.save_id} if save.condition[0] == "if-match" else {save.condition[0]: save.condition[1], "x-amz-meta-ferry-save-id": save.save_id}'),
         "412 final without readback": (
-            '        try:\n            observed = self._get(save.key)\n        except StoreError:\n            raise Undecided(save) from None\n        if observed and observed[1] == save.save_id:\n            return Written(observed[0].etag)\n        if status in (409, 412):',
-            '        if status == 412:\n            return LOST\n        try:\n            observed = self._get(save.key)\n        except StoreError:\n            raise Undecided(save) from None\n        if observed and observed[1] == save.save_id:\n            return Written(observed[0].etag)\n        if status in (409, 412):'),
+            '        try:\n            observed = self._get(save.key)\n        except StoreError:\n            raise Undecided(save) from None\n        if observed and observed[1] == save.save_id:\n            return Written(observed[0].etag)\n        unchanged =',
+            '        if status == 412:\n            return LOST\n        try:\n            observed = self._get(save.key)\n        except StoreError:\n            raise Undecided(save) from None\n        if observed and observed[1] == save.save_id:\n            return Written(observed[0].etag)\n        unchanged ='),
         "writer instead of save id": (
-            'Save(key, body, condition, uuid.uuid4().hex)', 'Save(key, body, condition, self.access)'),
+            'Save(key, body, condition, uuid.uuid4().hex)', 'Save(key, body, condition, "writer")'),
         "skip wrong-etag probe": (
             'wrong = self.replace(key, b"probe-4", "0" * 32)', 'wrong = LOST'),
         "new id in retry": (
-            '        return self._send(save)\n\n    def _send(self, save):',
-            '        return self._send(Save(save.key, save.body, save.condition, uuid.uuid4().hex))\n\n    def _send(self, save):'),
+            '        return self._send(save, resuming=True)\n\n    def _send(self, save, resuming=False):',
+            '        return self._send(Save(save.key, save.body, save.condition, uuid.uuid4().hex), resuming=True)\n\n    def _send(self, save, resuming=False):'),
         "retry Lost without readback": (
-            '        if observed and observed[1] == save.save_id:\n            return Written(observed[0].etag)\n        return self._send(save)',
-            '        if observed:\n            return LOST\n        return self._send(save)'),
+            '        if observed and observed[1] == save.save_id:\n            return Written(observed[0].etag)\n        return self._send(save, resuming=True)',
+            '        if observed:\n            return LOST\n        return self._send(save, resuming=True)'),
     }
     driver = '''import sys
 from pathlib import Path
@@ -95,7 +98,7 @@ def resolve(client, operation):
     for _ in range(32):
         try:
             return operation(), undecided, retries
-        except Undecided as error:
+        except (Undecided, AccessDenied) as error:
             undecided += 1
             retries += 1
             save = error.save
@@ -105,7 +108,7 @@ def resolve(client, operation):
 
 def races(endpoint, bucket, rounds, lossy, control_endpoint=None):
     recovered = undecided = retries = 0
-    control = S3Store(control_endpoint or endpoint, bucket, "testkey", "testsecret", read_timeout=30)
+    control = S3Store(control_endpoint or endpoint, bucket, lambda: ("testkey", "testsecret", None), read_timeout=30)
     control.probe()
     quoted = control._quoted
     for kind in ("create", "replace"):
@@ -117,7 +120,7 @@ def races(endpoint, bucket, rounds, lossy, control_endpoint=None):
             gate = threading.Barrier(24)
 
             def one(_):
-                client = ObservedStore(endpoint, bucket, "testkey", "testsecret", read_timeout=30)
+                client = ObservedStore(endpoint, bucket, lambda: ("testkey", "testsecret", None), read_timeout=30)
                 client._quoted = quoted
                 client.interrupt_readback = lossy
                 body = uuid.uuid4().hex.encode()
@@ -149,7 +152,7 @@ def races(endpoint, bucket, rounds, lossy, control_endpoint=None):
 def run_inside(rounds):
     endpoint = "http://127.0.0.1:8000"
     bucket = "ferry-client-test-" + uuid.uuid4().hex
-    setup = S3Store(endpoint, bucket, "testkey", "testsecret")
+    setup = S3Store(endpoint, bucket, lambda: ("testkey", "testsecret", None))
     for _ in range(120):
         try:
             if setup._request("PUT", "")[0] == 200:
