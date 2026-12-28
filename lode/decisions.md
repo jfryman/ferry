@@ -628,6 +628,9 @@ from an idle owner; unknown database gauges and queue depth are omitted.
 
 Shutdown retains ownership through worker/scheduler/lease-thread joins and main/audit listener
 handler joins (including detached streams), then closes audit storage before releasing the lock.
+Joins have no deadline, because releasing under a live database user is the failure this prevents.
+To keep a client from holding the lock with a slow request, its socket is shut down after five
+seconds; the handler still runs to its end and is joined.
 Per-operation state, lock and lease connections use explicit closing contexts. Startup failure
 also closes initialized stores before releasing ownership. External SQLite readers must not
 bypass this advisory contract. Each audit path belongs to exactly one state-owner path.

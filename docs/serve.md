@@ -635,14 +635,18 @@ After claiming ownership, the replacement initializes the stores, recovers inter
 and live pages, then enables work. This applies to GitHub, GitLab and run-only services.
 
 Shutdown joins workers, schedules, lease cleanup and both listeners' handlers, including live
-streams, then closes the audit connection before releasing ownership. Slow upstream calls or
-handlers can consume the runtime grace period; forced termination can still interrupt work.
+streams, then closes the audit connection before releasing ownership. Open requests get five
+seconds, then ferry disconnects their clients, so a slow client can't hold up a stop. A live page
+that waits for events ends at its next event or heartbeat (every 15 seconds). There is no overall
+limit: ferry waits for the running job, and for a request that is still calling the code host or
+OpenBao, because both may use the databases. The runtime's grace period is the outer limit, and a
+forced termination can interrupt work.
 Each audit database belongs to exactly one state file: do not share one audit path between
 services with different `FERRY_LOCK_DB` paths. The owner file is advisory; it cannot stop other
 SQLite clients that ignore it, or detect ownership lost through filesystem eviction/reconnect.
 
 `ferry run` talks to the service API and opens neither database. `ferry switch` changes only
-switch files and opens neither database. Standalone GitHub `plan`, `apply`, `drift` and `unlock`
+switch files and opens neither database. Standalone GitHub `plan`, `apply` and `unlock`
 claim the same owner file before opening their lock store and refuse while a service owns it;
 use a separate state file for an independent CLI driver. GitLab's CI driver uses code-host tag
 locks, not SQLite. Never inspect an active service's databases with an independent SQLite reader;

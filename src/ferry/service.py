@@ -43,6 +43,7 @@ import logging
 import os
 import queue
 import signal
+import socket
 import re
 import threading
 import time
@@ -2145,24 +2146,65 @@ class BoundedHTTPServer(ThreadingHTTPServer):
         self._size = max_connections
         self._slots = threading.BoundedSemaphore(max_connections)
         self._local = threading.local()
+        self._open: set = set()  # client sockets a handler still works on
+        self._open_mutex = threading.Lock()
+        self._run_mutex = threading.Lock()
+        self._serving = self._stopped = False
         super().__init__(addr, handler)
+
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        with self._run_mutex:
+            if self._stopped:
+                return
+            self._serving = True
+        super().serve_forever(poll_interval)
+
+    def stop(self) -> None:
+        """shutdown() that also works on a server that never served: there, shutdown() waits forever."""
+        with self._run_mutex:
+            self._stopped = True
+            serving = self._serving
+        if serving:
+            self.shutdown()
+
+    def finish_requests(self, seconds: float) -> None:
+        """After stop(): give open requests `seconds`, then disconnect their clients and wait for the
+        handlers. A client that is slow on purpose can't hold up the stop; a handler that still works
+        (an upstream call, a database read) is always waited for."""
+        self.drain(seconds)
+        with self._open_mutex:
+            clients = list(self._open)
+        for client in clients:
+            try:
+                client.shutdown(socket.SHUT_RDWR)  # its reads end and its writes fail
+            except OSError:  # already gone
+                pass
+        self.server_close()
 
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):
             log.warning("too many connections: dropped one from %s", client_address[0])
             self.shutdown_request(request)
             return
+        with self._open_mutex:
+            self._open.add(request)
         try:
             super().process_request(request, client_address)
         except BaseException:
+            self._forget(request)
             self._slots.release()
             raise
+
+    def _forget(self, request) -> None:
+        with self._open_mutex:
+            self._open.discard(request)
 
     def process_request_thread(self, request, client_address):
         self._local.detached = False
         try:
             super().process_request_thread(request, client_address)
         finally:
+            self._forget(request)
             if not self._local.detached:
                 self._slots.release()
 
@@ -2181,13 +2223,17 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             self._slots.release()
 
 
+STOP_REQUEST_SECONDS = 5.0  # what open requests get on a stop, before their clients are disconnected
+
+
 def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
     tracing.setup()  # #134: only with an OTLP endpoint in the OTEL_* environment
     stop = service.stopping
     webhook = service.settings.mode == "webhook"
     httpd: BoundedHTTPServer | None = None
     audit_httpd = None
-    background = []
+    background = []  # started threads only: joining any other raises
+    stopper: threading.Thread | None = None
     startup_errors = []
 
     def recover():
@@ -2215,17 +2261,27 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
             try:
                 recover()
             except Exception as error:
-                log.exception("cannot initialize owned databases")
-                startup_errors.append(error)
-                terminate(None, None)
-                return
+                return give_up("cannot initialize owned databases", error)
             service.standby = False
         if webhook:
-            for target in (service.drift_scheduler, service.catchup_scheduler):
-                thread = threading.Thread(target=target, args=(stop,), daemon=True)
-                background.append(thread)
-                thread.start()
+            try:
+                start(service.drift_scheduler, stop, name="ferry-drift")
+                start(service.catchup_scheduler, stop, name="ferry-catchup")
+            except Exception as error:
+                return give_up("cannot start the schedulers", error)
             service.worker(stop)
+
+    def start(target, *args, name: str | None = None) -> threading.Thread:
+        thread = threading.Thread(target=target, args=args, daemon=True, name=name)
+        thread.start()
+        background.append(thread)
+        return thread
+
+    def give_up(what: str, error: Exception) -> None:
+        """The worker can't work: stop, and let serve() raise."""
+        log.exception(what)
+        startup_errors.append(error)
+        terminate(None, None)
 
     def finish():
         """The running job ends, however long the runtime lets it; the port stays open for operator
@@ -2234,13 +2290,16 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
         if worker is not None:
             service.tell_waiting()
             worker.join()
-        httpd.shutdown()
+        httpd.stop()
 
     def terminate(signum, frame):
+        nonlocal stopper
         if not stop.is_set():
             stop.set()
-            if httpd is not None:  # shutdown() waits for serve_forever(): not on this thread
-                threading.Thread(target=finish, daemon=True, name="ferry-stop").start()
+            if httpd is not None:  # stop() waits for serve_forever(): not on this thread
+                thread = threading.Thread(target=finish, daemon=True, name="ferry-stop")
+                thread.start()
+                stopper = thread
 
     previous = None
     if threading.current_thread() is threading.main_thread():
@@ -2253,8 +2312,9 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
             recover()
             service.standby = False
         if webhook or not mine:
-            worker = threading.Thread(target=work, daemon=True, name="ferry-worker")
-            worker.start()
+            thread = threading.Thread(target=work, daemon=True, name="ferry-worker")
+            thread.start()
+            worker = thread
         def expire_runs():
             while not stop.wait(1):
                 if service.standby:
@@ -2268,14 +2328,12 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
                         service.runs.expire()
                     except Exception:
                         log.error('run lease cleanup unavailable')
-        leases = threading.Thread(target=expire_runs, daemon=True, name="ferry-leases")
-        background.append(leases)
-        leases.start()
+        start(expire_runs, name="ferry-leases")
         httpd = BoundedHTTPServer((host, port), make_handler(service), service.settings.max_connections)
         if service.settings.audit_db and service.settings.audit_port:
             audit_httpd = BoundedHTTPServer((host, service.settings.audit_port), make_audit_handler(service),
                                             service.settings.max_connections)
-            threading.Thread(target=audit_httpd.serve_forever, daemon=True, name="ferry-audit").start()
+            start(audit_httpd.serve_forever, name="ferry-audit")
             log.info("ferry audit pages on %s:%s", host, service.settings.audit_port)
         log.info("ferry service for %s listening on %s:%s", service.settings.repo, host, port)
         if not stop.is_set():  # a SIGTERM while starting
@@ -2284,13 +2342,15 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
         stop.set()
         if worker is not None:
             worker.join()
+        if stopper is not None:
+            stopper.join()  # it may still close the queued jobs in the database
+        servers = [server for server in (httpd, audit_httpd) if server is not None]
+        for server in servers:
+            server.stop()
         for thread in background:
             thread.join()
-        if audit_httpd is not None:
-            audit_httpd.shutdown()
-            audit_httpd.server_close()
-        if httpd is not None:
-            httpd.server_close()
+        for server in servers:
+            server.finish_requests(STOP_REQUEST_SECONDS)
         if service.audit is not None:
             service.audit.store.close()
         service.state.release_claim()
@@ -2298,4 +2358,4 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
             signal.signal(signal.SIGTERM, previous)
         tracing.shutdown()
     if startup_errors:
-        raise RuntimeError("cannot initialize owned databases") from startup_errors[0]
+        raise RuntimeError("ferry couldn't start its work") from startup_errors[0]

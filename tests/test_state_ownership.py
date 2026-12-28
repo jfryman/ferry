@@ -99,6 +99,23 @@ def release_checked():
     assert len(connections) == attempts
     (root / "released").touch()
 svc.state.release_claim = release_checked
+if os.environ.get("TEST_FAIL_THREAD"):
+    import threading
+    start_thread = threading.Thread.start
+    def start(self):
+        if self.name == os.environ["TEST_FAIL_THREAD"]:
+            raise RuntimeError("can't start new thread")
+        start_thread(self)
+    threading.Thread.start = start
+if os.environ.get("TEST_LIVE_RUN"):
+    from ferry.sanitize import Redactor
+    def begin(stop):
+        svc.live.heartbeat = 1.0
+        svc.live.start("0" * 26, red=Redactor(), busy_marker="BUSY", classes=[], expect=None, meta={
+            "action": "plan", "repo": "example/repo", "change": 1, "inventory": "example", "sha": "0" * 40,
+            "user": "operator"})
+        (root / "live").touch()
+    svc.drift_scheduler = begin
 serve(svc, "127.0.0.1", port)
 assert (root / "released").exists()
 '''
@@ -266,3 +283,91 @@ def test_existing_wal_is_recovered_before_switching_to_delete_journal(tmp_path):
     finally:
         store._db.close()
     assert not Path(str(path) + "-wal").exists()
+
+
+@pytest.fixture
+def service(tmp_path):
+    """Start a GitHub service that owns the state file. Returns (process, port, audit port)."""
+    (tmp_path / "ferry.yaml").write_text("inventories:\n  - {name: example, path: inventory}\n")
+    started = []
+
+    def run(wait=True, **extra):
+        port, audit_port = free_port(), free_port()
+        env = {key: value for key, value in os.environ.items() if not key.startswith("FERRY_")}
+        env.update(PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"), FERRY_VCS="github",
+                   FERRY_LOCK_DB=str(tmp_path / "state.db"), FERRY_WORKDIR=str(tmp_path / "work"),
+                   FERRY_WEBHOOK_SECRET="test-secret", FERRY_GITHUB_REPO="example/repo", FERRY_GITHUB_APP_ID="1",
+                   FERRY_GITHUB_APP_KEY="test-key", FERRY_AUDIT_DB=str(tmp_path / "audit.db"),
+                   FERRY_AUDIT_URL="https://example.com", FERRY_AUDIT_AUTH="off", FERRY_AUDIT_PORT=str(audit_port),
+                   FERRY_RUN_OIDC_ISSUER="https://example.com", FERRY_RUN_OIDC_AUDIENCE="ferry",
+                   FERRY_RUN_ALLOWED_SUBJECTS="operator", **extra)
+        log = (tmp_path / "child.log").open("w")
+        process = subprocess.Popen([sys.executable, "-c", CHILD, str(tmp_path), "github", str(port)],
+                                   env=env, stdout=log, stderr=subprocess.STDOUT)
+        started.append((process, log))
+        if wait:
+            assert until(lambda: get(port, "/jobs")[0] == 200), (tmp_path / "child.log").read_text()
+        return process, port, audit_port
+
+    yield run
+    for process, log in started:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        log.close()
+
+
+def released(tmp_path):
+    with (tmp_path / "state.db.owner").open("a") as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises while someone holds it
+    return (tmp_path / "closed-before-release").exists()
+
+
+@pytest.mark.parametrize("thread", ["ferry-audit", "ferry-leases", "ferry-worker", "ferry-drift"])
+def test_a_thread_that_cannot_start_ends_ferry_and_frees_the_state(tmp_path, service, thread):
+    process, _, _ = service(wait=False, TEST_FAIL_THREAD=thread)
+    assert process.wait(timeout=15) != 0
+    assert released(tmp_path), (tmp_path / "child.log").read_text()
+
+
+@pytest.mark.parametrize("listener", ["main", "audit"])
+@pytest.mark.parametrize("client", ["idle", "trickle"])
+def test_a_slow_client_does_not_hold_up_a_stop(tmp_path, service, listener, client):
+    """Longer than the 5 seconds requests get; the client itself never gives up."""
+    process, port, audit_port = service()
+    with socket.create_connection(("127.0.0.1", port if listener == "main" else audit_port)) as sock:
+        sock.sendall(b"GET /healthz HTTP/1.1\r\nX-Slow: ")
+        time.sleep(.3)
+        process.send_signal(signal.SIGTERM)
+        began = time.monotonic()
+        while process.poll() is None and time.monotonic() - began < 14:
+            if client == "trickle":
+                try:
+                    sock.sendall(b"a")
+                except OSError:  # disconnected
+                    pass
+            time.sleep(.1)
+        assert process.poll() == 0, "the client held up the stop"
+        assert time.monotonic() - began > 4, "requests get their time first"
+    assert released(tmp_path)
+
+
+def test_a_live_page_ends_at_its_next_heartbeat(tmp_path, service):
+    process, _, audit_port = service(TEST_LIVE_RUN="1")
+    assert until((tmp_path / "live").exists)
+    with socket.create_connection(("127.0.0.1", audit_port), timeout=5) as sock:
+        sock.sendall(b"GET /runs/" + b"0" * 26 + b"/events HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert b"text/event-stream" in sock.recv(4096), (tmp_path / "child.log").read_text()
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=10) == 0
+    assert released(tmp_path)
+
+
+def test_a_server_that_never_served_can_be_stopped():
+    from http.server import BaseHTTPRequestHandler
+
+    from ferry.service import BoundedHTTPServer
+    server = BoundedHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    server.stop()
+    server.serve_forever()  # returns at once: it was stopped first
+    server.finish_requests(1)
