@@ -1572,16 +1572,17 @@ class Service:
         plans = {}
         resolved = {}
         failed_inventories = set()
+        files = self.vcs.changed_files(job.pr)
         try:
             for inv in invs:
                 # A named project bound to another inventory is omitted from a bare inventory loop.
                 if job.playbook is not None and job.inventory is None:
                     if job.playbook not in [p.name for p in cfg.projects(inv)]:
                         continue
-                targets = pre.project_targets(job.pr, inv, job.playbook, autoplan=job.action == "plan")
+                targets = pre.project_targets(job.pr, inv, job.playbook, autoplan=job.action == "plan", files=files)
                 if job.action == "apply" and job.playbook is None:
                     affected = targets
-                    targets = pre.project_apply_targets(job.pr, job.sha, inv)
+                    targets = pre.project_apply_targets(job.pr, job.sha, inv, files=files)
                     omitted = [name for name in affected if name not in targets]
                     if omitted:
                         commands = ", ".join(f"`/ferry plan {inv} -p {name}`" for name in omitted)
@@ -1610,7 +1611,7 @@ class Service:
             return {"ok": False, "reasons": [str(exc)]}
 
         def update_gate(engine, inv):
-            done, missing = engine.project_gate(job.pr, job.sha, inv)
+            done, missing = engine.project_gate(job.pr, job.sha, inv, files=files)
             if inv in failed_inventories:
                 self._status(job.sha, "apply", inv, "failure", "a project failed or was refused")
                 return False
@@ -1624,7 +1625,7 @@ class Service:
         if job.action == "apply" and job.inventory is None and job.playbook is None:
             for inv, name in pairs:
                 plan = pre.latest_plan(job.pr, inv, name)
-                _, missing = pre.project_gate(job.pr, job.sha, inv)
+                _, missing = pre.project_gate(job.pr, job.sha, inv, files=files)
                 if (name not in missing and nothing_to_apply(
                         plan, job.sha, cfg.digest(), cfg.apply_for(inv).auto_pass_unchanged)):
                     outcomes[inv, name] = {"ok": True, "reasons": ["nothing to apply"], "skipped": True}
@@ -1653,7 +1654,6 @@ class Service:
                     self._status(job.sha, "plan", inv, "failure", "policy check failed")
                     self._status(job.sha, "apply", inv, "failure", "policy check failed")
                 return {"ok": False, "reasons": violations}
-            files = self.vcs.changed_files(job.pr)
             for inv, name in pairs:
                 if pre.scope_for(files, inv, name).narrow and isinstance(pre.runner, _NoRunner):
                     pre.runner = self._runner(cfg, checkout, env, self._redactor(cfg, env))

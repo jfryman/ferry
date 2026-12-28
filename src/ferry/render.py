@@ -244,6 +244,15 @@ def apply_comment(inventory: str, sha: str, run: RunResult, meta: dict, red: Red
         names = ", ".join(inline(red.text(h)) for h in skipped[:20])
         head += (f"\n\n⏳ Skipped {len(skipped)} host(s) the plan deferred: {names}. "
                  "Plan again once they're free to apply them.")
+    if meta.get("playbook") and (skipped or meta.get("deferred")):
+        deferred = sorted(set(skipped) | set(meta.get("deferred") or {}))
+        names = ", ".join(inline(red.text(host)) for host in deferred)
+        needs_plan = skipped or any(key in meta for key in ("user_limit", "tags", "skip_tags"))
+        recovery = ("make a new plan once they are free" if needs_plan else
+                    "apply it again once they're free, or plan it again")
+        head += (f"\n\nDeferred hosts for this project: {names}. The inventory gate stays closed; "
+                 f"{recovery}, without --limit, --tags or --skip-tags, before merging. "
+                 "Named projects have no catch-up.")
     tail = ""
     if job_url:
         tail += f"\n\n[apply job]({job_url})"

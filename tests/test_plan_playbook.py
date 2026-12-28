@@ -592,3 +592,47 @@ def test_apply_start_survives_restart_ack_recovery(side, monkeypatch):
     side.say("/ferry plan -p site")
     assert side.one()["ok"]
     assert states(posted, "ferry/apply: homelab")[-1][0] != "success"
+
+
+@pytest.mark.parametrize('when', ['plan', 'apply'])
+def test_named_deferred_hosts_close_gate_and_require_new_plan(side, when):
+    from test_defer import guard
+    from fakes import ev_stats, stats
+    files(side, 'roles/unused/tasks/main.yml')
+    # FakeRunner accepts raw events, so retain the guard's input rather than its parsed result.
+    events = (guard('busy-host', {'reasons': ['busy']}) +
+              [ev_stats(**{'busy-host': stats(), 'active-host': stats()})], 2)
+    side.runner.queue = [events if when == 'plan' else clean_run(),
+                         events if when == 'apply' else clean_run()]
+    posted = record(side)
+    side.say('/ferry plan -p users')
+    assert side.one()['ok']
+    approve(side)
+    side.say('/ferry apply -p users')
+    result = side.one()
+    assert result['ok'], result
+    assert not result['complete']
+    assert states(posted, 'ferry/apply: homelab')[-1][0] != 'success'
+    body = '\n'.join(n['body'] for n in side.said)
+    assert 'busy-host' in body and 'before merg' in body.lower()
+    assert ('new plan' if when == 'plan' else "apply it again once they're free") in body.lower()
+
+
+def test_push_dropping_project_never_greens_old_head(side, monkeypatch):
+    affected_both(side)
+    posted = record(side)
+    side.say('/ferry plan')
+    assert side.one()['ok']
+    approve(side)
+    posted.clear()
+    run = side.runner.run
+    def moved(req):
+        result = run(req)
+        if not req.check:
+            files(side, 'README.md')
+            side.w.sha = 'd' * 40
+        return result
+    monkeypatch.setattr(side.runner, 'run', moved)
+    side.say('/ferry apply')
+    side.one()
+    assert not any(state == 'success' for state, _ in states(posted, 'ferry/apply: homelab'))

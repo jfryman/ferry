@@ -385,7 +385,7 @@ class Engine:
         return False
 
     def project_targets(self, cr_id: int, inventory: str, playbook: str | None = None,
-                        autoplan: bool = False) -> list[str | None]:
+                        autoplan: bool = False, files: list[str] | None = None) -> list[str | None]:
         if not self.cfg.playbooks:
             return [self.cfg.select_playbook(playbook)]
         projects = self.cfg.projects(inventory)
@@ -394,17 +394,18 @@ class Engine:
             if identity not in [p.name for p in projects]:
                 raise ValueError("that playbook does not run on this inventory")
             return [identity]
-        files = self.vcs.changed_files(cr_id)
+        files = self.vcs.changed_files(cr_id) if files is None else files
         return [p.name for p in projects if (not autoplan or p.autoplan)
                 and not self.scope_for(files, inventory, p.name).empty]
 
-    def project_apply_targets(self, cr_id: int, sha: str, inventory: str) -> list[str | None]:
+    def project_apply_targets(self, cr_id: int, sha: str, inventory: str,
+                              files: list[str] | None = None) -> list[str | None]:
         """Automatic projects require plans; manual projects opt in with a trusted head plan.
 
         Selection does not validate applicability: the batch prechecks still enforce configuration,
         approval, scope, lock and plan freshness gates before any credentials or runs.
         """
-        affected = self.project_targets(cr_id, inventory)
+        affected = self.project_targets(cr_id, inventory, files=files)
         if not self.cfg.playbooks:
             return affected
         targets = []
@@ -416,34 +417,65 @@ class Engine:
                 targets.append(project.name)
         return targets
 
-    def project_gate(self, cr_id: int, sha: str, inventory: str) -> tuple[bool, list[str]]:
+    def project_gate(self, cr_id: int, sha: str, inventory: str,
+                     files: list[str] | None = None) -> tuple[bool, list[str]]:
         """Inventory success is the intersection of all affected projects, never the last result."""
         missing = []
         bot = self.vcs.bot_username()
-        notes = self.vcs.list_notes(cr_id)
-        for identity in self.project_targets(cr_id, inventory):
+        markers = []
+        for note in self.vcs.list_notes(cr_id):
+            marker = render.trusted_marker(note.body, self.marker_key) if note.author == bot else None
+            if marker and marker[1].get("inventory") == inventory:
+                markers.append(marker)
+        affected = self.project_targets(cr_id, inventory, files=files)
+        for project in self.cfg.projects(inventory):
+            identity = project.name
+            owed, plans = False, {}
+            for kind, data in markers:
+                if self._plan_identity(data) != identity:
+                    continue
+                if kind == "plan":
+                    plans[self._plan_digest(data)] = data
+                    # user_limit is an explicit selector; limit alone is change-derived scope.
+                    full = not any(key in data for key in ("user_limit", "tags", "skip_tags"))
+                    if (full and not data.get("deferred") and data.get("sha") and data.get("config")
+                            and nothing_to_apply(data, data["sha"], data["config"],
+                                                 self.cfg.apply_for(inventory).auto_pass_unchanged)):
+                        owed = False
+                elif kind == "apply":
+                    if data.get("skipped_deferred") or data.get("deferred"):
+                        owed = True
+                    else:
+                        applied_plan = plans.get(data.get("plan_digest"))
+                        if (data.get("ok") and applied_plan and not applied_plan.get("deferred")
+                                and data.get("sha") == applied_plan.get("sha")
+                                and data.get("config") == applied_plan.get("config")
+                                and not any(key in applied_plan for key in ("user_limit", "tags", "skip_tags"))):
+                            owed = False
+            if identity not in affected and not owed:
+                continue
             plan = self.latest_plan(cr_id, inventory, identity)
             done = nothing_to_apply(plan, sha, self.cfg.digest(),
-                                    self.cfg.apply_for(inventory).auto_pass_unchanged)
+                                    self.cfg.apply_for(inventory).auto_pass_unchanged) and not (plan or {}).get("deferred")
             if plan and plan.get("sha") == sha and plan.get("config") == self.cfg.digest():
-                for note in notes:
-                    if note.author != bot:
-                        continue
-                    marker = render.trusted_marker(note.body, self.marker_key)
-                    if not marker or marker[1].get("inventory") != inventory:
-                        continue
-                    kind, data = marker
+                for kind, data in markers:
                     if kind == "unlock" or (kind == "apply_start" and self._plan_identity(data) == identity):
                         done = False
                     elif kind == "plan" and self._plan_identity(data) == identity:
                         done = data == plan and nothing_to_apply(
-                            plan, sha, self.cfg.digest(), self.cfg.apply_for(inventory).auto_pass_unchanged)
+                            plan, sha, self.cfg.digest(), self.cfg.apply_for(inventory).auto_pass_unchanged
+                        ) and not plan.get("deferred")
                     elif kind == "apply" and self._plan_identity(data) == identity:
                         done = bool(data.get("sha") == sha and data.get("ok")
                                     and data.get("plan_digest") == self._plan_digest(plan)
-                                    and data.get("config") == plan.get("config"))
-            if not done:
+                                    and data.get("config") == plan.get("config")
+                                    and not data.get("skipped_deferred") and not data.get("deferred"))
+            if owed:
+                missing.append(f"{identity}: hosts were skipped: plan and apply it without --limit or --tags")
+            elif not done:
                 missing.append(identity or self.cfg.playbook)
+        if self.vcs.get_change_request(cr_id).head_sha != sha:
+            return False, ["head changed; re-plan the newest head"]
         return not missing, missing
 
     # ---- commands ------------------------------------------------------------------------------
