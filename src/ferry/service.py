@@ -76,6 +76,7 @@ log = logging.getLogger("ferry.service")
 
 PLAN_ACTIONS = {"opened", "reopened", "synchronize", "ready_for_review"}
 WAITING_MARKER = "<!-- ferry:waiting"
+CLOSED = "closed"  # the `reason` in the row of an unlock that a close or merge asked for (#196)
 
 
 def verify_signature(secret: bytes, body: bytes, header: str | None) -> bool:
@@ -166,6 +167,10 @@ class NotSaved(Exception):
     """The state file doesn't say that the job runs, so it doesn't run (#197)."""
 
 
+class OldRun(Exception):
+    """A plan or apply that ferry started before its restart may still be going on the hosts (#196)."""
+
+
 class NotHandled(Exception):
     """The PR targets a base branch ferry doesn't handle."""
 
@@ -203,6 +208,8 @@ class Job:
     queued_at: float = 0
     running_at: float | None = None
     saved: bool = False  # its row says "running": no plan or apply goes on without (#197)
+    restored: bool = False  # an unlock after a close, kept over a restart (#196)
+    still_open: bool | None = None  # and the change's state, read just before
 
 
 class _JobVCS:
@@ -388,6 +395,10 @@ class Service:
         self._reread_at = 0.0
         self._unclosed: dict[int, dict] = {}  # rows of this run's own jobs that ended, but couldn't be saved
         self._reclose_at = 0.0
+        self._left: list[Job] = []  # unlocks the last run didn't get to (#196), and when to try them (again)
+        self._left_at = 0.0
+        self._left_unread = False  # their rows couldn't be read yet
+        self._left_waits = False  # the log says that they wait for an old run
         self._seq = 0
         self._fence: dict[int, int] = {}
         self._inventories: tuple = ()  # from the last ferry.yaml a job loaded: for "queued" statuses
@@ -444,6 +455,16 @@ class Service:
             if idle_barrier(self.settings.executor_socket):
                 self.locks.release_all('drift')
                 self._drift_recovery_pending = False
+
+    def _old_runs_over(self) -> bool:
+        """Whether no run that a former ferry started can still be going: the executor was idle once since this
+        ferry works. Without an executor nobody can tell, as with a drift lock."""
+        if self._drift_recovery_pending:
+            try:
+                self.recover_drift()
+            except Exception:
+                log.exception("couldn't free the drift lock of the last run")
+        return not self._drift_recovery_pending
 
     def marker_key(self) -> bytes:
         """Signs ferry's plan/apply markers: derived from the webhook secret, which only the service
@@ -784,9 +805,8 @@ class Service:
         return self._queue_unlock(number, user, m, delivery, comment_id)
 
     def _queue_unlock(self, number, user, m, delivery, comment_id):
+        # Not only on an open change: a closed one can still hold a lock that ferry didn't dare to free (#196).
         cr = self.vcs.get_change_request(number)
-        if not self._open_or_say(cr, "unlock"):
-            return 202, f"unlock refused: {self.noun} is {cr.state}"
         # Through the queue: never while a plan or apply of this ferry runs, and in the job history.
         return self._enqueue(Job("unlock", number, cr.head_sha, user, m.group(1), delivery, pinned=True,
                                  comment_id=comment_id))
@@ -971,6 +991,8 @@ class Service:
             job.queued_ns = tracing.now_ns()
             if self._acked(job):
                 self._open_ack(job)
+            elif job.action == "unlock":
+                self._open_unlock(job)
             job.queued_at = self.clock()
             self._pending[job.seq] = job
             self.jobs.put_nowait(job)  # not full, and only this section puts
@@ -1040,6 +1062,72 @@ class Service:
                 self.state.update_job(job.id, {"ack": job.ack})
             except Exception:
                 log.exception("couldn't store the ack of job %s", job.id)
+
+    def _open_unlock(self, job: Job) -> None:
+        """The row of an unlock after a close or merge (#196). No other event comes for it, so a restart has
+        to find it. Unsaved, it still runs, unless ferry stops first."""
+        try:
+            job.id = self.state.open_job({"action": "unlock", "pr": job.pr, "sha": job.sha[:12] or None,
+                                          "user": job.user or None, "reason": CLOSED, "started": self.clock(),
+                                          "trigger": "webhook"})
+        except Exception:
+            log.exception("couldn't save the unlock of closed #%s: a stop before it runs keeps its locks", job.pr)
+
+    def recover_unlocks(self) -> None:
+        """At startup: the unlocks after a close or merge that the last run of the service didn't get to."""
+        self._left_unread = False
+        try:
+            with self._enqueue_mutex:
+                mine = {j.id for j in [*self._pending.values(), *self._left]} | set(self._unclosed)
+                for row in self.state.unfinished_jobs():
+                    if row["reason"] != CLOSED or row["id"] in mine:
+                        continue
+                    self._seq += 1
+                    job = Job("unlock", int(row["pr"]), str(row["sha"] or ""), row["user"] or "", id=row["id"],
+                              seq=self._seq, queued_at=self.clock(), restored=True)
+                    self._pending[job.seq] = job
+                    self._left.append(job)
+        except Exception:
+            log.exception("couldn't read the unlocks left by the last run: trying again later")
+            self._left_unread, self._left_at = True, self.clock() + self.LEFT_SECONDS
+
+    LEFT_SECONDS = 60.0
+
+    def _run_left(self) -> None:
+        """The worker, between jobs: unlocks kept over a restart. Their close event is old by now, so unlike
+        a fresh one it isn't believed when the change can't be read: it may be open again. Those that failed
+        in this run come here too. None runs while an old plan or apply may still be going in the executor: the
+        lock is what keeps an operator's run off the same hosts. The change is read after that wait."""
+        if self.clock() < self._left_at:
+            return
+        if self._left_unread:
+            self.recover_unlocks()
+        if self.settings.executor_socket and not self._old_runs_over():
+            if self._left and not self._left_waits:
+                log.info("%d closed change(s) keep their locks until the executor is idle: a run from before the "
+                         "restart may still be going", len(self._left))
+            self._left_waits = bool(self._left)
+            return
+        left, self._left = self._left, []
+        while left and not self.stopping.is_set():
+            job = left.pop(0)
+            try:
+                job.still_open = self.vcs.get_change_request(job.pr).open
+            except Exception as e:
+                if is_not_found(e):
+                    job.still_open = False
+                else:
+                    log.warning("#%s was closed before the restart, but can't be read now (%s): its locks stay, "
+                                "trying again later", job.pr, type(e).__name__)
+                    self._left.append(job)
+                    if getattr(e, "status", None) is None:
+                        break  # no answer at all: don't wait for each of the others too
+                    continue
+            with self._enqueue_mutex:
+                self._active = job
+            self.run_job(job)
+        self._left += left
+        self._left_at = self.clock() + self.LEFT_SECONDS
 
     def _queued_statuses(self, job: Job) -> None:
         """`pending: queued` for the inventories this job will run, where ferry knows them (#89)."""
@@ -1133,8 +1221,8 @@ class Service:
         try:
             with self._enqueue_mutex:  # this ferry's own jobs, taken while it waited for the last one, are fine
                 mine = {j.id for j in self._pending.values()} | set(self._unclosed)
-                rows = [r for r in self.state.unfinished_jobs()
-                        if r["id"] not in mine and (only is None or r["id"] in only)]
+                rows = [r for r in self.state.unfinished_jobs() if r["id"] not in mine and r["reason"] != CLOSED
+                        and (only is None or r["id"] in only)]
         except Exception:
             log.exception("couldn't read unfinished jobs: trying again later")
             self._unread, self._reread_at = only, self.clock() + self.REREAD_SECONDS
@@ -1366,7 +1454,8 @@ class Service:
     def tell_waiting(self) -> None:
         """On a stop (#175): the jobs in the queue won't run, and whoever waits for one hears it now, not
         after the running job and the restart. What this doesn't get to, or can't say, recover_acks() says
-        later: only the row of a job whose ack took the news is closed."""
+        later: only the row of a job whose ack took the news is closed. An unlock after a close has none, so
+        its row stays open and the next start runs it (#196)."""
         with self._enqueue_mutex:  # after it, the worker takes no new job
             waiting = [j for j in self._pending.values() if j is not self._active]
         for job in waiting:
@@ -1469,6 +1558,9 @@ class Service:
             result.update(error=str(e), skipped=True)
             if job.pinned:
                 self._report_not_run(job, f"{e}. Nothing ran against the hosts.")
+        except OldRun as e:  # its row stays open, and _run_left() tries again
+            result["error"] = str(e)
+            log.info("the unlock of closed #%s waits: %s", job.pr, e)
         except NotSaved as e:
             result["error"] = str(e)
             log.error("job %s (%s for #%s) not started: %s", job.id, job.action, job.pr, e)
@@ -1517,7 +1609,11 @@ class Service:
                    "result": result["result"], "started": started, "seconds": result["seconds"],
                    "trigger": "schedule" if job.action in SCHEDULED else "webhook",
                    "trace_id": tracing.trace_id()}
-            if job.id:  # opened when it was queued (#89)
+            if job.action == "unlock" and not job.pinned and result["result"] == "error":
+                # The locks couldn't be written, and no other event comes for them. The row stays open: this
+                # run tries again, or else the next one (#196).
+                self._left.append(job)
+            elif job.id:  # opened when it was queued (#89)
                 self._unclosed[job.id] = {**row, "ack": job.ack or None}
                 self._close_rows()
             else:
@@ -1540,17 +1636,32 @@ class Service:
     def _unlock(self, job: Job) -> dict:
         """Release the PR's locks straight from the lock table: no git, no ferry.yaml, so an
         unreachable code host can't leak a lock (#14). A PR that was reopened in the meantime keeps
-        its locks; if its state can't be read, the (fresh, verified) close event is trusted."""
+        its locks; if its state can't be read, the (fresh, verified) close event is trusted. One kept over
+        a restart brings the state along (_run_left). Neither frees a lock while a run from before a restart may
+        still be going. Without an executor only a restored one keeps it: a fresh close would never free any."""
+        if self.settings.executor_socket and not self._old_runs_over():
+            raise OldRun("a run from before the restart may still be going")
         try:
-            if self.vcs.get_change_request(job.pr).open:
+            if self.vcs.get_change_request(job.pr).open if job.still_open is None else job.still_open:
                 return {"ok": True, "released": [], "skipped": f"{self.noun} is open again"}
         except Exception as e:
             log.warning("#%s: couldn't read its state (%s); releasing its locks anyway", job.pr, e)
+        held = self.locks.held(job.pr) if job.restored and not self._old_runs_over() else []
+        if held:
+            why = "without an executor ferry can't tell whether a run from before the restart is still going"
+            log.warning("#%s is closed, but keeps its lock on %s: %s. Make sure that no ansible-playbook of it runs, "
+                        "then comment `/ferry unlock` on it", job.pr, ", ".join(held), why)
+            return {"ok": True, "released": [], "skipped": True, "error": why}
         return {"ok": True, "released": self.locks.release_all(job.pr)}
 
     def _unlock_command(self, job: Job) -> dict:
         """`/ferry unlock [inventory]` (#30): release the locks this PR holds and say so with a signed
         marker, after which its plan no longer applies (apply re-takes the lock, so it must re-plan)."""
+        if self.settings.executor_socket and not self._old_runs_over():
+            why = f"ferry was restarted, and a plan or apply from before may still be running for this {self.noun}"
+            self._post_result(job, job.pr, f"`/ferry unlock`: nothing changed. {why[0].upper() + why[1:]}. Comment "
+                                           "again in a few minutes.")
+            return {"ok": False, "inventories": {job.inventory or "*": {"ok": False, "reasons": [why]}}}
         if job.inventory:
             released = [job.inventory] if self.locks.release(job.inventory, job.pr) else []
         else:
@@ -2155,6 +2266,8 @@ class Service:
 
     def worker(self, stop: threading.Event) -> None:
         while not stop.is_set():
+            if self._left or self._left_unread:
+                self._run_left()
             # Here, so never beside a running job.
             if (self._unread is None or self._unread) and self.clock() >= self._reread_at:
                 self.recover_acks(only=self._unread)
@@ -2555,7 +2668,8 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
     def recover():
         service.open_stores()
         if webhook:
-            service.recover_acks()  # before the worker: jobs the last run left queued or running (#89)
+            service.recover_unlocks()  # before the worker: closed changes whose locks it left (#196)
+            service.recover_acks()  # and jobs the last run left queued or running (#89)
         if service.live is not None:
             service.live.recover()  # live pages the last run left open (#156)
 

@@ -34,6 +34,15 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   start tells it then. Before, the job was closed without a word.
 - **A job whose end couldn't be saved is closed as soon as the state file can be written again** (#194). It
   stayed open until the next restart, which then told the change that it had interrupted the job.
+- **A restart no longer loses the unlock of a closed or merged change** (#196). It was only in memory. If ferry
+  stopped first, or couldn't write its state file, the lock stayed until another change was planned on that
+  inventory: scheduled drift skipped it, and `ferry run` was refused. Now ferry tries again, also after a
+  restart, unless the change was reopened. It waits until the executor says that no plan or apply from before
+  the restart is still going. Without an executor (`FERRY_EXECUTOR_SOCKET`) ferry can't know that: the lock
+  stays, and the log says so. In `/jobs` such an unlock has `"reason": "closed"`. Locks that an earlier
+  version left behind stay: another plan on that inventory takes them over.
+- **`/ferry unlock` works on a closed or merged change** (#196). It was refused there, though such a change can
+  hold a lock. Right after a restart it is refused until the executor is idle.
 
 ## [0.18.2] - 2026-12-28
 

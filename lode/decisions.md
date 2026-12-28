@@ -722,3 +722,26 @@ with root SSH access, so "Nothing ran" would be false for them as well. It costs
 reaches a host needs the inventory lock, which is in the same file. `/ferry unlock` goes on: it runs nothing
 against hosts, and its signed comment tells a restart what it did. Scheduled drift and catch-up have no row
 to be wrong about: a restart claims nothing about them.
+
+## The unlock of a closed change is a saved job (#196)
+A close or merge is said once. So its unlock gets a row when it is queued (`reason: closed`, no new column),
+and a row that is still open at startup is run, not reported: `recover_unlocks` hands them to the worker,
+which takes them before its queue. A stop (`tell_waiting`) leaves the row open for the same reason.
+
+- **An old close event is not trusted like a fresh one.** `_unlock` releases when the change can't be read, so
+  that an unreachable code host can't leak a lock (#14). After a restart the change may have been reopened and
+  planned, so there only "closed" or a definite "not found" releases. Else the worker asks again in a minute.
+- **Not while an old run may be going.** A killed ferry leaves its playbook running in the executor, and the
+  change's lock is all that keeps `ferry run` off those hosts. So nothing is released, for a restored unlock,
+  a fresh close or `/ferry unlock`, before the executor was idle once since this ferry works
+  (`_old_runs_over`, the same test as for a drift lock). Only then is the change read again. Without an
+  executor nobody can tell: a restored unlock ends as `skipped` and keeps the lock. Its row isn't kept
+  open, because `active` in `/jobs` would never be empty again, and updates wait for that. A person frees
+  the lock with `/ferry unlock`, which for this works on closed changes too. A fresh close still releases
+  without an executor, as before: otherwise no close ever would.
+- **No lock of another change is at risk:** `release_all` deletes by holder.
+- **A release that failed is tried again** (the file couldn't be written): the row stays open, and the job goes
+  to the same list as those of the last run (`_left`), so its change is read again first.
+- **Twice is harmless:** if ferry dies between the release and closing the row, the next start checks again.
+- **Not covered:** a kill between saving the delivery and the row, a close event that arrives while ferry is
+  down or stopping, and locks that were left before this version. A later plan takes those over, as before.
