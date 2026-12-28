@@ -34,10 +34,6 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   start tells it then. Before, the job was closed without a word.
 - **A job whose end couldn't be saved is closed as soon as the state file can be written again** (#194). It
   stayed open until the next restart, which then told the change that it had interrupted the job.
-- **A webhook that failed can be redelivered** (#195). If the code host's API failed while ferry checked who
-  may plan, for example, ferry still counted the delivery as seen: a redelivery got "duplicate delivery", and
-  nothing ran. Now it runs, on GitHub and GitLab. A delivery whose job was queued still runs only once. A
-  refused comment stays refused, even if ferry's reply couldn't be posted: comment again to ask again.
 - **A restart no longer loses the unlock of a closed or merged change** (#196). It was only in memory. If ferry
   stopped first, or couldn't write its state file, the lock stayed until another change was planned on that
   inventory: scheduled drift skipped it, and `ferry run` was refused. Now ferry tries again, also after a

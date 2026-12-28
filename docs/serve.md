@@ -390,13 +390,6 @@ is not covered by GitHub's signature, so the id alone cannot identify a replay. 
 kept in the state file for 7 days, across restarts. Comment commands are also deduplicated on the
 comment or note id, so a comment re-encoded under a fresh delivery id still runs at most once.
 
-**Redeliveries.** If ferry fails while it handles a delivery and no job was queued (the code host's API was
-down during the access check, for example), it forgets the delivery. Redeliver it from the webhook's page
-on the code host while the event is younger than `FERRY_WEBHOOK_MAX_AGE_MINUTES`, or comment again. This
-also holds on GitLab, where ferry may have answered 202 before the failure: the note on the MR tells you.
-If ferry is killed at that moment, the delivery still counts as seen: comment again. A comment that ferry
-has refused stays refused, also when the reply couldn't be posted (the log has it then).
-
 **Repeated plans.** While a plan is queued or running, another request for the same change
 and head with identical limit, tags and skip-tags shares it. A whole-change plan covers a single
 inventory, not vice versa. A comment gets a link to the existing acknowledgement instead of
