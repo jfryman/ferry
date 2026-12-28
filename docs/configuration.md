@@ -231,7 +231,7 @@ Every plan and apply recorded as a permanent page, linked from the comment. See 
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FERRY_AUDIT_DB` | unset (off) | Append-only SQLite file for audit records, on persistent storage |
+| `FERRY_AUDIT_DB` | unset (off) | Append-only SQLite file for audit records, on local persistent storage; DELETE rollback journal; one audit file per state file |
 | `FERRY_AUDIT_URL` | required with `FERRY_AUDIT_DB` | Base URL comments link to: `<url>/runs/<id>` |
 | `FERRY_AUDIT_PORT` | `0` | Serve `/runs` only on this port; `0`: on the main port |
 | `FERRY_AUDIT_AUTH` | `header` | `header`: require the login proxy's user header; `off`: no check (local use only) |

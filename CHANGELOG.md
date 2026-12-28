@@ -4,6 +4,23 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Security
+
+- **Only the state owner opens either database** (#192). Replacements wait without reading, migrating or
+  opening state, operator leases or audit storage; standby database routes return 503 and health
+  and metrics no longer imply idle. Both code hosts and run-only are covered. Shutdown closes
+  handlers and connections before releasing ownership, and disconnects clients that are still
+  open after five seconds. Affected: services through 0.18.1 using
+  overlapping instances on the same files. Upgrade after draining and stopping every old copy;
+  do not perform an overlapping upgrade from those versions. Network storage remains unsupported.
+
+### Changed
+
+- **Audit storage uses SQLite's DELETE rollback journal instead of WAL** (#192). Keep existing WAL/SHM
+  sidecars during upgrade: SQLite recovers committed data before changing modes under ownership.
+  Stop external SQLite readers before starting; a blocked conversion fails startup. No setting
+  or plan-digest change is needed. See [upgrade and stopping](docs/serve.md#stopping-the-service).
+
 ## [0.18.1] - 2026-12-25
 
 Fixes only. Nothing to change when you upgrade from 0.18.0: no new setting, and plans made by 0.18.0

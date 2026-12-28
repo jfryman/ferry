@@ -616,6 +616,40 @@ process cannot mistake its queued work for interrupted jobs. Lock errors never g
 waits for the new container to be ready. The executor finishes its playbook on SIGTERM, because a
 Kubernetes pod signals all containers at once.
 
+## Ownership before database access
+
+The service CLI constructs deferred state and lock handles, and defers the operator-run schema
+and audit store. Claim `<resolved state file>.owner` before any SQLite connection, initialize and
+migrate all stores, recover interrupted work, then leave standby. Both code hosts and run-only
+use the same lifecycle. Memory stores keep their existing independent behavior. A standby serves
+liveness/version and process-local metrics only; all database-backed routes refuse with 503,
+including lease renewal, because reading is database access too. `ferry_standby` distinguishes it
+from an idle owner; unknown database gauges and queue depth are omitted.
+
+Shutdown retains ownership through worker/scheduler/lease-thread joins and main/audit listener
+handler joins (including detached streams), then closes audit storage before releasing the lock.
+Joins have no deadline, because releasing under a live database user is the failure this prevents.
+To keep a client from holding the lock with a slow request, its socket is shut down after five
+seconds; the handler still runs to its end and is joined.
+Per-operation state, lock and lease connections use explicit closing contexts. Startup failure
+also closes initialized stores before releasing ownership. External SQLite readers must not
+bypass this advisory contract. Each audit path belongs to exactly one state-owner path.
+
+Audit uses DELETE rollback journaling, including local deployments. Serial production and
+in-process serialized audit access do not need WAL's cross-process reader concurrency. Avoiding
+WAL removes its shared-memory coordination requirement; WAL explicitly does not work across
+machines on a network filesystem (https://sqlite.org/wal.html). This is not network-storage
+support: filesystem locking, cache coherence, durability and eviction remain unverified and
+unsupported, and a retained owner handle cannot detect remote ownership loss. Keep local storage.
+
+On upgrade, SQLite itself recovers/checkpoints existing committed WAL content when changing
+journal mode under exclusive service ownership. Keep WAL/SHM sidecars; never remove them manually.
+A conflicting reader makes the transition fail closed. Tests crash a WAL writer and verify data
+retention, DELETE mode and integrity after reopening. All pre-fix copies, including 0.18.1, must
+be fully stopped before upgrade because they can open databases without owning the lock. Older
+0.17.5 additionally needs the legacy drain procedure. No digest or configuration change.
+See [serve](../docs/serve.md#stopping-the-service) and [operations](../docs/operations.md#metrics).
+
 ## GitLab webhook receipt (#137)
 
 Keep authorization before enqueue and send a length-delimited HTTP response before the

@@ -24,6 +24,7 @@ HELP = {
     "ferry_rebases_total": ("counter", "Changes ferry rebased onto their base (apply.auto_rebase)."),
     "ferry_webhook_rejected_total": ("counter", "Webhook deliveries refused, by reason."),
     "ferry_last_job_timestamp_seconds": ("gauge", "When the last job of each action finished."),
+    "ferry_standby": ("gauge", "1 while waiting for state ownership and recovery, otherwise 0."),
     "ferry_queue_depth": ("gauge", "Jobs waiting for the worker."),
     "ferry_locks_held": ("gauge", "Inventory locks currently held."),
     "ferry_build_info": ("gauge", "The running ferry version."),
