@@ -126,6 +126,20 @@ example `all:!printer-2` when one host is down on purpose and would make every p
 Check mode is not a sandbox. A plan runs the change's own playbooks with real SSH access. See the
 [security model](security.md#a-plan-runs-the-changes-code).
 
+### Running another playbook
+
+`/ferry plan --playbook users.yml` plans one of the `playbooks` in `ferry.yaml` instead of `playbook`.
+ferry refuses any other path before it takes a lock or fetches a credential.
+
+- The scope comes from that playbook: the hosts of its plays that the change reaches. A change that
+  doesn't touch it plans nothing.
+- The plan records the playbook, and `/ferry apply` runs exactly that one. Apply takes no `--playbook`.
+- It takes the same inventory lock and passes the same apply gates.
+- **It never stands in for the default playbook.** `ferry/apply: <inventory>` doesn't succeed on it, it is
+  never auto-passed, and hosts it defers are not caught up later. If a change needs both, plan and apply
+  the extra playbook first and the default one last.
+- Drift and catch-up run only the default playbook.
+
 ### Selecting tasks in a plan
 
 `/ferry plan --tags dns --skip-tags telemetry` narrows the tasks Ansible runs, independently of
@@ -222,7 +236,7 @@ Three `apply` switches, all off by default, take people out of steps where they 
 of them lets anything change a host that wasn't approved on that exact diff.
 
 - **`auto_pass_unchanged`**: a plan that changes nothing has nothing to apply. When the newest plan
-  of the head is clean, covers the whole change (no `--limit`, `--tags` or `--skip-tags`), reached
+  of the head is clean, covers the whole change (no `--limit`, `--tags`, `--skip-tags` or `--playbook`), reached
   at least one host, reported 0 changed and 0 failed tasks, and the head was neither behind its base
   nor moved on while it ran, ferry sets `ferry/apply: <inventory>` to success ("no changes, nothing
   to apply (auto)") and a bare `/ferry apply` skips that inventory. Nothing runs. A named

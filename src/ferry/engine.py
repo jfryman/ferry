@@ -102,10 +102,12 @@ class Engine:
 
     # ---- helpers -------------------------------------------------------------------------------
 
-    def scope_for(self, files: list[str], inventory: str | None = None) -> scope_mod.Scope:
+    def scope_for(self, files: list[str], inventory: str | None = None,
+                  playbook: str | None = None) -> scope_mod.Scope:
+        """`playbook`: an extra one from ferry.yaml's `playbooks`; None is the default playbook."""
         inv = self.cfg.inventory(inventory)
         return scope_mod.compute(
-            self.repo, files, inv.path, self.cfg.playbook, self.cfg.scope.ignore, self.cfg.scope.roles_dir,
+            self.repo, files, inv.path, playbook or self.cfg.playbook, self.cfg.scope.ignore, self.cfg.scope.roles_dir,
             inert=self._inert_files(files),
         )
 
@@ -234,7 +236,8 @@ class Engine:
                     rollup=report_mod.full(rep, heading, self.red, sc, plain=True, action=kind),
                     run=run, red=self.red, limit=meta.get("user_limit"),
                     run_limit=meta.get("run_limit") or meta.get("limit"),
-                    tags=meta.get("tags"), skip_tags=meta.get("skip_tags"), trace_id=tracing.trace_id(),
+                    tags=meta.get("tags"), skip_tags=meta.get("skip_tags"), playbook=meta.get("playbook"),
+                    trace_id=tracing.trace_id(),
                     version=__version__, job_url=self.job_url,
                     change_url=getattr(cr, "web_url", "") if cr is not None else "",
                     catchup_of=meta.get("catchup_of"))
@@ -328,13 +331,13 @@ class Engine:
         return f"inventory `{inventory}` is locked by !{held.holder} (since {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(held.since))}); merge or close it first"
 
     def reaches_hosts(self, cr_id: int, inventory: str,
-                      files: list[str] | None = None) -> tuple[bool, tuple | None]:
+                      files: list[str] | None = None, playbook: str | None = None) -> tuple[bool, tuple | None]:
         """#123: whether a plan of cr_id could reach a host in `inventory`, so needs its lock; and the
         resolution done to tell, as (patterns, hosts) for `plan(resolved=...)`. Uses `self.runner`
         only for play host patterns (#120). When it can't tell, it says yes: the lock is the safe side."""
         assert self.vcs is not None
         inv = self.cfg.inventory(inventory)
-        sc = self.scope_for(self.vcs.changed_files(cr_id) if files is None else files, inv.name)
+        sc = self.scope_for(self.vcs.changed_files(cr_id) if files is None else files, inv.name, playbook)
         if sc.empty:
             return False, None
         if sc.everything and sc.narrow:
@@ -367,12 +370,17 @@ class Engine:
 
     def plan(self, cr_id: int, sha: str, user: str, inventory: str | None = None,
              limit: str | None = None, tags: str | None = None,
-             skip_tags: str | None = None, resolved: tuple | None = None) -> Outcome:
+             skip_tags: str | None = None, resolved: tuple | None = None, playbook: str | None = None) -> Outcome:
         """Check-mode run of the change's scope. `limit` (#102, `/ferry plan --limit`): an Ansible
         pattern that narrows it; the hosts it leaves out are listed as excluded, not run.
-        `resolved`: (patterns, hosts) from `reaches_hosts`, used when the patterns are still these."""
+        `resolved`: (patterns, hosts) from `reaches_hosts`, used when the patterns are still these.
+        `playbook` (`/ferry plan --playbook`): one of ferry.yaml's `playbooks`, instead of the default."""
         assert self.vcs is not None
         inv = self.cfg.inventory(inventory)
+        try:
+            playbook = self.cfg.select_playbook(playbook)
+        except ValueError as e:
+            return self._refuse("plan", cr_id, inv.name, sha, [str(e)])
         from .run_tags import validate_tags
         try:
             validate_tags(tags)
@@ -395,7 +403,7 @@ class Engine:
             return self._refuse("plan", cr_id, inv.name, sha, ["policy check failed:"] + violations)
         with tracing.span("ferry.scope", {"ferry.inventory": inv.name}) as scope_span:
             files = self.vcs.changed_files(cr_id)
-            sc = self.scope_for(files, inv.name)
+            sc = self.scope_for(files, inv.name, playbook)
             behind, behind_why = self.divergence(cr)
             warnings = [behind_why + "; ferry will refuse to apply it until then"] if behind_why else []
             if sc.everything and sc.narrow:
@@ -422,7 +430,7 @@ class Engine:
             "config": self.cfg.digest(),
             "at": self.clock(),
         }
-        for key, value in (("tags", tags), ("skip_tags", skip_tags)):
+        for key, value in (("tags", tags), ("skip_tags", skip_tags), ("playbook", playbook)):
             if value is not None:
                 meta[key] = value
         if limit is not None:
@@ -456,7 +464,7 @@ class Engine:
 
     def _plan_run(self, cr_id, cr, inv, sha, user, sc, meta, warnings, run_limit, excluded, limit, tags, skip_tags,
                   live) -> Outcome:
-        run = self._run(RunRequest(self.cfg.playbook, inv.path, run_limit, check=True, diff=True,
+        run = self._run(RunRequest(meta.get("playbook") or self.cfg.playbook, inv.path, run_limit, check=True, diff=True,
                                    tags=tags, skip_tags=skip_tags), live)
         if (limit is None and not sc.everything and sc.patterns and not run.hosts
                 and NO_HOSTS_MARK in (run.log_tail or "")):
@@ -601,6 +609,8 @@ class Engine:
                 validate_tags(plan.get("skip_tags"))
             except ValueError:
                 reasons.append("latest plan's tags can't be read: re-run the plan")
+            if "playbook" in plan and plan["playbook"] not in self.cfg.playbooks:
+                reasons.append("latest plan's playbook isn't in ferry.yaml's `playbooks`: re-run the plan")
             age_h = (self.clock() - float(plan.get("at", 0))) / 3600
             if age_h > rules.max_plan_age_hours:
                 reasons.append(f"latest plan is {age_h:.1f}h old (max {rules.max_plan_age_hours}h): re-run the plan")
@@ -615,7 +625,7 @@ class Engine:
             reasons += ["policy check failed:"] + violations
         if plan is not None and not reasons:
             # Recompute scope at this SHA: it must be exactly what was planned.
-            sc = self.scope_for(self.vcs.changed_files(cr_id), inventory)
+            sc = self.scope_for(self.vcs.changed_files(cr_id), inventory, plan.get("playbook"))
             # #120: a plan whose play patterns matched no host here is a noop for this same scope only
             bound = sc.narrow if sc.everything else (sorted(sc.patterns) or None)
             noop = sc.empty or (bool(plan.get("resolved_empty")) and bound is not None
@@ -668,7 +678,7 @@ class Engine:
             run_limit = plan["apply_limit"]  # #154: the plan minus the hosts a guard deferred
         try:
             cr0 = self.vcs.get_change_request(cr_id)
-            expect = self._expect_of(cr0, self.scope_for(self.vcs.changed_files(cr_id), inv.name))
+            expect = self._expect_of(cr0, self.scope_for(self.vcs.changed_files(cr_id), inv.name, plan.get("playbook")))
         except Exception:  # noqa: BLE001 - only the live page's "unexpected" needs it
             expect = None
         live = self._live_begin("apply", cr_id, inv.name, sha, user, run_limit, expect,
@@ -679,11 +689,11 @@ class Engine:
             self._live_close(live)
 
     def _apply_run(self, cr_id, inv, sha, user, plan, run_limit, live) -> Outcome:
-        run = self._run(RunRequest(self.cfg.playbook, inv.path, run_limit, check=False, diff=True,
+        run = self._run(RunRequest(plan.get("playbook") or self.cfg.playbook, inv.path, run_limit, check=False, diff=True,
                                    tags=plan.get("tags"), skip_tags=plan.get("skip_tags")), live)
         meta = {"v": 1, "inventory": inv.name, "sha": sha, "limit": plan.get("limit"), "ok": run.clean,
                 "at": self.clock(), "user": user, "counts": run.counts()}
-        for key in ("tags", "skip_tags"):
+        for key in ("tags", "skip_tags", "playbook"):
             if key in plan:
                 meta[key] = plan[key]
         if "user_limit" in plan:
@@ -694,7 +704,7 @@ class Engine:
             meta["deferred"] = run.deferred
         try:
             cr = self.vcs.get_change_request(cr_id)
-            sc = self.scope_for(self.vcs.changed_files(cr_id), inv.name)
+            sc = self.scope_for(self.vcs.changed_files(cr_id), inv.name, plan.get("playbook"))
         except Exception:  # noqa: BLE001 - only the report's "expected" needs these; apply already ran
             cr, sc = None, None
         extra = (self._report("apply", cr, inv.name, sha, sc, run, user, meta, cr_id, live=live)
@@ -801,8 +811,9 @@ class Engine:
 
 def matched_no_hosts(plan: dict) -> bool:
     """A clean plan whose run matched no host at all (an empty inventory, or none in the scope),
-    or one with no host in scope (noop): applying it would run against nothing (#117)."""
-    if not plan.get("clean"):
+    or one with no host in scope (noop): applying it would run against nothing (#117).
+    Never a plan of an extra playbook: it says nothing about what the default one would do."""
+    if not plan.get("clean") or "playbook" in plan:
         return False
     if plan.get("noop"):
         return True
@@ -812,12 +823,12 @@ def matched_no_hosts(plan: dict) -> bool:
 
 
 def unchanged(plan: dict) -> bool:
-    """apply.auto_pass_unchanged: a clean check-mode run of the whole change (no --limit, --tags or
-    --skip-tags) that reached at least one host, changed nothing and failed nothing, of a head that
+    """apply.auto_pass_unchanged: a clean check-mode run of the whole change (no --limit, --tags,
+    --skip-tags or --playbook) that reached at least one host, changed nothing and failed nothing, of a head that
     wasn't behind its base (or unknown). Applying it would change nothing on any host."""
     if not plan.get("clean") or plan.get("noop"):
         return False
-    if any(k in plan for k in ("user_limit", "run_limit", "tags", "skip_tags", "behind")):
+    if any(k in plan for k in ("user_limit", "run_limit", "tags", "skip_tags", "playbook", "behind")):
         return False
     counts = plan.get("counts")
     if not isinstance(counts, dict):

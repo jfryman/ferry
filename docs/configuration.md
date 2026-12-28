@@ -26,6 +26,7 @@ A fuller example:
 
 ```yaml
 playbook: site.yml
+playbooks: [users.yml]
 inventories:
   - name: staging
     path: inventories/staging
@@ -51,6 +52,7 @@ redact:
 | Key | Default | Meaning |
 |---|---|---|
 | `playbook` | `site.yml` | The playbook that plan, apply and drift run |
+| `playbooks` | `[]` | More playbooks that `/ferry plan --playbook PATH` may run instead of `playbook`: paths relative to the repository root. See [Running another playbook](concepts.md#running-another-playbook). |
 | `inventories` | one inventory named `default` at `inventory` | See [Inventories](#inventories). At least one is required. |
 | `base_branches` | `[]` | Branches, besides the default branch, that changes may target. Changes into any other branch are never planned or applied. |
 | `max_comment_chars` | `60000` | Upper bound on the size of a comment ferry posts |
@@ -120,7 +122,7 @@ Each entry in `inventories`:
 | `require_up_to_date` | `true` | Refuse to apply a change that is behind its base branch |
 | `require_inventory` | `false` | With several inventories, refuse a bare apply. Each inventory must be named. Not needed for an inventory whose plan matched no hosts: a bare apply skips it. |
 | `run_allowed` | `[]` | Subjects or groups that may use [`ferry run`](run.md#authorization) on an inventory. Empty refuses all. |
-| `auto_pass_unchanged` | `false` | A clean plan of the head that changes nothing sets `ferry/apply: <inventory>` to success by itself ("no changes, nothing to apply (auto)"), and a bare apply skips it. Only a whole-change plan (no `--limit`, `--tags` or `--skip-tags`) that reached at least one host, with 0 changed and 0 failed tasks, of a head that is still the head and not behind its base. See [Fewer round trips](concepts.md#fewer-round-trips). |
+| `auto_pass_unchanged` | `false` | A clean plan of the head that changes nothing sets `ferry/apply: <inventory>` to success by itself ("no changes, nothing to apply (auto)"), and a bare apply skips it. Only a whole-change plan (no `--limit`, `--tags`, `--skip-tags` or `--playbook`) that reached at least one host, with 0 changed and 0 failed tasks, of a head that is still the head and not behind its base. See [Fewer round trips](concepts.md#fewer-round-trips). |
 | `auto_rebase` | `false` | GitLab: a change behind its base is rebased with GitLab's rebase API (no force-push) instead of being refused or planned stale; the new head is planned again by its push event. A conflicting rebase falls back to the usual refusal. Top level only. |
 | `keep_approval_on_same_diff` | `false` | GitLab: an approval of an earlier head still counts when the change's diff is unchanged since (a pure rebase): GitLab's patch-id and ferry's verbatim diff fingerprint must both match. Any change to the diff needs a fresh approval. Top level only. |
 
@@ -312,6 +314,7 @@ Used by `ferry plan`, `apply`, `unlock`, `drift`, `scope` and `policy`.
 | `FERRY_USER` | The commenting user. Trusted only when `CI_PIPELINE_SOURCE` is `trigger`. |
 | `FERRY_TAGS` | `ferry plan` only: default for `--tags`, a validated comma-separated Ansible task selection. Apply uses the plan's; automatic push/MR pipelines ignore it, and drift does not inherit it. |
 | `FERRY_SKIP_TAGS` | `ferry plan` only: default for `--skip-tags`, the same tag-list validation. Apply uses the plan's; automatic push/MR pipelines ignore it, and drift does not inherit it. |
+| `FERRY_PLAYBOOK` | `ferry plan` only: default for `--playbook`, one of `playbooks` in `ferry.yaml`. Apply uses the plan's; automatic push/MR pipelines ignore it, and drift does not inherit it. |
 | `FERRY_LIMIT` | `ferry plan` only: the default for `--limit`, an Ansible host pattern that [narrows the plan](concepts.md#limiting-a-plan). `ferry apply` uses the plan's. |
 | `FERRY_GITHUB_TOKEN` | GitHub token (required for GitHub) |
 | `FERRY_GITHUB_REPO`, `GITHUB_REPOSITORY` | The repository as `OWNER/NAME` |

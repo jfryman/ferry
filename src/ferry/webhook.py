@@ -20,12 +20,13 @@ import re
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+from .config import playbook_problem
 from .vcs.gitlab import GitLabClient
 
 # Options may appear in any order. Keep raw values for validation/refusal by the services.
 _VALUE = r"('[^']*'|\"[^\"]*\"|[^\s'\"]+)"
 COMMAND_RE = re.compile(r"^\s*/(?:ferry\s+)?(plan|apply)(?:\s+(?:-i\s+|--inventory[ =])?(?!-)([A-Za-z0-9_.-]+))?"
-                        rf"((?:\s+--(?:sha|limit|tags|skip-tags)[ =]{_VALUE})*)\s*$")
+                        rf"((?:\s+--(?:sha|limit|tags|skip-tags|playbook)[ =]{_VALUE})*)\s*$")
 # /ferry unlock [inventory] (#30): group 1 the inventory.
 UNLOCK_RE = re.compile(r"^\s*/ferry\s+unlock(?:\s+(?:-i\s+|--inventory[ =])?([A-Za-z0-9_.-]+))?\s*$")
 HELP_RE = re.compile(r"^\s*/ferry(?:\s+(?:help|--help|-h))\s*$")
@@ -36,7 +37,7 @@ def command_options(m) -> dict:
     """Unquoted options; duplicate options are syntax errors, not last-value-wins."""
     from .limits import unquote
     return {name: unquote(value) for name, value in
-            re.findall(r"--(sha|limit|tags|skip-tags)[ =]" + _VALUE, m.group(3))}
+            re.findall(r"--(sha|limit|tags|skip-tags|playbook)[ =]" + _VALUE, m.group(3))}
 
 
 def command_groups(m) -> tuple[str, str | None, str | None, str | None]:
@@ -46,7 +47,7 @@ def command_groups(m) -> tuple[str, str | None, str | None, str | None]:
 
 
 def valid_command_options(m) -> bool:
-    names = re.findall(r"--(sha|limit|tags|skip-tags)[ =]", m.group(3))
+    names = re.findall(r"--(sha|limit|tags|skip-tags|playbook)[ =]", m.group(3))
     sha = command_options(m).get("sha")
     return (len(names) == len(set(names)) and
             (sha is None or re.fullmatch(r"[0-9a-fA-F]{7,40}", sha) is not None))
@@ -79,6 +80,7 @@ class Command:
     limit: str | None = None
     tags: str | None = None
     skip_tags: str | None = None
+    playbook: str | None = None
 
 
 def parse_note_event(payload: dict, bot_username: str) -> Command | None:
@@ -103,16 +105,18 @@ def parse_note_event(payload: dict, bot_username: str) -> Command | None:
         return None  # fork MRs never get the inventory's credentials
     action, inventory, _, limit = command_groups(m)
     opts = command_options(m)
-    tags, skip_tags = opts.get("tags"), opts.get("skip-tags")
+    tags, skip_tags, playbook = opts.get("tags"), opts.get("skip-tags"), opts.get("playbook")
     from .run_tags import validate_tags
     try:
         validate_tags(tags)
         validate_tags(skip_tags)
     except ValueError:
         return None
-    if any(v is not None for v in (limit, tags, skip_tags)) and action != "plan":
-        return None  # apply takes the plan's limit; the engine applies exactly what was planned
-    return Command(action, int(mr["iid"]), mr["source_branch"], user, inventory, limit, tags, skip_tags)
+    if playbook is not None and playbook_problem(playbook):
+        return None
+    if any(v is not None for v in (limit, tags, skip_tags, playbook)) and action != "plan":
+        return None  # apply takes the plan's options; the engine applies exactly what was planned
+    return Command(action, int(mr["iid"]), mr["source_branch"], user, inventory, limit, tags, skip_tags, playbook)
 
 
 def verify_token(header_value: str | None, expected: str) -> bool:
@@ -125,7 +129,8 @@ def trigger_pipeline(client: GitLabClient, project: str, trigger_token: str, cmd
         variables["FERRY_INVENTORY"] = cmd.inventory
     if cmd.limit:
         variables["FERRY_LIMIT"] = cmd.limit
-    for name, value in (("FERRY_TAGS", cmd.tags), ("FERRY_SKIP_TAGS", cmd.skip_tags)):
+    for name, value in (("FERRY_TAGS", cmd.tags), ("FERRY_SKIP_TAGS", cmd.skip_tags),
+                        ("FERRY_PLAYBOOK", cmd.playbook)):
         if value is not None:
             variables[name] = value
     data = {"token": trigger_token, "ref": cmd.source_branch, "variables": variables}

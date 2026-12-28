@@ -98,6 +98,7 @@ say "Config repo with one PR, and its git remote"
   cat > ferry.yaml <<'YAML'
 inventories:
   - {name: lab, path: inventories/lab}
+playbooks: [note.yml]
 YAML
   printf 'apply:\n  run_allowed: ["%s"]\n' "$(cat "$LAB/operators/demo.entity")" >> ferry.yaml
   cat > inventories/lab/hosts.yml <<'YAML'
@@ -127,6 +128,16 @@ YAML
     content: "{{ lab_secret }}\n"
     mode: "0600"
   no_log: true
+YAML
+  # An extra playbook, outside site.yml: `/ferry plan --playbook note.yml`.
+  cat > note.yml <<'YAML'
+- hosts: all
+  gather_facts: false
+  tasks:
+    - name: Write the note
+      ansible.builtin.copy:
+        dest: /etc/lab-note
+        content: "{{ motd_text }}\n"
 YAML
   # A real, committed long-running playbook: contention/expiry must not dirty the operator tree.
   cat > slow.yml <<'YAML'

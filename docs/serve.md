@@ -156,8 +156,8 @@ never answered.
 
 | Command | Does | Needs |
 |---|---|---|
-| `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN] [--tags LIST] [--skip-tags LIST]` | Plan the change, optionally [limited](concepts.md#limiting-a-plan) to hosts and [selected tasks](concepts.md#selecting-tasks-in-a-plan) | Write access |
-| `/ferry apply [inventory] [--sha COMMIT]` | Apply, if every [apply gate](concepts.md#apply-gates) passes, with exactly the plan's limit, tags and skip-tags | Write access |
+| `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN] [--tags LIST] [--skip-tags LIST] [--playbook PATH]` | Plan the change, optionally [limited](concepts.md#limiting-a-plan) to hosts and [selected tasks](concepts.md#selecting-tasks-in-a-plan) | Write access |
+| `/ferry apply [inventory] [--sha COMMIT]` | Apply, if every [apply gate](concepts.md#apply-gates) passes, with exactly the plan's playbook, limit, tags and skip-tags | Write access |
 | `/ferry unlock [inventory]` | Release this change's lock (all of its locks without an inventory) | Write access |
 | `/ferry help` | List the commands | Nothing |
 
@@ -360,7 +360,7 @@ kept in the state file for 7 days, across restarts. Comment commands are also de
 comment or note id, so a comment re-encoded under a fresh delivery id still runs at most once.
 
 **Repeated plans.** While a plan is queued or running, another request for the same change
-and head with identical limit, tags and skip-tags shares it. A whole-change plan covers a single
+and head with identical playbook, limit, tags and skip-tags shares it. A whole-change plan covers a single
 inventory, not vice versa. A comment gets a link to the existing acknowledgement instead of
 a second job, and the job history keeps the first requester. If the shared plan ends without planning
 what was asked for (automatic plans were switched off while it waited, or it stopped at another

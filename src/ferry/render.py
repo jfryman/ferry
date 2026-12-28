@@ -128,11 +128,16 @@ def _tags_code(value: str, red: Redactor) -> str:
 
 
 def task_selection(meta: dict, red: Redactor) -> str:
+    """What the plan selected instead of the whole default playbook: an extra playbook, tags."""
+    chosen = ""
+    if meta.get("playbook") is not None:
+        chosen = (f"\n\n**Playbook:** {inline(red.text(str(meta['playbook'])))}. Apply runs exactly this one. "
+                  "The default playbook is not part of this plan.")
     if not any(meta.get(k) is not None for k in ("tags", "skip_tags")):
-        return ""
+        return chosen
     tags = _tags_code(meta["tags"], red) if meta.get("tags") is not None else "all (default)"
     skip = _tags_code(meta["skip_tags"], red) if meta.get("skip_tags") is not None else "none"
-    return f"\n\n**Partial task selection:** tags: {tags}; skip-tags: {skip}. Apply uses exactly this selection."
+    return chosen + f"\n\n**Partial task selection:** tags: {tags}; skip-tags: {skip}. Apply uses exactly this selection."
 
 
 def _trace_line(trace_id: str | None) -> str:
@@ -263,7 +268,7 @@ _NAME_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,100}\Z")
 
 def ack_comment(action: str, inventory: str | None, sha: str, state: str, job_id: int | None,
                 note: str = "", limit: str | None = None,
-                tags: str | None = None, skip_tags: str | None = None) -> str:
+                tags: str | None = None, skip_tags: str | None = None, playbook: str | None = None) -> str:
     """The comment ferry posts as soon as it queues a job and edits as the job goes (#89). It carries no
     marker: the result that replaces it does. `inventory` is a command-parsed name or None (all of
     them); `note` is ferry's own text."""
@@ -285,18 +290,21 @@ def ack_comment(action: str, inventory: str | None, sha: str, state: str, job_id
             except ValueError:
                 shown = inline(value)
             what += f" {flag} {shown}"
+    if playbook is not None:
+        what += f" --playbook {inline(playbook)}"
     job = f" (job {int(job_id)})" if job_id else ""
     return f"{_ACK_STATE.get(state, '')} {what} {state}{job}" + (f"\n\n{note}" if note else "")
 
 
 HELP = """### ferry commands
 
-- `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN] [--tags LIST] [--skip-tags LIST]`: check-mode run of this change (needs
+- `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN] [--tags LIST] [--skip-tags LIST] [--playbook PATH]`: check-mode run of this change (needs
   write access). `--limit` takes an Ansible host pattern, e.g. `--limit 'all:!HOST'` to leave out a
   host that is down on purpose; the hosts it leaves out are listed as excluded.
   `--tags` selects tasks; `--skip-tags` skips tasks (comma-separated tag names).
+  `--playbook` runs one of the `playbooks` in ferry.yaml instead of the default one.
 - `/ferry apply [inventory] [--sha COMMIT]`: apply the latest clean plan, once it's approved, with
-  exactly that plan's limit, tags and skip-tags (to change selection, plan again).
+  exactly that plan's playbook, limit, tags and skip-tags (to change selection, plan again).
 - `/ferry unlock [inventory]`: release the inventory lock this change holds, so another change can
   plan. The plan on this change can't be applied after that: plan it again first.
 - `/ferry help`: this list.

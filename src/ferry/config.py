@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -159,6 +160,8 @@ class SSHConfig:
 class Config:
     ssh: SSHConfig = field(default_factory=SSHConfig)
     playbook: str = "site.yml"
+    # More playbooks a plan may name with `--playbook`. Drift and catch-up always run `playbook`.
+    playbooks: list[str] = field(default_factory=list)
     inventories: list[InventoryConfig] = field(
         default_factory=lambda: [InventoryConfig("default", "inventory")]
     )
@@ -183,6 +186,16 @@ class Config:
                 return inv
         raise KeyError(f"unknown inventory {name!r}; known: {[i.name for i in self.inventories]}")
 
+    def select_playbook(self, name: str | None) -> str | None:
+        """The extra playbook `--playbook NAME` selects, or None for the default one. ValueError when
+        ferry.yaml doesn't list it."""
+        if name is None or name == self.playbook:
+            return None
+        if isinstance(name, str) and name in self.playbooks:
+            return name
+        names = ", ".join([self.playbook, *self.playbooks])
+        raise ValueError(f"that playbook isn't in ferry.yaml's `playbooks`; ferry can run: {names}")
+
     def apply_for(self, inventory: str | None) -> ApplyConfig:
         """The apply rules for one inventory: the top-level ones with its overrides."""
         inv = self.inventory(inventory)
@@ -195,6 +208,19 @@ class Config:
         # `report` only changes how results are shown (#146): a plan stays valid across it.
         blob = json.dumps({k: v for k, v in asdict(self).items() if k != "report"}, sort_keys=True).encode()
         return hashlib.sha256(blob).hexdigest()[:16]
+
+
+PLAYBOOK_RE = re.compile(r"\A(?!-)[A-Za-z0-9_./-]{1,200}\.ya?ml\Z")
+
+
+def playbook_problem(name) -> str | None:
+    """Why `name` can't be a playbook path, or None. It becomes an ansible-playbook argument."""
+    if not isinstance(name, str) or not PLAYBOOK_RE.match(name):
+        return "must be a .yml or .yaml path of letters, digits and _ . / - that doesn't start with -"
+    path = PurePosixPath(name)
+    if path.is_absolute() or ".." in path.parts or str(path) != name:
+        return "must be a plain path relative to the repository root"
+    return None
 
 
 def _merge(cls, data: dict | None):
@@ -247,6 +273,14 @@ def load(path: str | Path) -> Config:
             or "\\" in known or PurePosixPath(known).is_absolute()
             or any(ord(c) < 32 for c in known) or ".." in PurePosixPath(known).parts):
         raise ValueError("ferry.yaml: ssh.known_hosts must be a repository-relative path without traversal")
+    if not isinstance(cfg.playbooks, list):
+        raise ValueError("ferry.yaml: playbooks must be a list of playbook paths")
+    for name in cfg.playbooks:
+        bad = playbook_problem(name)
+        if bad:
+            raise ValueError(f"ferry.yaml: playbooks: {name!r} {bad}")
+    if len({cfg.playbook, *cfg.playbooks}) != len(cfg.playbooks) + 1:
+        raise ValueError("ferry.yaml: playbooks must not repeat a playbook or list the default one (`playbook`)")
     if not cfg.inventories:
         raise ValueError("ferry.yaml: at least one inventory is required")
     for inv in cfg.inventories:

@@ -226,6 +226,10 @@ When ferry cannot determine something, it refuses. This is a rule, and changes m
 
 ## Partial task plans
 
+`--playbook` selects only a path listed in `playbooks`, which `ferry serve` reads from the default branch.
+The playbook's content comes from the change, like the default playbook's, so the same review and apply
+gates cover it.
+
 Explicit plan commands may select `--tags` and `--skip-tags`, validated before credentials using
 `ferry run`'s bounded list rules. The trusted (HMAC-signed under serve) plan record binds the
 exact selections; apply accepts no override. The service compares the plan again after its

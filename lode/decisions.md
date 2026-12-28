@@ -633,3 +633,13 @@ Keep the finished-history contract of #90: the local lab polls the newest result
 history is bounded, writes are best effort and scheduled work need not have an ack.
 Report only id, action, state and the state transition time. Return null rather than
 claiming idle on standby or blocking a history reader behind a forge request.
+
+## Extra playbooks are listed, planned by name, and never stand in for the default one
+
+`playbooks` is a list in `ferry.yaml`, so under `serve` a change can't add its own. The signed plan holds the
+name and apply takes it from there, like tags. Several rules assume one playbook, and each fails closed for an
+extra one: `ferry/apply` (often a merge requirement) never succeeds on it, a plan that reaches no host is not
+"nothing to apply", auto-pass ignores it, and catch-up neither tracks nor clears hosts for it, because catch-up
+runs the default playbook. A bare plan does not pick up extra playbooks: a change may touch several, and each
+needs its own reviewed plan. Only the latest plan of an inventory can be applied, so a change that needs two
+playbooks applies them one after the other.

@@ -187,6 +187,7 @@ class Job:
     share_url: str = ""  # a retry can itself share another plan
     tags: str | None = None
     skip_tags: str | None = None
+    playbook: str | None = None  # `/ferry plan --playbook PATH`; None is ferry.yaml's default
     # For the job's trace (#134), in epoch ns: when its webhook arrived and when it was queued.
     received_ns: int = 0
     queued_ns: int = 0
@@ -533,7 +534,11 @@ class Service:
                 log.warning("couldn't post commit status ferry/%s: %s (%s)", kind, inv, type(e).__name__)
 
     def _plan_status(self, sha: str, inv: str, out, rules=None, pr: int = 0) -> None:
-        if out.ok and out.extra.get("noop"):
+        extra = (out.extra or {}).get("playbook")
+        if out.ok and extra:  # says nothing about the default playbook: `ferry/apply` never passes on it
+            self._status(sha, "plan", inv, "success", f"plan of {extra} is clean"[:140])
+            self._status(sha, "apply", inv, "pending", f"only {extra} planned; the default playbook isn't"[:140])
+        elif out.ok and out.extra.get("noop"):
             self._status(sha, "plan", inv, "success", "no host is affected")
             self._status(sha, "apply", inv, "success", "nothing to apply")
         elif out.ok and matched_no_hosts(out.extra or {}):  # #117: an empty inventory blocks nothing
@@ -598,7 +603,12 @@ class Service:
         return {"ok": False, "skipped": True, "rebased": new[:12], "error": why}
 
     def _apply_status(self, sha: str, inv: str, out, user: str) -> None:
-        if out.ok:
+        extra = (out.extra or {}).get("playbook")
+        if out.ok and extra:
+            # `ferry/apply` can gate the merge, and it means the default playbook. Fail it, not pending:
+            # GitLab refuses running -> pending (#117).
+            self._status(sha, "apply", inv, "failure", f"only {extra} applied; plan the default playbook next"[:140])
+        elif out.ok:
             self._status(sha, "apply", inv, "success", f"applied by {user}"[:140])
         elif out.run is not None:
             self._status(sha, "apply", inv, "failure", "apply had failures")
@@ -768,6 +778,11 @@ class Service:
         if bad_tags:
             self.vcs.post_note(number, bad_tags)
             return 202, f"{action} refused: bad tags"
+        playbook = opts.get("playbook")
+        bad_playbook = self._playbook_refusal(action, playbook)
+        if bad_playbook:
+            self.vcs.post_note(number, bad_playbook)
+            return 202, f"{action} refused: bad --playbook"
         user = p["comment"]["user"]["login"]
         bad_limit = self._limit_refusal(action, limit)
         if bad_limit:  # before anything else: costs nothing, and says why
@@ -789,7 +804,8 @@ class Service:
         if sha is None:
             return 202, f"{action} refused: the head isn't the one commented on"
         return self._enqueue(Job(action, number, sha, user, inventory, delivery, pinned=True,
-                                 comment_id=p["comment"]["id"], limit=limit, tags=tags, skip_tags=skip_tags),
+                                 comment_id=p["comment"]["id"], limit=limit, tags=tags, skip_tags=skip_tags,
+                                 playbook=playbook),
                              change_url=cr.web_url)
 
     def _tags_refusal(self, action, tags, skip_tags):
@@ -804,6 +820,19 @@ class Service:
                 validate_tags(value)
             except ValueError as e:
                 return f"`/ferry plan` didn't run: invalid `{flag}`: {e}."
+        return None
+
+    def _playbook_refusal(self, action: str, playbook: str | None) -> str | None:
+        """What to say to a `--playbook` ferry won't take, or None. Whether ferry.yaml lists it is checked
+        in the job, before any lock or credential."""
+        if playbook is None:
+            return None
+        if action != "plan":
+            return (f"`/ferry {action}` takes no `--playbook`: it runs exactly the latest plan's playbook. "
+                    "To run another one, run `/ferry plan --playbook PATH`.")
+        bad = config_mod.playbook_problem(playbook)
+        if bad:
+            return f"`/ferry plan` didn't run: `--playbook` {bad}. Got: {render.inline(playbook[:120])}"
         return None
 
     def _limit_refusal(self, action: str, limit: str | None) -> str | None:
@@ -884,7 +913,8 @@ class Service:
             if (other.action == "plan" and other.sha == job.sha and other.ack
                     and not other.answered
                     and (not other.inventory or other.inventory == job.inventory)
-                    and (other.limit, other.tags, other.skip_tags) == (job.limit, job.tags, job.skip_tags)):
+                    and (other.limit, other.tags, other.skip_tags, other.playbook)
+                    == (job.limit, job.tags, job.skip_tags, job.playbook)):
                 return other
             break
         return None
@@ -966,7 +996,7 @@ class Service:
 
     def _ack_body(self, job: Job, state: str, note: str = "") -> str:
         return render.ack_comment(job.action, job.inventory, job.sha, state, job.id or None, note,
-                                  limit=job.limit, tags=job.tags, skip_tags=job.skip_tags)
+                                  limit=job.limit, tags=job.tags, skip_tags=job.skip_tags, playbook=job.playbook)
 
     def _live_note(self, job: Job) -> str:
         """The ack's lines while a run is live (#156): its page, since when, the usual time, the first
@@ -990,6 +1020,7 @@ class Service:
             job.id = self.state.open_job({"action": job.action, "pr": job.pr, "sha": job.sha[:12] or None,
                                           "user": job.user or None, "inventory": job.inventory,
                                           "limit": job.limit, "tags": job.tags, "skip_tags": job.skip_tags,
+                                          "playbook": job.playbook,
                                           "started": self.clock(), "trigger": "webhook"})
         except Exception:
             log.exception("couldn't record queued job %s for #%s", job.action, job.pr)
@@ -1252,7 +1283,7 @@ class Service:
                                   trigger="schedule" if job.action in SCHEDULED else "webhook")
             row = {"action": job.action, "pr": job.pr or None, "sha": job.sha[:12] or None,
                    "user": job.user or None, "inventory": job.inventory, "limit": job.limit,
-                   "tags": job.tags, "skip_tags": job.skip_tags,
+                   "tags": job.tags, "skip_tags": job.skip_tags, "playbook": job.playbook,
                    "result": result["result"], "started": started, "seconds": result["seconds"],
                    "trigger": "schedule" if job.action in SCHEDULED else "webhook",
                    "trace_id": tracing.trace_id()}
@@ -1360,6 +1391,11 @@ class Service:
         why = Engine(cfg, main_dir, _NoRunner(), default_branch=self.settings.default_branch).base_reason(cr)
         if why:
             raise NotHandled(why.replace("MR", self.noun))
+        try:
+            job.playbook = cfg.select_playbook(job.playbook)
+        except ValueError as e:  # before the checkout, the lock and any credential
+            self._report_not_run(job, f"`--playbook` {render.inline(job.playbook[:120])}: {e}.")
+            return {"ok": False, "reasons": [str(e)]}
         rebased = self._auto_rebase(cfg, cr, job)
         if rebased is not None:
             return rebased
@@ -1403,7 +1439,7 @@ class Service:
                         out = pre.apply_precheck(job.pr, job.sha, job.user, inv)
                     if out is None:
                         planned[inv] = plan
-                        selections[inv] = {k: plan.get(k) for k in ("tags", "skip_tags")}
+                        selections[inv] = {k: plan.get(k) for k in ("tags", "skip_tags", "playbook")}
                     if out is not None:
                         outcomes[inv] = {"ok": False, "reasons": out.reasons}
                         self._refused_status(job.sha, inv, out.reasons)
@@ -1435,9 +1471,9 @@ class Service:
                     files = self.vcs.changed_files(job.pr)
                 for inv in todo:
                     with tracing.span("ferry.reach", {"ferry.inventory": inv}) as reach_span:
-                        if pre.scope_for(files, inv).narrow and isinstance(pre.runner, _NoRunner):
+                        if pre.scope_for(files, inv, job.playbook).narrow and isinstance(pre.runner, _NoRunner):
                             pre.runner = self._runner(cfg, checkout, env, self._redactor(cfg, env))  # no credentials
-                        reaches, resolved[inv] = pre.reaches_hosts(job.pr, inv, files)
+                        reaches, resolved[inv] = pre.reaches_hosts(job.pr, inv, files, job.playbook)
                         reach_span.set_attribute("ferry.reach.hosts", bool(reaches))
                     if not reaches:
                         continue
@@ -1457,7 +1493,8 @@ class Service:
                     for inv in todo:
                         if job.action == "plan":
                             out = eng.plan(job.pr, job.sha, job.user, inv, limit=job.limit,
-                                           tags=job.tags, skip_tags=job.skip_tags, resolved=resolved.get(inv))
+                                           tags=job.tags, skip_tags=job.skip_tags, resolved=resolved.get(inv),
+                                           playbook=job.playbook)
                             if out.run is None and not out.ok and not out.extra and inv in fresh_locks:
                                 # Refused before it ran (policy, limit, ...): there is no plan to apply,
                                 # so the lock this plan took must not hold the inventory (#154 spike).
@@ -1472,7 +1509,7 @@ class Service:
                             except Exception:  # bookkeeping never fails an apply that ran
                                 log.exception("couldn't record the deferred hosts of #%s on %s", job.pr, inv)
                         if out.extra:
-                            selections[inv] = {k: out.extra.get(k) for k in ("tags", "skip_tags")}
+                            selections[inv] = {k: out.extra.get(k) for k in ("tags", "skip_tags", "playbook")}
                         outcomes[inv] = {"ok": out.ok, "reasons": out.reasons, **selections.get(inv, {})}
                         if job.action == "apply" and not out.ok:
                             culprit, why = inv, "didn't apply cleanly" if out.run is not None else "was refused"
@@ -1491,6 +1528,7 @@ class Service:
             if selections and all(s == next(iter(selections.values())) for s in selections.values()):
                 selection = next(iter(selections.values()))
                 job.tags, job.skip_tags = selection["tags"], selection["skip_tags"]
+                job.playbook = selection["playbook"]
             return {"ok": all(o["ok"] for o in outcomes.values()),
                     "inventories": {inv: outcomes[inv] for inv in invs}}
         finally:
@@ -1561,8 +1599,9 @@ class Service:
 
     def _track_deferred(self, job: Job, inv: str, out, plan: dict, checkout: Path) -> None:
         """After an apply: remember what it applied, drop pending hosts it just applied cleanly
-        (covered), and add the hosts it skipped (the plan deferred them) or that deferred during it."""
-        if out.run is None:
+        (covered), and add the hosts it skipped (the plan deferred them) or that deferred during it.
+        Not for an extra playbook: catch-up runs the default one, which this apply didn't."""
+        if out.run is None or "playbook" in plan:
             return
         now = self.clock()
         if out.ok:

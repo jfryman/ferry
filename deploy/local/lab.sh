@@ -151,6 +151,21 @@ case "${1:-help}" in
             expect tags-unrelated-drift-untouched '^unrelated-drift$' "$(docker exec ferry-lab-target cat /etc/lab-secret)"
             expect tags-selected-task-applied 'hello from the PR' "$(docker exec ferry-lab-target cat /etc/motd)"
             expect tags-history 'motd.*vault' "$(curl -sf localhost:18080/jobs)" ;;
+  playbook) # /ferry plan --playbook: a listed playbook runs in the executor, and site.yml does not
+            docker exec ferry-lab-target sh -c 'echo untouched > /etc/motd; rm -f /etc/lab-note'
+            comment james "/ferry plan --playbook slow.yml" >/dev/null; wait_idle >/dev/null
+            expect playbook-unlisted "isn't in ferry.yaml's .playbooks." "$(last_comment)"
+            comment james "/ferry plan --playbook note.yml" >/dev/null; wait_idle >/dev/null
+            expect playbook-plan "[*][*]Playbook:[*][*] .*note" "$(last_comment)"
+            expect playbook-clean "plan is clean" "$(last_comment)"
+            expect playbook-task "Write the note" "$(last_comment)"
+            expect playbook-apply-refused "takes no .--playbook." "$(comment james "/ferry apply --playbook note.yml" >/dev/null; last_comment)"
+            curl -s -X POST localhost:18999/_approve -d '{"user":"james"}' >/dev/null
+            comment james "/ferry apply" >/dev/null; wait_idle >/dev/null
+            expect playbook-applied "applied" "$(last_comment)"
+            expect playbook-ran 'hello from the PR' "$(docker exec ferry-lab-target cat /etc/lab-note)"
+            expect playbook-default-untouched '^untouched$' "$(docker exec ferry-lab-target cat /etc/motd)"
+            expect playbook-history '"playbook": "note.yml"' "$(curl -sf localhost:18080/jobs)" ;;
   limit)    # #102: /ferry plan --limit, resolved by Ansible in the executor; apply takes no --limit
             comment james "/ferry plan --limit 'nosuch'" >/dev/null; wait_idle >/dev/null
             expect limit-zero-match "matches no host in inventory .lab." "$(last_comment)"

@@ -4,6 +4,14 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Added
+
+- **Plan and apply a playbook other than `playbook`** (`playbooks` in `ferry.yaml`,
+  `/ferry plan --playbook PATH`). List the extra playbooks; anything else is refused. `/ferry apply` runs the
+  one that was planned. It never counts for the default playbook: `ferry/apply: <inventory>` stays unsuccessful
+  until that one is applied or has nothing to do. **After the upgrade, plan open changes again:** the new
+  key changes the config digest.
+
 ## [0.18.1] - 2026-12-25
 
 Fixes only. Nothing to change when you upgrade from 0.18.0: no new setting, and plans made by 0.18.0
