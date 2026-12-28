@@ -7,7 +7,10 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.18.1; per-release detail in CHANGELOG.md)
+## State (0.18.2; per-release detail in CHANGELOG.md)
+
+- 0.18.2: one fix. The state lock is taken before any database opens, a standby opens none, and audit
+  storage uses the DELETE rollback journal instead of WAL (#192). [decisions](decisions.md).
 
 - 0.18.1: fixes only. A plan refused by the static policy takes no lock and no credential (#84); a
   timed-out plan names the limit even with partial host results (#165); the config-digest refusal
