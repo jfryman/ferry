@@ -175,7 +175,21 @@ case "${1:-help}" in
             expect restart-unwritable-state "couldn't write its state file.*Nothing ran" "$(last_comment | tr '\n' ' ')"
             chmod u+w "$LAB/state/locks.db"
             comment james "/ferry apply" >/dev/null; wait_idle >/dev/null
-            expect restart-applies-again "<!-- ferry:apply .*\"ok\": true" "$(last_comment | tail -1)" ;;
+            expect restart-applies-again "<!-- ferry:apply .*\"ok\": true" "$(last_comment | tail -1)"
+            comment james "/ferry apply" >/dev/null
+            until_ok says "running"; sleep 1
+            chmod a-w "$LAB/state/locks.db"         # and now while Ansible runs
+            until_ok says "<!-- ferry:apply "; sleep 2
+            expect restart-unsaved-apply "applied, but not all of it was saved.*Not saved.*/ferry apply lab" "$(last_comment | tr '\n' ' ')"
+            expect restart-unsaved-status "failure.*not all of it was saved" "$(status_of 'ferry/apply: lab')"
+            result=$(last_comment)
+            chmod u+w "$LAB/state/locks.db"
+            kill_ferry
+            expect restart-unsaved-same-story "^same failure" "$([ "$result" = "$(last_comment)" ] && echo same || last_comment | cut -c1-400) $(status_of 'ferry/apply: lab' | grep -o failure)"
+            expect restart-unsaved-in-history "^apply error$" "$(last_job)"
+            comment james "/ferry apply" >/dev/null
+            until_ok says "<!-- ferry:apply "; sleep 1
+            expect restart-saved-by-the-next "success.*applied by james" "$(status_of 'ferry/apply: lab')" ;;
   tags)     # Native task selection through the executor, with unrelated real drift left alone.
             comment james "/ferry plan --tags=motd --skip-tags vault" >/dev/null; wait_idle >/dev/null
             expect tags-plan "Partial task selection.*tags: .motd.; skip-tags: .vault." "$(last_comment)"

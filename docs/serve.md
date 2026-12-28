@@ -226,14 +226,19 @@ job the last run didn't finish, and says what it knows:
 | Another comment in the ack's place, such as a refusal | Leaves it alone and says in a new comment that the job wasn't closed. Records `error`. |
 | Only the ack of a running job | Edits it: the job "may have stopped part-way". Records `error`. |
 | Only the ack of a queued job | Edits it: nothing ran. Records `error`. |
-| The comments can't be read | Changes nothing, logs it, and tries again every minute between jobs. |
+| The comments can't be read, or can't be written | Leaves the job open, logs it, and tries again every minute between jobs. |
+
+An inventory that had a job of its own since keeps the commit status of that job, also while the job
+waits or runs, and isn't called "not run" any more.
 
 ferry saves that a job runs before it starts it. If the state file can't be written (a full disk, for
 example), a plan or apply doesn't start, gets no credentials, and says so on the change. Comment again
 once the file can be written.
 
 After an `error`, run the command again. The hosts an apply skipped as deferred, and the commit it
-applied, are saved before its result is posted. The ack's comment id is stored with the job in the
+applied, are saved before its result is posted. If that fails, the result says "Not saved" and names the
+hosts, the commit status is a failure, the job ends as `error`, and an apply of several inventories stops
+there. Comment `/ferry apply` again before the merge, once the file can be written: that saves them. The ack's comment id is stored with the job in the
 state file; `/jobs` never shows it.
 
 ## Credentials from OpenBao

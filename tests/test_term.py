@@ -14,7 +14,7 @@ import queue, threading, time
 class Stub:
     settings = SimpleNamespace(mode="webhook", request_timeout_seconds=10, max_connections=2, repo="demo", max_body_bytes=1024, audit_db=None, audit_port=0)
     audit = live = runs = None
-    _unread = ()
+    _unread = _unclosed = ()
     jobs = queue.Queue(1)
     worker = Service.worker
     stopping, _enqueue_mutex = threading.Event(), threading.Lock()

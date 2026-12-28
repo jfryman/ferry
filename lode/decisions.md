@@ -681,10 +681,23 @@ and inventory must match too.
 - **Only an ack in the state queued or running is ever edited.** Anything else in its place stays, trusted or
   not: a new comment below says what ferry can't confirm. Writing over it could destroy a genuine refusal.
 - **Unreadable is not "nothing there".** The row stays unfinished, and the worker asks again between jobs, so
-  never beside one. By then a newer result may be out: a status is set only if no newer signed plan, apply
-  or unlock names that inventory.
+  never beside one. By then a newer result may be out: for each inventory it touches, the `not_run` ones too,
+  recovery writes a status or "not run" only if nothing newer is known (`_newer`): no newer signed plan, apply
+  or unlock, no later job in the history (a refusal is signed by nothing), and none that waits or runs. The
+  look and the write happen under `_enqueue_mutex`, so no job can be queued in between.
+- **A row closes only once the change was told.** If the code host can't take the comment now, the row stays
+  open for the next try; a 4xx (locked, gone) is an answer, and closes it. On a stop, too, only a job whose
+  ack took the news is closed. A job that ended while the file couldn't be written is kept in memory
+  (`_unclosed`) and closed with the next job, or a minute later.
 - **Bookkeeping before the post.** `Engine.apply(ran=...)` saves deferred hosts and the applied commit before
-  the comment. A marker holds no per-host states, so these couldn't all be rebuilt from it afterwards.
+  the comment. A marker holds no per-host states, so these couldn't all be rebuilt from it afterwards. The
+  applied commit goes last: catch-up runs only from a commit it finds there. If a save fails, the marker gets
+  `unsaved` (the hosts catch-up may miss) and `end` is `error`, while `ok` still says how Ansible ended. The
+  apply counts as not done: failing status, next inventory not started. The way out is the same apply
+  again, which saves the same hosts. Retrying the save later instead would need them kept somewhere until
+  then, and there is nowhere but the file that just failed.
+- **A deferred host is not "unchanged"**: only an apply notes it for catch-up, so `auto_pass_unchanged`
+  doesn't pass such a plan.
 - **Results of 0.18.2 and earlier** name no job. They count only on the job's own ack, and end the job only
   if it named one inventory or `ferry.yaml` has one.
 - **Not covered:** a refusal and "nothing to apply" carry no marker, so their jobs are recorded as `error`;
@@ -695,6 +708,14 @@ and inventory must match too.
 a failure ends the job before statuses, checkout, locks or credentials: there is nothing to give back but
 the queue place, and the change's lock from its plan stays, as after any refused apply. A row that couldn't
 be written when the job was queued is written then.
+
+**Saving and telling are separate.** An automatic plan into a branch that isn't in the last `ferry.yaml` a job
+read gets no ack, because ferry may not handle that branch. `_plan_or_apply` saves it as soon as `ferry.yaml`
+says it does, before the change is checked out (`Job.saved`). A change ferry doesn't handle gets no row up
+front and no comment, whatever the file does.
+
+**An UPDATE that changes no row is a failed save.** `update_job` raises then. Unfinished rows are never
+pruned; `FERRY_JOB_HISTORY` bounds the finished ones.
 
 **Plans too.** Check mode is not "nothing": tasks with `check_mode: false`, lookups and plugins run for real
 with root SSH access, so "Nothing ran" would be false for them as well. It costs little, because a plan that

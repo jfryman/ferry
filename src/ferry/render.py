@@ -230,7 +230,12 @@ def apply_comment(inventory: str, sha: str, run: RunResult, meta: dict, red: Red
                   rep: "report_mod.Report | None" = None, report_link: str = "", budget: int | None = None,
                   scope: Scope | None = None, audit_link: str = "") -> str:
     ok = run.clean
-    head = f"### ferry apply: `{inventory}` @ `{sha[:8]}` {'✅ applied' if ok else '❌ apply had failures'}"
+    unsaved = meta.get("unsaved")  # hosts, or None: all was saved
+    word = ("❌ apply had failures" if not ok else "✅ applied" if unsaved is None else
+            "⚠️ applied, but not all of it was saved")
+    head = f"### ferry apply: `{inventory}` @ `{sha[:8]}` {word}"
+    if unsaved is not None:
+        head += _unsaved_line(inventory, unsaved, red)
     head += task_selection(meta, red)
     if isinstance(meta.get("user_limit"), str):
         head += f"\n\nLimited to {_limit_code(meta['user_limit'], red)}, as planned."
@@ -250,6 +255,15 @@ def apply_comment(inventory: str, sha: str, run: RunResult, meta: dict, red: Red
     limit_chars = min(budget or max_chars, max_chars)
     body = report_mod.comment(rep, head, "", limit_chars - len(tail), red, "", report_link, "apply", audit_link)
     return _bounded(body, tail, max_chars)
+
+
+def _unsaved_line(inventory: str, hosts: list[str], red: Redactor) -> str:
+    names = ", ".join(f"`{inline(red.text(h))}`" for h in hosts[:200])
+    names += f" and {len(hosts) - 200} more" if len(hosts) > 200 else ""
+    missed = f" After a merge it may not catch up {len(hosts)} host(s): {names}." if hosts else ""
+    return ("\n\n⚠️ **Not saved.** Ansible ran, but ferry couldn't write to its state file what it needs to catch "
+            f"up deferred hosts.{missed} Before you merge: mend the file (the service log has the reason; a full "
+            f"disk, for example), then comment `/ferry apply {inventory}` again. That saves it.")
 
 
 def refusal_comment(action: str, inventory: str, sha: str, reasons: list[str], red: Redactor) -> str:

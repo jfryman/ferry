@@ -654,7 +654,8 @@ class Engine:
     def apply(self, cr_id: int, sha: str, user: str, inventory: str | None = None,
               expected_plan: dict | None = None, ran=None) -> Outcome:
         """`ran(outcome)`: called once Ansible has run, before the result is posted (#194), so what the
-        driver keeps of an apply is saved by the time its comment says that it is done."""
+        driver keeps of an apply is saved by the time its comment says that it is done. It returns None, or
+        the hosts it couldn't save: then the result says so, and the outcome isn't ok."""
         assert self.vcs is not None
         inv = self.cfg.inventory(inventory)
         bare = self.bare_apply_reason(inventory)
@@ -704,7 +705,6 @@ class Engine:
             meta["skipped_deferred"] = sorted(plan["deferred"])
         if run.deferred:
             meta["deferred"] = run.deferred
-        self._stamp(meta, run.clean)
         try:
             cr = self.vcs.get_change_request(cr_id)
             sc = self.scope_for(self.vcs.changed_files(cr_id), inv.name)
@@ -712,14 +712,17 @@ class Engine:
             cr, sc = None, None
         extra = (self._report("apply", cr, inv.name, sha, sc, run, user, meta, cr_id, live=live)
                  if cr is not None or self.audit is not None else {})
-        body = render.apply_comment(inv.name, sha, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
-                                    marker_key=self.marker_key, trace_id=tracing.trace_id(), scope=sc, **extra)
         rep = extra.get("rep")
-        out = Outcome(run.clean, "apply", run=run, note_body=body, extra=meta,
+        out = Outcome(run.clean, "apply", run=run, extra=meta,
                       expect=report_mod.expect_dict(rep.expect) if rep is not None else None)
-        if ran is not None:
-            ran(out)
-        self._post(cr_id, body)
+        unsaved = ran(out) if ran is not None else None
+        if unsaved is not None:
+            meta["unsaved"], out.ok = unsaved, False
+        self._stamp(meta, out.ok)
+        out.note_body = render.apply_comment(
+            inv.name, sha, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
+            marker_key=self.marker_key, trace_id=tracing.trace_id(), scope=sc, **extra)
+        self._post(cr_id, out.note_body)
         return out
 
     def catchup(self, sha: str, inventory: str, hosts: list[str], *, check: bool, change: int | None = None,
@@ -829,11 +832,12 @@ def matched_no_hosts(plan: dict) -> bool:
 
 def unchanged(plan: dict) -> bool:
     """apply.auto_pass_unchanged: a clean check-mode run of the whole change (no --limit, --tags or
-    --skip-tags) that reached at least one host, changed nothing and failed nothing, of a head that
-    wasn't behind its base (or unknown). Applying it would change nothing on any host."""
+    --skip-tags) that reached at least one host, changed nothing, failed nothing and was deferred by none, of
+    a head that wasn't behind its base (or unknown). Applying it would change nothing on any host."""
     if not plan.get("clean") or plan.get("noop"):
         return False
-    if any(k in plan for k in ("user_limit", "run_limit", "tags", "skip_tags", "behind")):
+    # What a deferred host would change isn't known, and only an apply notes it for catch-up (#154).
+    if plan.get("deferred") or any(k in plan for k in ("user_limit", "run_limit", "tags", "skip_tags", "behind")):
         return False
     counts = plan.get("counts")
     if not isinstance(counts, dict):

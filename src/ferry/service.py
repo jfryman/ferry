@@ -129,6 +129,7 @@ def _valid_id(value) -> bool:
 
 
 AUTO_PASS = "no changes, nothing to apply (auto)"  # apply.auto_pass_unchanged
+UNSAVED = "was applied, but ferry couldn't save all of it"  # why the next inventory doesn't run (#194)
 
 
 def job_result(result: dict) -> str:
@@ -136,7 +137,7 @@ def job_result(result: dict) -> str:
     failed (ansible ran and wasn't clean); error (ferry couldn't finish)."""
     if result.get("skipped") is True:
         return "skipped"
-    if result.get("error"):
+    if result.get("error") or any(o.get("unsaved") for o in (result.get("inventories") or {}).values()):
         return "error"
     if result.get("ok"):
         return "ok"
@@ -162,7 +163,7 @@ class NotOpen(Exception):
 
 
 class NotSaved(Exception):
-    """The state file can't say that the job runs, so it doesn't run (#197)."""
+    """The state file doesn't say that the job runs, so it doesn't run (#197)."""
 
 
 class NotHandled(Exception):
@@ -201,6 +202,7 @@ class Job:
     live_failed: str = ""
     queued_at: float = 0
     running_at: float | None = None
+    saved: bool = False  # its row says "running": no plan or apply goes on without (#197)
 
 
 class _JobVCS:
@@ -381,9 +383,11 @@ class Service:
         self.standby = getattr(self.state, "deferred", False)
         self.stopping = threading.Event()  # SIGTERM (#175): the running job ends, nothing else starts
         self._active: Job | None = None  # what the worker runs, protected by _enqueue_mutex
-        # #194: rows of the last run whose change couldn't be read yet, and when to try again.
-        self._unread: set[int] = set()
+        # #194: rows of the last run that aren't closed yet (None: any of them), and when to try again.
+        self._unread: set[int] | None = set()
         self._reread_at = 0.0
+        self._unclosed: dict[int, dict] = {}  # rows of this run's own jobs that ended, but couldn't be saved
+        self._reclose_at = 0.0
         self._seq = 0
         self._fence: dict[int, int] = {}
         self._inventories: tuple = ()  # from the last ferry.yaml a job loaded: for "queued" statuses
@@ -623,6 +627,8 @@ class Service:
     def _apply_status(self, sha: str, inv: str, out, user: str) -> None:
         if out.ok:
             self._status(sha, "apply", inv, "success", f"applied by {user}"[:140])
+        elif out.run is not None and out.extra.get("ok") and out.extra.get("unsaved") is not None:
+            self._status(sha, "apply", inv, "failure", "applied, but not all of it was saved: see the comment")
         elif out.run is not None:
             self._status(sha, "apply", inv, "failure", "apply had failures")
         else:
@@ -1079,12 +1085,13 @@ class Service:
         self._bases = frozenset({self.settings.default_branch, *cfg.base_branches})
 
     def _start_ack(self, job: Job) -> None:
-        """Save that the job runs, then say so. Unsaved, a restart would say "Nothing ran" over a run, so a
-        plan or an apply doesn't start (#197). An unlock does: it runs nothing against hosts."""
+        """Save that the job runs, then say so where there is an ack. Unsaved, a restart would say "Nothing ran"
+        over a run, so a plan or an apply doesn't start (#197). An unlock does: it runs nothing against hosts."""
         try:
             if not job.id:  # its row couldn't be written when it was queued
                 job.id = self.state.open_job(self._open_row(job))
             self.state.update_job(job.id, {"result": "running", "ack": job.ack or None})
+            job.saved = True
         except Exception as e:
             log.exception("couldn't save that job %s (%s for #%s) runs", job.id or "without a row", job.action, job.pr)
             if job.action in COMMANDS:
@@ -1125,11 +1132,12 @@ class Service:
         rows as they are; the worker asks again (`only`: those rows)."""
         try:
             with self._enqueue_mutex:  # this ferry's own jobs, taken while it waited for the last one, are fine
-                mine = {j.id for j in self._pending.values()}
+                mine = {j.id for j in self._pending.values()} | set(self._unclosed)
                 rows = [r for r in self.state.unfinished_jobs()
                         if r["id"] not in mine and (only is None or r["id"] in only)]
         except Exception:
-            log.exception("couldn't read unfinished jobs")
+            log.exception("couldn't read unfinished jobs: trying again later")
+            self._unread, self._reread_at = only, self.clock() + self.REREAD_SECONDS
             return
         changes: dict[int, list[Note] | None] = {}  # ferry's own comments, oldest first; None: unreadable
         unread = set()
@@ -1249,26 +1257,47 @@ class Service:
         if not self.settings.commit_status or job.action not in COMMANDS:
             return
         inv, sha = m["inventory"], m["sha"]
-        for note in notes:
-            kind, other = render.trusted_marker(note.body, self.marker_key()) or (None, {})
-            if kind in ("plan", "apply", "unlock") and other.get("inventory") == inv and other.get("at", 0) > m["at"]:
-                return
         if job.action == "apply":
-            self._apply_status(sha, inv, Outcome(bool(m.get("ok")), "apply", run=RunResult(0)), str(m.get("user")))
+            out = Outcome(bool(m.get("ok")) and m.get("unsaved") is None, "apply", run=RunResult(0), extra=m)
+            with self._enqueue_mutex:
+                if not self._newer(job, m, inv, notes):
+                    self._apply_status(sha, inv, out, str(m.get("user")))
             for name in m.get("not_run") or []:
-                self._status(sha, "apply", name, "canceled",
-                             f"not run: `{m['stopped_by']}` {self._stopped_why(m)}")
+                with self._enqueue_mutex:
+                    if not self._newer(job, m, name, notes):
+                        self._status(sha, "apply", name, "canceled",
+                                     f"not run: `{m['stopped_by']}` {self._stopped_why(m)}")
             return
         rules = None
         if unchanged(m):  # apply.auto_pass_unchanged may pass it, under the ferry.yaml it was planned with
             cfg = self._default_config()
             if cfg is not None and cfg.digest() == m.get("config") and inv in [i.name for i in cfg.inventories]:
                 rules = cfg.apply_for(inv)
-        self._plan_status(sha, inv, Outcome(bool(m.get("clean")), "plan", run=RunResult(0), extra=m), rules, job.pr)
+        with self._enqueue_mutex:
+            if not self._newer(job, m, inv, notes):
+                self._plan_status(sha, inv, Outcome(bool(m.get("clean")), "plan", run=RunResult(0), extra=m), rules,
+                                  job.pr)
+
+    def _newer(self, job: Job, m: dict, inv: str, notes: list[Note]) -> bool:
+        """Whether something newer than job's result `m` is known of `inv`: a signed comment, a later job in the
+        history (a refusal is signed by nothing), or one that waits or runs now. Call it, and write, under
+        _enqueue_mutex: then no newer job can come in between and be written over."""
+        for note in notes:
+            kind, other = render.trusted_marker(note.body, self.marker_key()) or (None, {})
+            if kind in ("plan", "apply", "unlock") and other.get("inventory") == inv and other.get("at", 0) > m["at"]:
+                return True
+        if any(j.pr == job.pr and j.action in COMMANDS and j.inventory in (None, inv) for j in self._pending.values()):
+            return True
+        # A row that still says "queued" died with the last run of the service: that job did nothing.
+        return any(r["id"] > job.id and r["pr"] == job.pr and r["action"] in COMMANDS
+                   and r["inventory"] in (None, inv) and r["result"] != "queued"
+                   for r in self.state.jobs(self.state.job_history) + self.state.unfinished_jobs())
 
     @staticmethod
     def _stopped_why(m: dict) -> str:
-        return "didn't apply cleanly" if m["stopped_by"] == m["inventory"] else "was refused"
+        if m["stopped_by"] != m["inventory"]:
+            return "was refused"
+        return UNSAVED if m.get("ok") else "didn't apply cleanly"
 
     def _say_not_run(self, job: Job, done: list[tuple[Note, dict]], notes: list[Note]) -> None:
         """An apply that stopped before some inventories says so in a comment after its last result."""
@@ -1276,9 +1305,14 @@ class Service:
             names = m.get("not_run")
             if not names:
                 continue
-            body = self._not_run_body(names, m["stopped_by"], self._stopped_why(m))
-            if not any(n.body.splitlines()[:1] == body.splitlines()[:1] for n in notes[notes.index(note) + 1:]):
-                self.vcs.post_note(job.pr, body)
+            after = [n.body.splitlines()[:1] for n in notes[notes.index(note) + 1:]]
+            if self._not_run_body(names, m["stopped_by"], self._stopped_why(m)).splitlines()[:1] in after:
+                continue
+            with self._enqueue_mutex:
+                names = [name for name in names if not self._newer(job, m, name, notes)]
+                body = self._not_run_body(names, m["stopped_by"], self._stopped_why(m))
+                if names and body.splitlines()[:1] not in after:
+                    self.vcs.post_note(job.pr, body)
 
     def _say_once(self, pr: int, body: str, notes: list[Note]) -> None:
         """A new comment, unless an earlier try at closing the same job already posted it."""
@@ -1314,6 +1348,8 @@ class Service:
             self._say_once(job.pr, body, notes)
         except Exception as e:
             log.warning("couldn't tell #%s that job %s stopped (%s)", job.pr, job.id, type(e).__name__)
+            if not 400 <= (getattr(e, "status", None) or 0) < 500 or e.status in (408, 429):
+                raise  # not an answer to this comment: the row stays open, and it is said later
 
     def active_jobs(self) -> list[dict] | None:
         """Snapshot the worker and queue, not the bounded history. Never wait on a forge call."""
@@ -1329,20 +1365,21 @@ class Service:
 
     def tell_waiting(self) -> None:
         """On a stop (#175): the jobs in the queue won't run, and whoever waits for one hears it now, not
-        after the running job and the restart. What this doesn't get to, recover_acks() says later."""
+        after the running job and the restart. What this doesn't get to, or can't say, recover_acks() says
+        later: only the row of a job whose ack took the news is closed."""
         with self._enqueue_mutex:  # after it, the worker takes no new job
             waiting = [j for j in self._pending.values() if j is not self._active]
         for job in waiting:
-            if job.ack:
-                self._edit_ack(job, self._ack_body(job, "stopped", (
-                    "ferry is stopping (an update or a restart). Nothing ran: comment "
-                    f"`/ferry {job.action}` again in a few minutes.")))
+            acked = bool(job.ack)
+            told = self._edit_ack(job, self._ack_body(job, "stopped", (
+                "ferry is stopping (an update or a restart). Nothing ran: comment "
+                f"`/ferry {job.action}` again in a few minutes.")))
             for inv in ([job.inventory] if job.inventory else self._inventories):
-                if job.ack and job.action in COMMANDS and inv in self._inventories:
+                if acked and job.action in COMMANDS and inv in self._inventories:
                     self._post_status(job.sha, job.action, inv, "canceled", "ferry stopped before this ran")
             with self._enqueue_mutex:
                 self._pending.pop(job.seq, None)
-            if job.id:
+            if job.id and told:
                 try:
                     self.state.update_job(job.id, {"result": "error"})
                 except Exception:
@@ -1481,12 +1518,24 @@ class Service:
                    "trigger": "schedule" if job.action in SCHEDULED else "webhook",
                    "trace_id": tracing.trace_id()}
             if job.id:  # opened when it was queued (#89)
-                self.state.update_job(job.id, {**row, "ack": job.ack or None})
+                self._unclosed[job.id] = {**row, "ack": job.ack or None}
+                self._close_rows()
             else:
                 self.state.record_job(row)
         except Exception:  # bookkeeping never fails a job
             log.exception("couldn't record job %s for #%s", job.action, job.pr)
         return result
+
+    def _close_rows(self) -> None:
+        """Save how jobs ended, also those whose save failed earlier: left open, a restart much later would tell
+        their changes that it had interrupted them."""
+        self._reclose_at = self.clock() + self.REREAD_SECONDS
+        for job_id, row in list(self._unclosed.items()):
+            try:
+                self.state.update_job(job_id, row)
+            except LookupError:
+                log.warning("job %s has no row any more: it isn't in the history", job_id)
+            del self._unclosed[job_id]
 
     def _unlock(self, job: Job) -> dict:
         """Release the PR's locks straight from the lock table: no git, no ferry.yaml, so an
@@ -1585,6 +1634,10 @@ class Service:
         why = Engine(cfg, main_dir, _NoRunner(), default_branch=self.settings.default_branch).base_reason(cr)
         if why:
             raise NotHandled(why.replace("MR", self.noun))
+        # An automatic plan into a branch ferry didn't know it handles had no ack to start with (_acked). Now
+        # it's known, and nothing goes on that isn't saved as running (#197).
+        if not job.saved:
+            self._start_ack(job)
         rebased = self._auto_rebase(cfg, cr, job)
         if rebased is not None:
             return rebased
@@ -1598,7 +1651,11 @@ class Service:
             selections: dict = {}
             planned: dict = {}
             fresh_locks: set = set()
+            unsaved: set = set()  # inventories whose apply ran, but not all it leaves for later was saved
             culprit, why = None, ""
+
+            def ended(inv: str, ok: bool) -> dict:
+                return {"ok": ok, **({"unsaved": True} if inv in unsaved else {})}
 
             def stamp(inv: str, ok: bool) -> dict:
                 """What this job's results say of it (#194): its number, and on the last one how it ended."""
@@ -1608,17 +1665,17 @@ class Service:
                 if inv != todo[-1] and not failed:
                     return {"job": job.id}
                 rest = [i for i in invs if i not in outcomes and i != inv]
-                ends = {**outcomes, inv: {"ok": ok}, **{i: {"ok": False, "reasons": ["not run"]} for i in rest}}
+                ends = {**outcomes, inv: ended(inv, ok), **{i: {"ok": False, "reasons": ["not run"]} for i in rest}}
                 end = job_result({"ok": all(o["ok"] for o in ends.values()), "inventories": ends})
                 return {"job": job.id, "end": end,
                         **({"not_run": rest, "stopped_by": inv if failed else culprit} if rest else {})}
 
             def ran(inv: str):
-                def track(out) -> None:
-                    try:
-                        self._track_deferred(job, inv, out, planned[inv], checkout)
-                    except Exception:  # bookkeeping never fails an apply that ran
-                        log.exception("couldn't record the deferred hosts of #%s on %s", job.pr, inv)
+                def track(out) -> list[str] | None:
+                    hosts = self._track_deferred(job, inv, out, planned[inv], checkout)
+                    if hosts is not None:
+                        unsaved.add(inv)
+                    return hosts
                 return track
 
             if job.action == "apply":
@@ -1717,9 +1774,10 @@ class Service:
                             self._apply_status(job.sha, inv, out, job.user)
                         if out.extra:
                             selections[inv] = {k: out.extra.get(k) for k in ("tags", "skip_tags")}
-                        outcomes[inv] = {"ok": out.ok, "reasons": out.reasons, **selections.get(inv, {})}
+                        outcomes[inv] = {**ended(inv, out.ok), "reasons": out.reasons, **selections.get(inv, {})}
                         if job.action == "apply" and not out.ok:
-                            culprit, why = inv, "didn't apply cleanly" if out.run is not None else "was refused"
+                            culprit, why = inv, ("was refused" if out.run is None else
+                                                 self._stopped_why({**out.extra, "stopped_by": inv}))
                             break  # a half-applied staging doesn't go on to production (#27)
             skipped = [inv for inv in invs if inv not in outcomes]
             for inv in skipped:
@@ -1739,8 +1797,10 @@ class Service:
     @staticmethod
     def _not_run_body(skipped: list[str], culprit: str, why: str) -> str:
         names = ", ".join(f"`{i}`" for i in skipped)
-        return (f"### ferry apply: {names} not run\n\n`{culprit}` {why}, and ferry stops at the first "
-                f"inventory that doesn't apply. Nothing ran against {names}. Fix `{culprit}`, then apply "
+        stops, fix = (("there", "Mend the state file") if why == UNSAVED else
+                      ("at the first inventory that doesn't apply", f"Fix `{culprit}`"))
+        return (f"### ferry apply: {names} not run\n\n`{culprit}` {why}, and ferry stops {stops}. "
+                f"Nothing ran against {names}. {fix}, then apply "
                 "again, or name an inventory: " + ", ".join(f"`/ferry apply {i}`" for i in skipped) + ".")
 
     def _collections(self, checkout: Path) -> dict:
@@ -1806,37 +1866,51 @@ class Service:
             log.warning("couldn't read the tree of %s (%s)", path, type(e).__name__)
             return None
 
-    def _track_deferred(self, job: Job, inv: str, out, plan: dict, checkout: Path) -> None:
-        """After an apply: remember what it applied, drop pending hosts it just applied cleanly
-        (covered), and add the hosts it skipped (the plan deferred them) or that deferred during it."""
+    def _track_deferred(self, job: Job, inv: str, out, plan: dict, checkout: Path) -> list[str] | None:
+        """After an apply: add the hosts it skipped (the plan deferred them) or that deferred during it, drop
+        pending hosts it just applied cleanly (covered), and remember what it applied. Returns None once all
+        of that is saved, else the hosts that catch-up may miss (#194): it stops at the first failure."""
         if out.run is None:
-            return
+            return None
         now = self.clock()
-        if out.ok:
-            hist = (self.state.applied_get(inv) or {}).get("history") or []
-            hist = ([{"sha": job.sha, "tree": self._tree(checkout), "pr": job.pr, "at": now}] + hist)[:self.APPLIED_HISTORY]
-            self.state.applied_put(inv, {"history": hist})
-        done = {h for h, r in out.run.hosts.items() if r.state in ("ok", "changed")}
-        for row in self.state.defer_rows(inv):
-            if row["host"] in done and row.get("pr") != job.pr:
-                self.state.defer_drop(inv, row["host"])
-                self._followup(row, "covered", [row["host"]], job.sha, note=f"applied by #{job.pr}")
         deferred = dict(plan.get("deferred") or {}) if isinstance(plan.get("deferred"), dict) else {}
         deferred.update(out.extra.get("deferred") or {})
         skipped = sorted(set(out.extra.get("skipped_deferred") or []) | set(out.extra.get("deferred") or {}))
-        if not skipped:
-            return
+        done = {h for h, r in out.run.hosts.items() if r.state in ("ok", "changed")}
         run_id = ((out.extra.get("audit") or {}).get("id")) or None
-        existing = {r["host"]: r for r in self.state.defer_rows(inv)}
-        for host in skipped:
-            d = deferred.get(host) or {}
-            old = existing.get(host) or {}
-            self.state.defer_put({
-                "inventory": inv, "host": host, "pr": job.pr, "sha": job.sha, "run_id": run_id,
-                "reasons": list(d.get("reasons") or []), "until": d.get("until"),
-                "since": old.get("since") or now, "state": "merge", "next_check": now, "checks": 0,
-                **({"expect": out.expect} if out.expect is not None else {})})
-        log.info("#%s: %d deferred host(s) on %s wait for catch-up after the merge", job.pr, len(skipped), inv)
+        left = set(skipped)
+        try:
+            existing = {r["host"]: r for r in self.state.defer_rows(inv)}
+            covered = [r for r in existing.values() if r["host"] in done and r.get("pr") != job.pr]
+            # Catch-up looks for the default branch among the applied commits: without this one, saved last,
+            # it would skip every host that waits here.
+            if out.ok:
+                left |= set(existing) - done
+            for host in skipped:
+                d = deferred.get(host) or {}
+                old = existing.get(host) or {}
+                self.state.defer_put({
+                    "inventory": inv, "host": host, "pr": job.pr, "sha": job.sha, "run_id": run_id,
+                    "reasons": list(d.get("reasons") or []), "until": d.get("until"),
+                    "since": old.get("since") or now, "state": "merge", "next_check": now, "checks": 0,
+                    **({"expect": out.expect} if out.expect is not None else {})})
+                if not out.ok:
+                    left.discard(host)
+            for row in covered:
+                self.state.defer_drop(inv, row["host"])
+                self._followup(row, "covered", [row["host"]], job.sha, note=f"applied by #{job.pr}")
+            if out.ok:
+                hist = (self.state.applied_get(inv) or {}).get("history") or []
+                hist = ([{"sha": job.sha, "tree": self._tree(checkout), "pr": job.pr, "at": now}]
+                        + hist)[:self.APPLIED_HISTORY]
+                self.state.applied_put(inv, {"history": hist})
+        except Exception:
+            log.exception("couldn't save what the apply of #%s on %s leaves for catch-up (hosts: %s)", job.pr, inv,
+                          ", ".join(sorted(left)) or "none")
+            return sorted(left)
+        if skipped:
+            log.info("#%s: %d deferred host(s) on %s wait for catch-up after the merge", job.pr, len(skipped), inv)
+        return None
 
     def overdue_hosts(self) -> list[dict]:
         limit = self.settings.catchup_overdue_hours * 3600
@@ -2081,8 +2155,15 @@ class Service:
 
     def worker(self, stop: threading.Event) -> None:
         while not stop.is_set():
-            if self._unread and self.clock() >= self._reread_at:  # here, so never beside a running job
+            # Here, so never beside a running job.
+            if (self._unread is None or self._unread) and self.clock() >= self._reread_at:
                 self.recover_acks(only=self._unread)
+            if self._unclosed and self.clock() >= self._reclose_at:
+                try:
+                    self._close_rows()
+                except Exception as e:
+                    log.warning("couldn't save how %d job(s) ended (%s): trying again later", len(self._unclosed),
+                                type(e).__name__)
             try:
                 job = self.jobs.get(timeout=1)
             except queue.Empty:

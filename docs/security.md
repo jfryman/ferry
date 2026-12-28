@@ -209,6 +209,7 @@ When ferry cannot determine something, it refuses. This is a rule, and changes m
 | The identity issuer's keys, with nothing cached within the hour | Run refused |
 | Whether an old drift run is gone after a restart, without an executor | The drift lock is kept |
 | Whether the state file took the note that a plan or apply runs | The job doesn't start |
+| Whether the state file took the hosts an apply leaves for catch-up | The apply status is a failure, and the next inventory doesn't start |
 | What a job had posted before a restart | Its comments and its unfinished record are left as they are, and read again later |
 
 ## Secrets handling

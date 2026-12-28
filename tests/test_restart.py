@@ -15,10 +15,14 @@ from test_shared_plans import Side
 
 from ferry import render
 from ferry.audit import AuditSink, AuditStore
-from ferry.engine import Engine
+from ferry.engine import Engine, Outcome
 from ferry.locks import SQLiteLocks
-from ferry.service import AUTO_PASS
-from ferry.state import SQLiteState
+from ferry.results import HostResult, RunResult
+from ferry.service import AUTO_PASS, Job
+from ferry.state import MemoryState, SQLiteState
+
+
+UNSAVED_STATUS = "applied, but not all of it was saved: see the comment"
 
 
 class Killed(BaseException):
@@ -587,3 +591,497 @@ def test_the_markers_job_is_signed(side):
     line = side.bodies()[0].splitlines()[-1]
     assert render.trusted_marker(line.replace('"job": 1', '"job": 2'), side.svc.marker_key()) is None
     assert json.loads(line[len("<!-- ferry:plan "):-len(" -->")])["job"] == 1
+
+
+# ---- what an apply leaves for later couldn't be saved ---------------------------------------------
+
+def apply_status(side, inv="homelab"):
+    return side.statuses(f"ferry/apply: {inv}")[-1]
+
+
+def failed_status(side):
+    return "failed" if side.gitlab else "failure"
+
+
+@pytest.mark.parametrize("name", ["applied_put", "defer_put", "defer_rows"])
+def test_a_host_that_could_not_be_saved_is_named(deferring, monkeypatch, name):
+    side = deferring
+    with monkeypatch.context() as m:
+        m.setattr(side.svc.state, name, disk_full)
+        assert side.one()["result"] == "error"
+    said = side.bodies()[-1]
+    assert "applied" in said.splitlines()[0] and "✅" not in said.splitlines()[0]
+    assert "`printer-1`" in said.split("Not saved")[1].splitlines()[0] and "`/ferry apply homelab` again" in said
+    assert side.marker()[1]["ok"] is True and side.marker()[1]["unsaved"] == ["printer-1"]
+    assert apply_status(side) == (failed_status(side), UNSAVED_STATUS) and side.rows == ["ok", "error"]
+    before = side.bodies()
+    side.restart()
+    assert side.bodies() == before and side.rows == ["ok", "error"] and apply_status(side)[0] == failed_status(side)
+    # What the comment asks for: once the file can be written, the same apply saves it.
+    side.runner.queue.insert(0, applied("ntp-1"))
+    side.say("/ferry apply homelab")
+    assert side.one()["ok"] and apply_status(side)[0] == "success"
+    [row] = side.svc.state.defer_rows("homelab")
+    assert row["host"] == "printer-1" and side.svc.state.applied_get("homelab")["history"]
+
+
+@pytest.mark.parametrize("where", ["row", "status"])
+def test_a_restart_tells_the_same_of_an_apply_that_was_not_saved(deferring, monkeypatch, where):
+    side = deferring
+    with monkeypatch.context() as m:
+        m.setattr(side.svc.state, "defer_put", disk_full)
+        if where == "row":
+            side.killed_before_the_row_closes(m)
+        else:
+            side.killed_at(m, side.svc, "_apply_status")
+    before = side.bodies()
+    side.restart()
+    assert side.bodies() == before and "`printer-1`" in before[-1] and side.rows == ["ok", "error"]
+    assert apply_status(side) == (failed_status(side), UNSAVED_STATUS)
+
+
+def test_hosts_of_other_changes_that_catch_up_would_now_skip_are_named_too(side, monkeypatch):
+    """Without the applied commit, catch-up takes the default branch for something ferry never applied."""
+    waiting = {"inventory": "homelab", "host": "printer-7", "pr": 5, "sha": "b" * 40, "state": "merge", "since": NOW}
+    side.svc.state.defer_put(waiting)
+    side.planned()
+    side.say("/ferry apply")
+    with monkeypatch.context() as m:
+        m.setattr(side.svc.state, "applied_put", disk_full)
+        side.one()
+    assert side.marker()[1]["unsaved"] == ["printer-7"] and "`printer-7`" in side.bodies()[-1]
+    assert side.svc.state.defer_rows("homelab") == [waiting]
+
+
+def test_a_covered_host_that_could_not_be_dropped_is_not_called_covered(side, monkeypatch):
+    side.svc.state.defer_put({"inventory": "homelab", "host": "ntp-1", "pr": 5, "sha": "b" * 40, "state": "merge",
+                              "since": NOW})
+    side.planned()
+    side.say("/ferry apply")
+    noted = []
+    with monkeypatch.context() as m:
+        m.setattr(side.svc.state, "defer_drop", disk_full)
+        m.setattr(side.svc, "_followup", lambda *a, **kw: noted.append(a))
+        assert side.one()["result"] == "error"
+    assert not noted and side.marker()[1]["unsaved"] == []  # ntp-1 misses nothing: it was applied just now
+    assert "Not saved" in side.bodies()[-1] and "not catch up" not in side.bodies()[-1]
+
+
+@pytest.mark.parametrize("ok,fails,left", [
+    (False, "defer_put", ["skip-2"]), (False, "defer_drop", []),
+    (True, "defer_put", ["far", "skip-1", "skip-2"]), (True, "defer_drop", ["far", "skip-1", "skip-2"]),
+    (True, "applied_put", ["far", "skip-1", "skip-2"]), (True, None, None), (False, None, None)])
+def test_the_hosts_named_are_those_catch_up_can_miss(side, monkeypatch, ok, fails, left):
+    """After a failed apply each host stands for itself. A clean one is saved as a whole: catch-up runs only from
+    a commit that is known as applied, and that is written last."""
+    st = side.svc.state
+    for host in ("done-1", "done-2", "far"):
+        st.defer_put({"inventory": "homelab", "host": host, "pr": 5})
+    run = RunResult(0 if ok else 2, hosts={h: HostResult(h, changed=1) for h in ("done-1", "done-2")})
+    out = Outcome(ok, "apply", run=run, extra={"skipped_deferred": ["skip-1", "skip-2"]})
+    if fails:
+        real, n = getattr(st, fails), []
+
+        def second_time(*a):
+            n.append(a)
+            if len(n) == 2 or fails == "applied_put":
+                disk_full()
+            real(*a)
+        monkeypatch.setattr(st, fails, second_time)
+    got = side.svc._track_deferred(Job("apply", 1, side.w.sha), "homelab", out, {}, side.repo)
+    assert got == left
+    if not fails:
+        assert [r["host"] for r in st.defer_rows()] == ["far", "skip-1", "skip-2"]
+        assert bool(st.applied_get("homelab")) == ok
+
+
+def test_an_apply_that_failed_and_was_not_saved_says_both(kind, repo, tmp_path, monkeypatch):
+    side = Restartable(kind, repo, tmp_path, runs=[plan_with_deferred(), failed_run()])
+    side.planned()
+    side.say("/ferry apply")
+    with monkeypatch.context() as m:
+        m.setattr(side.svc.state, "defer_put", disk_full)
+        side.one()
+    said = side.bodies()[-1]
+    assert "❌ apply had failures" in said and "`printer-1`" in said.split("Not saved")[1]
+    assert apply_status(side) == (failed_status(side), "apply had failures") and side.rows == ["ok", "error"]
+
+
+@pytest.mark.parametrize("killed", [None, "_not_run_body", "_apply_status"])
+def test_an_apply_that_was_not_saved_stops_before_the_next_inventory(two, monkeypatch, killed):
+    two.planned()
+    two.say("/ferry apply")
+    n = len(two.runner.requests)
+    with monkeypatch.context() as m:
+        m.setattr(two.svc.state, "applied_put", disk_full)
+        if killed:
+            two.killed_at(m, two.svc, killed)
+        else:
+            assert two.one()["result"] == "error"
+    two.restart()
+    assert len(two.runner.requests) == n + 1 and two.rows == ["ok", "error"]
+    said = two.bodies()[-1]
+    assert "`prod` not run" in said and "`homelab` was applied, but" in said and "Nothing ran against `prod`" in said
+    assert "didn't apply cleanly" not in said and sum("`prod` not run" in b for b in two.bodies()) == 1
+    assert apply_status(two) == (failed_status(two), UNSAVED_STATUS)
+    assert apply_status(two, "prod")[1].startswith("not run: `homelab` was applied, but")
+
+
+def test_a_plan_with_a_deferred_host_does_not_pass_its_apply_status(kind, repo, tmp_path):
+    """apply.auto_pass_unchanged would let the merge through, and nothing would ever catch the host up."""
+    (repo / "ferry.yaml").write_text((repo / "ferry.yaml").read_text() + "  auto_pass_unchanged: true\n")
+    events, rc = plan_with_deferred()
+    same = ([*events[1:-1], ev_stats(**{"ntp-1": stats(ok=5), "printer-1": stats(failures=1)})], rc)
+    side = Restartable(kind, repo, tmp_path, runs=[same, applied("ntp-1")])
+    side.planned()
+    assert apply_status(side) == ("pending", "planned; not applied yet")
+    side.say("/ferry apply")
+    assert side.one()["ok"] and len(side.runner.requests) == 2 and side.svc.state.defer_rows("homelab")
+
+
+# ---- every plan and apply is saved as running, with or without a comment ----------------------------
+
+@pytest.fixture
+def release(kind, repo, tmp_path):
+    """A change into a branch that only ferry.yaml's base_branches names, on a service that never read it."""
+    def build(handled):
+        if handled:
+            (repo / "ferry.yaml").write_text("base_branches: [release]\n" + (repo / "ferry.yaml").read_text())
+        side = Restartable(kind, repo, tmp_path)
+        if side.gitlab:
+            side.w.target = "release"
+        else:
+            side.w.base = "release"
+        side.push_event()
+        return side
+    return build
+
+
+@pytest.mark.parametrize("broken", [("open_job", "update_job"), ("open_job",), ("update_job",)])
+def test_the_first_automatic_plan_into_a_configured_branch_must_be_saved_too(release, monkeypatch, minted, broken):
+    side = release(handled=True)
+    with monkeypatch.context() as m:
+        for name in broken:
+            m.setattr(side.svc.state, name, disk_full)
+        result = side.one()
+    assert (result["result"], result["error"]) == ("error", "ferry couldn't write its state file")
+    assert not side.runner.requests and not minted and side.w.locks.get("homelab") is None
+    assert len(side.said) == 1 and "Nothing ran against the hosts" in side.bodies()[0]
+    side.say("/ferry plan")
+    assert side.one()["ok"]
+
+
+@pytest.mark.parametrize("where", ["run", "row"])
+def test_a_restart_knows_the_first_automatic_plan_into_a_configured_branch(release, monkeypatch, where):
+    side = release(handled=True)
+    if where == "run":
+        side.killed_at(monkeypatch, side.runner, "run")
+        assert side.rows == ["running"] and not side.said
+    else:
+        side.killed_before_the_row_closes(monkeypatch)
+    before = side.bodies()
+    side.restart()
+    if where == "run":
+        assert "may have stopped part-way" in side.bodies()[0] and side.rows == ["error"]
+    else:
+        assert side.bodies() == before and side.rows == ["ok"]
+
+
+def test_a_change_ferry_does_not_handle_hears_nothing_when_the_file_is_unwritable(release, monkeypatch, caplog):
+    side = release(handled=False)
+    caplog.set_level("INFO")
+    with monkeypatch.context() as m:
+        for name in ("open_job", "update_job", "record_job"):
+            m.setattr(side.svc.state, name, disk_full)
+        side.one()
+    assert not side.said and not side.posted and not side.runner.requests
+    assert "job plan for #1 not run" in caplog.text
+
+
+# ---- recovery and something newer ------------------------------------------------------------------
+
+@pytest.fixture
+def stopped(kind, repo, tmp_path, monkeypatch):
+    """A bare apply stopped at homelab, ferry died before it said that prod didn't run, and the next one can't
+    read the comments yet. Everyone may go on."""
+    two = Restartable(kind, repo, tmp_path, two=True, runs=[clean_run(), clean_run(), failed_run(), clean_run()])
+    two.planned()
+    two.say("/ferry apply")
+    two.killed_at(monkeypatch, two.svc, "_not_run_body")
+    with monkeypatch.context() as m:
+        m.setattr(two.svc.vcs, "list_notes", lambda *a: 1 / 0)
+        two.restart()
+    assert two.svc._unread == {2}
+    return two
+
+
+def again(side):
+    side.svc.recover_acks(only=side.svc._unread)
+    assert not side.svc._unread
+
+
+def test_an_inventory_applied_since_is_not_called_not_run(stopped):
+    stopped.say("/ferry apply prod")
+    assert stopped.one()["ok"]
+    before = stopped.bodies()
+    again(stopped)
+    assert stopped.bodies() == before and stopped.rows == ["ok", "failed", "ok"]
+    assert apply_status(stopped, "prod")[0] == "success"
+    assert apply_status(stopped) == (failed_status(stopped), "apply had failures")  # its own result still counts
+
+
+def test_the_inventory_that_stopped_it_was_applied_since(stopped):
+    stopped.say("/ferry apply homelab")
+    assert stopped.one()["ok"]
+    again(stopped)
+    assert apply_status(stopped)[0] == "success" and stopped.rows == ["ok", "failed", "ok"]
+    assert "`prod` not run" in stopped.bodies()[-1]
+
+
+@pytest.mark.parametrize("other", [{"action": "apply", "pr": 2}, {"action": "unlock", "pr": 1},
+                                   {"action": "apply", "pr": 1, "inventory": "homelab"}])
+def test_a_job_that_says_nothing_of_the_inventory_is_nothing_newer(stopped, other):
+    stopped.svc.state.record_job({**other, "result": "ok"})
+    stopped.svc._pending[99] = Job(**other)
+    again(stopped)
+    assert "`prod` not run" in stopped.bodies()[-1] and apply_status(stopped, "prod")[1].startswith("not run")
+
+
+def test_an_inventory_refused_since_keeps_that_status(stopped):
+    """A refusal is signed by nothing: the job history knows it."""
+    (stopped.w.approved_by if stopped.gitlab else stopped.w.reviews).clear()
+    stopped.say("/ferry apply prod")
+    assert stopped.one()["result"] == "refused"
+    before, status = stopped.bodies(), apply_status(stopped, "prod")
+    again(stopped)
+    assert status[1].startswith("refused") and apply_status(stopped, "prod") == status and stopped.bodies() == before
+
+
+@pytest.mark.parametrize("command", ["/ferry apply prod", "/ferry apply", "/ferry plan prod"])
+def test_an_inventory_whose_next_job_waits_is_left_to_it(stopped, command):
+    stopped.say(command)
+    before, n = stopped.bodies(), len(stopped.posted)
+    again(stopped)
+    assert stopped.bodies() == before
+    assert not any("prod" in str(p) for p in stopped.posted[n:]) and stopped.rows[1] == "failed"
+
+
+def test_an_inventory_whose_next_apply_runs_is_left_to_it(stopped, monkeypatch):
+    stopped.say("/ferry apply prod")
+    run = stopped.runner.run
+
+    def meanwhile(req):
+        again(stopped)
+        assert apply_status(stopped, "prod")[1] == "running"
+        return run(req)
+    monkeypatch.setattr(stopped.runner, "run", meanwhile)
+    assert stopped.one()["ok"]
+    assert apply_status(stopped, "prod")[0] == "success" and not any("not run" in b for b in stopped.bodies())
+
+
+def test_a_command_that_arrives_while_recovery_writes_comes_after_it(stopped, monkeypatch):
+    """The look for something newer and the write are one step: a job is queued before or after both."""
+    seen, real = [], stopped.svc._post_status
+
+    def post(*a):
+        seen.append(stopped.svc._enqueue_mutex.locked())
+        real(*a)
+    monkeypatch.setattr(stopped.svc, "_post_status", post)
+    again(stopped)
+    assert seen and all(seen) and "`prod` not run" in stopped.bodies()[-1]
+
+
+@pytest.mark.parametrize("told", [False, True])
+def test_only_the_inventories_nothing_newer_is_known_of_are_named(kind, repo, tmp_path, told):
+    two = Restartable(kind, repo, tmp_path, two=True, runs=[clean_run() for _ in range(5)])
+    m = {"v": 1, "inventory": "homelab", "sha": two.w.sha, "ok": False, "at": NOW, "job": 1, "end": "failed",
+         "not_run": ["prod", "spare"], "stopped_by": "homelab"}
+    two.svc.state.open_job({"action": "apply", "pr": 1, "sha": two.w.sha[:12], "started": NOW})
+    two.svc.vcs.post_note(1, render.marker("apply", m, two.svc.marker_key()))
+    if told:  # ferry died after it had said so, of both
+        two.svc.vcs.post_note(1, two.svc._not_run_body(["prod", "spare"], "homelab", "didn't apply cleanly"))
+    two.say("/ferry apply prod")
+    two.svc.recover_acks()
+    said = [b for b in two.bodies() if "not run" in b]
+    assert len(said) == 1 and "`spare`" in said[0] and ("`prod`" in said[0]) == told
+    assert apply_status(two, "spare")[1] == "not run: `homelab` didn't apply cleanly"
+    n = len(two.said)
+    two.svc.state.update_job(1, {"result": "running"})  # closing it failed: nothing is said twice
+    two.svc.recover_acks()
+    assert len(two.said) == n
+
+
+def test_a_dead_job_that_only_waited_is_nothing_newer(two, monkeypatch):
+    """Both died: the bare apply that stopped at homelab, and an apply of prod still in the queue."""
+    two.runner.queue[2:3] = [failed_run()]
+    two.planned()
+    two.say("/ferry apply")
+    two.say("/ferry apply prod")
+    two.killed_at(monkeypatch, two.svc, "_apply_status")
+    two.restart()
+    assert two.rows == ["ok", "failed", "error"]
+    assert apply_status(two, "prod")[1] == "not run: `homelab` didn't apply cleanly"
+
+
+# ---- "running" is really in the file ----------------------------------------------------------------
+
+@pytest.mark.parametrize("action", ["plan", "apply"])
+def test_a_job_whose_row_is_gone_does_not_start(side, minted, action):
+    if action == "apply":
+        side.planned()
+    runs, creds = len(side.runner.requests), len(minted)
+    side.say(f"/ferry {action}")
+    with closing(sqlite3.connect(side.db, isolation_level=None)) as db:
+        db.execute("DELETE FROM jobs WHERE result = 'queued'")
+    assert side.one()["result"] == "error"
+    assert len(side.runner.requests) == runs and len(minted) == creds
+    assert "Nothing ran against the hosts" in side.bodies()[-1]
+
+
+def test_a_short_history_keeps_the_rows_of_waiting_and_running_jobs(side, monkeypatch):
+    side.svc.state = SQLiteState(side.db, job_history=1)
+    side.planned()
+    side.say("/ferry apply")
+    side.say("/ferry apply homelab")
+    side.say("/ferry unlock")
+    run, seen = side.runner.run, []
+
+    def running(req):
+        seen.append([r["result"] for r in side.svc.state.unfinished_jobs()])
+        side.svc.state.record_job({"action": "drift", "result": "ok"})
+        return run(req)
+    monkeypatch.setattr(side.runner, "run", running)
+    assert side.one()["ok"] and side.one()["ok"]
+    assert seen == [["running", "queued", "queued"], ["running", "queued"]]
+
+
+@pytest.mark.parametrize("make", [lambda p, n: MemoryState(n), lambda p, n: SQLiteState(p / "s.db", n)])
+def test_the_history_keeps_its_length_and_every_unfinished_job(tmp_path, make):
+    st = make(tmp_path, 3)
+    opened = [st.open_job({"action": "plan"}) for _ in range(5)]
+    done = [st.record_job({"action": "drift", "result": "ok"}) for _ in range(10)]
+    assert [r["id"] for r in st.unfinished_jobs()] == opened
+    assert [j["id"] for j in st.jobs(100)] == done[:-4:-1]
+    for i in opened:
+        st.update_job(i, {"result": "ok"})
+    st.open_job({"action": "plan"})
+    assert [j["id"] for j in st.jobs(100)] == done[:-4:-1] and len(st.unfinished_jobs()) == 1
+    for missing in (opened[0], 999):
+        with pytest.raises(LookupError):
+            st.update_job(missing, {"result": "running"})
+
+
+# ---- what recovery itself couldn't do ---------------------------------------------------------------
+
+def test_a_job_that_could_not_be_told_about_stays_open(side, monkeypatch):
+    side.planned()
+    side.say("/ferry apply")
+    side.killed_at(monkeypatch, side.runner, "run")
+    with monkeypatch.context() as m:
+        for name in ("edit_note", "post_note"):
+            m.setattr(side.svc.vcs, name, lambda *a: 1 / 0)
+        side.restart()
+        assert side.svc._unread == {2} and side.rows == ["ok", "running"]
+    again(side)
+    assert "may have stopped part-way" in side.bodies()[-1] and side.rows == ["ok", "error"]
+
+
+def test_a_change_that_takes_no_comments_does_not_keep_its_job_open(side, monkeypatch):
+    side.planned()
+    side.say("/ferry apply")
+    side.killed_at(monkeypatch, side.runner, "run")
+
+    class Locked(Exception):
+        status = 403
+
+    def refuse(*a):
+        raise Locked
+    for name in ("edit_note", "post_note"):
+        monkeypatch.setattr(side.svc.vcs, name, refuse)
+    side.restart()
+    assert not side.svc._unread and side.rows == ["ok", "error"]
+
+
+def test_rows_that_could_not_be_read_at_the_start_are_read_later(side, monkeypatch):
+    side.say("/ferry plan")
+    side.killed_at(monkeypatch, side.runner, "run")
+    side.restart(recover=False)
+    now = [NOW]
+    side.svc.clock = lambda: now[0]
+    with monkeypatch.context() as m:
+        m.setattr(side.svc.state, "unfinished_jobs", disk_full)
+        side.svc.recover_acks()
+    stop = side.svc.stopping
+    monkeypatch.setattr(side.svc.jobs, "get", lambda timeout: stop.set() or None)
+    now[0] += 61
+    side.svc.worker(stop)
+    assert side.rows == ["error"] and "may have stopped part-way" in side.bodies()[-1]
+
+
+@pytest.mark.parametrize("acked", [True, False])
+def test_a_waiting_job_that_could_not_be_told_of_the_stop_hears_it_from_the_next_start(side, monkeypatch, acked):
+    side.planned()
+    with monkeypatch.context() as m:
+        if not acked:
+            m.setattr(side.svc.vcs, "post_note", lambda *a: 1 / 0)
+        side.say("/ferry apply")
+        m.setattr(side.svc.vcs, "edit_note", lambda *a: 1 / 0)
+        side.svc.stopping.set()
+        side.svc.tell_waiting()
+    assert side.rows == ["ok", "queued"]
+    if acked:
+        assert apply_status(side)[1] == "ferry stopped before this ran"
+    side.svc.stopping = type(side.svc.stopping)()
+    side.restart()
+    assert "restarted before this job ran. Nothing ran" in side.bodies()[-1] and side.rows == ["ok", "error"]
+
+
+@pytest.mark.parametrize("by", ["the next job", "the worker"])
+def test_a_job_whose_end_could_not_be_saved_is_closed_once_it_can(side, monkeypatch, by):
+    """Found in the lab: a restart much later told its change that it had come before the job."""
+    side.planned()
+    with monkeypatch.context() as m:
+        m.setattr(side.svc.vcs, "post_note", lambda *a: 1 / 0)  # no ack
+        side.say("/ferry apply")
+    now = [NOW]
+    side.svc.clock = lambda: now[0]
+    with monkeypatch.context() as m:
+        m.setattr(side.svc.state, "update_job", disk_full)
+        assert side.one()["result"] == "error"
+    assert side.rows == ["ok", "queued"]
+    said = side.bodies()
+    side.svc.recover_acks()  # rows that couldn't be read at the start: this one isn't of the last run
+    assert side.bodies() == said and side.rows == ["ok", "queued"]
+    if by == "the next job":
+        side.say("/ferry apply")
+        assert side.one()["ok"] and side.rows == ["ok", "error", "ok"]
+    else:
+        stop = side.svc.stopping
+        monkeypatch.setattr(side.svc.jobs, "get", lambda timeout: stop.set() or None)
+        side.svc.worker(stop)
+        assert side.rows == ["ok", "queued"]  # not every second
+        now[0] += 61
+        stop.clear()
+        monkeypatch.setattr(side.svc.state, "update_job", disk_full)
+        side.svc.worker(stop)  # still full: the worker lives on
+        monkeypatch.undo()
+        now[0] += 61
+        stop.clear()
+        monkeypatch.setattr(side.svc.jobs, "get", lambda timeout: stop.set() or None)
+        side.svc.worker(stop)
+        assert side.rows == ["ok", "error"]
+    before = side.bodies()
+    side.restart()
+    assert side.bodies() == before
+
+
+def test_a_row_that_is_gone_at_the_end_does_not_hold_up_the_others(side, monkeypatch):
+    side.say("/ferry plan")
+    run = side.runner.run
+
+    def lost(req):
+        with closing(sqlite3.connect(side.db, isolation_level=None)) as db:
+            db.execute("DELETE FROM jobs")
+        return run(req)
+    monkeypatch.setattr(side.runner, "run", lost)
+    assert side.one()["ok"] and side.svc._unclosed == {}
