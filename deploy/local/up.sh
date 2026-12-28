@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Stand up the full ferry loop locally, in Docker: OpenBao (dev) with Nomad-style JWT auth, the SSH
 # user CA and the vault password; a fake GitHub API; a git remote with one PR; an sshd host that
-# trusts the CA; and the ferry service. Needs: docker or rootless podman, bash, git, curl, openssl.
+# trusts the CA; and the ferry service. Operators run it to verify the integration loop.
+# Changes disposable containers, images and git fixtures; wipes LAB_DIR. Never use in production.
+# Needs: docker or rootless podman, bash, git, curl, openssl.
 #
 #   deploy/local/up.sh          # build and start (re-run to rebuild from scratch)
 #   deploy/local/lab.sh open    # deliver a signed "PR opened" webhook, then see lab.sh help
@@ -98,7 +100,9 @@ say "Config repo with one PR, and its git remote"
   cat > ferry.yaml <<'YAML'
 inventories:
   - {name: lab, path: inventories/lab}
-playbooks: [note.yml]
+playbooks:
+  - {name: site, path: site.yml}
+  - {name: note, path: note.yml}
 YAML
   printf 'apply:\n  run_allowed: ["%s"]\n' "$(cat "$LAB/operators/demo.entity")" >> ferry.yaml
   cat > inventories/lab/hosts.yml <<'YAML'
@@ -129,7 +133,7 @@ YAML
     mode: "0600"
   no_log: true
 YAML
-  # An extra playbook, outside site.yml: `/ferry plan --playbook note.yml`.
+  # An independent project outside site.yml: `/ferry plan -p note`.
   cat > note.yml <<'YAML'
 - hosts: all
   gather_facts: false

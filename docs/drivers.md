@@ -125,8 +125,8 @@ GitLab CI cannot start a job from a comment. The module `ferry.webhook` holds th
 small listener that turns a `/ferry plan` or `/ferry apply` note into a pipeline trigger with
 `FERRY_ACTION`, `FERRY_MR_IID` and `FERRY_USER` (and `FERRY_INVENTORY` when one is named, and
 `FERRY_LIMIT` for `/ferry plan --limit`, `FERRY_TAGS` / `FERRY_SKIP_TAGS` for task selection, and
-`FERRY_PLAYBOOK` for `--playbook`;
-an apply with any of these options is not triggered). The
+`FERRY_PLAYBOOK` for `-p`/`--playbook NAME` on plan or apply;
+an apply with host/task selectors is not triggered). The
 triggered pipeline runs `ferry <action>`, and the engine checks every gate as usual. ferry trusts
 `FERRY_USER` only in pipelines whose source is `trigger`. Task selectors are ignored in
 `push` and `merge_request_event` pipelines so automatic plans always cover the whole playbook;

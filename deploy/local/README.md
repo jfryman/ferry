@@ -102,7 +102,20 @@ Each `lab.sh` command delivers what GitHub would, then waits for ferry's job and
 7. **`lab.sh replay`**: re-sends the last delivery's exact signed body under a new `X-GitHub-Delivery`. ferry answers `duplicate delivery`, because it remembers body digests, not only ids. `curl -s localhost:18080/metrics` shows `ferry_webhook_rejected_total{reason="duplicate"} 1` next to the job counters, and `curl -s localhost:18080/jobs` shows the job history.
 8. **`lab.sh limit`**: `/ferry plan --limit` (#102), resolved by Ansible in the executor. A pattern that matches no host is refused; `--limit 'all:!nosuch'` gives a clean plan that shows the limit and records `run_limit`; `/ferry apply --limit` is refused. Checked Dec 1.
 9. **`lab.sh tags`**: tagged plan/apply through the executor; unrelated vault-task drift stays untouched.
-10. **`lab.sh playbook`**: plan and apply a listed extra playbook; `site.yml` does not run.
+10. **`lab.sh playbook`**: named-project batch and selection scenario (requires a healthy lab).
+    It updates only the disposable lab repository: configures `{name: site, path: site.yml}` and
+    `{name: note, path: note.yml}` on trusted `main`, merges that into `feature`, and pushes two
+    successive shared host-variable changes. The existing fake GitHub files endpoint reports that
+    host-vars path; there is no extra changed-files mutation endpoint.
+    - Both affected projects must produce their own clean, valid HMAC-signed plan markers.
+    - Bare apply must produce successful apply markers in `site,note` order and update both files.
+    - Replanning only `site` must preserve `note`'s plan. Selected apply must update only `site`,
+      leave the note unchanged, and keep `ferry/apply: lab` unsuccessful.
+    - Applying `note` from its retained plan must update the note and pass the aggregate gate.
+    Assertions read the actual `/_state` comments/statuses and target files; approvals use the
+    available `/_approve` endpoint. This scenario changes the lab's default-branch configuration;
+    rerun `up.sh` before scenarios that assume the legacy single-playbook workflow. It does not
+    verify multi-inventory order, failure interruption, manual-only projects, drift or catch-up.
 
 ## Finding from the first run (fixed in this PR)
 

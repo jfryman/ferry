@@ -6,11 +6,22 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Added
 
-- **Plan and apply a playbook other than `playbook`** (`playbooks` in `ferry.yaml`,
-  `/ferry plan --playbook PATH`). List the extra playbooks; anything else is refused. `/ferry apply` runs the
-  one that was planned. It never counts for the default playbook: `ferry/apply: <inventory>` stays unsuccessful
-  until that one is applied or has nothing to do. **After the upgrade, plan open changes again:** the new
-  key changes the config digest.
+- **Named playbook projects with independent plans** (#191): configure `playbooks` as ordered
+  `{name, path, inventory?, autoplan?}` mappings and select a project with `-p`/`--playbook NAME`
+  on plan or apply. Bare/automatic plans cover affected automatic projects; bare apply prechecks
+  all affected projects, then runs them in project YAML order across inventories. Manual projects keep
+  the aggregate `ferry/apply: <inventory>` gate closed until applied or qualifying as nothing to
+  apply. Replanning one project retains sibling plans, and shared inventory locks survive apply.
+  Drift still checks only the first project; named projects are not deferred-host/catch-up tracked.
+  Legacy `playbook`-only configuration is unchanged. **Re-plan open changes after upgrading:**
+  the schema changes the effective config digest. Use `playbooks` or `playbook`, not both; entries
+  in `playbooks` must be mappings rather than path strings.
+
+### Fixed
+
+- **No-host replans retain locks after an apply** (#191): an inventory remains locked until the
+  change closes, merges or explicitly unlocks after any apply has run, including a failed apply.
+  A sibling project or a later no-host push cannot free hosts already changed by the open change.
 
 ## [0.18.1] - 2026-12-25
 

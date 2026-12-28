@@ -634,12 +634,33 @@ history is bounded, writes are best effort and scheduled work need not have an a
 Report only id, action, state and the state transition time. Return null rather than
 claiming idle on standby or blocking a history reader behind a forge request.
 
-## Extra playbooks are listed, planned by name, and never stand in for the default one
+## Named playbook projects have separate plans and one aggregate inventory gate
 
-`playbooks` is a list in `ferry.yaml`, so under `serve` a change can't add its own. The signed plan holds the
-name and apply takes it from there, like tags. Several rules assume one playbook, and each fails closed for an
-extra one: `ferry/apply` (often a merge requirement) never succeeds on it, a plan that reaches no host is not
-"nothing to apply", auto-pass ignores it, and catch-up neither tracks nor clears hosts for it, because catch-up
-runs the default playbook. A bare plan does not pick up extra playbooks: a change may touch several, and each
-needs its own reviewed plan. Only the latest plan of an inventory can be applied, so a change that needs two
-playbooks applies them one after the other.
+`playbooks` replaces the legacy `playbook` with ordered mappings containing `name`, `path`, optional
+`inventory` and `autoplan` (default true). Under `serve` this is trusted default-branch configuration;
+playbook content still comes from the change. The command selector `-p` / `--playbook` is a project
+name on both plan and apply. Repositories with only `playbook` keep their single-playbook behavior.
+
+Bare and automatic plans discover affected automatic projects, compute each scope independently,
+and produce one signed marker per inventory/project. Replanning one retains siblings' markers.
+Affected manual projects are listed with explicit plan commands and remain part of the inventory's
+merge requirement. Bare apply selects all affected projects in project YAML order across inventories,
+visiting inventories in their configured order for each project. It prechecks the entire batch before
+running any, and stops at the first execution failure.
+Each apply is tied to its own exact signed plan digest; a failed batch does not roll back earlier applies.
+A durable signed apply-start record invalidates prior completion before the runner starts. It is never
+stored in an editable ack, and only a later clean result reopens that project's gate.
+
+`ferry/apply: <inventory>` is the intersection of completion for every affected project: an apply
+matching its current plan, a clean no-host/noop plan, or a qualifying unchanged plan when
+`auto_pass_unchanged` is enabled. One project's apply cannot satisfy an unapplied sibling. Locks
+remain inventory-wide and persist after apply; a no-host sibling cannot release another project's
+working lock. Close, merge and explicit unlock retain their existing release semantics.
+
+Drift uses only the first project's path, or the legacy default when no named projects exist.
+Named projects are not added to deferred-host/catch-up tracking, including the first project:
+catch-up executes the default playbook and cannot safely substitute it for a named project's code.
+Pending legacy rows are retired without execution after migration to named projects, since their
+records have no playbook identity. The legacy-only catch-up workflow remains unchanged. The schema changes the effective configuration
+digest, requiring fresh plans on upgrade. See [operator concepts](../docs/concepts.md#named-playbook-projects)
+and [configuration](../docs/configuration.md#named-projects).

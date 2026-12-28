@@ -226,9 +226,13 @@ When ferry cannot determine something, it refuses. This is a rule, and changes m
 
 ## Partial task plans
 
-`--playbook` selects only a path listed in `playbooks`, which `ferry serve` reads from the default branch.
+`-p`/`--playbook NAME` on plan or apply selects only a named project in `playbooks`, which
+`ferry serve` reads from the default branch. It cannot choose an arbitrary path or inventory.
 The playbook's content comes from the change, like the default playbook's, so the same review and apply
-gates cover it.
+gates cover it. Each project has an isolated scope and signed plan identity. Inventory apply
+status succeeds only when every affected project is complete, including `autoplan: false` projects.
+Batch apply prechecks all selected projects before executing the first. Projects share inventory
+locks; an empty sibling cannot release a lock used by another project.
 
 Explicit plan commands may select `--tags` and `--skip-tags`, validated before credentials using
 `ferry run`'s bounded list rules. The trusted (HMAC-signed under serve) plan record binds the

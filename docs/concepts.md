@@ -126,19 +126,40 @@ example `all:!printer-2` when one host is down on purpose and would make every p
 Check mode is not a sandbox. A plan runs the change's own playbooks with real SSH access. See the
 [security model](security.md#a-plan-runs-the-changes-code).
 
-### Running another playbook
+### Named playbook projects
 
-`/ferry plan --playbook users.yml` plans one of the `playbooks` in `ferry.yaml` instead of `playbook`.
-ferry refuses any other path before it takes a lock or fetches a credential.
+`playbooks` in `ferry.yaml` defines ordered, Atlantis-style projects with a stable `name` and a
+repository-relative `path`. A project may bind to one inventory and may set `autoplan: false`.
+Use the [configuration example](configuration.md#ferryyaml), including the default playbook as a
+project. With only the legacy `playbook` key, the single-playbook workflow is unchanged.
 
-- The scope comes from that playbook: the hosts of its plays that the change reaches. A change that
-  doesn't touch it plans nothing.
-- The plan records the playbook, and `/ferry apply` runs exactly that one. Apply takes no `--playbook`.
-- It takes the same inventory lock and passes the same apply gates.
-- **It never stands in for the default playbook.** `ferry/apply: <inventory>` doesn't succeed on it, it is
-  never auto-passed, and hosts it defers are not caught up later. If a change needs both, plan and apply
-  the extra playbook first and the default one last.
-- Drift and catch-up run only the default playbook.
+- `/ferry plan -p users` (or `--playbook users`) plans that project. `/ferry apply -p users`
+  applies only its reviewed plan. Selection uses the name, never an arbitrary path. Without a host
+  limit, it covers all hosts in that project's change-derived scope, not just a sample.
+- Bare and automatic plans discover affected projects with `autoplan: true`. Each gets a separate
+  signed marker and independently computed scope: changing one project's file or role does not
+  expand a sibling's scope. Shared inventory variables can affect several projects.
+- Affected projects with `autoplan: false` are named in a notice with commands such as
+  `/ferry plan lab -p replica`. They are not silently ignored: the inventory's merge gate stays
+  closed until they have been planned and applied, or have a qualifying nothing-to-apply plan.
+- Plans are indexed by inventory **and project**. Replanning `users` preserves `site`'s plan;
+  apply still verifies each project's SHA, configuration, scope, age and live gates.
+- Bare apply selects all affected projects, including manual ones, in `playbooks` YAML order
+  across inventories, visiting each project's inventories in inventory YAML order. Every selected
+  project's gates are prechecked before the first apply; any refusal prevents the batch from starting. Execution stops
+  on the first failure, with later projects reported as not run. There is no automatic rollback.
+- `ferry/apply: <inventory>` is an **aggregate** merge gate. One project's successful apply cannot
+  turn it green while an affected sibling is missing or unapplied. A current clean no-host/noop
+  plan counts as nothing to apply; `apply.auto_pass_unchanged` also permits a qualifying unchanged
+  whole-project plan. Replanning a project makes its previous apply insufficient for that new plan.
+  Every named apply attempt first posts a durable signed start record. An interrupted retry cannot
+  reuse an older success; only a later clean result for the exact current plan reopens the gate.
+- Projects share the inventory lock. It remains held after apply until close, merge or explicit
+  unlock; a no-host sibling plan cannot release a lock used by another project's plan or apply.
+- Drift checks only the **first** configured project's path (the legacy default in single-playbook
+  mode). Named projects, including that first project, are **not deferred-host/catch-up tracked**;
+  a default-playbook catch-up must not execute different code for a named project's deferred hosts.
+  Migrating to named projects retires pending legacy catch-ups without running them; plan those hosts explicitly.
 
 ### Selecting tasks in a plan
 
@@ -221,8 +242,10 @@ gates run twice: once before any credential is minted, and again with the creden
 
 **Several inventories**
 
-A bare apply (no inventory named) applies each inventory in `ferry.yaml` order and stops at the
-first one that is refused or does not apply cleanly. The rest are reported as not run. An inventory
+A bare apply (no inventory named) visits inventories in `ferry.yaml` order for a legacy playbook.
+Named-project mode follows project YAML order across inventories; it prechecks all selected
+projects before running any and then stops on the first execution failure. In legacy mode, it stops at the first inventory that is refused or does not apply cleanly.
+The rest are reported as not run. An inventory
 whose plan of this head matched no hosts has nothing to apply: a bare apply skips it, so an empty
 or stricter inventory doesn't hold up the others. With
 `apply.require_inventory: true`, a bare apply is refused and each inventory must be named. An
@@ -236,10 +259,11 @@ Three `apply` switches, all off by default, take people out of steps where they 
 of them lets anything change a host that wasn't approved on that exact diff.
 
 - **`auto_pass_unchanged`**: a plan that changes nothing has nothing to apply. When the newest plan
-  of the head is clean, covers the whole change (no `--limit`, `--tags`, `--skip-tags` or `--playbook`), reached
+  of the head is clean, covers the whole project (no `--limit`, `--tags` or `--skip-tags`), reached
   at least one host, reported 0 changed and 0 failed tasks, and the head was neither behind its base
-  nor moved on while it ran, ferry sets `ferry/apply: <inventory>` to success ("no changes, nothing
-  to apply (auto)") and a bare `/ferry apply` skips that inventory. Nothing runs. A named
+  nor moved on while it ran, ferry counts that project as nothing to apply ("no changes, nothing
+  to apply (auto)") and a bare `/ferry apply` skips it. The inventory status succeeds only when
+  every affected project is complete. Nothing runs. A named
   `/ferry apply <inventory>` is checked as ever. Check mode is a prediction: a task that can't run
   in check mode is not applied either, as with any plan that isn't applied; drift on the default
   branch is where that shows.
@@ -317,6 +341,10 @@ ferry maps the files a change touches to the hosts and groups they affect. The r
 
 Scope over-approximates. A play with a complex host pattern (`a:&b`, `!c`, globs, templates)
 widens to every host instead of risking a plan that covers less than the apply.
+Named projects isolate static file ownership, including imported tasks and variable directories,
+even when a dependency was deleted or renamed. Dynamic dependencies and alternate `action` /
+`local_action` syntax cannot prove exclusive file or role ownership: ferry conservatively widens
+rather than omitting potential users, which can plan unrelated hosts or projects.
 
 The plan then asks Ansible which hosts those patterns reach in its inventory (each pattern on its
 own, with Ansible's own parser, in the runner). If they reach none, the inventory is out of scope:
@@ -413,6 +441,9 @@ The contract (the fact's name is `guard.defer_fact`, default `ferry_defer`):
 - ferry reads only this fact from the task results, never other facts.
 
 What ferry does with a deferred host:
+
+Named-project plans and applies report and skip deferred hosts, but do not add them to catch-up
+tracking. The catch-up behavior below applies to the legacy single-playbook workflow only.
 
 - **Plan**: the host is listed under "⏳ Deferred" with every reason and the ETA; the plan stays clean.
   The signed plan marker records the deferred hosts and the apply limit (the plan's hosts minus them).

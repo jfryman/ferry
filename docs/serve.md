@@ -156,8 +156,8 @@ never answered.
 
 | Command | Does | Needs |
 |---|---|---|
-| `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN] [--tags LIST] [--skip-tags LIST] [--playbook PATH]` | Plan the change, optionally [limited](concepts.md#limiting-a-plan) to hosts and [selected tasks](concepts.md#selecting-tasks-in-a-plan) | Write access |
-| `/ferry apply [inventory] [--sha COMMIT]` | Apply, if every [apply gate](concepts.md#apply-gates) passes, with exactly the plan's playbook, limit, tags and skip-tags | Write access |
+| `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN] [--tags LIST] [--skip-tags LIST] [-p NAME]` | Plan affected automatic projects, or select one by `-p`/`--playbook NAME`, optionally [limited](concepts.md#limiting-a-plan) to hosts and [selected tasks](concepts.md#selecting-tasks-in-a-plan) | Write access |
+| `/ferry apply [inventory] [--sha COMMIT] [-p NAME]` | Apply the selected named project, or all affected projects, after every selected [apply gate](concepts.md#apply-gates) passes; retain each plan's host/task selections | Write access |
 | `/ferry unlock [inventory]` | Release this change's lock (all of its locks without an inventory) | Write access |
 | `/ferry help` | List the commands | Nothing |
 
@@ -358,6 +358,10 @@ secret token in a header, compared in constant time.
 is not covered by GitHub's signature, so the id alone cannot identify a replay. Seen deliveries are
 kept in the state file for 7 days, across restarts. Comment commands are also deduplicated on the
 comment or note id, so a comment re-encoded under a fresh delivery id still runs at most once.
+
+Named projects keep separate signed plans and share an aggregate inventory apply status. See
+[named playbook projects](concepts.md#named-playbook-projects) for manual projects, batch order,
+lock retention, first-project-only drift and the exclusion of named projects from catch-up tracking.
 
 **Repeated plans.** While a plan is queued or running, another request for the same change
 and head with identical playbook, limit, tags and skip-tags shares it. A whole-change plan covers a single
