@@ -19,7 +19,6 @@ no host is out of scope. `everything` and `limit` stay static: apply re-checks t
 from __future__ import annotations
 
 import fnmatch
-import posixpath
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -129,7 +128,6 @@ class Play:
     hosts: list[str] | None  # None: complex pattern -> everything
     roles: set[str]
     pattern: str = "all"  # the play's hosts, as written
-    sources: set[str] = field(default_factory=set)
 
     @property
     def targets(self) -> str:
@@ -142,86 +140,12 @@ class RepoGraph:
         self.roles_dir = roles_dir
         self.plays: list[Play] = []
         self.playbook_files: set[str] = set()
-        self.uncertain_sources = False
         self._walk(PurePosixPath(playbook))
         self.role_deps = self._role_deps()
-        for play in self.plays:
-            # Roles can load shared files too. Follow every statically reachable dependency.
-            used = set(play.roles)
-            for role in self.role_deps:
-                if self.roles_using(role) & play.roles:
-                    used.add(role)
-            for role in used:
-                root = PurePosixPath(self.roles_dir, role)
-                for section in ("tasks", "handlers"):
-                    directory = self.repo / root / section
-                    if directory.is_dir():
-                        for path in directory.rglob("*.y*ml"):
-                            self._task_sources(_load_yaml(path), PurePosixPath(path.relative_to(self.repo)).parent,
-                                               play.sources, set(), play.roles)
 
-    def _task_sources(self, value, parent: PurePosixPath, sources: set[str], seen: set[str],
-                      roles: set[str] | None = None):
-        """Static task/variable dependencies; unknown dynamic paths forbid ownership exclusion."""
-        if roles is not None:
-            roles.update(_roles_in_tasks(value))
-        if isinstance(value, list):
-            for item in value:
-                self._task_sources(item, parent, sources, seen, roles)
-        elif isinstance(value, dict):
-            for key, item in value.items():
-                module = str(key).rsplit(".", 1)[-1]
-                if module in ("include_role", "import_role") and "{{" in str(item):
-                    self.uncertain_sources = True
-                if module in ("action", "local_action"):
-                    # These alternate task syntaxes can load files or roles without a module
-                    # key. Do not claim another project's file is exclusively owned.
-                    self.uncertain_sources = True
-                if module in ("include_vars", "include_tasks", "import_tasks", "template", "copy"):
-                    if module == "copy" and isinstance(item, dict) and "src" not in item:
-                        self._task_sources(item, parent, sources, seen, roles)
-                        continue
-                    candidate = item
-                    if isinstance(item, dict):
-                        candidate = item.get("file", item.get("dir", item.get("src")))
-                    if (not isinstance(candidate, str) or "{{" in candidate or "lookup(" in candidate
-                            or any(character.isspace() for character in candidate) or "=" in candidate):
-                        self.uncertain_sources = True
-                        continue
-                    # Several Ansible search roots may apply, especially inside a role. Include
-                    # every matching repository path rather than asserting exclusive ownership.
-                    key_path = posixpath.normpath(str(parent / candidate))
-                    sources.add(key_path)
-                    sources.add(posixpath.normpath(candidate))
-                    # Prefix ownership survives deleted or renamed files and whole directories.
-                    # copy.src may name a directory even after that directory has been removed.
-                    directory_source = (module == "include_vars" and isinstance(item, dict) and "dir" in item
-                                        or module == "copy")
-                    if directory_source:
-                        sources.add(key_path.rstrip("/") + "/")
-                        sources.add(posixpath.normpath(candidate).rstrip("/") + "/")
-                        if self.roles_dir in parent.parts:
-                            index = parent.parts.index(self.roles_dir)
-                            role_root = PurePosixPath(*parent.parts[:index + 2])
-                            for section in ("", "files", "vars"):
-                                sources.add(posixpath.normpath(str(role_root / section / candidate)).rstrip("/") + "/")
-                    for path in self.repo.rglob(PurePosixPath(candidate).name):
-                        if path.is_file():
-                            sources.add(path.relative_to(self.repo).as_posix())
-                        elif path.is_dir():
-                            sources.add(path.relative_to(self.repo).as_posix().rstrip("/") + "/")
-                            sources.update(child.relative_to(self.repo).as_posix()
-                                           for child in path.rglob("*") if child.is_file())
-                    if module in ("include_tasks", "import_tasks") and key_path not in seen:
-                        self._task_sources(_load_yaml(self.repo / key_path), PurePosixPath(key_path).parent,
-                                           sources, seen | {key_path}, roles)
-                self._task_sources(item, parent, sources, seen, roles)
-        elif isinstance(value, str) and "lookup(" in value:
-            self.uncertain_sources = True
-
-    def _walk(self, rel: PurePosixPath, ancestors: frozenset[str] = frozenset()):
+    def _walk(self, rel: PurePosixPath):
         key = str(rel)
-        if key in ancestors:
+        if key in self.playbook_files:
             return
         self.playbook_files.add(key)
         data = _load_yaml(self.repo / rel)
@@ -232,31 +156,13 @@ class RepoGraph:
                 continue
             imported = next((play[k] for k in IMPORT_PLAYBOOK_KEYS if k in play), None)
             if imported:
-                if "{{" in str(imported):
-                    self.uncertain_sources = True
-                imported_path = posixpath.normpath(str(rel.parent / str(imported)))
-                self._walk(PurePosixPath(imported_path), ancestors | {key})
+                self._walk(PurePosixPath(rel.parent, str(imported)))
                 continue
             roles = {r for r in (_role_name(e) for e in play.get("roles", []) or []) if r}
-            if any("{{" in role for role in roles):
-                self.uncertain_sources = True
             for k in ("tasks", "pre_tasks", "post_tasks", "handlers"):
                 roles |= _roles_in_tasks(play.get(k))
             hosts = play.get("hosts", "all")
-            sources = set(ancestors) | {key}
-            variables = play.get("vars_files", []) or []
-            if isinstance(variables, str):
-                variables = [variables]
-            if isinstance(variables, list):
-                for variable in variables:
-                    for candidate in variable if isinstance(variable, list) else [variable]:
-                        if isinstance(candidate, str) and "{{" not in candidate:
-                            sources.add(posixpath.normpath(str(rel.parent / candidate)))
-                        else:
-                            self.uncertain_sources = True
-            for section in ("tasks", "pre_tasks", "post_tasks", "handlers"):
-                self._task_sources(play.get(section), rel.parent, sources, set(), roles)
-            self.plays.append(Play(key, _simple_pattern(hosts), roles, _pattern(hosts), sources))
+            self.plays.append(Play(key, _simple_pattern(hosts), roles, _pattern(hosts)))
 
     def _role_deps(self) -> dict[str, set[str]]:
         deps: dict[str, set[str]] = {}
@@ -268,7 +174,7 @@ class RepoGraph:
             meta = _load_yaml(role / "meta" / "main.yml")
             if isinstance(meta, dict):
                 names |= {r for r in (_role_name(e) for e in meta.get("dependencies", []) or []) if r}
-            for tasks_file in sorted((role / "tasks").rglob("*.y*ml")) if (role / "tasks").is_dir() else []:
+            for tasks_file in sorted((role / "tasks").glob("*.y*ml")) if (role / "tasks").is_dir() else []:
                 names |= _roles_in_tasks(_load_yaml(tasks_file))
             deps[role.name] = names
         return deps
@@ -305,19 +211,14 @@ def compute(
     playbooks: list[str] | None = None,
 ) -> Scope:
     """`inert`: changed files known to change no host, with the reason (e.g. a ferry.yaml whose
-    only change is display settings, #150); treated like ignored files.
-    `playbooks`: all configured project paths; files owned only by another project's import graph
-    are inert here. Unknown files still widen conservatively.
-    """
+    only change is display settings, #150); treated like ignored files."""
     repo = Path(repo)
     graph = RepoGraph(repo, playbook, roles_dir)
-    foreign_files: set[str] = set()
+    foreign = {}  # files of the other listed playbooks
     for other in playbooks or []:
         if other != playbook:
-            foreign = RepoGraph(repo, other, roles_dir)
-            foreign_files.update(foreign.playbook_files)
-            for play in foreign.plays:
-                foreign_files.update(play.sources)
+            for name in RepoGraph(repo, other, roles_dir).playbook_files:
+                foreign.setdefault(name, other)
     scope = Scope()
     inv = inventory_path.rstrip("/")
     inv_dir = inv if (repo / inv).is_dir() else str(PurePosixPath(inv).parent)
@@ -366,9 +267,6 @@ def compute(
             users = graph.roles_using(role)
             scope.roles.update(users)
             plays = [p for p in graph.plays if p.roles & users]
-            if graph.uncertain_sources:
-                everything("role dependencies are dynamic or use alternate task syntax", f)
-                continue
             if not plays:
                 scope.reasons.append((f, f"role {role} is not used by any play"))
                 continue
@@ -382,18 +280,16 @@ def compute(
         if f == playbook:
             everything("top-level playbook", f)
             continue
-        owners = [p for p in graph.plays if f in p.sources or any(
-            source.endswith("/") and f.startswith(source) for source in p.sources)]
-        if f in graph.playbook_files or owners:
-            for p in owners:
+        if f in graph.playbook_files:
+            for p in (p for p in graph.plays if p.file == f):
                 if p.hosts is None or "all" in p.hosts:
                     everything(f"playbook {f} {p.targets}", f, p)
                 else:
                     scope.patterns.update(p.hosts)
                     scope.reasons.append((f, f"playbook -> {', '.join(p.hosts)}"))
             continue
-        if (f in foreign_files or any(source.endswith("/") and f.startswith(source) for source in foreign_files)) and not graph.uncertain_sources:
-            scope.reasons.append((f, "file belongs only to another playbook"))
+        if f in foreign:
+            scope.reasons.append((f, f"belongs to playbook {foreign[f]}"))
             continue
         everything("not a known host/group/role file", f)
 

@@ -69,10 +69,16 @@ class Runs:
         self.inflight = set()  # signing owns its lock until the bounded upstream calls return
         # API intentionally requires persistent service locks, not a second lock store.
         self.path = service.locks.path
+        if not getattr(service.state, "deferred", False):
+            self.initialize()
+
+    def initialize(self):
         with closing(self.db()) as db:
             db.execute('CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
 
     def db(self):
+        if getattr(self.svc.state, "deferred", False) and self.svc.state._claim is None:
+            raise RuntimeError("run database requires ownership")
         return sqlite3.connect(self.path, timeout=30, isolation_level=None)
 
     def save(self, run):
@@ -103,6 +109,8 @@ class Runs:
     def request(self, path, headers, body):
         claims = None
         try:
+            if self.svc.standby:
+                raise RunError(503, "another ferry owns the state file, try again later")
             if len(body) > self.svc.settings.max_body_bytes:
                 raise RunError(413, 'body too large')
             auth = headers.get('Authorization', '')

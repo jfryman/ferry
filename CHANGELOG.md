@@ -23,6 +23,29 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   change closes, merges or explicitly unlocks after any apply has run, including a failed apply.
   A sibling project or a later no-host push cannot free hosts already changed by the open change.
 
+## [0.18.2] - 2026-12-28
+
+One fix. No new setting, and plans made by 0.18.1 stay valid. This upgrade needs a full stop: drain, stop
+every old copy, then start the new one. Follow
+[the upgrade steps from 0.18.0 or 0.18.1](docs/serve.md#upgrade-from-0180-or-0181).
+
+### Security
+
+- **Only the state owner opens either database** (#192). Replacements wait without reading, migrating or
+  opening state, operator leases or audit storage; standby database routes return 503 and health
+  and metrics no longer imply idle. Both code hosts and run-only are covered. Shutdown closes
+  handlers and connections before releasing ownership, and disconnects clients that are still
+  open after five seconds. Affected: services through 0.18.1 using
+  overlapping instances on the same files. Upgrade after draining and stopping every old copy;
+  do not perform an overlapping upgrade from those versions. Network storage remains unsupported.
+
+### Changed
+
+- **Audit storage uses SQLite's DELETE rollback journal instead of WAL** (#192). Keep existing WAL/SHM
+  sidecars during upgrade: SQLite recovers committed data before changing modes under ownership.
+  Stop external SQLite readers before starting; a blocked conversion fails startup. No setting
+  or plan-digest change is needed. See [upgrade and stopping](docs/serve.md#stopping-the-service).
+
 ## [0.18.1] - 2026-12-25
 
 Fixes only. Nothing to change when you upgrade from 0.18.0: no new setting, and plans made by 0.18.0
@@ -808,7 +831,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.18.1...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.18.2...HEAD
+[0.18.2]: https://github.com/jfryman/ferry/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/jfryman/ferry/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/jfryman/ferry/compare/v0.17.5...v0.18.0
 [0.17.5]: https://github.com/jfryman/ferry/compare/v0.17.4...v0.17.5

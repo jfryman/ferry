@@ -186,12 +186,17 @@ def _warn_network_storage(path: Path) -> None:
 
 
 class SQLiteState(MemoryState):
-    def __init__(self, path: str | Path, job_history: int = JOB_HISTORY):
+    def __init__(self, path: str | Path, job_history: int = JOB_HISTORY, *, deferred: bool = False):
+        self.deferred = deferred
         self.job_history = max(1, job_history)
         self._claim, self._claim_mutex = None, threading.Lock()
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         _warn_network_storage(self.path)
+        if not deferred:
+            self.initialize()
+
+    def initialize(self) -> None:
         with closing(self._connect()) as db:
             db.execute("CREATE TABLE IF NOT EXISTS deliveries (key TEXT PRIMARY KEY, seen REAL NOT NULL)")
             db.execute("CREATE INDEX IF NOT EXISTS deliveries_seen ON deliveries (seen)")
@@ -238,6 +243,8 @@ class SQLiteState(MemoryState):
                 self._claim = None
 
     def _connect(self) -> sqlite3.Connection:
+        if self.deferred and self._claim is None:
+            raise RuntimeError("state database requires ownership")
         # isolation_level=None: we issue BEGIN IMMEDIATE ourselves. timeout waits out another writer.
         return sqlite3.connect(self.path, timeout=30, isolation_level=None)
 

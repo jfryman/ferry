@@ -1926,7 +1926,9 @@ def test_jobs_active_and_restart(world, http, monkeypatch, tmp_path):
     [past] = snapshot()["jobs"]
     assert (past["id"], past["result"]) == (old, "error")
     svc.standby = True
-    assert snapshot()["active"] is None
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        get(http, "/jobs?limit=1")
+    assert refused.value.code == 503
     svc.standby = False
     with svc._enqueue_mutex:
         assert snapshot()["active"] is None

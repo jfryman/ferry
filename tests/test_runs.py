@@ -10,7 +10,7 @@ import threading
 from contextlib import closing
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
@@ -808,9 +808,11 @@ def test_a_stopping_ferry_starts_no_run_and_still_renews_leases(api):
     assert api.request(f"/api/runs/{run['run_id']}/finish", {'ok': True})[0] == 200
 
 
-def test_standby_renews_but_does_not_start_runs(api):
+def test_standby_refuses_starts_and_leases_without_opening_the_store(api):
     status, run = api.request()
     assert status == 201
     api.svc.standby = True
-    assert api.request()[0] == 503
-    assert api.request(f"/api/runs/{run['run_id']}/lease", {})[0] == 200
+    with patch.object(api.svc.runs, 'db', side_effect=AssertionError('standby opened SQLite')):
+        assert api.request()[0] == 503
+        assert api.request(f"/api/runs/{run['run_id']}/lease", {})[0] == 503
+        assert api.request(f"/api/runs/{run['run_id']}/finish", {'ok': True})[0] == 503

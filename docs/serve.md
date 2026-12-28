@@ -576,6 +576,18 @@ produced “connection closed mid-job” and left work unfinished. With a rollin
 service reported the job stopped while it was still running: the old version takes no ownership
 lock. If interrupted, inspect the hosts and plan again before retrying an apply.
 
+### Upgrade from 0.18.0 or 0.18.1
+
+Pause intake, schedules and new operator runs; reconcile accepted requests and wait for the
+owning service's `active: []` plus independent operator runs to finish. Stop every old copy
+before starting the replacement. Those versions open and migrate databases before claiming
+ownership, so do not overlap them with the replacement. Keep the whole state directory,
+including any audit `-wal` and `-shm` files; never delete sidecars to force startup.
+The replacement claims ownership before opening or migrating either database. SQLite recovers
+committed audit WAL data and switches audit storage to the DELETE rollback journal. If another
+reader prevents that transition, startup fails closed: stop the reader and retry. No configuration
+or plan-digest change is required. Back up databases only while stopped or with SQLite-aware tools.
+
 ### Shutdown from 0.18.0 onward
 
 From 0.18.0 on, `GET /jobs` shows queued and running service jobs in [`active`](operations.md#job-history).
@@ -617,6 +629,32 @@ stop ferry first (Compose: `depends_on` the executor).
 `FERRY_LOCK_DB` file. Share the whole directory, not just the database, between replacements:
 the lock lives on `<state file>.owner`. After a crash the file can remain; the kernel releases
 the lock. Don't remove the file. A lock error stops startup.
+
+**Ownership covers all database access.** A replacement waiting for `<state file>.owner`
+opens neither state nor audit storage, including schema migrations and operator lease tables.
+Health and version keep answering; health reports `standby: true` and `queued: null`.
+`/jobs`, webhooks, every operator-run route and audit pages return 503. Metrics report
+`ferry_standby 1`; database-backed gauges and queue depth are omitted, not reported as an idle zero.
+After claiming ownership, the replacement initializes the stores, recovers interrupted jobs
+and live pages, then enables work. This applies to GitHub, GitLab and run-only services.
+
+Shutdown joins workers, schedules, lease cleanup and both listeners' handlers, including live
+streams, then closes the audit connection before releasing ownership. Open requests get five
+seconds, then ferry disconnects their clients, so a slow client can't hold up a stop. A live page
+that waits for events ends at its next event or heartbeat (every 15 seconds). There is no overall
+limit: ferry waits for the running job, and for a request that is still calling the code host or
+OpenBao, because both may use the databases. The runtime's grace period is the outer limit, and a
+forced termination can interrupt work.
+Each audit database belongs to exactly one state file: do not share one audit path between
+services with different `FERRY_LOCK_DB` paths. The owner file is advisory; it cannot stop other
+SQLite clients that ignore it, or detect ownership lost through filesystem eviction/reconnect.
+
+`ferry run` talks to the service API and opens neither database. `ferry switch` changes only
+switch files and opens neither database. Standalone GitHub `plan`, `apply` and `unlock`
+claim the same owner file before opening their lock store and refuse while a service owns it;
+use a separate state file for an independent CLI driver. GitLab's CI driver uses code-host tag
+locks, not SQLite. Never inspect an active service's databases with an independent SQLite reader;
+use its HTTP endpoints, or stop it first.
 
 **Keep the state file on local storage used by only one machine.** Network drives are unsupported
 even if locking seems to work: ferry can't tell if two machines got the same lock.

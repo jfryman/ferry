@@ -43,6 +43,7 @@ import logging
 import os
 import queue
 import signal
+import socket
 import re
 import threading
 import time
@@ -380,7 +381,7 @@ class Service:
         self._enqueue_mutex = threading.Lock()
         self._intake = threading.local()  # when the delivery being handled arrived (tracing, #134)
         self._pending: dict[int, Job] = {}  # queued or running, protected by _enqueue_mutex
-        self.standby = False
+        self.standby = getattr(self.state, "deferred", False)
         self.stopping = threading.Event()  # SIGTERM (#175): the running job ends, nothing else starts
         self._active: Job | None = None  # what the worker runs, protected by _enqueue_mutex
         self._seq = 0
@@ -392,7 +393,17 @@ class Service:
         self.audit = None  # audit.AuditSink (#152)
         self.audit_auth = None
         self.live = None  # live.LiveHub (#156), with the audit pages
-        self.setup_audit()
+        if not self.standby:
+            self.setup_audit()
+
+    def open_stores(self):
+        """Called only after claim, before recovery or any database-backed request."""
+        if getattr(self.state, "deferred", False):
+            self.state.initialize()
+            self.locks.initialize()
+            if self.runs is not None:
+                self.runs.initialize()
+            self.setup_audit()
 
     def setup_audit(self) -> None:
         """#152: the audit store and access rule, from the settings (off without audit_db)."""
@@ -403,7 +414,11 @@ class Service:
             self.audit_auth = audit_mod.parse_auth(self.settings.audit_auth, self.settings.audit_user_header,
                                                    self.settings.audit_groups_header, ",".join(self.settings.audit_groups))
             store = audit_mod.AuditStore(self.settings.audit_db, key=self.audit_key())
-            self.audit = audit_mod.AuditSink(store, self.settings.audit_url, self.settings.repo)
+            try:
+                self.audit = audit_mod.AuditSink(store, self.settings.audit_url, self.settings.repo)
+            except BaseException:
+                store.close()
+                raise
         if self.audit is not None and getattr(self, "live", None) is None:
             from .live import LiveHub
             self.live = LiveHub(self.audit.store, clock=self.clock, per_run=self.settings.live_max_per_run,
@@ -640,6 +655,9 @@ class Service:
             live["ferry_locks_held"] = count
         live["ferry_deferred_hosts_pending"] = lambda: float(len(self.state.defer_rows()))
         live["ferry_deferred_hosts_overdue"] = lambda: float(len(self.overdue_hosts()))
+        live["ferry_standby"] = lambda: float(self.standby)
+        if self.standby:
+            live = {"ferry_standby": lambda: 1.0}
         return self.metrics.render(live, version=__version__)
 
     def handle_request(self, headers, body: bytes) -> tuple[int, str]:
@@ -2057,6 +2075,8 @@ class Service:
 def _audit_get(handler, service: Service, path: str, query: dict) -> None:
     """GET /runs, /runs/<id>, /runs/<id>/{record.json,events.jsonl,output.txt} (#152). Read-only:
     there is no route that changes or removes a record."""
+    if getattr(service, "standby", False):
+        return handler._send(503, STANDBY)
     from . import audit as audit_mod
     ok, who = service.audit_auth.check(handler.headers)
     if not ok:
@@ -2158,6 +2178,9 @@ def _live_events(handler, service: Service, rid: str, query: dict, who: str) -> 
             handler.wfile.write(first)
             handler.wfile.flush()
         for frame in frames:
+            stopping = getattr(service, "stopping", None)
+            if stopping is not None and stopping.is_set():
+                break
             handler.wfile.write(frame)
             handler.wfile.flush()
     except (OSError, ValueError):  # the browser went away
@@ -2244,11 +2267,14 @@ def make_handler(service: Service, max_body: int | None = None):
                 # No error text here: it can name internal hosts and paths, and /healthz is unauthenticated.
                 last = {k: service.last_job[k] for k in ("job", "pr", "ok", "seconds") if k in service.last_job}
                 sw = service.switches()
-                self._send(200, json.dumps({"ok": True, "queued": service.jobs.qsize(), "last_job": last,
+                self._send(200, json.dumps({"ok": True, "standby": service.standby,
+                                            "queued": None if service.standby else service.jobs.qsize(), "last_job": last,
                                             "switches": {k: sw[k] for k in ("plan", "apply", "autoplan")}}))
             elif path == "/metrics":
                 self._send(200, service.render_metrics().rstrip("\n"), "text/plain; version=0.0.4; charset=utf-8")
             elif path == "/jobs":
+                if service.standby:
+                    return self._send(503, STANDBY)
                 # Read-only job history: action, PR, short SHA, user, inventory, result, timing. No
                 # error text or reasons (unauthenticated, like /healthz).
                 try:
@@ -2257,7 +2283,7 @@ def make_handler(service: Service, max_body: int | None = None):
                     return self._send(400, "bad limit")
                 self._send(200, json.dumps({"jobs": service.state.jobs(limit),
                                             "active": service.active_jobs()}), "application/json")
-            elif (path == "/runs" or path.startswith("/runs/")) and service.audit and not service.settings.audit_port:
+            elif (path == "/runs" or path.startswith("/runs/")) and (service.audit or service.settings.audit_db) and not service.settings.audit_port:
                 _audit_get(self, service, path, query)
             else:
                 self._send(404, "not found")
@@ -2315,30 +2341,76 @@ class BoundedHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer with a cap on concurrent connections: past it, new ones are closed at once
     instead of each getting a thread."""
 
-    daemon_threads = True
+    # server_close joins every handler, including detached live streams, before ownership ends.
+    daemon_threads = False
 
     def __init__(self, addr, handler, max_connections: int = 32):
         self._size = max_connections
         self._slots = threading.BoundedSemaphore(max_connections)
         self._local = threading.local()
+        self._open: set = set()  # client sockets a handler still works on
+        self._open_mutex = threading.Lock()
+        self._run_mutex = threading.Lock()
+        self._serving = self._stopped = False
         super().__init__(addr, handler)
+
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        with self._run_mutex:
+            if self._stopped:
+                return
+            self._serving = True
+        super().serve_forever(poll_interval)
+
+    def stop(self) -> None:
+        """shutdown() that also works on a server that never served: there, shutdown() waits forever."""
+        with self._run_mutex:
+            self._stopped = True
+            serving = self._serving
+        if serving:
+            self.shutdown()
+
+    def finish_requests(self, seconds: float) -> None:
+        """After stop(): give open requests `seconds`, then disconnect their clients and wait for the
+        handlers. A client that is slow on purpose can't hold up the stop; a handler that still works
+        (an upstream call, a database read) is always waited for."""
+        self.drain(seconds)
+        with self._open_mutex:
+            clients = list(self._open)
+        for client in clients:
+            try:
+                client.shutdown(socket.SHUT_RDWR)  # its reads end and its writes fail
+            except OSError:  # already gone
+                pass
+        self.server_close()
 
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):
             log.warning("too many connections: dropped one from %s", client_address[0])
             self.shutdown_request(request)
             return
+        with self._open_mutex:
+            self._open.add(request)
         try:
             super().process_request(request, client_address)
         except BaseException:
+            # A handler thread that never started: server_close() would raise when it joins it.
+            reap = getattr(self._threads, "reap", None)
+            if callable(reap):
+                reap()
+            self._forget(request)
             self._slots.release()
             raise
+
+    def _forget(self, request) -> None:
+        with self._open_mutex:
+            self._open.discard(request)
 
     def process_request_thread(self, request, client_address):
         self._local.detached = False
         try:
             super().process_request_thread(request, client_address)
         finally:
+            self._forget(request)
             if not self._local.detached:
                 self._slots.release()
 
@@ -2357,13 +2429,21 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             self._slots.release()
 
 
+STOP_REQUEST_SECONDS = 5.0  # what open requests get on a stop, before their clients are disconnected
+
+
 def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
     tracing.setup()  # #134: only with an OTLP endpoint in the OTEL_* environment
     stop = service.stopping
     webhook = service.settings.mode == "webhook"
     httpd: BoundedHTTPServer | None = None
+    audit_httpd = None
+    background = []  # started threads only: joining any other raises
+    stopper: threading.Thread | None = None
+    startup_errors = []
 
     def recover():
+        service.open_stores()
         if webhook:
             service.recover_acks()  # before the worker: jobs the last run left queued or running (#89)
         if service.live is not None:
@@ -2374,7 +2454,7 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
         still be finishing its job (#175). Until then refuse new work before deduplication."""
         if not mine:
             log.warning("another ferry still works on this state file: jobs wait until it has stopped")
-            while True:
+            while not stop.is_set():
                 try:
                     if service.state.claim():
                         break
@@ -2382,11 +2462,35 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
                     log.exception("cannot claim the state file; still refusing work")
                 if stop.wait(1):
                     return
-            recover()
+            if stop.is_set():
+                return
+            try:
+                recover()
+            except Exception as error:
+                return give_up("cannot initialize owned databases", error)
             service.standby = False
-        threading.Thread(target=service.drift_scheduler, args=(stop,), daemon=True, name="ferry-drift").start()
-        threading.Thread(target=service.catchup_scheduler, args=(stop,), daemon=True, name="ferry-catchup").start()
-        service.worker(stop)
+        if webhook:
+            try:
+                start(service.drift_scheduler, stop, name="ferry-drift")
+                start(service.catchup_scheduler, stop, name="ferry-catchup")
+            except Exception as error:
+                return give_up("cannot start the schedulers", error)
+            service.worker(stop)
+
+    def start(target, *args, name: str | None = None) -> threading.Thread:
+        thread = threading.Thread(target=target, args=args, daemon=True, name=name)
+        thread.start()
+        background.append(thread)
+        return thread
+
+    def give_up(what: str, error: Exception) -> None:
+        """The worker can't work: stop, and let serve() raise."""
+        log.exception(what)
+        startup_errors.append(error)
+        # Not terminate(): that starts a thread, and running out of threads may be why we are here.
+        stop.set()
+        if httpd is not None:
+            httpd.stop()  # fine from the worker: only the serving thread can't call it
 
     def finish():
         """The running job ends, however long the runtime lets it; the port stays open for operator
@@ -2395,54 +2499,72 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
         if worker is not None:
             service.tell_waiting()
             worker.join()
-        httpd.shutdown()
+        httpd.stop()
 
     def terminate(signum, frame):
+        nonlocal stopper
         if not stop.is_set():
             stop.set()
-            if httpd is not None:  # shutdown() waits for serve_forever(): not on this thread
-                threading.Thread(target=finish, daemon=True, name="ferry-stop").start()
+            if httpd is not None:  # stop() waits for serve_forever(): not on this thread
+                thread = threading.Thread(target=finish, daemon=True, name="ferry-stop")
+                thread.start()
+                stopper = thread
 
     previous = None
     if threading.current_thread() is threading.main_thread():
         previous = signal.signal(signal.SIGTERM, terminate)
-    mine = not webhook or service.state.claim()
-    service.standby = not mine
-    if mine:
-        recover()
     worker = None
-    if webhook:
-        worker = threading.Thread(target=work, daemon=True, name="ferry-worker")
-        worker.start()
-    def expire_runs():
-        while not stop.wait(1):
-            try:
-                service.recover_drift()
-            except Exception:
-                log.error("drift recovery unavailable")
-            if service.runs:
-                try:
-                    service.runs.expire()
-                except Exception:
-                    log.error('run lease cleanup unavailable')
-    threading.Thread(target=expire_runs, daemon=True, name='ferry-leases').start()
-    httpd = BoundedHTTPServer((host, port), make_handler(service), service.settings.max_connections)
-    if service.audit and service.settings.audit_port:
-        audit_httpd = BoundedHTTPServer((host, service.settings.audit_port), make_audit_handler(service),
-                                        service.settings.max_connections)
-        threading.Thread(target=audit_httpd.serve_forever, daemon=True, name="ferry-audit").start()
-        log.info("ferry audit pages on %s:%s", host, service.settings.audit_port)
-    log.info("ferry service for %s listening on %s:%s", service.settings.repo, host, port)
     try:
+        mine = service.state.claim()
+        service.standby = not mine
+        if mine:
+            recover()
+            service.standby = False
+        if webhook or not mine:
+            thread = threading.Thread(target=work, daemon=True, name="ferry-worker")
+            thread.start()
+            worker = thread
+        def expire_runs():
+            while not stop.wait(1):
+                if service.standby:
+                    continue
+                try:
+                    service.recover_drift()
+                except Exception:
+                    log.error("drift recovery unavailable")
+                if service.runs:
+                    try:
+                        service.runs.expire()
+                    except Exception:
+                        log.error('run lease cleanup unavailable')
+        start(expire_runs, name="ferry-leases")
+        httpd = BoundedHTTPServer((host, port), make_handler(service), service.settings.max_connections)
+        if service.settings.audit_db and service.settings.audit_port:
+            audit_httpd = BoundedHTTPServer((host, service.settings.audit_port), make_audit_handler(service),
+                                            service.settings.max_connections)
+            start(audit_httpd.serve_forever, name="ferry-audit")
+            log.info("ferry audit pages on %s:%s", host, service.settings.audit_port)
+        log.info("ferry service for %s listening on %s:%s", service.settings.repo, host, port)
         if not stop.is_set():  # a SIGTERM while starting
             httpd.serve_forever()
     finally:
         stop.set()
-        httpd.server_close()
         if worker is not None:
             worker.join()
-        httpd.drain(5)
+        if stopper is not None:
+            stopper.join()  # it may still close the queued jobs in the database
+        servers = [server for server in (httpd, audit_httpd) if server is not None]
+        for server in servers:
+            server.stop()
+        for thread in background:
+            thread.join()
+        for server in servers:
+            server.finish_requests(STOP_REQUEST_SECONDS)
+        if service.audit is not None:
+            service.audit.store.close()
         service.state.release_claim()
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
         tracing.shutdown()
+    if startup_errors:
+        raise RuntimeError("ferry couldn't start its work") from startup_errors[0]

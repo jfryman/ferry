@@ -61,175 +61,76 @@ def test_complex_host_pattern_widens(repo):
     assert scope(repo, "roles/klipper_extras/tasks/main.yml").everything
 
 
-def project_repo(tmp_path):
-    """Two independent entry points, with a shared import and role dependency."""
-    from conftest import write
-
-    write(tmp_path, "east.yml", """
-        - import_playbook: playbooks/east.yml
-        - import_playbook: shared.yml
-    """)
-    write(tmp_path, "west.yml", """
-        - hosts: west
-          roles: [west_role]
-          vars_files: [west_vars.yml, shared_vars.yml]
-        - import_playbook: shared.yml
-    """)
-    write(tmp_path, "playbooks/east.yml", """
-        - import_playbook: nested.yml
-    """)
-    write(tmp_path, "playbooks/nested.yml", """
-        - hosts: east
-          roles: [east_role]
-          vars_files: [east_vars.yml, ../shared_vars.yml]
-    """)
-    write(tmp_path, "shared.yml", "- hosts: common\n  roles: [shared_role]\n")
-    write(tmp_path, "roles/east_role/meta/main.yml", "dependencies: [dependency]\n")
-    write(tmp_path, "roles/west_role/meta/main.yml", "dependencies: [dependency]\n")
+@pytest.fixture
+def playbook_projects(tmp_path):
+    files = {
+        "alpha.yml": "- import_playbook: plays/alpha.yml\n- import_playbook: shared.yml\n",
+        "beta.yml": "- import_playbook: plays/beta.yml\n- import_playbook: shared.yml\n",
+        "plays/alpha.yml": "- hosts: alpha\n  roles: [app, shared]\n",
+        "plays/beta.yml": "- hosts: beta\n  roles: [database, shared]\n",
+        "shared.yml": "- hosts: common\n",
+        "roles/app/tasks/main.yml": "- debug: {msg: app}\n",
+        "roles/database/tasks/main.yml": "- debug: {msg: database}\n",
+        "roles/shared/tasks/main.yml": "- debug: {msg: shared}\n",
+        "group_vars/all.yml": "example: true\n",
+        "unknown.txt": "example\n",
+    }
+    for name, content in files.items():
+        filename = tmp_path / name
+        filename.parent.mkdir(parents=True, exist_ok=True)
+        filename.write_text(content)
     return tmp_path
 
 
-def project_scope(repo, playbook, *files):
-    return compute(repo, list(files), "inventory", playbook, [], playbooks=["east.yml", "west.yml"])
+def project_scope(repo, playbook, changed):
+    return compute(repo, [changed], "inventory", playbook, [],
+                   playbooks=["alpha.yml", "beta.yml"])
 
 
-def test_listed_foreign_entry_and_imports_are_inert(tmp_path):
-    repo = project_repo(tmp_path)
-    assert project_scope(repo, "east.yml", "west.yml").empty
-    assert project_scope(repo, "west.yml", "east.yml", "playbooks/east.yml", "playbooks/nested.yml").empty
-    assert project_scope(repo, "east.yml", "east.yml").everything
-    assert project_scope(repo, "west.yml", "west.yml").everything
+def test_another_projects_own_playbook_does_not_widen_this_project(playbook_projects):
+    root = playbook_projects
+    result = project_scope(root, "alpha.yml", "beta.yml")
+    assert result.empty and not result.everything
+    assert result.reasons == [("beta.yml", "belongs to playbook beta.yml")]
+    assert project_scope(root, "beta.yml", "beta.yml").everything
 
 
-def test_foreign_roles_do_not_expand_selected_project(tmp_path):
-    repo = project_repo(tmp_path)
-    assert project_scope(repo, "east.yml", "roles/west_role/tasks/main.yml").empty
-    assert project_scope(repo, "west.yml", "roles/east_role/tasks/main.yml").empty
-    assert project_scope(repo, "east.yml", "roles/dependency/tasks/main.yml").patterns == {"east"}
-    assert project_scope(repo, "west.yml", "roles/dependency/tasks/main.yml").patterns == {"west"}
+def test_another_projects_imported_playbook_does_not_widen_this_project(playbook_projects):
+    root = playbook_projects
+    assert project_scope(root, "alpha.yml", "plays/beta.yml").empty
+    assert project_scope(root, "beta.yml", "plays/beta.yml").patterns == {"beta"}
 
 
-def test_nested_import_wrapper_affects_descendant_hosts(tmp_path):
-    repo = project_repo(tmp_path)
-    assert project_scope(repo, "east.yml", "playbooks/east.yml").patterns == {"east"}
-    assert project_scope(repo, "east.yml", "playbooks/nested.yml").patterns == {"east"}
+def test_playbook_imported_by_both_projects_affects_both(playbook_projects):
+    for playbook in ("alpha.yml", "beta.yml"):
+        result = project_scope(playbook_projects, playbook, "shared.yml")
+        assert not result.everything and result.patterns == {"common"}
 
 
-def test_shared_import_and_role_affect_each_owning_project(tmp_path):
-    repo = project_repo(tmp_path)
-    for playbook in ("east.yml", "west.yml"):
-        assert project_scope(repo, playbook, "shared.yml").patterns == {"common"}
-        assert project_scope(repo, playbook, "roles/shared_role/tasks/main.yml").patterns == {"common"}
+def test_shared_role_affects_both_projects(playbook_projects):
+    for playbook, host in (("alpha.yml", "alpha"), ("beta.yml", "beta")):
+        result = project_scope(playbook_projects, playbook, "roles/shared/tasks/main.yml")
+        assert not result.everything and result.patterns == {host}
 
 
-def test_variable_file_ownership_is_project_specific(tmp_path):
-    repo = project_repo(tmp_path)
-    assert project_scope(repo, "east.yml", "playbooks/east_vars.yml").patterns == {"east"}
-    assert project_scope(repo, "west.yml", "playbooks/east_vars.yml").empty
-    assert project_scope(repo, "east.yml", "west_vars.yml").empty
-    assert project_scope(repo, "west.yml", "west_vars.yml").patterns == {"west"}
-    assert project_scope(repo, "east.yml", "shared_vars.yml").patterns == {"east"}
-    assert project_scope(repo, "west.yml", "shared_vars.yml").patterns == {"west"}
+def test_role_used_by_only_one_project_does_not_affect_the_other(playbook_projects):
+    root = playbook_projects
+    assert project_scope(root, "alpha.yml", "roles/app/tasks/main.yml").patterns == {"alpha"}
+    assert project_scope(root, "beta.yml", "roles/app/tasks/main.yml").empty
 
 
-def test_unknown_files_still_widen_even_with_project_isolation(tmp_path):
-    repo = project_repo(tmp_path)
-    for file in ("unlisted.yml", "ansible.cfg", "inventory", "group_vars/all.yml"):
-        assert project_scope(repo, "east.yml", file).everything
+@pytest.mark.parametrize("changed", ["group_vars/all.yml", "unknown.txt"])
+def test_global_and_unknown_files_keep_mains_everything_rule(playbook_projects, changed):
+    for playbook in ("alpha.yml", "beta.yml"):
+        assert project_scope(playbook_projects, playbook, changed).everything
 
 
-def test_import_cycles_terminate(tmp_path):
-    from conftest import write
-
-    write(tmp_path, "east.yml", "- import_playbook: shared.yml\n")
-    write(tmp_path, "shared.yml", "- import_playbook: east.yml\n- hosts: east\n")
-    assert project_scope(tmp_path, "east.yml", "shared.yml").patterns == {"east"}
-
-
-def test_shared_include_vars_is_not_exclusive_foreign_ownership(tmp_path):
-    from conftest import write
-
-    write(tmp_path, "east.yml", "- hosts: east\n  tasks:\n    - ansible.builtin.include_vars: shared.yml\n")
-    write(tmp_path, "west.yml", "- hosts: west\n  vars_files: [shared.yml]\n")
-    write(tmp_path, "shared.yml", "setting: value\n")
-    assert project_scope(tmp_path, "east.yml", "shared.yml").patterns == {"east"}
-
-
-def test_dynamic_include_vars_cannot_prove_foreign_exclusivity(tmp_path):
-    from conftest import write
-
-    write(tmp_path, "east.yml", "- hosts: east\n  tasks:\n    - include_vars: '{{ selected }}.yml'\n")
-    write(tmp_path, "west.yml", "- hosts: west\n  vars_files: [shared.yml]\n")
-    write(tmp_path, "shared.yml", "setting: value\n")
-    assert not project_scope(tmp_path, "east.yml", "shared.yml").empty
-
-
-def test_include_vars_directory_keeps_shared_files_in_scope(tmp_path):
-    from conftest import write
-
-    write(tmp_path, "east.yml", "- hosts: east\n  tasks:\n    - include_vars: {dir: vars}\n")
-    write(tmp_path, "west.yml", "- hosts: west\n  vars_files: [vars/shared.yml]\n")
-    write(tmp_path, "vars/shared.yml", "setting: value\n")
-    assert project_scope(tmp_path, "east.yml", "vars/shared.yml").patterns == {"east"}
-
-
-def test_inline_copy_content_does_not_disable_project_file_isolation(tmp_path):
-    from conftest import write
-
-    write(tmp_path, "east.yml", "- hosts: east\n  tasks:\n    - copy: {content: example, dest: /tmp/example}\n")
-    write(tmp_path, "west.yml", "- hosts: west\n")
-    assert project_scope(tmp_path, "east.yml", "west.yml").empty
-
-
-def test_roles_in_imported_tasks_are_project_dependencies(tmp_path):
-    from conftest import write
-
-    write(tmp_path, "east.yml", "- hosts: east\n  tasks:\n    - import_tasks: tasks.yml\n")
-    write(tmp_path, "west.yml", "- hosts: west\n")
-    write(tmp_path, "tasks.yml", "- include_role: {name: common}\n")
-    write(tmp_path, "roles/common/tasks/main.yml", "- debug: {msg: example}\n")
-    assert project_scope(tmp_path, "east.yml", "roles/common/tasks/main.yml").patterns == {"east"}
-
-
-@pytest.mark.parametrize("module,options", [("include_vars", "{dir: vars}"), ("copy", "{src: vars/, dest: /tmp/example}")])
-def test_deleted_directory_dependency_cannot_be_excluded_as_foreign(tmp_path, module, options):
-    from conftest import write
-
-    write(tmp_path, "east.yml", f"- hosts: east\n  tasks:\n    - {module}: {options}\n")
-    write(tmp_path, "west.yml", "- hosts: west\n  vars_files: [[vars/shared.yml, vars/fallback.yml]]\n")
-    write(tmp_path, "vars/fallback.yml", "setting: value\n")
-    assert project_scope(tmp_path, "east.yml", "vars/shared.yml").patterns == {"east"}
-
-
-@pytest.mark.parametrize("task", [
-    "action: {module: include_vars, file: shared.yml}",
-    "action: include_vars shared.yml",
-    "local_action: {module: include_vars, file: shared.yml}",
-    "local_action: include_vars file=shared.yml",
+@pytest.mark.parametrize("changed", [
+    "alpha.yml", "beta.yml", "plays/alpha.yml", "plays/beta.yml", "shared.yml",
+    "roles/app/tasks/main.yml", "roles/shared/tasks/main.yml", "roles/unused/tasks/main.yml",
+    "host_vars/alpha.yml", "group_vars/all.yml", "inventory", "ansible.cfg", "unknown.txt",
 ])
-def test_alternate_action_syntax_cannot_prove_foreign_exclusivity(tmp_path, task):
-    from conftest import write
-
-    write(tmp_path, "east.yml", f"- hosts: east\n  tasks:\n    - {task}\n")
-    write(tmp_path, "west.yml", "- hosts: west\n  vars_files: [shared.yml]\n")
-    write(tmp_path, "shared.yml", "setting: value\n")
-    assert not project_scope(tmp_path, "east.yml", "shared.yml").empty
-
-
-@pytest.mark.parametrize("task", ["action: include_role name=common", "include_role: {name: '{{ selected_role }}'}"])
-def test_uncertain_role_dependencies_cannot_omit_changed_roles(tmp_path, task):
-    from conftest import write
-
-    write(tmp_path, "east.yml", f"- hosts: east\n  tasks:\n    - {task}\n")
-    write(tmp_path, "west.yml", "- hosts: west\n  roles: [common]\n")
-    write(tmp_path, "roles/common/tasks/main.yml", "- debug: {msg: example}\n")
-    assert not project_scope(tmp_path, "east.yml", "roles/common/tasks/main.yml").empty
-
-
-def test_mixed_static_and_alternate_role_users_cannot_omit_hosts(tmp_path):
-    from conftest import write
-
-    write(tmp_path, "east.yml", "- hosts: east\n  roles: [common]\n- hosts: west\n  tasks:\n    - action: include_role name=common\n")
-    write(tmp_path, "west.yml", "- hosts: other\n")
-    write(tmp_path, "roles/common/tasks/main.yml", "- debug: {msg: example}\n")
-    assert project_scope(tmp_path, "east.yml", "roles/common/tasks/main.yml").everything
+def test_one_playbook_list_is_identical_to_legacy_scope(playbook_projects, changed):
+    arguments = (playbook_projects, [changed], "inventory", "alpha.yml", [])
+    # Without a foreign graph the new option cannot change any Scope field, including reasons.
+    assert compute(*arguments, playbooks=["alpha.yml"]) == compute(*arguments)

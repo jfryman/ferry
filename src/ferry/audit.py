@@ -251,7 +251,14 @@ class AuditStore:
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
-        self._db.execute("PRAGMA journal_mode=WAL" if self.path != ":memory:" else "PRAGMA journal_mode=MEMORY")
+        try:
+            self._initialize()
+        except BaseException:
+            self._db.close()
+            raise
+
+    def _initialize(self) -> None:
+        self._db.execute("PRAGMA journal_mode=DELETE" if self.path != ":memory:" else "PRAGMA journal_mode=MEMORY")
         with self._lock:
             self._db.execute(
                 "CREATE TABLE IF NOT EXISTS audit_runs (id TEXT PRIMARY KEY, repo TEXT NOT NULL,"
@@ -302,6 +309,10 @@ class AuditStore:
             self._db.execute("INSERT INTO live_runs (id, repo, change, action, inventory, scope, started, meta)"
                              " VALUES (?,?,?,?,?,?,?,?)", (rid, repo, change, action, inventory, scope, started,
                                                          json.dumps(meta or {}, sort_keys=True)))
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
 
     def live_append(self, rid: str, rows: list[tuple[int, str]]) -> None:
         """Append (seq, body) rows to a run's stream log."""

@@ -138,7 +138,10 @@ the volume too; ferry never prunes it.
 
 ## Metrics
 
-`GET /metrics`, Prometheus text format.
+`GET /metrics`, Prometheus text format. `ferry_standby` is 1 while waiting for state
+ownership and recovery, otherwise 0. On standby, queue depth, inventory-lock and deferred-host
+gauges are omitted: this instance cannot read the owner's database or claim it is idle.
+`/healthz` stays HTTP 200 with `standby: true` and `queued: null`; it is liveness, not readiness.
 
 | Metric | Type | Labels |
 |---|---|---|
@@ -148,6 +151,7 @@ the volume too; ferry never prunes it.
 | `ferry_jobs_queued_total` | counter | `action` |
 | `ferry_webhook_rejected_total` | counter | `reason` |
 | `ferry_last_job_timestamp_seconds` | gauge | `action` |
+| `ferry_standby` | gauge | 1 while waiting for ownership/recovery; otherwise 0 |
 | `ferry_queue_depth` | gauge | |
 | `ferry_locks_held` | gauge | |
 | `ferry_deferred_hosts_pending` | gauge | (hosts an apply skipped because a guard deferred them, not caught up yet) |
@@ -290,7 +294,8 @@ including scheduled work but not independent `ferry run` clients. For example:
 ```
 
 `since` is the time the job entered that state in Unix seconds. The id is null without a
-history record. A standby or a busy queue lock gives `"active": null`: retry on the owner.
+history record. A standby returns HTTP 503 without opening SQLite: retry on the owner. A busy queue lock
+gives `"active": null`; neither response proves idle.
 Only `[]` means no active service jobs at that instant. The history limit never hides active jobs.
 
 `jobs` still lists the newest history records: action, change number, short commit, user, inventory,
