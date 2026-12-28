@@ -12,7 +12,7 @@ from test_shared_plans import Side
 
 from ferry.locks import SQLiteLocks, new_lock
 from ferry.service import Job
-from ferry.state import MemoryState, SQLiteState
+from ferry.state import SQLiteState
 
 
 class Closing(Side):
@@ -184,13 +184,53 @@ def test_an_unlock_someone_asked_for_is_not_run_later(side):
     assert side.svc._left == [] and "Nothing ran" in side.said[-1]["body"] and side.holder == 1
 
 
-@pytest.mark.parametrize("sqlite", [True, False])
-def test_a_short_history_keeps_unfinished_jobs(tmp_path, sqlite):
-    state = SQLiteState(tmp_path / "s.db", job_history=2) if sqlite else MemoryState(job_history=2)
-    waiting = state.open_job({"action": "unlock", "pr": 1, "reason": "closed"})
-    for _ in range(5):
-        state.record_job({"action": "drift", "result": "ok"})
-    assert [r["id"] for r in state.unfinished_jobs()] == [waiting] and len(state.jobs()) == 2
-    state.update_job(waiting, {"result": "ok"})
-    state.record_job({"action": "drift", "result": "ok"})
-    assert [r["id"] for r in state.jobs()] == [7, 6]
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_lock_that_could_not_be_released_is_released_later(side, monkeypatch, restarted):
+    """The state file couldn't be written when the unlock ran. No other event comes for it."""
+    now = [NOW]
+    side.svc.clock = lambda: now[0]
+    side.close()
+
+    def full(*a):
+        raise sqlite3.OperationalError("database or disk is full")
+    with monkeypatch.context() as m:
+        m.setattr(side.w.locks, "release_all", full)
+        assert side.one()["result"] == "error"
+        side.svc._run_left()
+    assert side.holder == 1 and side.unlocks() == [] and len(side.svc._left) == 1
+    side.svc.recover_unlocks()  # rows that couldn't be read at the start: this one is known already
+    assert len(side.svc._left) == 1
+    if restarted:
+        side.restart()
+    side.svc._run_left()
+    now[0] += 61
+    side.svc._run_left()
+    assert side.holder is None and side.unlocks() == ["ok"] and side.svc._left == []
+
+
+def test_unlocks_that_could_not_be_read_at_the_start_are_read_later(side, monkeypatch):
+    now = [NOW]
+    side.close()
+    side.svc.clock = lambda: now[0]
+    real, calls = SQLiteState.unfinished_jobs, []
+
+    def fails_once(self):
+        calls.append(1)
+        return real(self) if len(calls) > 1 else 1 / 0
+    monkeypatch.setattr(SQLiteState, "unfinished_jobs", fails_once)
+    side.restart()  # recover_acks() reads them, and leaves the unlock alone
+    assert side.unlocks() == [] and not side.svc._left
+    now[0] += 61
+    stop = side.svc.stopping
+    monkeypatch.setattr(side.svc.jobs, "get", lambda timeout: stop.set() or None)
+    side.svc.worker(stop)
+    assert side.holder is None and side.unlocks() == ["ok"]
+
+
+def test_an_unlock_that_ran_but_could_not_be_closed_is_not_run_again(side, monkeypatch):
+    side.close()
+    with monkeypatch.context() as m:
+        m.setattr(side.svc.state, "update_job", lambda *a: 1 / 0)
+        assert side.one()["released"] == ["homelab"]
+    side.svc.recover_unlocks()
+    assert side.svc._left == []

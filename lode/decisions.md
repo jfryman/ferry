@@ -668,6 +668,69 @@ history is bounded, writes are best effort and scheduled work need not have an a
 Report only id, action, state and the state transition time. Return null rather than
 claiming idle on standby or blocking a history reader behind a forge request.
 
+## A restart believes the change, not the job row (#194)
+The row is written after the comment, so an unfinished row can't tell "died in the run" from "died after
+posting". The posted result is the one durable, signed record of what happened, so `recover_acks` reads it.
+A result's marker carries `job` (the row's id) and, on the job's last result, `end` (one of
+`metrics.RESULTS`), plus `not_run`/`stopped_by` when an apply stopped before some inventories. All are under
+the MAC. `at` must not be older than the row: ids start again when the state file is lost. Commit, action
+and inventory must match too.
+
+- **Why in the marker, and not a "result posted" column:** the column has the same gap one step later, and
+  the comment is what people act on. The row format stays that of 0.18.2, which ignores the extra keys.
+- **Only an ack in the state queued or running is ever edited.** Anything else in its place stays, trusted or
+  not: a new comment below says what ferry can't confirm. Writing over it could destroy a genuine refusal.
+- **Unreadable is not "nothing there".** The row stays unfinished, and the worker asks again between jobs, so
+  never beside one. By then a newer result may be out: for each inventory it touches, the `not_run` ones too,
+  recovery writes a status or "not run" only if nothing newer is known (`_newer`): no newer signed plan, apply
+  or unlock, no later job in the history (a refusal is signed by nothing), and none that waits or runs. The
+  look and the write happen under `_enqueue_mutex`, so no job can be queued in between.
+- **A row closes only once the change was told.** If the code host can't take the comment now, the row stays
+  open for the next try; a 4xx (locked, gone) is an answer, and closes it. On a stop, too, only a job whose
+  ack took the news is closed. A job that ended while the file couldn't be written is kept in memory
+  (`_unclosed`) and closed with the next job, or a minute later.
+- **Bookkeeping before the post.** `Engine.apply(ran=...)` saves deferred hosts and the applied commit before
+  the comment. A marker holds no per-host states, so these couldn't all be rebuilt from it afterwards. The
+  applied commit goes last: catch-up runs only from a commit it finds there. If a save fails, the marker gets
+  `unsaved` (the hosts catch-up may miss) and `end` is `error`, while `ok` still says how Ansible ended. The
+  apply counts as not done: failing status, next inventory not started. The way out is the same apply
+  again, which saves the same hosts. Retrying the save later instead would need them kept somewhere until
+  then, and there is nowhere but the file that just failed.
+- **A deferred host is not "unchanged"**: only an apply notes it for catch-up, so `auto_pass_unchanged`
+  doesn't pass such a plan.
+- **Results of 0.18.2 and earlier** name no job. They count only on the job's own ack, and end the job only
+  if it named one inventory or `ferry.yaml` has one.
+- **Not covered:** a refusal and "nothing to apply" carry no marker, so their jobs are recorded as `error`;
+  statuses of inventories without a result stay as the kill left them.
+
+## No run without its row (#197)
+"Nothing ran" after a restart is only as true as the last write. So `_start_ack` saves `running` first, and
+a failure ends the job before statuses, checkout, locks or credentials: there is nothing to give back but
+the queue place, and the change's lock from its plan stays, as after any refused apply. A row that couldn't
+be written when the job was queued is written then.
+
+**Saving and telling are separate.** An automatic plan into a branch that isn't in the last `ferry.yaml` a job
+read gets no ack, because ferry may not handle that branch. `_plan_or_apply` saves it as soon as `ferry.yaml`
+says it does, before the change is checked out (`Job.saved`). A change ferry doesn't handle gets no row up
+front and no comment, whatever the file does.
+
+**An UPDATE that changes no row is a failed save.** `update_job` raises then. Unfinished rows are never
+pruned; `FERRY_JOB_HISTORY` bounds the finished ones.
+
+**Plans too.** Check mode is not "nothing": tasks with `check_mode: false`, lookups and plugins run for real
+with root SSH access, so "Nothing ran" would be false for them as well. It costs little, because a plan that
+reaches a host needs the inventory lock, which is in the same file. `/ferry unlock` goes on: it runs nothing
+against hosts, and its signed comment tells a restart what it did. Scheduled drift and catch-up have no row
+to be wrong about: a restart claims nothing about them.
+
+## A failed delivery is unseen again (#195)
+A delivery's keys are saved before it is handled, so that two copies at the same time are one job. If
+handling fails, they are forgotten: on an exception, on a 5xx, and on GitLab also when the failure comes after
+the early answer or an access check gave none in time (`_intake.failed`). The one test for "handled" is
+whether the job went into the queue (`_intake.queued`): then the keys stay, whatever fails after it.
+Not covered: a kill between saving the keys and queuing. For that, the keys and the job's row would have to
+be saved together; the queue is in memory, so the job is lost then anyway, and a new comment is the way on.
+
 ## The unlock of a closed change is a saved job (#196)
 A close or merge is said once. So its unlock gets a row when it is queued (`reason: closed`, no new column),
 and a row that is still open at startup is run, not reported: `recover_unlocks` hands them to the worker,
@@ -677,6 +740,8 @@ which takes them before its queue. A stop (`tell_waiting`) leaves the row open f
   that an unreachable code host can't leak a lock (#14). After a restart the change may have been reopened and
   planned, so there only "closed" or a definite "not found" releases. Else the worker asks again in a minute.
 - **No lock of another change is at risk:** `release_all` deletes by holder.
+- **A release that failed is tried again** (the file couldn't be written): the row stays open, and the job goes
+  to the same list as those of the last run (`_left`), so its change is read again first.
 - **Twice is harmless:** if ferry dies between the release and closing the row, the next start checks again.
 - **Not covered:** a kill between saving the delivery and the row, a close event that arrives while ferry is
   down or stopping, and locks that were left before this version. A later plan takes those over, as before.

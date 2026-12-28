@@ -108,6 +108,7 @@ class GitLabService(Service):
         except Exception as exc:
             if not early:
                 raise
+            self._intake.failed = True  # answered long ago, but the same event may come again (#195)
             log.warning("post-response intake failed for !%s (%s)", iid, type(exc).__name__)
             self._tell(iid, "ferry could not confirm the request. Check job history before retrying.")
             return 202, "intake failed"
@@ -154,6 +155,7 @@ class GitLabService(Service):
                 "in time who may run it. Comment `/ferry plan` to plan it."))
 
     def _refuse_access(self, iid, note=""):
+        self._intake.failed = True  # nothing queued: the same event may come again (#195)
         reason = "refused: access check timed out or unavailable"
         self._answer(reason)
         self._tell(iid, note or f"ferry {reason}. Nothing queued; comment again later.")

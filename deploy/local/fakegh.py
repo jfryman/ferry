@@ -4,10 +4,13 @@ State lives in memory; /_state shows it, /_approve adds an approval of the PR he
 {"state": "closed"|"open"} closes or reopens the PR, /_pr {"base": NAME} retargets it and /_pr {"behind": N} makes it N commits behind its base. The branch has one ruleset (one approving review);
 POST /_rules {"rules": [...]} replaces its rules (GitHub's /rules/branches shape), e.g. to require
 two approvals and watch apply refuse. Commit statuses ferry posts (#29) are kept per head and context
-and appear in GraphQL the way GitHub reports an App's status (creator: Bot, login = the App's slug). Run with the ferry image's Python.
+and appear in GraphQL the way GitHub reports an App's status (creator: Bot, login = the App's slug).
+/_hold {"path": TEXT} lets ferry's writes to paths with TEXT hang, so it can be killed there; {"path": null} drops
+them (503, nothing recorded). Run with the ferry image's Python.
 """
 import json
 import os
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = os.environ.get("LAB_REPO", "acme/ansible")
@@ -18,6 +21,8 @@ WRITERS = set(os.environ.get("LAB_WRITERS", "james,pip,carol").split(","))
 state = {"comments": [], "reviews": [], "statuses": {}, "pr_state": "open", "base": "main", "behind": 0,
          "rules": [{"type": "pull_request", "ruleset_id": 1,
                     "parameters": {"required_approving_review_count": 1}}]}
+
+hold = {"path": None, "over": threading.Event()}
 
 
 def head():
@@ -68,6 +73,15 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    def _held(self):
+        """True if this write hung on /_hold: it's dropped then."""
+        if not hold["path"] or hold["path"] not in self.path:
+            return False
+        state["held"] = state.get("held", 0) + 1
+        hold["over"].wait()
+        self._j(503, {"message": "dropped"})
+        return True
+
     def do_GET(self):
         p = self.path.split("?")[0]
         first = "page=" not in self.path or "page=1" in self.path
@@ -105,6 +119,13 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
         d = json.loads(self.rfile.read(n) or b"{}")
+        if self.path == "/_hold":
+            hold["over"].set()
+            hold.update(path=d.get("path"), over=threading.Event())
+            state["held"] = 0
+            return self._j(200, {"path": hold["path"]})
+        if self._held():
+            return None
         if self.path == "/app/installations/1/access_tokens":
             return self._j(201, {"token": "ghs_lab", "expires_at": "2099-01-01T00:00:00Z"})
         if self.path == f"{R}/issues/1/comments":
@@ -143,6 +164,8 @@ class H(BaseHTTPRequestHandler):
     def do_PATCH(self):  # #89: ferry edits its ack into the result
         n = int(self.headers.get("Content-Length") or 0)
         d = json.loads(self.rfile.read(n) or b"{}")
+        if self._held():
+            return None
         if self.path.startswith(f"{R}/issues/comments/"):
             cid = int(self.path.rsplit("/", 1)[-1])
             for c in state["comments"]:
