@@ -668,6 +668,16 @@ history is bounded, writes are best effort and scheduled work need not have an a
 Report only id, action, state and the state transition time. Return null rather than
 claiming idle on standby or blocking a history reader behind a forge request.
 
+## A failed delivery is unseen again (#195)
+A delivery's keys are saved before it is handled, so that two copies at the same time are one job. If
+handling fails, they are forgotten: on an exception, on a 5xx, and on GitLab also when the failure comes after
+the early answer or an access check gave none in time (`_intake.failed`). The one test for "handled" is
+whether the job went into the queue (`_intake.queued`): then the keys stay, whatever fails after it.
+A refusal is handled too, whether or not its reply gets out (`_say_refused`): the answer to a post can be lost
+while the reply is there, and the same event sent again after someone got access would run what was refused.
+Not covered: a kill between saving the keys and queuing. For that, the keys and the job's row would have to
+be saved together; the queue is in memory, so the job is lost then anyway, and a new comment is the way on.
+
 ## A restart believes the change, not the job row (#194)
 The row is written after the comment, so an unfinished row can't tell "died in the run" from "died after
 posting". The posted result is the one durable, signed record of what happened, so `recover_acks` reads it.
@@ -722,13 +732,3 @@ with root SSH access, so "Nothing ran" would be false for them as well. It costs
 reaches a host needs the inventory lock, which is in the same file. `/ferry unlock` goes on: it runs nothing
 against hosts, and its signed comment tells a restart what it did. Scheduled drift and catch-up have no row
 to be wrong about: a restart claims nothing about them.
-
-## A failed delivery is unseen again (#195)
-A delivery's keys are saved before it is handled, so that two copies at the same time are one job. If
-handling fails, they are forgotten: on an exception, on a 5xx, and on GitLab also when the failure comes after
-the early answer or an access check gave none in time (`_intake.failed`). The one test for "handled" is
-whether the job went into the queue (`_intake.queued`): then the keys stay, whatever fails after it.
-A refusal is handled too, whether or not its reply gets out (`_say_refused`): the answer to a post can be lost
-while the reply is there, and the same event sent again after someone got access would run what was refused.
-Not covered: a kill between saving the keys and queuing. For that, the keys and the job's row would have to
-be saved together; the queue is in memory, so the job is lost then anyway, and a new comment is the way on.

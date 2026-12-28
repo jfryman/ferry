@@ -114,7 +114,7 @@ def head_too_new(side):
 
 @pytest.mark.parametrize("what,why", [
     ("/ferry apply", no_access), ("/ferry unlock", no_access), ("/ferry apply", switched_off),
-    ("/ferry apply", closed), ("/ferry unlock", closed), ("/ferry apply", head_too_new),
+    ("/ferry apply", closed), ("/ferry plan", closed), ("/ferry apply", head_too_new),
     ("/ferry apply --tags x", None), ("/ferry plan --limit '@/etc/passwd'", None)])
 @pytest.mark.parametrize("arrived", [True, False])
 def test_a_refusal_is_final_even_if_the_reply_fails(side, monkeypatch, what, why, arrived):
