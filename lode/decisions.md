@@ -728,6 +728,8 @@ A delivery's keys are saved before it is handled, so that two copies at the same
 handling fails, they are forgotten: on an exception, on a 5xx, and on GitLab also when the failure comes after
 the early answer or an access check gave none in time (`_intake.failed`). The one test for "handled" is
 whether the job went into the queue (`_intake.queued`): then the keys stay, whatever fails after it.
+A refusal is handled too, whether or not its reply gets out (`_say_refused`): the answer to a post can be lost
+while the reply is there, and the same event sent again after someone got access would run what was refused.
 Not covered: a kill between saving the keys and queuing. For that, the keys and the job's row would have to
 be saved together; the queue is in memory, so the job is lost then anyway, and a new comment is the way on.
 
@@ -739,6 +741,14 @@ which takes them before its queue. A stop (`tell_waiting`) leaves the row open f
 - **An old close event is not trusted like a fresh one.** `_unlock` releases when the change can't be read, so
   that an unreachable code host can't leak a lock (#14). After a restart the change may have been reopened and
   planned, so there only "closed" or a definite "not found" releases. Else the worker asks again in a minute.
+- **Not while an old run may be going.** A killed ferry leaves its playbook running in the executor, and the
+  change's lock is all that keeps `ferry run` off those hosts. So nothing is released, for a restored unlock,
+  a fresh close or `/ferry unlock`, before the executor was idle once since this ferry works
+  (`_old_runs_over`, the same test as for a drift lock). Only then is the change read again. Without an
+  executor nobody can tell: a restored unlock ends as `skipped` and keeps the lock. Its row isn't kept
+  open, because `active` in `/jobs` would never be empty again, and updates wait for that. A person frees
+  the lock with `/ferry unlock`, which for this works on closed changes too. A fresh close still releases
+  without an executor, as before: otherwise no close ever would.
 - **No lock of another change is at risk:** `release_all` deletes by holder.
 - **A release that failed is tried again** (the file couldn't be written): the row stays open, and the job goes
   to the same list as those of the last run (`_left`), so its change is read again first.

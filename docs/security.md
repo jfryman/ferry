@@ -212,6 +212,7 @@ When ferry cannot determine something, it refuses. This is a rule, and changes m
 | Whether the state file took the hosts an apply leaves for catch-up | The apply status is a failure, and the next inventory doesn't start |
 | What a job had posted before a restart | Its comments and its unfinished record are left as they are, and read again later |
 | Whether a change that was closed before a restart is still closed | Its locks are kept, and ferry asks again |
+| Whether a run from before a restart is still going | The locks of closed changes are kept until the executor is idle; without an executor, until someone frees them |
 
 ## Secrets handling
 

@@ -44,6 +44,7 @@ class Closing(Side):
 
     def restart(self):
         s = self.svc
+        s.state.release_claim()  # as the end of its process does
         self.w.locks = SQLiteLocks(self.db)
         self.svc = self.w.svc = type(s)(
             settings=s.settings, vcs=s.vcs, locks=self.w.locks, workspace=s.workspace, secret=s.secret,
@@ -64,6 +65,19 @@ class Closing(Side):
 @pytest.fixture(params=["github", "gitlab"])
 def side(request, repo, tmp_path):
     return Closing(request.param, repo, tmp_path)
+
+
+class Executor:
+    """Whether it answers that it is idle. Where a test doesn't say otherwise, no old run is left."""
+    idle = True
+
+
+@pytest.fixture(autouse=True)
+def executor(side, monkeypatch):
+    side.svc.settings.executor_socket = "/executor.sock"
+    monkeypatch.setattr("ferry.executor.idle_barrier", lambda path: Executor.idle)
+    monkeypatch.setattr(Executor, "idle", True)
+    return Executor
 
 
 @pytest.mark.parametrize("action", ["close", "merge"])
@@ -234,3 +248,98 @@ def test_an_unlock_that_ran_but_could_not_be_closed_is_not_run_again(side, monke
         assert side.one()["released"] == ["homelab"]
     side.svc.recover_unlocks()
     assert side.svc._left == []
+
+
+# ---- the run of the old ferry may still be going ----------------------------------------------------
+
+def test_a_restored_unlock_waits_for_the_old_run(side, executor, caplog):
+    """The lock is what keeps an operator's run off the hosts that the old apply still changes."""
+    caplog.set_level("INFO")
+    executor.idle = False
+    side.close()
+    side.restart()
+    for _ in range(3):
+        side.svc._run_left()
+    assert side.holder == 1 and side.unlocks() == [] and len(side.svc.active_jobs()) == 1
+    assert caplog.text.count("keep their locks until the executor is idle") == 1
+    side.restart()  # and the next restart knows of it too
+    side.svc._run_left()
+    assert side.holder == 1
+    executor.idle = True
+    side.svc._run_left()  # at once, not a minute later
+    assert side.holder is None and side.unlocks() == ["ok"] and side.svc._left == []
+
+
+def test_the_change_is_read_after_the_wait(side, executor):
+    side.close()
+    executor.idle = False
+    side.restart()
+    side.svc._run_left()
+    side.w.closed = False  # reopened while the old run went on
+    executor.idle = True
+    side.svc._run_left()
+    assert side.holder == 1 and side.unlocks() == ["ok"]
+
+
+def test_a_fresh_close_waits_for_the_old_run_too(side, executor):
+    side.restart()
+    executor.idle = False
+    side.close()
+    assert side.one()["result"] == "error" and side.holder == 1 and side.unlocks() == []
+    side.svc._run_left()
+    assert side.holder == 1
+    executor.idle = True
+    side.svc._run_left()
+    assert side.holder is None and side.unlocks() == ["ok"]
+
+
+def test_an_old_drift_lock_that_cannot_be_freed_does_not_end_the_worker(side, monkeypatch, caplog):
+    side.close()
+    side.restart()
+    with monkeypatch.context() as m:
+        m.setattr(side.svc, "recover_drift", lambda: 1 / 0)
+        side.svc._run_left()
+    assert side.holder == 1 and "couldn't free the drift lock" in caplog.text
+    side.svc._run_left()
+    assert side.holder is None
+
+
+def test_someone_who_asks_for_the_unlock_hears_that_the_old_run_may_go_on(side, executor):
+    side.restart()
+    executor.idle = False
+    side.say("/ferry unlock")
+    assert side.one()["result"] == "refused" and side.holder == 1
+    assert "nothing changed" in side.said[-1]["body"] and "may still be running" in side.said[-1]["body"]
+    executor.idle = True
+    side.say("/ferry unlock")
+    assert side.one()["ok"] and side.holder is None
+
+
+def test_without_an_executor_the_lock_stays_until_someone_frees_it(side, caplog):
+    """Nobody can say then that the old run has ended, as with a drift lock."""
+    side.svc.settings.executor_socket = None
+    side.close()
+    side.restart()
+    said = len(side.said)
+    side.svc._run_left()
+    assert side.holder == 1 and side.unlocks() == ["skipped"] and len(side.said) == said
+    assert side.svc.active_jobs() == [] and side.svc._left == []  # nobody waits for something that never comes
+    assert "#1 is closed, but keeps its lock on homelab" in caplog.text and "`/ferry unlock`" in caplog.text
+    side.say("/ferry unlock")  # on the closed change
+    assert side.one()["released"] == ["homelab"] and side.holder is None
+
+
+def test_without_an_executor_a_change_that_holds_no_lock_is_done(side, caplog):
+    side.svc.settings.executor_socket = None
+    side.close()
+    side.restart()
+    side.w.locks.release("homelab", 1)
+    side.svc._run_left()
+    assert side.unlocks() == ["ok"] and "keeps its lock" not in caplog.text
+
+
+def test_without_an_executor_a_fresh_close_frees_the_lock_as_ever(side):
+    side.svc.settings.executor_socket = None
+    side.restart()
+    side.close()
+    assert side.one()["released"] == ["homelab"] and side.holder is None

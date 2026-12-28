@@ -167,6 +167,10 @@ class NotSaved(Exception):
     """The state file doesn't say that the job runs, so it doesn't run (#197)."""
 
 
+class OldRun(Exception):
+    """A plan or apply that ferry started before its restart may still be going on the hosts (#196)."""
+
+
 class NotHandled(Exception):
     """The PR targets a base branch ferry doesn't handle."""
 
@@ -204,7 +208,8 @@ class Job:
     queued_at: float = 0
     running_at: float | None = None
     saved: bool = False  # its row says "running": no plan or apply goes on without (#197)
-    still_open: bool | None = None  # an unlock kept over a restart: the change's state, read just before (#196)
+    restored: bool = False  # an unlock after a close, kept over a restart (#196)
+    still_open: bool | None = None  # and the change's state, read just before
 
 
 class _JobVCS:
@@ -393,6 +398,7 @@ class Service:
         self._left: list[Job] = []  # unlocks the last run didn't get to (#196), and when to try them (again)
         self._left_at = 0.0
         self._left_unread = False  # their rows couldn't be read yet
+        self._left_waits = False  # the log says that they wait for an old run
         self._seq = 0
         self._fence: dict[int, int] = {}
         self._inventories: tuple = ()  # from the last ferry.yaml a job loaded: for "queued" statuses
@@ -449,6 +455,16 @@ class Service:
             if idle_barrier(self.settings.executor_socket):
                 self.locks.release_all('drift')
                 self._drift_recovery_pending = False
+
+    def _old_runs_over(self) -> bool:
+        """Whether no run that a former ferry started can still be going: the executor was idle once since this
+        ferry works. Without an executor nobody can tell, as with a drift lock."""
+        if self._drift_recovery_pending:
+            try:
+                self.recover_drift()
+            except Exception:
+                log.exception("couldn't free the drift lock of the last run")
+        return not self._drift_recovery_pending
 
     def marker_key(self) -> bytes:
         """Signs ferry's plan/apply markers: derived from the webhook secret, which only the service
@@ -786,6 +802,14 @@ class Service:
                 p["issue"]["number"], user, kind, m, body.strip().splitlines()[0], delivery, comment_id=cid)
         return self._once(self._comment_key("comment", self.settings.repo.lower(), cid), dispatch)
 
+    def _say_refused(self, number: int, text: str) -> None:
+        """Why ferry doesn't do what a comment asks. That is decided, whether or not the reply gets out (#195):
+        if the same event came in again it could be decided otherwise, and an old apply would run."""
+        try:
+            self.vcs.post_note(number, text)
+        except Exception as e:
+            log.warning("couldn't tell #%s why its comment isn't acted on (%s): %s", number, type(e).__name__, text)
+
     # ---- /ferry unlock, /ferry help, and commands that don't parse (#30) -------------------------
 
     HELP_INTERVAL = 600  # at most one help reply per PR per 10 minutes: it can't make ferry spam
@@ -805,14 +829,13 @@ class Service:
             return 202, "help posted" if kind == "help" else "not understood: help posted"
         # unlock: frees a lock other changes wait on, so it needs write access like plan and apply.
         if not self.vcs.can_apply(user):
-            self.vcs.post_note(number, f"`/ferry unlock` needs {self.access}; @{user} doesn't have it.")
+            self._say_refused(number, f"`/ferry unlock` needs {self.access}; @{user} doesn't have it.")
             return 202, f"unlock refused: no {self.access}"
         return self._queue_unlock(number, user, m, delivery, comment_id)
 
     def _queue_unlock(self, number, user, m, delivery, comment_id):
+        # Not only on an open change: a closed one can still hold a lock that ferry didn't dare to free (#196).
         cr = self.vcs.get_change_request(number)
-        if not self._open_or_say(cr, "unlock"):
-            return 202, f"unlock refused: {self.noun} is {cr.state}"
         # Through the queue: never while a plan or apply of this ferry runs, and in the job history.
         return self._enqueue(Job("unlock", number, cr.head_sha, user, m.group(1), delivery, pinned=True,
                                  comment_id=comment_id))
@@ -824,21 +847,21 @@ class Service:
         tags, skip_tags = opts.get("tags"), opts.get("skip-tags")
         bad_tags = self._tags_refusal(action, tags, skip_tags)
         if bad_tags:
-            self.vcs.post_note(number, bad_tags)
+            self._say_refused(number, bad_tags)
             return 202, f"{action} refused: bad tags"
         user = p["comment"]["user"]["login"]
         bad_limit = self._limit_refusal(action, limit)
         if bad_limit:  # before anything else: costs nothing, and says why
-            self.vcs.post_note(number, bad_limit)
+            self._say_refused(number, bad_limit)
             return 202, f"{action} refused: bad --limit"
         # Both commands need write access, checked here: a refused request never costs a checkout or
         # a credential (the engine checks again, along with every other apply gate).
         if not self.vcs.can_apply(user):
-            self.vcs.post_note(number, f"`/ferry {action}` needs write access to this repo; @{user} doesn't have it.")
+            self._say_refused(number, f"`/ferry {action}` needs write access to this repo; @{user} doesn't have it.")
             return 202, f"{action} refused: no write access"
         off = self._disabled(action)
         if off:
-            self.vcs.post_note(number, f"`/ferry {action}` didn't run: {off}.")
+            self._say_refused(number, f"`/ferry {action}` didn't run: {off}.")
             return 202, f"{action} refused: disabled"
         cr = self.vcs.get_change_request(number)
         if not self._open_or_say(cr, action):
@@ -892,7 +915,7 @@ class Service:
         so a plan's lock would never be released."""
         if cr.open:
             return True
-        self.vcs.post_note(cr.id, f"`/ferry {action}` didn't run: this {self.noun} is {cr.state}.")
+        self._say_refused(cr.id, f"`/ferry {action}` didn't run: this {self.noun} is {cr.state}.")
         return False
 
     def _head_since(self, number: int, sha: str) -> float | None:
@@ -916,7 +939,7 @@ class Service:
             why = (f"the {self.noun} head `{head[:12]}` arrived after the comment" if since is not None else
                    f"ferry hasn't seen when the {self.noun} head `{head[:12]}` arrived, so it can't tell "
                    "whether the comment was about it")
-        self.vcs.post_note(cr.id, (
+        self._say_refused(cr.id, (
             f"`/ferry {action}` didn't run: {why}. Read the {self.noun}'s latest commits, then comment "
             f"again, or name the commit you read: `/ferry {action} --sha {head[:12]}`."))
         return None
@@ -1082,7 +1105,7 @@ class Service:
                         continue
                     self._seq += 1
                     job = Job("unlock", int(row["pr"]), str(row["sha"] or ""), row["user"] or "", id=row["id"],
-                              seq=self._seq, queued_at=self.clock())
+                              seq=self._seq, queued_at=self.clock(), restored=True)
                     self._pending[job.seq] = job
                     self._left.append(job)
         except Exception:
@@ -1094,11 +1117,18 @@ class Service:
     def _run_left(self) -> None:
         """The worker, between jobs: unlocks kept over a restart. Their close event is old by now, so unlike
         a fresh one it isn't believed when the change can't be read: it may be open again. Those that failed
-        in this run come here too."""
+        in this run come here too. None runs while an old plan or apply may still be going in the executor: the
+        lock is what keeps an operator's run off the same hosts. The change is read after that wait."""
         if self.clock() < self._left_at:
             return
         if self._left_unread:
             self.recover_unlocks()
+        if self.settings.executor_socket and not self._old_runs_over():
+            if self._left and not self._left_waits:
+                log.info("%d closed change(s) keep their locks until the executor is idle: a run from before the "
+                         "restart may still be going", len(self._left))
+            self._left_waits = bool(self._left)
+            return
         left, self._left = self._left, []
         while left and not self.stopping.is_set():
             job = left.pop(0)
@@ -1549,6 +1579,9 @@ class Service:
             result.update(error=str(e), skipped=True)
             if job.pinned:
                 self._report_not_run(job, f"{e}. Nothing ran against the hosts.")
+        except OldRun as e:  # its row stays open, and _run_left() tries again
+            result["error"] = str(e)
+            log.info("the unlock of closed #%s waits: %s", job.pr, e)
         except NotSaved as e:
             result["error"] = str(e)
             log.error("job %s (%s for #%s) not started: %s", job.id, job.action, job.pr, e)
@@ -1625,17 +1658,31 @@ class Service:
         """Release the PR's locks straight from the lock table: no git, no ferry.yaml, so an
         unreachable code host can't leak a lock (#14). A PR that was reopened in the meantime keeps
         its locks; if its state can't be read, the (fresh, verified) close event is trusted. One kept over
-        a restart brings the state along (_run_left)."""
+        a restart brings the state along (_run_left). Neither frees a lock while a run from before a restart may
+        still be going. Without an executor only a restored one keeps it: a fresh close would never free any."""
+        if self.settings.executor_socket and not self._old_runs_over():
+            raise OldRun("a run from before the restart may still be going")
         try:
             if self.vcs.get_change_request(job.pr).open if job.still_open is None else job.still_open:
                 return {"ok": True, "released": [], "skipped": f"{self.noun} is open again"}
         except Exception as e:
             log.warning("#%s: couldn't read its state (%s); releasing its locks anyway", job.pr, e)
+        held = self.locks.held(job.pr) if job.restored and not self._old_runs_over() else []
+        if held:
+            why = "without an executor ferry can't tell whether a run from before the restart is still going"
+            log.warning("#%s is closed, but keeps its lock on %s: %s. Make sure that no ansible-playbook of it runs, "
+                        "then comment `/ferry unlock` on it", job.pr, ", ".join(held), why)
+            return {"ok": True, "released": [], "skipped": True, "error": why}
         return {"ok": True, "released": self.locks.release_all(job.pr)}
 
     def _unlock_command(self, job: Job) -> dict:
         """`/ferry unlock [inventory]` (#30): release the locks this PR holds and say so with a signed
         marker, after which its plan no longer applies (apply re-takes the lock, so it must re-plan)."""
+        if self.settings.executor_socket and not self._old_runs_over():
+            why = f"ferry was restarted, and a plan or apply from before may still be running for this {self.noun}"
+            self._post_result(job, job.pr, f"`/ferry unlock`: nothing changed. {why[0].upper() + why[1:]}. Comment "
+                                           "again in a few minutes.")
+            return {"ok": False, "inventories": {job.inventory or "*": {"ok": False, "reasons": [why]}}}
         if job.inventory:
             released = [job.inventory] if self.locks.release(job.inventory, job.pr) else []
         else:
