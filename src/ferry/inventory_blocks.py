@@ -21,7 +21,9 @@ class InventoryBlocks:
     def put(self, row, reason):
         row = {**row, "reason": reason, "at": self.svc.clock()}
         if row.get("pr"):
-            self.svc.state.safety_put("invalidated", f"{row['inventory']}:{row['pr']}",
+            # Recovery order need not be chronological. Keep every cut-off's evidence so an
+            # older run cannot overwrite a newer run's invalidation of the same change's plan.
+            self.svc.state.safety_put("invalidated", f"{row['inventory']}:{row['pr']}:{row['run_id']}",
                                       {k: row.get(k) for k in ("inventory", "pr", "job", "started")})
         self.svc.state.block_put(row)
         log.warning("inventory blocked: inventory=%s run=%s job=%s reason=%s hosts=%s",
@@ -135,9 +137,10 @@ class InventoryBlocks:
                 continue
             job = plan.get("job")
             old_job = row.get("job")
-            if (isinstance(job, int) and isinstance(old_job, int) and job > old_job):
-                continue
-            if not isinstance(job, int) and plan.get("at", 0) > (row.get("started") or 0):
+            if isinstance(job, int) and isinstance(old_job, int):
+                if job > old_job:
+                    continue
+            elif plan.get("at", 0) > (row.get("started") or 0):
                 continue
             return "the plan predates a cut-off apply: re-run the plan"
         return None

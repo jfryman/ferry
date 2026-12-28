@@ -428,3 +428,20 @@ def test_late_result_tree_keeps_deferred_hosts_eligible_after_merge(world, monke
     result = world.svc._catchup_run('homelab')
     assert not result.get('superseded')
     assert world.svc.state.defer_rows('homelab')[0]['host'] == 'example-host'
+
+
+def test_older_recovery_cannot_weaken_newer_plan_invalidation(world):
+    row = cutoff(world)
+    manager = world.svc.inventory_blocks
+    manager.put({**row, 'run_id': 'newer-run', 'job': 100, 'started': NOW}, 'ferry ended while it ran')
+    manager.put({**row, 'run_id': 'older-run', 'job': 20, 'started': NOW-100}, 'ferry ended while it ran')
+    assert manager.plan_refusal(1, 'homelab', {'job': 50, 'at': NOW-50})
+    assert manager.plan_refusal(1, 'homelab', {'job': 101, 'at': NOW+1}) is None
+
+
+def test_later_plan_can_follow_a_scheduled_cutoff_without_job_id(world):
+    row = cutoff(world)
+    manager = world.svc.inventory_blocks
+    manager.put({**row, 'job': None, 'started': NOW}, 'ferry ended while it ran')
+    assert manager.plan_refusal(1, 'homelab', {'job': 50, 'at': NOW-1})
+    assert manager.plan_refusal(1, 'homelab', {'job': 51, 'at': NOW+1}) is None
