@@ -38,13 +38,18 @@ What is behind it, in this order. The page moves on by itself, without a reload:
   a link to its run, then to its record.
 - **A job that ends without a run** (refused, an error while preparing, nothing to plan, skipped, stopped)
   ends on this page with the reason that the change's comment gives, and no more than that.
-- **After a restart** the link still answers. A job that was cut off says so, and what its comment says.
+- **After a restart** the link still answers, and says what the change's comment says: the result that was
+  already out, or that the job may have stopped part-way. While ferry can't read the comments or can't write
+  one, the page shows "Checking": the comment may be out of date then. ferry tries again every minute.
+- **An apply of which [not everything could be saved](serve.md#commit-statuses)** ends on this page, with the
+  comment's text and a link to the record. The record alone says only how Ansible ended.
 - A job's id is as random as a run's (80 bits), and its page sits behind the same login and groups.
 
 The comment is edited as often as without the link: when the job starts, when a run starts, on the first
 failure (`❌ 1 host failed so far: daq-02`), and with the result, which links the record as `🔒 Audit:`. In a
 job over several inventories each later run posts its own "running" comment, with the same link, and its
-result replaces it. A finished status links the record of its inventory; without one, the job.
+result replaces it. A finished status links the record of its inventory; without one, or if not everything was
+saved, the job.
 
 ## While the run happens: the live view
 

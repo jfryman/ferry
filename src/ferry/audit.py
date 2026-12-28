@@ -316,8 +316,8 @@ class AuditStore:
 
     def live_job_save(self, pid: str, state: dict) -> None:
         with self._lock:
-            self._db.execute("UPDATE live_jobs SET ended = ?, state = ? WHERE id = ?",
-                             (state.get("ended"), json.dumps(state, sort_keys=True), pid))
+            self._db.execute("UPDATE live_jobs SET job = ?, ended = ?, state = ? WHERE id = ?",
+                             (state.get("job"), state.get("ended"), json.dumps(state, sort_keys=True), pid))
 
     def live_job_get(self, pid: str) -> dict | None:
         if not RUN_ID_RE.match(pid or ""):
@@ -326,12 +326,13 @@ class AuditStore:
             row = self._db.execute("SELECT state FROM live_jobs WHERE id = ?", (pid,)).fetchone()
         return json.loads(row[0]) if row else None
 
-    def live_job_of(self, job: int) -> tuple[str, dict] | None:
-        """(id, state) of the newest page for the job with this number."""
+    def live_jobs_of(self, job: int) -> list[tuple[str, dict]]:
+        """(id, state) of the pages of jobs with this number, newest first: more than one if the state file was
+        lost, and the numbers started again."""
         with self._lock:
-            row = self._db.execute("SELECT id, state FROM live_jobs WHERE job = ? ORDER BY opened DESC, rowid DESC"
-                                   " LIMIT 1", (job,)).fetchone()
-        return (row[0], json.loads(row[1])) if row else None
+            rows = self._db.execute("SELECT id, state FROM live_jobs WHERE job = ? ORDER BY opened DESC, rowid DESC",
+                                    (job,)).fetchall()
+        return [(pid, json.loads(state)) for pid, state in rows]
 
     def live_jobs_unended(self) -> list[dict]:
         with self._lock:

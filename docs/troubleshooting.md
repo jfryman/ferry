@@ -139,6 +139,16 @@ A drift run is in progress. If the service was restarted mid-run, see
 **"`/ferry unlock`: this PR doesn't hold any inventory lock"**
 Comment on the change that holds the lock, not the one that is blocked.
 
+**"ferry couldn't write its state file, so it didn't start this apply"**
+Nothing ran, and no credentials were fetched. The service log has the reason: a full or read-only
+disk, or another program that holds the file. Once it can be written, comment `/ferry apply` again.
+
+**"Not saved. Ansible ran, but ferry couldn't write to its state file ..."**
+The apply itself is done, as the comment shows. But ferry couldn't save which hosts it still has to
+[catch up](concepts.md#deferred-hosts), or which commit it applied, so after a merge it may leave the named
+hosts without the change. Mend the file, then comment `/ferry apply` again before you merge. If the
+change is merged already, plan those hosts with the next change.
+
 ## Service problems
 
 **The service exits at startup with "missing ..."**

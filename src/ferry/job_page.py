@@ -7,7 +7,8 @@ a run. While its only inventory runs, and once that run is recorded, the link le
 
 The state is one small JSON document per job, next to the live runs in the audit database, saved at every
 change: after a restart the link still answers. A browser follows it over the same stream and the same
-caps as a live run. The page shows ferry's own words and what the change's comment says, nothing more.
+caps as a live run. The page shows ferry's own words and what the change's comment says, nothing more: after
+a restart it ends when the change has been told, with the same words, and is held open until then (`hold`).
 """
 
 from __future__ import annotations
@@ -27,8 +28,8 @@ log = logging.getLogger("ferry.live")
 OUTCOME = {"ok": "✅ Done", "refused": "⛔ Refused", "failed": "❌ Failed", "error": "❌ Error",
            "skipped": "⏭️ Not run", "stopped": "⚠️ Stopped", "interrupted": "⚠️ Interrupted"}
 INV_WORD = {"waiting": "◌ waiting", "record": "recorded", "unrecorded": "⚠️ not recorded",
-            "nothing": "☑️ nothing to do", "refused": "⛔ refused", "notrun": "⏭️ not run",
-            "cut": "⚠️ no record"}
+            "unsaved": "⚠️ not all of it was saved", "nothing": "☑️ nothing to do", "refused": "⛔ refused", "notrun": "⏭️ not run",
+            "cut": "⚠️ no record", "lost": "◌ not known"}
 OPEN = ("waiting", "running")  # an inventory in one of these isn't settled
 
 
@@ -44,6 +45,8 @@ class JobPage:
         self.ahead = (0, 0)  # jobs before it: (running, waiting). Only while it waits, never stored
         self.cond = threading.Condition(threading.RLock())
         self.subscribers = 0
+        self.late = False  # an earlier process's job (LiveHub.adopt_job): when it stopped isn't known
+        self.unsaved = False  # the last change isn't in the database
 
     @property
     def ended(self) -> float | None:
@@ -67,10 +70,28 @@ class JobPage:
                 self.ahead = (running, waiting)
                 self._changed(save=False)
 
-    def begin(self) -> None:
+    def begin(self, job: int, row: float) -> None:
+        """The job's row says that it runs. `job` and `row` (when that row was opened) find this page after a
+        restart: a row that couldn't be written when the job was queued is newer than the page."""
         with self.cond:
             if self.ended is None and not self.state.get("started"):
-                self.state["started"] = self.hub.clock()
+                self.state.update(started=self.hub.clock(), job=job, row=row)
+                self._changed()
+
+    def hold(self, word: str, text: str) -> None:
+        """Not over, and not going on: ferry stops or restarted, and the change hasn't been told how it ended."""
+        with self.cond:
+            if self.ended is None and self.state["held"] != [word, text]:
+                self.state["held"] = [word, text]
+                self._changed()
+
+    def restarted(self, note: str) -> None:
+        """What a restart told the change about this job. It stands here too, below anything said before."""
+        with self.cond:
+            if self.ended is None:
+                self.end("interrupted", note=note)
+            elif self.state["note"] != note:
+                self.state["note"] = note
                 self._changed()
 
     def step(self, text: str) -> None:
@@ -92,15 +113,23 @@ class JobPage:
                 i.update(state="running", run=rid, at=self.hub.clock())
                 self._changed()
 
-    def settle(self, inv: str, state: str, reasons: list[str] = (), run: str | None = None) -> None:
-        """How it ended for one inventory. The first word stands."""
+    def settle(self, inv: str, state: str, reasons: list[str] = (), run: str | None = None,
+               verdict: str | None = None) -> None:
+        """How it ended for one inventory. The first word stands. `verdict`: in place of the record's."""
         with self.cond:
             i = self._inv(inv)
             if i is not None and i["state"] in OPEN:
-                i.update(state=state, reasons=list(reasons))
-                if run:
-                    i.update(run=run, verdict=self.hub.store.verdict(run) or "")
+                i.update(state=state, reasons=list(reasons), run=run,
+                         verdict=verdict if verdict is not None else self._verdict(run) or "")
                 self._changed()
+
+    def _verdict(self, run: str | None) -> str | None:
+        """A record's verdict; None without a record; "" if that can't be told now (its link still answers)."""
+        try:
+            return self.hub.store.verdict(run) if run else None
+        except Exception:  # noqa: BLE001 - the page's own state still has to change
+            log.exception("job page %s: no verdict for run %s", self.id, run)
+            return ""
 
     def tell(self, reason: str) -> None:
         """What the change is told, saved before it is posted: a kill right after doesn't lose it."""
@@ -109,19 +138,20 @@ class JobPage:
                 self.state["reason"] = reason
                 self._changed()
 
-    def end(self, outcome: str, reason: str = "") -> None:
-        """The job is over. A page that a restart closed takes the job's real end, if ferry learns it."""
+    def end(self, outcome: str, reason: str = "", note: str = "") -> None:
+        """The job is over. The first end stands. `reason` counts where the change was told nothing before;
+        `note` is what a restart added."""
         with self.cond:
-            if self.ended is not None and self.state.get("outcome") != "interrupted":
+            if self.ended is not None:
                 return
             for i in self.state["invs"]:
-                if i["run"] and i["state"] in ("running", "cut"):  # cut off, or ended before it was settled
-                    verdict = self.hub.store.verdict(i["run"])
+                if i["run"] and i["state"] == "running":  # cut off, or ended before it was settled
+                    verdict = self._verdict(i["run"])
                     i.update(state="cut" if verdict is None else "record", verdict=verdict or "")
                 elif i["state"] == "waiting" and len(self.state["invs"]) > 1:
-                    i["state"] = "notrun"
-            told = self.state["reason"] if self.ended is None else ""
-            self.state.update(ended=self.hub.clock(), outcome=outcome, reason=told or reason)
+                    i["state"] = "lost" if self.late else "notrun"  # an earlier process may have got further
+            self.state.update(ended=self.hub.clock(), outcome=outcome, reason=self.state["reason"] or reason,
+                              note=note, held=None, late=self.late)
             self._changed()
 
     # -- what it shows --
@@ -136,12 +166,13 @@ class JobPage:
         """The run whose page is this job's page now: its only inventory's, live or recorded. None while
         there is no run, for several inventories, and when the job has more to say than the record."""
         with self.cond:
-            if len(self.state["invs"]) != 1:
+            if len(self.state["invs"]) != 1 or self.state["held"] or self.state["note"]:
                 return None
             [i] = self.state["invs"]
             if i["state"] == "running":
-                run = self.hub.get(i["run"])
-                return i["run"] if run is not None and (run.ended is None or run.sealed is not None) else None
+                # An apply's record is stored before what it leaves for later: if that fails, the page says so.
+                run, plan = self.hub.get(i["run"]), self.state["action"] == "plan"
+                return i["run"] if run is not None and (run.ended is None or plan and run.sealed is not None) else None
             return i["run"] if i["state"] == "record" and self.state.get("outcome") in (None, "ok", "failed") else None
 
     def frame(self, last: int) -> tuple[int, bytes, bool]:
@@ -169,8 +200,10 @@ def _new_inv(name: str) -> dict:
 
 
 def new_state(meta: dict, now: float) -> dict:
-    """`meta`: job (its number), action, repo, change, sha, user, inventory, limit, tags, skip_tags."""
-    return {**meta, "opened": now, "started": None, "ended": None, "outcome": None, "reason": "", "steps": [],
+    """`meta`: job (its number), row (when its row was opened), action, repo, change, sha, user, inventory,
+    limit, tags, skip_tags."""
+    return {"job": None, "row": None, **meta, "opened": now, "started": None, "ended": None, "outcome": None,
+            "reason": "", "note": "", "held": None, "late": False, "steps": [],
             "invs": [_new_inv(meta["inventory"])] if meta.get("inventory") else []}
 
 
@@ -200,6 +233,11 @@ def _live_run(page: JobPage):
     return None
 
 
+def _finishing(page: JobPage) -> bool:
+    """Ansible is done with an inventory, and its result isn't out yet."""
+    return any(i["state"] == "running" for i in page.state["invs"]) and _live_run(page) is None
+
+
 def _nothing(page: JobPage) -> bool:
     return bool(page.state["invs"]) and all(i["state"] == "nothing" for i in page.state["invs"])
 
@@ -210,11 +248,15 @@ def word(page: JobPage) -> str:
     if s["ended"] is not None:
         if s["outcome"] == "ok" and _nothing(page):
             return f"☑️ Nothing to {s['action']}"
+        if s["outcome"] == "error" and any(i["state"] == "unsaved" for i in s["invs"]):
+            return "⚠️ Not all of it was saved"
         return OUTCOME.get(s["outcome"], "Ended")
+    if s["held"]:
+        return s["held"][0]
     if s["started"] is None:
         return "◌ Waiting"
     live = _live_run(page)
-    return f"▶ {STATE_WORD.get(live[1].state, live[1].state)}" if live else "⚙️ Preparing"
+    return f"▶ {STATE_WORD.get(live[1].state, live[1].state)}" if live else "⏳ Finishing" if _finishing(page) else "⚙️ Preparing"
 
 
 def _what(page: JobPage) -> str:
@@ -237,11 +279,13 @@ def _jobs(n: int) -> str:
 def _now_line(page: JobPage) -> str:
     s = page.state
     if s["ended"] is not None:
+        if s["late"]:  # when it stopped isn't known, only when ferry was back
+            return f"{'started' if s['started'] else 'queued'} {_e(_clock(s['started'] or s['opened']))}"
         if s["started"] is None:
             return "It never started."
-        if s["outcome"] == "interrupted":  # when it stopped isn't known, only when ferry was back
-            return f"started {_e(_clock(s['started']))}"
         return f"took {_e(duration(s['ended'] - s['started']))}"
+    if s["held"]:
+        return _e(s["held"][1])
     if s["started"] is None:
         running, waiting = page.ahead
         if not running + waiting:
@@ -251,13 +295,15 @@ def _now_line(page: JobPage) -> str:
     live = _live_run(page)
     if live:
         return f"{_e(live[0])} runs now"
+    if _finishing(page):
+        return "Ansible is done. ferry posts the result."
     return _e(s["steps"][-1][1]) if s["steps"] else "Starting"
 
 
 def render_bar(page: JobPage, now: float) -> str:
     s = page.state
     since = s["started"] or s["opened"]
-    clock = "" if s["ended"] is not None else f" · <span data-tick=elapsed>{_e(duration(now - since))}</span>"
+    clock = "" if s["ended"] is not None or s["held"] else f" · <span data-tick=elapsed>{_e(duration(now - since))}</span>"
     return (f'<div id=bar class=bar data-started="{since:.3f}" data-now="{now:.3f}">'
             f'<div class=l1><strong class=st>{_e(word(page))}</strong> · {_e(_what(page))}{clock}</div>'
             f'<div class=l2>{_now_line(page)}</div></div>')
@@ -269,6 +315,8 @@ def _run_link(page: JobPage, i: dict, text: str) -> str:
 
 def _inv_row(page: JobPage, i: dict) -> str:
     from .audit import _inline_md
+    if page.state["held"] and i["state"] in OPEN:
+        return "<td>◌ not known yet</td><td></td>"
     if i["state"] == "running":
         run = page.hub.get(i["run"])
         live = run is not None and run.ended is None
@@ -277,31 +325,32 @@ def _inv_row(page: JobPage, i: dict) -> str:
     if i["state"] == "record":
         return f"<td>{_inline_md(i['verdict'])}</td><td>{_run_link(page, i, 'record')}</td>"
     why = "".join(f"<li>{_md(r)}</li>" for r in i["reasons"])
-    return f"<td>{_e(INV_WORD.get(i['state'], i['state']))}{f'<ul>{why}</ul>' if why else ''}</td><td></td>"
+    what = _inline_md(i["verdict"]) if i["verdict"] else _e(INV_WORD.get(i["state"], i["state"]))
+    link = _run_link(page, i, "record") if i["state"] == "unsaved" and i["run"] else ""
+    return f"<td>{what}{f'<ul>{why}</ul>' if why else ''}</td><td>{link}</td>"
 
 
 def render_body(page: JobPage) -> str:
     """What stands under the bar: the reason it ended, the inventories, the steps so far."""
     s = page.state
     parts = ["<div id=job>"]
-    if s["reason"]:
-        parts.append(f"<div class=card>{_md(s['reason'])}</div>")
+    parts += [f"<div class=card>{_md(text)}</div>" for text in (s["reason"], s["note"]) if text]
     if len(s["invs"]) == 1:
         [i] = s["invs"]
         if i["reasons"]:
             parts.append("<div class=card><ul>" + "".join(f"<li>{_md(r)}</li>" for r in i["reasons"]) + "</ul></div>")
-        if i["state"] == "record":
+        if i["run"] and i["state"] in ("record", "unsaved"):
             parts.append(f"<p>{_run_link(page, i, 'The record of its run')}</p>")
     elif s["invs"]:
         parts.append("<h2 id=inventories>Inventories</h2><table><tr><th>inventory</th><th>state</th><th>run</th></tr>"
                      + "".join(f"<tr><td>{_e(i['name'])}</td>{_inv_row(page, i)}</tr>" for i in s["invs"]) + "</table>")
     if s["steps"]:
         last = len(s["steps"]) - 1
-        now = s["ended"] is None and _live_run(page) is None
+        now = s["ended"] is None and not s["held"] and _live_run(page) is None and not _finishing(page)
         parts.append("<h2 id=steps>Steps</h2><ul style=\"list-style:none;padding:0\">" + "".join(
             f"<li>{'▶' if now and n == last else '·'} {_e(_clock(at))} {_e(text)}</li>"
             for n, (at, text) in enumerate(s["steps"])) + "</ul>")
-    elif s["ended"] is None:
+    elif s["ended"] is None and not s["held"]:
         parts.append("<p>Nothing has run yet. This page moves on by itself.</p>")
     parts.append("</div>")
     return "".join(parts)

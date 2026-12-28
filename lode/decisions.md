@@ -607,13 +607,24 @@ and `JobPage.target` leads to the run while the job has one inventory, live or r
   own address again and swaps `#main`, as the seal does. One renderer for each page, one address for each record.
 - **State is one JSON row** (`live_jobs`), rewritten at every step, in the audit database: the page has to answer
   after a restart, and the state file's job rows are pruned and their numbers start again when it is lost. A
-  row is found by number *and* action, change and commit. It is outside every hash, like `live_runs`.
+  row is found by number *and* the time the job's row was opened, action, change and commit. It is outside
+  every hash, like `live_runs`.
 - **The page is stored before its link is posted.** Not stored: no link, and the job runs as it would without.
   A page error never stops a job (`Service._page`).
 - **Its reason is the comment's text,** redacted again and saved before the comment is posted (`tell`), so the
   page never says more than the change does, and a kill in between doesn't lose it.
+- **After a restart it ends when the change has been told, with the same words** (`_recover_job`, `restarted`).
+  Until then it is held open (`hold`) and says that the comment may be out of date: "Interrupted" on the page beside
+  "running" on the change would make a reader choose. The first end stands; a later try at closing the row
+  changes nothing.
+- **`_recover_pages` closes what is left:** a page whose job's row is closed lost only its own end, so it takes the
+  row's result and points to the comment. A row counts only if it isn't older than the page and no newer page has
+  its number: an older copy of the state file must not close a newer job's page.
+- **The link waits for an apply's `ran()`** (#194): the record is stored before ferry knows whether it can save the
+  rest. For an apply that couldn't, the page and its status stay on the job, since the record alone reads as success.
 - **The stream sends the whole small page at every change,** not patches from a log: the last state is all a
-  late viewer needs. Same caps, same slot handling as a run's stream.
+  late viewer needs. Same caps, same slot handling as a run's stream. Its version starts at the clock's seconds in a
+  page taken over from an earlier process, so a browser that reconnects is never ahead of it.
 - **Edits per job are unchanged:** the link is in the text of edits that were made anyway.
 
 ## In-flight plans (#136)
@@ -688,3 +699,58 @@ Keep the finished-history contract of #90: the local lab polls the newest result
 history is bounded, writes are best effort and scheduled work need not have an ack.
 Report only id, action, state and the state transition time. Return null rather than
 claiming idle on standby or blocking a history reader behind a forge request.
+
+## A restart believes the change, not the job row (#194)
+The row is written after the comment, so an unfinished row can't tell "died in the run" from "died after
+posting". The posted result is the one durable, signed record of what happened, so `recover_acks` reads it.
+A result's marker carries `job` (the row's id) and, on the job's last result, `end` (one of
+`metrics.RESULTS`), plus `not_run`/`stopped_by` when an apply stopped before some inventories. All are under
+the MAC. `at` must not be older than the row: ids start again when the state file is lost. Commit, action
+and inventory must match too.
+
+- **Why in the marker, and not a "result posted" column:** the column has the same gap one step later, and
+  the comment is what people act on. The row format stays that of 0.18.2, which ignores the extra keys.
+- **Only an ack in the state queued or running is ever edited.** Anything else in its place stays, trusted or
+  not: a new comment below says what ferry can't confirm. Writing over it could destroy a genuine refusal.
+- **Unreadable is not "nothing there".** The row stays unfinished, and the worker asks again between jobs, so
+  never beside one. By then a newer result may be out: for each inventory it touches, the `not_run` ones too,
+  recovery writes a status or "not run" only if nothing newer is known (`_newer`): no newer signed plan, apply
+  or unlock, no later job in the history (a refusal is signed by nothing), and none that waits or runs. The
+  look and the write happen under `_enqueue_mutex`, so no job can be queued in between.
+- **A row closes only once the change was told.** If the code host can't take the comment now, the row stays
+  open for the next try; a 4xx (locked, gone) is an answer, and closes it. On a stop, too, only a job whose
+  ack took the news is closed. A job that ended while the file couldn't be written is kept in memory
+  (`_unclosed`) and closed with the next job, or a minute later.
+- **Bookkeeping before the post.** `Engine.apply(ran=...)` saves deferred hosts and the applied commit before
+  the comment. A marker holds no per-host states, so these couldn't all be rebuilt from it afterwards. The
+  applied commit goes last: catch-up runs only from a commit it finds there. If a save fails, the marker gets
+  `unsaved` (the hosts catch-up may miss) and `end` is `error`, while `ok` still says how Ansible ended. The
+  apply counts as not done: failing status, next inventory not started. The way out is the same apply
+  again, which saves the same hosts. Retrying the save later instead would need them kept somewhere until
+  then, and there is nowhere but the file that just failed.
+- **A deferred host is not "unchanged"**: only an apply notes it for catch-up, so `auto_pass_unchanged`
+  doesn't pass such a plan.
+- **Results of 0.18.2 and earlier** name no job. They count only on the job's own ack, and end the job only
+  if it named one inventory or `ferry.yaml` has one.
+- **Not covered:** a refusal and "nothing to apply" carry no marker, so their jobs are recorded as `error`;
+  statuses of inventories without a result stay as the kill left them.
+
+## No run without its row (#197)
+"Nothing ran" after a restart is only as true as the last write. So `_start_ack` saves `running` first, and
+a failure ends the job before statuses, checkout, locks or credentials: there is nothing to give back but
+the queue place, and the change's lock from its plan stays, as after any refused apply. A row that couldn't
+be written when the job was queued is written then.
+
+**Saving and telling are separate.** An automatic plan into a branch that isn't in the last `ferry.yaml` a job
+read gets no ack, because ferry may not handle that branch. `_plan_or_apply` saves it as soon as `ferry.yaml`
+says it does, before the change is checked out (`Job.saved`). A change ferry doesn't handle gets no row up
+front and no comment, whatever the file does.
+
+**An UPDATE that changes no row is a failed save.** `update_job` raises then. Unfinished rows are never
+pruned; `FERRY_JOB_HISTORY` bounds the finished ones.
+
+**Plans too.** Check mode is not "nothing": tasks with `check_mode: false`, lookups and plugins run for real
+with root SSH access, so "Nothing ran" would be false for them as well. It costs little, because a plan that
+reaches a host needs the inventory lock, which is in the same file. `/ferry unlock` goes on: it runs nothing
+against hosts, and its signed comment tells a restart what it did. Scheduled drift and catch-up have no row
+to be wrong about: a restart claims nothing about them.
