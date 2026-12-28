@@ -86,3 +86,10 @@ def test_each_project_field_changes_digest(tmp_path):
 def test_method_names_are_not_configuration_keys(tmp_path):
     with pytest.raises(ValueError, match="unknown key"):
         load(tmp_path, projects=[])
+
+
+@pytest.mark.parametrize('values,expected', [({}, '383648bf3eede255'),
+                                           ({'playbook': 'main.yml'}, '707d75cbaa487513')])
+def test_legacy_digest_matches_0182_code(tmp_path, values, expected):
+    # Computed by 0.18.2's config.load(...).digest() for these exact configurations.
+    assert load(tmp_path, **values).digest() == expected

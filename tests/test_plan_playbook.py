@@ -655,3 +655,91 @@ def test_push_dropping_project_never_greens_old_head(side, monkeypatch):
     side.say('/ferry apply')
     side.one()
     assert not any(state == 'success' for state, _ in states(posted, 'ferry/apply: homelab'))
+
+
+def test_unused_role_omission_explains_why_no_project_runs(side):
+    files(side, 'roles/unreferenced/tasks/main.yml')
+    side.say('/ferry plan')
+    assert side.one()['ok']
+    assert not side.runner.requests
+    body = '\n'.join(n['body'] for n in side.said)
+    assert 'unreferenced' in body and 'not used' in body
+
+
+def test_failed_apply_visibly_names_not_run_projects(side):
+    affected_both(side)
+    side.say('/ferry plan')
+    assert side.one()['ok']
+    approve(side)
+    side.runner.queue = [failed_run(), clean_run()]
+    before = len(side.said)
+    side.say('/ferry apply')
+    assert not side.one()['ok']
+    assert any('users' in n['body'] and 'not run' in n['body'] for n in side.said[before:])
+
+
+def test_selected_clean_plan_does_not_green_failed_sibling(side):
+    affected_both(side)
+    posted = record(side)
+    side.runner.queue = [failed_run(), clean_run(), clean_run(), clean_run()]
+    side.say('/ferry plan')
+    assert not side.one()['ok']
+    side.say('/ferry plan -p users')
+    assert side.one()['ok']
+    assert states(posted, 'ferry/plan: homelab')[-1][0] != 'success'
+    side.say('/ferry plan -p site')
+    assert side.one()['ok']
+    assert states(posted, 'ferry/plan: homelab')[-1][0] == 'success'
+
+
+def test_project_added_only_on_change_is_named_but_never_run(side):
+    import yaml
+    path = side.repo / 'ferry.yaml'
+    cfg = yaml.safe_load(path.read_text())
+    cfg['playbooks'].append({'name': 'new-project', 'path': 'new.yml'})
+    path.write_text(yaml.safe_dump(cfg))
+    (side.repo / 'new.yml').write_text('- hosts: all\n')
+    from test_service import git
+    git(side.repo, 'add', 'ferry.yaml', 'new.yml')
+    files(side, 'ferry.yaml', 'new.yml')
+    side.force_push()
+    assert side.one()['ok']
+    assert all(r.playbook != 'new.yml' for r in side.runner.requests)
+    body = '\n'.join(n['body'] for n in side.said)
+    assert 'new-project' in body and 'not planned' in body and 'default branch' in body
+
+
+def test_0182_single_playbook_plan_still_applies(tmp_path):
+    (tmp_path / 'site.yml').write_text('- hosts: all\n  tasks: [{debug: {msg: example}}]\n')
+    cfg = config.Config()
+    vcs, locks = FakeVCS(), MemoryLocks()
+    vcs.developers.update({'operator', 'reviewer'})
+    vcs.add_cr(1, SHA, author='author', files=['site.yml'])
+    vcs.approvals[1] = ['reviewer']
+    eng = Engine(cfg, tmp_path, FakeRunner(plan_run(), plan_run()), vcs, locks, clock=lambda: NOW)
+    assert eng.plan(1, SHA, 'operator').ok
+    plan = eng.latest_plan(1, 'default')
+    # Exact digest produced by 0.18.2's Config().digest(), not this version's implementation.
+    plan['config'] = '383648bf3eede255'
+    vcs.post_note(1, render.marker('plan', plan))
+    assert eng.apply(1, SHA, 'operator').ok
+
+
+def test_first_named_configuration_is_reported_without_trusting_it(kind, repo, tmp_path):
+    import yaml
+    from test_service import git
+    path = repo / 'ferry.yaml'
+    cfg = yaml.safe_load(path.read_text())
+    cfg.pop('playbooks')
+    cfg['playbook'] = 'site.yml'
+    path.write_text(yaml.safe_dump(cfg))
+    side = Side(kind, repo, tmp_path, runs=[clean_run() for _ in range(4)])
+    cfg.pop('playbook')
+    cfg['playbooks'] = [{'name': 'new-project', 'path': 'users.yml'}]
+    path.write_text(yaml.safe_dump(cfg))
+    git(repo, 'add', 'ferry.yaml')
+    files(side, 'ferry.yaml')
+    side.force_push()
+    assert side.one()['ok']
+    assert all(r.playbook == 'site.yml' for r in side.runner.requests)
+    assert any('new-project' in n['body'] and 'not planned' in n['body'] for n in side.said)

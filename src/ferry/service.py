@@ -1579,6 +1579,9 @@ class Service:
                 if job.playbook is not None and job.inventory is None:
                     if job.playbook not in [p.name for p in cfg.projects(inv)]:
                         continue
+                if job.action == "plan":
+                    for notice in pre.project_notices(job.pr, inv, files):
+                        self._post_result(job, job.pr, pre.red.text(notice))
                 targets = pre.project_targets(job.pr, inv, job.playbook, autoplan=job.action == "plan", files=files)
                 if job.action == "apply" and job.playbook is None:
                     affected = targets
@@ -1622,6 +1625,13 @@ class Service:
             return done
 
         all_pairs = list(pairs)
+
+        def report_not_run(pending, reason):
+            for pending_inv, pending_name in pending:
+                notice = (f"Project {render.inline(pending_inv)}/{render.inline(pending_name)} not run: "
+                          f"{reason}.")
+                self._post_result(job, job.pr, pre.red.text(notice))
+
         if job.action == "apply" and job.inventory is None and job.playbook is None:
             for inv, name in pairs:
                 plan = pre.latest_plan(job.pr, inv, name)
@@ -1636,6 +1646,7 @@ class Service:
                 out = pre.apply_precheck(job.pr, job.sha, job.user, inv, playbook=name)
                 if out is not None:
                     self._refused_status(job.sha, inv, out.reasons)
+                    report_not_run([pair for pair in pairs if pair != (inv, name)], "another project failed prechecks")
                     return {"ok": False, "inventories": {inv: {"ok": False, "reasons": out.reasons}}}
                 plans[inv, name] = plan
             for inv, name in pairs:
@@ -1674,8 +1685,10 @@ class Service:
                         if out is not None or eng.latest_plan(job.pr, inv, name) != plans[inv, name]:
                             reasons = out.reasons if out else ["latest plan changed since the apply precheck"]
                             self._refused_status(job.sha, inv, reasons)
+                            report_not_run([pair for pair in pairs if pair != (inv, name)],
+                                           "another project's apply precheck failed")
                             return {"ok": False, "reasons": reasons}
-                for inv, name in pairs:
+                for index, (inv, name) in enumerate(pairs):
                     if job.action == "plan":
                         out = eng.plan(job.pr, job.sha, job.user, inv, limit=job.limit,
                                        tags=job.tags, skip_tags=job.skip_tags,
@@ -1693,6 +1706,7 @@ class Service:
                         failed_inventories.add(inv)
                     update_gate(eng, inv)
                     if not out.ok and job.action == "apply":
+                        report_not_run(pairs[index + 1:], f"{render.inline(inv)}/{render.inline(name)} failed")
                         break
         if job.action == "plan":
             for inv in invs:
@@ -1707,8 +1721,10 @@ class Service:
                   for inv in invs}
         for inv in invs:
             if job.action == "plan":
-                self._status(job.sha, "plan", inv, "success" if result[inv]["ok"] else "failure",
-                             "affected automatic playbooks planned" if result[inv]["ok"] else "plan failed")
+                clean, missing = pre.project_plan_gate(job.pr, job.sha, inv, files=files)
+                clean = clean and inv not in failed_inventories
+                self._status(job.sha, "plan", inv, "success" if clean else "failure",
+                             "affected automatic playbooks planned" if clean else "missing or failed: " + ", ".join(missing))
         return {"ok": all(v["ok"] for v in result.values()), "inventories": result,
                 "complete": all(gates.values())}
 

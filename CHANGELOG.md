@@ -15,15 +15,43 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   `ferry/apply: <inventory>` gate closed until applied or qualifying as nothing to apply.
   Replanning one project retains sibling plans, and shared inventory locks survive apply.
   Drift still checks only the first project; named projects are not deferred-host/catch-up tracked.
-  Legacy `playbook`-only configuration is unchanged. **Re-plan open changes after upgrading:**
-  the schema changes the effective config digest. Use `playbooks` or `playbook`, not both; entries
-  in `playbooks` must be mappings rather than path strings.
+  Legacy `playbook`-only configuration keeps the 0.18.2 config digest, so this feature alone does
+  not invalidate its plans. Switching to or changing named-project configuration requires a new
+  plan. Use `playbooks` or `playbook`, not both; entries in `playbooks` must be mappings rather
+  than path strings.
 
 ### Fixed
 
-- **No-host replans retain locks after an apply** (#191): an inventory remains locked until the
-  change closes, merges or explicitly unlocks after any apply has run, including a failed apply.
-  A sibling project or a later no-host push cannot free hosts already changed by the open change.
+- **Imported playbooks with `..` paths target their own plays' hosts** (#191): import paths are
+  normalized before matching changed files, including in legacy single-playbook mode. This is an
+  exception to unchanged legacy behavior: a changed imported playbook reached through `..` no
+  longer widens the plan to every host. Re-plan affected open changes before applying them.
+- **Unresolved imports no longer hide changes from sibling projects** (#191): ferry disables
+  foreign-playbook file exclusion if any configured import graph, including the current project's,
+  contains a templated, missing or outside-repository path. Such files can widen scope rather than
+  being omitted as another project's files.
+- **Named projects with deferred hosts keep the inventory merge gate closed** (#191): skipped
+  or deferred hosts reported by apply keep that project/inventory incomplete across pushes and
+  replans. Clear it with a full successful nondeferred apply, or a full nondeferred plan qualifying
+  as nothing to apply. Full means no user `--limit`, `--tags` or `--skip-tags`; change-derived scope
+  still counts as full. If the plan deferred hosts, make a new plan once they are free; if they
+  deferred during apply, apply it again once they are free, or plan it again, before merging.
+  Named projects have no catch-up.
+- **Inventory statuses include sibling projects and head changes** (#191): the plan status includes
+  failed current-head sibling plans, including manual projects. The apply gate uses the batch's
+  starting changed-file list and cannot succeed if the head has moved; re-plan the newest head.
+- **Planning continues after a project fails** (#191): later selected projects still get plans,
+  and the CLI exits nonzero if any project failed. Apply still stops on failure and reports later
+  projects as not run. Plan notices also identify unused roles and, under `ferry serve`, projects
+  absent from the trusted default-branch configuration that cannot yet be planned.
+- **Explicit CI project selection survives automatic pipelines** (#191): `ferry plan -p NAME`
+  keeps its selection in `push` and `merge_request_event` pipelines; only the `FERRY_PLAYBOOK`
+  environment default is ignored there. Task-tag selector behavior is unchanged.
+- **No-host replans release only unused inventory locks** (#191): service and CI plan batches
+  retain the lock after any apply or signed apply-start record, including a failed or interrupted
+  apply, and while a sibling has a current nonempty plan. Otherwise a no-host batch can release
+  its change's unused lock. After an apply starts, the lock remains until the change closes,
+  merges or explicitly unlocks.
 
 ## [0.18.2] - 2026-12-28
 

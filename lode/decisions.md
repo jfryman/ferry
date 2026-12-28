@@ -673,7 +673,8 @@ claiming idle on standby or blocking a history reader behind a forge request.
 `playbooks` replaces the legacy `playbook` with ordered mappings containing `name`, `path`, optional
 `inventory` and `autoplan` (default true). Under `serve` this is trusted default-branch configuration;
 playbook content still comes from the change. The command selector `-p` / `--playbook` is a project
-name on both plan and apply. Repositories with only `playbook` keep their single-playbook behavior.
+name on both plan and apply. Repositories with only `playbook` retain the 0.18.2 digest. Import-path
+normalization also applies there: a changed `..` import now targets its own plays' hosts, not all hosts.
 
 Bare and automatic plans discover affected automatic projects, compute each scope independently,
 and produce one signed marker per inventory/project. Replanning one retains siblings' markers.
@@ -689,8 +690,9 @@ A durable signed apply-start record invalidates prior completion before the runn
 stored in an editable ack, and only a later clean result reopens that project's gate.
 
 Scope adds one named-project rule: a file in another configured playbook's `import_playbook`
-graph does not widen this project's scope unless it is also in this project's graph. Role,
-host-variable, group-variable and unknown-file rules are unchanged. An unknown file outside
+graph does not widen this project's scope unless it is also in this project's graph. Exclusion requires
+every configured graph, including the current one, to resolve without templated, missing or
+outside-repository imports. Role, host-variable, group-variable and unknown-file rules are unchanged. An unknown file outside
 every configured playbook's import graph means every host.
 A play that reads another role’s files by path is not planned when only those files change.
 
@@ -703,7 +705,20 @@ working lock. Close, merge and explicit unlock retain their existing release sem
 Drift uses only the first project's path, or the legacy default when no named projects exist.
 Named projects are not added to deferred-host/catch-up tracking, including the first project:
 catch-up executes the default playbook and cannot safely substitute it for a named project's code.
+For each named project/inventory, an apply reporting skipped or deferred hosts leaves completion
+incomplete. This state is derived from existing trusted signed plan/apply markers across all heads
+of the change; it needs no new marker field or per-host tracking. Pushes, new plans, narrowed plans
+and narrowed applies do not clear it. Only a full successful apply with no skipped or deferred hosts,
+or a full nondeferred plan qualifying as nothing to apply under the existing no-host/noop or
+`auto_pass_unchanged` rules, clears it. Full means no user `--limit`, `--tags` or `--skip-tags` on the
+plan or apply; a scope-derived limit counts as full. Explicit-limit completion without an earlier
+deferral is unchanged.
+Comments name the hosts to revisit before merging. A plan-time deferral excludes them from its
+apply limit, so recovery needs a new full plan once they are free, then apply if needed. A deferral
+during apply permits a full retry that rechecks live host state: apply it again once they are free,
+or plan it again. Both paths require no user host or task selectors and add no catch-up.
 Pending legacy rows are retired without execution after migration to named projects, since their
-records have no playbook identity. The legacy-only catch-up workflow remains unchanged. The schema changes the effective configuration
-digest, requiring fresh plans on upgrade. See [operator concepts](../docs/concepts.md#named-playbook-projects)
+records have no playbook identity. The legacy-only catch-up workflow remains unchanged. Switching to
+or changing named-project configuration changes the digest and requires fresh plans; empty
+`playbooks` is omitted from the digest for legacy compatibility. See [operator concepts](../docs/concepts.md#named-playbook-projects)
 and [configuration](../docs/configuration.md#named-projects).

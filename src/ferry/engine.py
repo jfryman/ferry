@@ -478,6 +478,48 @@ class Engine:
             return False, ["head changed; re-plan the newest head"]
         return not missing, missing
 
+    def project_plan_gate(self, cr_id: int, sha: str, inventory: str,
+                          files: list[str] | None = None) -> tuple[bool, list[str]]:
+        """Automatic projects need clean current plans; a failed current manual plan also counts."""
+        missing = []
+        for identity in self.project_targets(cr_id, inventory, files=files):
+            project = next(p for p in self.cfg.projects(inventory) if p.name == identity)
+            plan = self.latest_plan(cr_id, inventory, identity)
+            if not project.autoplan and (not plan or plan.get("sha") != sha):
+                continue
+            if not (plan and plan.get("sha") == sha and plan.get("config") == self.cfg.digest()
+                    and plan.get("clean")):
+                missing.append(identity)
+        return not missing, missing
+
+    def project_notices(self, cr_id: int, inventory: str, files: list[str]) -> list[str]:
+        """Explain omissions without promoting change-side configuration into trusted projects."""
+        scopes = [self.scope_for(files, inventory, p.name) for p in self.cfg.projects(inventory)]
+        unused = [{name for name, reason in sc.reasons if "not used by any play" in reason} for sc in scopes]
+        notices = [f"Not planned on {render.inline(inventory)}: {render.inline(name)}; "
+                   "its role is not used by any listed project on this inventory."
+                   for name in sorted(set.intersection(*unused))] if unused else []
+        if self.config_from_default_branch:
+            from . import config as config_mod
+            try:
+                head = config_mod.load(self.repo / self.CONFIG_FILE)
+            except Exception:  # an invalid change-side config grants no project execution
+                return notices
+            trusted = {p.name for p in self.cfg.projects()}
+            for project in head.projects():
+                if project.name is not None and project.name not in trusted:
+                    notices.append(f"Project {render.inline(project.name)} is not planned: it is absent from "
+                                   "the default branch configuration. Merge its configuration before planning it.")
+        return notices
+
+    def release_unused_lock(self, cr_id: int, sha: str, inventory: str) -> None:
+        """A no-host plan gives back only this change's lock, never an apply's or a sibling's."""
+        if self.locks is None or self._has_applied(cr_id, inventory):
+            return
+        current = [self.latest_plan(cr_id, inventory, p.name) for p in self.cfg.projects(inventory)]
+        if not any(plan and plan.get("sha") == sha and not matched_no_hosts(plan) for plan in current):
+            self.locks.release(inventory, cr_id)
+
     # ---- commands ------------------------------------------------------------------------------
 
     def policy_check(self) -> list[str]:
@@ -520,6 +562,9 @@ class Engine:
             return self._refuse("plan", cr_id, inv.name, sha, ["policy check failed:"] + violations)
         with tracing.span("ferry.scope", {"ferry.inventory": inv.name}) as scope_span:
             files = self.vcs.changed_files(cr_id)
+            if not self.cfg.playbooks and self.config_from_default_branch:
+                for notice in self.project_notices(cr_id, inv.name, files):
+                    self._post(cr_id, self.red.text(notice))
             sc = self.scope_for(files, inv.name, playbook)
             behind, behind_why = self.divergence(cr)
             warnings = [behind_why + "; ferry will refuse to apply it until then"] if behind_why else []
@@ -609,15 +654,6 @@ class Engine:
                                    **self._report("plan", cr, inv.name, sha, sc, run, user, meta, live=live))
         self._post(cr_id, body)
         return Outcome(run.clean, "plan", run=run, note_body=body, extra=meta)
-
-    def release_unused_lock(self, cr_id: int, sha: str, inventory: str) -> None:
-        """A no-host plan gives back only this change's lock, never an apply's or a sibling's."""
-        if self.locks is None or self._has_applied(cr_id, inventory):
-            return
-        current = [self.latest_plan(cr_id, inventory, p.name) for p in self.cfg.projects(inventory)]
-        if not any(plan and plan.get("sha") == sha and not matched_no_hosts(plan) for plan in current):
-            self.locks.release(inventory, cr_id)
-
 
     def _noop_plan(self, cr_id: int, inventory: str, sha: str, sc, meta: dict, warnings: list[str]) -> Outcome:
         meta["clean"] = True

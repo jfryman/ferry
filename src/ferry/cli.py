@@ -698,6 +698,10 @@ def _run_projects(eng, args, mr: int, sha: str, user: str):
         return Outcome(False, args.cmd, reasons=[str(error)])
 
     outcomes = []
+    if args.cmd == "plan":
+        for inventory in targets:
+            for notice in eng.project_notices(mr, inventory, files):
+                eng._post(mr, eng.red.text(notice))
     if args.cmd == "apply":
         bare = eng.bare_apply_reason(args.inventory)
         if bare:

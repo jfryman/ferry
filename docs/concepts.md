@@ -131,18 +131,29 @@ Check mode is not a sandbox. A plan runs the change's own playbooks with real SS
 `playbooks` in `ferry.yaml` defines ordered, Atlantis-style projects with a stable `name` and a
 repository-relative `path`. A project may bind to one inventory and may set `autoplan: false`.
 Use the [configuration example](configuration.md#ferryyaml), including the default playbook as a
-project. With only the legacy `playbook` key, the single-playbook workflow is unchanged.
+project. Legacy `playbook`-only configuration keeps the 0.18.2 config digest; adding this feature
+alone does not invalidate those plans. Switching to or changing named-project configuration
+requires a new plan. Import-path normalization also applies in single-playbook mode: a changed
+imported playbook reached through `..` now targets its own plays' hosts, not every host.
 
 - `/ferry plan -p users` (or `--playbook users`) plans that project. `/ferry apply -p users`
   applies only its reviewed plan. Selection uses the name, never an arbitrary path. Without a host
   limit, it covers all hosts in that project's change-derived scope, not just a sample.
 - Bare and automatic plans discover affected projects with `autoplan: true`. Each gets a separate
   signed marker and independently computed scope. Files in another configured playbook's import
-  graph do not widen this project's scope unless they are also in this project's graph. Shared
-  roles and inventory variables can affect several projects.
+  graph do not widen this project's scope unless they are also in this project's graph. This
+  exclusion is disabled if any configured import graph, including the current project's, has a
+  templated, missing or outside-repository path. Shared roles and inventory variables can affect
+  several projects. Planning continues after a project fails; the batch still reports failure
+  (and the CLI exits nonzero). The inventory plan status includes failed current-head sibling
+  plans, including manual projects.
 - Affected projects with `autoplan: false` are named in a notice with commands such as
   `/ferry plan lab -p replica`. They are not silently ignored: the inventory's merge gate stays
   closed until they have been planned and applied, or have a qualifying nothing-to-apply plan.
+- Plan notices identify changed roles unused by any listed project on that inventory. Under
+  `ferry serve`, they also identify projects added by the change but absent from the trusted
+  default-branch configuration; those projects cannot be planned until their configuration is
+  merged into the default branch.
 - Plans are indexed by inventory **and project**. Replanning `users` preserves `site`'s plan;
   apply still verifies each project's SHA, configuration, scope, age and live gates.
 - Bare apply selects every affected `autoplan: true` project, even if its plan is missing or stale.
@@ -159,11 +170,16 @@ project. With only the legacy `playbook` key, the single-playbook workflow is un
   whole-project plan. Replanning a project makes its previous apply insufficient for that new plan.
   Every named apply attempt first posts a durable signed start record. An interrupted retry cannot
   reuse an older success; only a later clean result for the exact current plan reopens the gate.
+  Gate evaluation uses the changed-file list captured at batch start, so later file-list changes
+  cannot hide an affected project. The gate cannot succeed if the change's head has moved.
 - Projects share the inventory lock. It remains held after apply until close, merge or explicit
   unlock; a no-host sibling plan cannot release a lock used by another project's plan or apply.
 - Drift checks only the **first** configured project's path (the legacy default in single-playbook
   mode). Named projects, including that first project, are **not deferred-host/catch-up tracked**;
   a default-playbook catch-up must not execute different code for a named project's deferred hosts.
+  Apply comments name skipped or deferred hosts, which keep that project/inventory incomplete
+  across pushes and replans. See [deferred-host recovery](#deferred-hosts) below
+  for full-run requirements and when an apply retry can complete it.
   Migrating to named projects retires pending legacy catch-ups without running them; plan those hosts explicitly.
 
 ### Selecting tasks in a plan
@@ -346,10 +362,16 @@ ferry maps the files a change touches to the hosts and groups they affect. The r
 
 Scope over-approximates. A play with a complex host pattern (`a:&b`, `!c`, globs, templates)
 widens to every host instead of risking a plan that covers less than the apply.
+Import paths are normalized with `posixpath.normpath` before changed-file matching. In both named
+and legacy single-playbook mode, a changed imported playbook reached through `..` targets that
+playbook's own plays' hosts rather than every host.
+
 For named projects, a file in another configured playbook's `import_playbook` graph does not
-widen this project's scope unless it is also in this project's graph. The role, host-variable,
-group-variable and unknown-file rules above are unchanged. An unknown file outside every
-configured playbook's import graph means every host.
+widen this project's scope unless it is also in this project's graph. This foreign-file exclusion
+is used only when every configured import graph, including the current project's, resolves
+without templated, missing or outside-repository paths. Otherwise exclusion is disabled and the
+ordinary scope rules apply. The role, host-variable, group-variable and unknown-file rules above
+are unchanged. An unknown file outside every configured playbook's import graph means every host.
 
 A play that reads another role’s files by path is not planned when only those files change.
 
@@ -363,8 +385,11 @@ templated pattern), the plan covers every host and says so.
 A change that affects no host gets a plan comment that says so, and applies as a no-op. It takes no
 lock and waits on nobody's: `ferry serve` takes an inventory's lock before credentials only when the
 plan reaches a host there (it resolves play patterns first, which needs no credential). A no-host
-plan gives back a lock its change held from an earlier plan. If a later push reaches hosts, that plan
-takes the lock as usual (#123).
+plan can give back a lock its change held from an earlier plan, but only if no apply or signed
+apply-start record exists for that inventory and no sibling has a current nonempty plan. These
+rules apply to both service and CI plan batches. A failed or interrupted apply therefore keeps
+the lock until close, merge or explicit unlock. If a later push reaches hosts, that plan takes
+the lock as usual (#123).
 
 To see what a set of files maps to:
 
@@ -450,7 +475,23 @@ The contract (the fact's name is `guard.defer_fact`, default `ferry_defer`):
 What ferry does with a deferred host:
 
 Named-project plans and applies report and skip deferred hosts, but do not add them to catch-up
-tracking. The catch-up behavior below applies to the legacy single-playbook workflow only.
+tracking. An apply that reports skipped or deferred hosts keeps that project/inventory incomplete
+and the aggregate inventory merge gate closed, even if the other hosts apply cleanly. This
+incomplete state is derived from trusted signed comments across all heads of the change, not just
+its current head. A push, new plan, narrowed plan or narrowed apply does not clear it.
+
+Clear that state **before merging** with either a full successful apply with no skipped or deferred
+hosts, or a full nondeferred plan that qualifies as nothing to apply under the existing no-host,
+noop or `apply.auto_pass_unchanged` rules. Full means the plan has no user `--limit`, `--tags` or
+`--skip-tags`; any apply must also be unnarrowed. A limit computed from the change's scope still
+counts as full. Without an earlier deferral, explicit-limit completion behavior is unchanged.
+
+The apply comment names the hosts to revisit. If the **plan** deferred them, its apply limit excludes
+them: make a new full plan once they are free, then apply it if needed. If they deferred **during
+apply**, a full retry rechecks live host state: apply it again once they are free, or plan it again.
+Both recovery paths require no user `--limit`, `--tags` or `--skip-tags`.
+
+The catch-up behavior below applies to the legacy single-playbook workflow only.
 
 - **Plan**: the host is listed under "⏳ Deferred" with every reason and the ETA; the plan stays clean.
   The signed plan marker records the deferred hosts and the apply limit (the plan's hosts minus them).

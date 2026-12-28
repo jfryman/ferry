@@ -225,7 +225,10 @@ class Config:
     def digest(self) -> str:
         """Stable hash: a plan made under one config is not valid for an apply under another."""
         # `report` only changes how results are shown (#146): a plan stays valid across it.
-        blob = json.dumps({k: v for k, v in asdict(self).items() if k != "report"}, sort_keys=True).encode()
+        values = {k: v for k, v in asdict(self).items() if k != "report"}
+        if not self.playbooks:
+            values.pop("playbooks")  # preserve digests of legacy single-playbook plans
+        blob = json.dumps(values, sort_keys=True).encode()
         return hashlib.sha256(blob).hexdigest()[:16]
 
 
