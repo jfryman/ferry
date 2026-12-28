@@ -289,6 +289,15 @@ def ack_comment(action: str, inventory: str | None, sha: str, state: str, job_id
     return f"{_ACK_STATE.get(state, '')} {what} {state}{job}" + (f"\n\n{note}" if note else "")
 
 
+_ACK_RE = re.compile("(" + "|".join(_ACK_STATE.values()) + r") \*\*ferry [a-z]+\*\*")
+
+
+def ack_state(body: str) -> str | None:
+    """The state an ack comment shows (a key of _ACK_STATE), or None if the comment isn't an ack (any more)."""
+    m = _ACK_RE.match(body or "")
+    return next(s for s, icon in _ACK_STATE.items() if icon == m.group(1)) if m else None
+
+
 HELP = """### ferry commands
 
 - `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN] [--tags LIST] [--skip-tags LIST]`: check-mode run of this change (needs
@@ -310,9 +319,10 @@ def help_comment(bad: str | None = None) -> str:
     return f"ferry didn't understand that command: {inline(bad[:80])}\n\n{HELP}"
 
 
-def unlock_comment(inventory: str, user: str, at: float, key: bytes | None = None) -> str:
+def unlock_comment(inventory: str, user: str, at: float, key: bytes | None = None, stamp: dict | None = None) -> str:
     # inventory and user are command-parsed names ([A-Za-z0-9_.-]) and a code-host login.
     body = (f"### ferry unlock: `{inventory}`\n\n@{inline(user)} released the lock on "
             f"`{inventory}`; another change can plan it now. The plan on this change no "
             f"longer applies: run `/ferry plan` again before `/ferry apply`.")
-    return body + "\n\n" + marker("unlock", {"v": 1, "inventory": inventory, "user": user, "at": at}, key)
+    return body + "\n\n" + marker("unlock", {"v": 1, "inventory": inventory, "user": user, "at": at,
+                                               **(stamp or {})}, key)

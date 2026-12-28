@@ -31,6 +31,8 @@ JOB_FIELDS = ("id", "action", "pr", "sha", "user", "inventory", "result", "start
 # A job opened when it was queued (#89) carries one of these results until it finishes. The jobs array lists
 # finished jobs only; the ack comment's id is stored with the row and never served.
 UNFINISHED = ("queued", "running")
+UNFINISHED_FIELDS = ("id", "action", "pr", "sha", "user", "inventory", "limit", "tags", "skip_tags", "started",
+                     "result", "ack")
 
 
 class MemoryState:
@@ -122,10 +124,9 @@ class MemoryState:
                     row.update({k: v for k, v in fields.items() if k in JOB_FIELDS[1:] or k == "ack"})
 
     def unfinished_jobs(self) -> list[dict]:
-        """Opened jobs that never finished (the service stopped): id, action, pr, sha, inventory,
-        result and ack, oldest first."""
+        """Opened jobs that never finished (the service stopped): UNFINISHED_FIELDS, oldest first."""
         with self._lock:
-            return [{k: j.get(k) for k in ("id", "action", "pr", "sha", "inventory", "result", "ack")}
+            return [{k: j.get(k) for k in UNFINISHED_FIELDS}
                     for j in self._jobs if j.get("result") in UNFINISHED]
 
     def jobs(self, limit: int = 50) -> list[dict]:
@@ -322,11 +323,10 @@ class SQLiteState(MemoryState):
                        [*values, job_id])
 
     def unfinished_jobs(self):
-        keys = ("id", "action", "pr", "sha", "inventory", "result", "ack")
         with closing(self._connect()) as db:
-            rows = db.execute(f"SELECT {', '.join(chr(34) + c + chr(34) for c in keys)} FROM jobs"
+            rows = db.execute(f"SELECT {', '.join(chr(34) + c + chr(34) for c in UNFINISHED_FIELDS)} FROM jobs"
                               " WHERE result IN (?, ?) ORDER BY id", UNFINISHED).fetchall()
-        return [dict(zip(keys, r)) for r in rows]
+        return [dict(zip(UNFINISHED_FIELDS, r)) for r in rows]
 
     def jobs(self, limit=50):
         if limit <= 0:

@@ -4,6 +4,18 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Fixed
+
+- **A restart no longer writes over a result that was already posted** (#194). If ferry was killed between
+  posting a plan's or apply's result and saving it, the next start replaced the comment with "may have
+  stopped part-way", and a plan had to be run again. Now the start reads the change first. A result signed
+  for that job stays, its commit statuses are set, and `/jobs` shows how the job ended. If only some
+  inventories had a result, ferry names them. If the comments can't be read, nothing is changed and ferry
+  tries again every minute.
+- **A kill after an apply no longer loses its deferred hosts** (#194). They, and the commit that was applied,
+  are now saved before the result is posted, so catch-up after the merge still finds them. If an apply by
+  0.18.2 or earlier was cut off there, the next start names the hosts that need a new plan.
+
 ## [0.18.2] - 2026-12-28
 
 One fix. No new setting, and plans made by 0.18.1 stay valid. This upgrade needs a full stop: drain, stop

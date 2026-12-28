@@ -667,3 +667,25 @@ Keep the finished-history contract of #90: the local lab polls the newest result
 history is bounded, writes are best effort and scheduled work need not have an ack.
 Report only id, action, state and the state transition time. Return null rather than
 claiming idle on standby or blocking a history reader behind a forge request.
+
+## A restart believes the change, not the job row (#194)
+The row is written after the comment, so an unfinished row can't tell "died in the run" from "died after
+posting". The posted result is the one durable, signed record of what happened, so `recover_acks` reads it.
+A result's marker carries `job` (the row's id) and, on the job's last result, `end` (one of
+`metrics.RESULTS`), plus `not_run`/`stopped_by` when an apply stopped before some inventories. All are under
+the MAC. `at` must not be older than the row: ids start again when the state file is lost. Commit, action
+and inventory must match too.
+
+- **Why in the marker, and not a "result posted" column:** the column has the same gap one step later, and
+  the comment is what people act on. The row format stays that of 0.18.2, which ignores the extra keys.
+- **Only an ack in the state queued or running is ever edited.** Anything else in its place stays, trusted or
+  not: a new comment below says what ferry can't confirm. Writing over it could destroy a genuine refusal.
+- **Unreadable is not "nothing there".** The row stays unfinished, and the worker asks again between jobs, so
+  never beside one. By then a newer result may be out: a status is set only if no newer signed plan, apply
+  or unlock names that inventory.
+- **Bookkeeping before the post.** `Engine.apply(ran=...)` saves deferred hosts and the applied commit before
+  the comment. A marker holds no per-host states, so these couldn't all be rebuilt from it afterwards.
+- **Results of 0.18.2 and earlier** name no job. They count only on the job's own ack, and end the job only
+  if it named one inventory or `ferry.yaml` has one.
+- **Not covered:** a refusal and "nothing to apply" carry no marker, so their jobs are recorded as `error`;
+  statuses of inventories without a result stay as the kill left them.
