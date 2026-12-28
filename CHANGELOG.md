@@ -6,6 +6,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **A webhook that failed can be redelivered** (#195). If the code host's API failed while ferry checked who
+  may plan, for example, ferry still counted the delivery as seen: a redelivery got "duplicate delivery", and
+  nothing ran. Now it runs, on GitHub and GitLab. A delivery whose job was queued still runs only once. A
+  refused comment stays refused, even if ferry's reply couldn't be posted: comment again to ask again.
 - **A restart no longer writes over a result that was already posted** (#194). If ferry was killed between
   posting a plan's or apply's result and saving it, the next start replaced the comment with "may have
   stopped part-way", and a plan had to be run again. Now the start reads the change first. A result signed
