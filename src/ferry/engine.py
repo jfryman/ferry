@@ -185,6 +185,8 @@ class Engine:
     def _stamp(self, meta: dict, ok: bool) -> None:
         if self.stamp is not None:
             meta.update(self.stamp(meta["inventory"], ok))
+            if "end" in meta and meta.get("unsaved") is not None:
+                meta["end"] = "error"
 
     def _post(self, cr_id: int, body: str) -> None:
         if self.vcs is not None:
@@ -431,9 +433,24 @@ class Engine:
         missing = []
         bot = self.vcs.bot_username()
         markers = []
+        batches = set()
         for note in self.vcs.list_notes(cr_id):
             marker = render.trusted_marker(note.body, self.marker_key) if note.author == bot else None
-            if marker and marker[1].get("inventory") == inventory:
+            if marker:
+                kind, meta = marker
+                job = meta.get("job")
+                if kind == "project_batch":
+                    batches.add(job)
+                elif kind == "apply" and meta.get("projects") and job and job not in batches:
+                    # A result repeats the selection so deletion of the separate batch comment
+                    # cannot revive an older sibling success. Insert its start only once, before
+                    # this batch's first remaining result, never before each sibling result.
+                    batches.add(job)
+                    markers.append(("project_batch", {**meta, "action": "apply"}))
+            if marker and (marker[1].get("inventory") == inventory or
+                           marker[0] == "project_batch" and any(
+                               item.get("inventory") == inventory for item in marker[1].get("projects", [])
+                               if isinstance(item, dict))):
                 markers.append(marker)
         affected = self.project_targets(cr_id, inventory, files=files)
         for project in self.cfg.projects(inventory):
@@ -455,7 +472,7 @@ class Engine:
                         owed = True
                     else:
                         applied_plan = plans.get(data.get("plan_digest"))
-                        if (data.get("ok") and applied_plan and not applied_plan.get("deferred")
+                        if (data.get("ok") and data.get("unsaved") is None and applied_plan and not applied_plan.get("deferred")
                                 and data.get("sha") == applied_plan.get("sha")
                                 and data.get("config") == applied_plan.get("config")
                                 and not any(key in applied_plan for key in ("user_limit", "tags", "skip_tags"))):
@@ -469,12 +486,16 @@ class Engine:
                 for kind, data in markers:
                     if kind == "unlock" or (kind == "apply_start" and self._plan_identity(data) == identity):
                         done = False
+                    elif kind == "project_batch" and data.get("action") == "apply" and any(
+                            item == {"inventory": inventory, "playbook": identity}
+                            for item in data.get("projects", []) if item not in data.get("completed_projects", [])):
+                        done = False
                     elif kind == "plan" and self._plan_identity(data) == identity:
                         done = data == plan and nothing_to_apply(
                             plan, sha, self.cfg.digest(), self.cfg.apply_for(inventory).auto_pass_unchanged
                         ) and not plan.get("deferred")
                     elif kind == "apply" and self._plan_identity(data) == identity:
-                        done = bool(data.get("sha") == sha and data.get("ok")
+                        done = bool(data.get("sha") == sha and data.get("ok") and data.get("unsaved") is None
                                     and data.get("plan_digest") == self._plan_digest(plan)
                                     and data.get("config") == plan.get("config")
                                     and not data.get("skipped_deferred") and not data.get("deferred"))

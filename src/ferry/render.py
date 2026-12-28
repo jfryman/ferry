@@ -12,9 +12,9 @@ from .results import RunResult
 from .sanitize import Redactor
 from .scope import Scope
 
-MARKER_RE = re.compile(r"<!-- ferry:(plan|apply|apply_start|lock|unlock) (\{.*?\}) -->", re.DOTALL)
+MARKER_RE = re.compile(r"<!-- ferry:(plan|apply|apply_start|project_batch|lock|unlock) (\{.*?\}) -->", re.DOTALL)
 # The one marker ferry trusts: the whole last line of a comment (#24).
-LAST_LINE_MARKER_RE = re.compile(r"\A<!-- ferry:(plan|apply|apply_start|lock|unlock) (\{[^\n]*\}) -->\Z")
+LAST_LINE_MARKER_RE = re.compile(r"\A<!-- ferry:(plan|apply|apply_start|project_batch|lock|unlock) (\{[^\n]*\}) -->\Z")
 ICON = {"ok": "✅", "changed": "🟡", "failed": "❌", "unreachable": "📵", "blocked": "⏸️", "deferred": "⏳",
         "excluded": "⏭️"}
 

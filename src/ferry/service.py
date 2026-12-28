@@ -636,7 +636,11 @@ class Service:
             return {"ok": False, "rebased": new[:12], "inventories": {"*": {"ok": False, "reasons": [why]}}}
         return {"ok": False, "skipped": True, "rebased": new[:12], "error": why}
 
-    def _apply_status(self, sha: str, inv: str, out, user: str) -> None:
+    def _apply_status(self, sha: str, inv: str, out, user: str, *, pr: int | None = None,
+                      engine: Engine | None = None) -> None:
+        if engine is not None and engine.cfg.playbooks and pr is not None:
+            self._project_apply_status(engine, pr, sha, inv)
+            return
         extra = (out.extra or {}).get("playbook")
         if out.ok and extra:
             # `ferry/apply` can gate the merge, and it means the default playbook. Fail it, not pending:
@@ -650,6 +654,13 @@ class Service:
             self._status(sha, "apply", inv, "failure", "apply had failures")
         else:
             self._refused_status(sha, inv, out.reasons)
+
+    def _project_apply_status(self, engine: Engine, pr: int, sha: str, inv: str, files=None) -> bool:
+        """A named result never supplies an inventory status by itself, including after restart."""
+        complete, missing = engine.project_gate(pr, sha, inv, files=files)
+        description = "all affected playbooks applied or unchanged" if complete else "not applied: " + ", ".join(missing)
+        self._status(sha, "apply", inv, "success" if complete else "failure", description[:140])
+        return complete
 
     def _refused_status(self, sha: str, inv: str, reasons: list[str]) -> None:
         """A refused apply ends its status, with the comment's reason (#117). Never back to pending:
@@ -1211,6 +1222,10 @@ class Service:
         ack = next((n for n in notes if n.id == job.ack), None)
         shows = render.ack_state(ack.body) if ack else None
         done = self._results_of(job, float(row["started"] or 0), notes)
+        batch = self._project_batch(job, float(row["started"] or 0), notes, done)
+        if batch is not None:
+            self._recover_project_job(job, shows, done, batch, notes)
+            return
         for note, m in done:
             self._recover_statuses(job, m, notes)
         end = self._ended(job, [m for _, m in done])
@@ -1247,6 +1262,84 @@ class Service:
         if job.action == "apply":
             self._say_untracked(job, [m for _, m in done], notes)
         self.state.update_job(job.id, fields)
+
+    def _project_batch(self, job: Job, opened: float, notes: list[Note], done) -> dict | None:
+        """Only signed metadata from this job identifies its selected inventory/project pairs."""
+        for note in notes:
+            kind, meta = render.trusted_marker(note.body, self.marker_key()) or (None, {})
+            if (kind == "project_batch" and meta.get("job") == job.id and meta.get("action") == job.action
+                    and isinstance(meta.get("at"), (float, int)) and meta["at"] >= opened
+                    and job.sha and str(meta.get("sha") or "").startswith(job.sha)):
+                return meta
+        # A signed result carries the same selection if its separate batch comment is unavailable.
+        return next((meta for _, meta in done if meta.get("projects") and meta.get("playbook")), None)
+
+    @staticmethod
+    def _project_pairs(meta: dict, key: str = "projects") -> list[tuple[str, str]]:
+        return [(item["inventory"], item["playbook"]) for item in meta.get(key, [])
+                if isinstance(item, dict) and isinstance(item.get("inventory"), str)
+                and isinstance(item.get("playbook"), str)]
+
+    def _recover_project_job(self, job: Job, shows, done, batch: dict, notes: list[Note]) -> None:
+        """Close a named batch only after accounting for every selected project; never execute it."""
+        expected = self._project_pairs(batch)
+        finished = {(meta.get("inventory"), meta.get("playbook")) for _, meta in done}
+        named = {pair for _, meta in done for pair in self._project_pairs(meta, "not_run_projects")}
+        # Skipped nothing-to-apply pairs are signed together with the batch selection.
+        accounted = finished | named | set(self._project_pairs(batch, "completed_projects"))
+        end = self._ended(job, [meta for _, meta in done]) if set(expected) <= accounted else None
+        for _, meta in done:
+            self._recover_statuses(job, meta, notes)
+        missing = [pair for pair in expected if pair not in finished
+                   and pair not in self._project_pairs(batch, "completed_projects")]
+        reference = {**batch, "at": max([batch["at"], *[meta["at"] for _, meta in done]])}
+        if missing and self.settings.commit_status:
+            # An inventory with no result is still part of this interrupted batch.
+            self._recover_project_statuses(job, reference, notes, batch_wide=True)
+        with self._enqueue_mutex:
+            if missing:
+                pending = [f"{inv}/{name}" for inv, name in missing if not self._newer(job, reference, inv, notes)]
+                if pending:
+                    names = ", ".join(render.inline(name) for name in pending)
+                    self._say_once(job.pr, f"### ferry {job.action}: projects not run to completion\n\n"
+                                   f"{names}: no final result for this job; ferry may have stopped part-way. "
+                                   f"Plan and apply those projects again.", notes)
+        if shows in ("queued", "running"):
+            self._edit_ack(job, self._ack_body(job, "done" if end else "stopped",
+                           "The results are in the comments below." if end else
+                           "ferry restarted before every selected project reported a result; see the comments below."))
+        self.state.update_job(job.id, {"result": end or "error"})
+
+    def _recover_project_statuses(self, job: Job, meta: dict, notes: list[Note], *, batch_wide=False) -> None:
+        """Use current trusted configuration and the change's code, without credentials or a runner."""
+        main, _ = self.workspace.main(self.settings.default_branch)
+        cfg = config_mod.load(main / "ferry.yaml")
+        if not cfg.playbooks:
+            return
+        sha = meta["sha"]
+        checkout = self.workspace.pull_request(job.pr, sha)
+        try:
+            engine = Engine(cfg, checkout, _NoRunner(), self.vcs, self.locks, clock=self.clock,
+                            default_branch=self.settings.default_branch, marker_key=self.marker_key(),
+                            config_from_default_branch=True)
+            invs = ([meta["inventory"]] if not batch_wide and meta.get("inventory") in [inv.name for inv in cfg.inventories]
+                    else list(dict.fromkeys(inv for inv, _ in self._project_pairs(meta))))
+            for inv in invs:
+                with self._enqueue_mutex:
+                    if self._newer(job, meta, inv, notes):
+                        continue
+                    if job.action == "plan":
+                        name = None if batch_wide else meta.get("playbook")
+                        if name:
+                            self._status(sha, "plan", f"{inv}/{name}",
+                                         "success" if meta.get("clean") else "failure", "recovered project result")
+                        complete, missing = engine.project_plan_gate(job.pr, sha, inv)
+                        self._status(sha, "plan", inv, "success" if complete else "failure",
+                                     "affected automatic playbooks planned" if complete else "missing or failed: " + ", ".join(missing))
+                    outcome = Outcome(bool(meta.get("ok")), job.action, extra=meta)
+                    self._apply_status(sha, inv, outcome, str(meta.get("user")), pr=job.pr, engine=engine)
+        finally:
+            self.workspace.discard(checkout)
 
     def _results_of(self, job: Job, opened: float, notes: list[Note]) -> list[tuple[Note, dict]]:
         """The results job got out: signed by this ferry, of its action, commit and inventory, and naming
@@ -1290,6 +1383,9 @@ class Service:
     def _recover_statuses(self, job: Job, m: dict, notes: list[Note]) -> None:
         """The commit statuses a posted result stands for, unless something newer was said since."""
         if not self.settings.commit_status or job.action not in COMMANDS:
+            return
+        if m.get("playbook") and m.get("projects"):
+            self._recover_project_statuses(job, m, notes)
             return
         inv, sha = m["inventory"], m["sha"]
         if job.action == "apply":
@@ -1904,6 +2000,7 @@ class Service:
             return done
 
         all_pairs = list(pairs)
+        selection = [{"inventory": inv, "playbook": name} for inv, name in all_pairs]
 
         def report_not_run(pending, reason):
             for pending_inv, pending_name in pending:
@@ -1954,7 +2051,13 @@ class Service:
                         self._report_not_run(job, reason)
                         return {"ok": False, "reasons": [reason]}
 
+        batch = {"job": job.id, "action": job.action, "sha": job.sha, "at": self.clock(),
+                 "projects": selection,
+                 "completed_projects": [{"inventory": inv, "playbook": name} for inv, name in outcomes]}
         if pairs:
+            # Keep the selection separate from the editable ack, before any host credentials exist.
+            self.vcs.post_note(job.pr, "### ferry: selected projects\n\n" +
+                               render.marker("project_batch", batch, self.marker_key()))
             with job_credentials(self.bao, self.settings.ssh_user) as creds:
                 eng = self._engine(cfg, checkout, {**env, **creds}, job)
                 if job.action == "apply":
@@ -1968,6 +2071,7 @@ class Service:
                                            "another project's apply precheck failed")
                             return {"ok": False, "reasons": reasons}
                 for index, (inv, name) in enumerate(pairs):
+                    eng.stamp = self._project_stamp(job, inv, name, all_pairs, outcomes, batch)
                     if job.action == "plan":
                         out = eng.plan(job.pr, job.sha, job.user, inv, limit=job.limit,
                                        tags=job.tags, skip_tags=job.skip_tags,
@@ -1980,7 +2084,21 @@ class Service:
                                         expected_plan=plans[inv, name], playbook=name)
                         # Named projects are deliberately not catch-up tracked: a default-playbook
                         # catch-up could execute different code on the deferred hosts.
-                    outcomes[inv, name] = {"ok": out.ok, "reasons": out.reasons}
+                    if out.extra.get("job") != job.id:
+                        # Refusals and no-host applies have no run marker on the legacy path.
+                        # A named batch must account for each before a later result ends the job.
+                        meta = {"inventory": inv, "playbook": name, "sha": job.sha, "at": self.clock(),
+                                "clean" if job.action == "plan" else "ok": out.ok, "reasons": out.reasons,
+                                **eng.stamp(inv, out.ok)}
+                        if job.action == "apply" and out.ok:
+                            meta.update(config=plans[inv, name].get("config"),
+                                        plan_digest=eng._plan_digest(plans[inv, name]))
+                        state = "nothing to apply" if out.ok else "not run"
+                        self._post_result(job, job.pr,
+                                          f"### ferry {job.action}: {render.inline(inv)}/{render.inline(name)} {state}\n\n" +
+                                          render.marker(job.action, meta, self.marker_key()))
+                    outcomes[inv, name] = {"ok": out.ok, "reasons": out.reasons,
+                                           **({"unsaved": True} if out.extra.get("unsaved") is not None else {})}
                     if not out.ok:
                         failed_inventories.add(inv)
                     update_gate(eng, inv)
@@ -1995,6 +2113,8 @@ class Service:
         gates = {inv: update_gate(pre, inv) for inv in invs}
         result = {inv: {"ok": all(outcomes.get((inv, name), {"ok": False})["ok"]
                                  for target_inv, name in all_pairs if target_inv == inv),
+                        **({"unsaved": True} if any(out.get("unsaved") for (target, _), out in outcomes.items()
+                                                    if target == inv) else {}),
                         "playbooks": {name: outcomes.get((inv, name), {"ok": False, "reasons": ["not run after earlier failure"]})
                                       for target_inv, name in all_pairs if target_inv == inv}}
                   for inv in invs}
@@ -2006,6 +2126,23 @@ class Service:
                              "affected automatic playbooks planned" if clean else "missing or failed: " + ", ".join(missing))
         return {"ok": all(v["ok"] for v in result.values()), "inventories": result,
                 "complete": all(gates.values())}
+
+    @staticmethod
+    def _project_stamp(job: Job, inv: str, name: str, selected, outcomes, batch):
+        """Stamp a project before posting, so a kill after that post has no unfinished-result gap."""
+        def stamp(inventory: str, ok: bool) -> dict:
+            rest = [pair for pair in selected if pair not in outcomes and pair != (inv, name)]
+            meta = {"job": job.id, "projects": batch["projects"],
+                    "completed_projects": batch["completed_projects"]}
+            stopped = job.action == "apply" and not ok
+            if not rest or stopped:
+                prior_ok = all(outcome["ok"] for outcome in outcomes.values())
+                meta["end"] = "ok" if ok and prior_ok and not rest else "failed"
+                if stopped and rest:
+                    meta["not_run_projects"] = [{"inventory": target, "playbook": project}
+                                                for target, project in rest]
+            return meta
+        return stamp
 
     @staticmethod
     def _not_run_body(skipped: list[str], culprit: str, why: str) -> str:

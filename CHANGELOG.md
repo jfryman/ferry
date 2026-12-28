@@ -53,6 +53,11 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   its change's unused lock. After an apply starts, the lock remains until the change closes,
   merges or explicitly unlocks.
 
+- **Named-project results survive a restart without completing missing siblings** (#191): signed
+  batch metadata records the selected inventory/project pairs before credentials are fetched.
+  Recovery preserves posted results, names projects without final results, and recomputes the
+  inventory apply gate. An interrupted retry cannot reuse an older selected sibling's success;
+  results marked `unsaved` keep the gate closed. Recovery never reruns Ansible.
 - **A restart no longer writes over a result that was already posted** (#194). If ferry was killed between
   posting a plan's or apply's result and saving it, the next start replaced the comment with "may have
   stopped part-way", and a plan had to be run again. Now the start reads the change first. A result signed

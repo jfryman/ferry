@@ -755,7 +755,15 @@ and inventory must match too.
   doesn't pass such a plan.
 - **Results of 0.18.2 and earlier** name no job. They count only on the job's own ack, and end the job only
   if it named one inventory or `ferry.yaml` has one.
-- **Not covered:** a refusal and "nothing to apply" carry no marker, so their jobs are recorded as `error`;
+- **Named-project batches:** a signed `project_batch` records selected inventory/project pairs before
+  credentials. Each final project result carries its identity, `job`, and the selection. Only the
+  terminal result carries `end`; a stopped batch names remaining pairs in `not_run_projects`.
+  Recovery accounts for every selected pair, preserves posted results, and names missing projects.
+  Inventory apply statuses come from `project_gate`, not an individual project's success. Starting a
+  retry invalidates older success for every selected project until its new result arrives; `unsaved`
+  results never satisfy the gate. Recovery does not execute Ansible. Named refusals and no-host
+  applies receive signed accounting records; these do not change legacy single-playbook behavior.
+- **Not covered on the legacy single-playbook path:** a refusal and "nothing to apply" carry no marker, so their jobs are recorded as `error`;
   statuses of inventories without a result stay as the kill left them.
 
 ## No run without its row (#197)
