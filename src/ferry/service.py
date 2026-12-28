@@ -1698,11 +1698,7 @@ class Service:
             for inv in invs:
                 # No-host batches may release only before this change has applied anything,
                 # and never while a sibling has a current nonempty signed plan.
-                current = [pre.latest_plan(job.pr, inv, project.name) for project in cfg.projects(inv)]
-                if not pre._has_applied(job.pr, inv) and not any(
-                    plan and plan.get("sha") == job.sha and not matched_no_hosts(plan) for plan in current
-                ):
-                    self.locks.release(inv, job.pr)
+                pre.release_unused_lock(job.pr, job.sha, inv)
         gates = {inv: update_gate(pre, inv) for inv in invs}
         result = {inv: {"ok": all(outcomes.get((inv, name), {"ok": False})["ok"]
                                  for target_inv, name in all_pairs if target_inv == inv),

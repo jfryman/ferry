@@ -618,6 +618,25 @@ def test_named_deferred_hosts_close_gate_and_require_new_plan(side, when):
     assert ('new plan' if when == 'plan' else "apply it again once they're free") in body.lower()
 
 
+@pytest.mark.parametrize('history', ['none', 'sibling', 'apply', 'apply_start'])
+def test_ci_no_host_plan_releases_only_unused_inventory_lock(env, history, monkeypatch):
+    from ferry import cli
+    cfg, vcs, locks, make = env
+    eng, _ = make(*[plan_run() for _ in range(4)])
+    assert eng.plan(1, SHA, 'operator', playbook='users').ok
+    if history == 'sibling':
+        assert eng.plan(1, SHA, 'operator', playbook='site').ok
+    elif history == 'apply':
+        assert eng.apply(1, SHA, 'operator', playbook='users').ok
+    elif history == 'apply_start':
+        vcs.post_note(1, render.marker('apply_start', {'inventory': 'homelab', 'playbook': 'users'}))
+    vcs.files[1] = ['README.md']
+    monkeypatch.setattr(cli, 'build_engine', lambda args: eng)
+    monkeypatch.setattr(cli, '_mr_args', lambda args: (1, SHA, 'operator'))
+    assert cli.main(['plan', '-p', 'users']) == 0
+    assert (locks.get('homelab') is None) == (history == 'none')
+
+
 def test_push_dropping_project_never_greens_old_head(side, monkeypatch):
     affected_both(side)
     posted = record(side)

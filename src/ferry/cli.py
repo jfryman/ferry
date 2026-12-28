@@ -674,8 +674,7 @@ def _run_projects(eng, args, mr: int, sha: str, user: str):
 
     playbook = args.playbook
     automatic = args.cmd == "plan" and _env("CI_PIPELINE_SOURCE") in ("push", "merge_request_event")
-    if automatic:
-        playbook = None
+    files = eng.vcs.changed_files(mr)
     try:
         selected = eng.cfg.select_playbook(playbook) if playbook is not None else None
         if args.inventory is not None:
@@ -693,7 +692,7 @@ def _run_projects(eng, args, mr: int, sha: str, user: str):
             if inventory not in targets:
                 targets[inventory] = eng.project_targets(
                     mr, inventory, playbook=selected,
-                    autoplan=args.cmd == "plan" and selected is None)
+                    autoplan=args.cmd == "plan" and selected is None, files=files)
         batch = [(inventory, name) for inventory, name in pairs if name in targets[inventory]]
     except (KeyError, ValueError) as error:
         return Outcome(False, args.cmd, reasons=[str(error)])
@@ -706,7 +705,7 @@ def _run_projects(eng, args, mr: int, sha: str, user: str):
         if selected is None:
             for inventory in targets:
                 affected = targets[inventory]
-                targets[inventory] = eng.project_apply_targets(mr, sha, inventory)
+                targets[inventory] = eng.project_apply_targets(mr, sha, inventory, files=files)
                 omitted = [name for name in affected if name not in targets[inventory]]
                 if omitted:
                     commands = ", ".join(f"`/ferry plan {inventory} -p {name}`" for name in omitted)
@@ -728,7 +727,7 @@ def _run_projects(eng, args, mr: int, sha: str, user: str):
             runnable = []
             for inventory, name in batch:
                 plan = eng.latest_plan(mr, inventory, playbook=name)
-                _, missing = eng.project_gate(mr, sha, inventory)
+                _, missing = eng.project_gate(mr, sha, inventory, files=files)
                 if (name not in missing and nothing_to_apply(
                         plan, sha, eng.cfg.digest(), eng.cfg.apply_for(inventory).auto_pass_unchanged)):
                     outcomes.append((inventory, name, Outcome(True, "apply", extra={"skipped": True})))
@@ -743,8 +742,14 @@ def _run_projects(eng, args, mr: int, sha: str, user: str):
             if refused is not None:
                 outcomes.append((inventory, name, refused))
         if any(not out.ok for _, _, out in outcomes):
+            refused_pairs = {(inventory, name) for inventory, name, out in outcomes if not out.ok}
+            for inventory, name in batch:
+                if (inventory, name) not in refused_pairs:
+                    reason = "not run after another project's precheck failed"
+                    eng._post(mr, eng.red.text(f"{inventory}/{name}: {reason}"))
+                    outcomes.append((inventory, name, Outcome(False, args.cmd, reasons=[reason])))
             return _project_outcome(args.cmd, outcomes)
-    for inventory, name in batch:
+    for index, (inventory, name) in enumerate(batch):
         if args.cmd == "plan":
             out = eng.plan(mr, sha, user, inventory, limit=args.limit,
                            tags=None if automatic else args.tags,
@@ -753,16 +758,23 @@ def _run_projects(eng, args, mr: int, sha: str, user: str):
             out = eng.apply(mr, sha, user, inventory,
                             expected_plan=plans[inventory, name], playbook=name)
         outcomes.append((inventory, name, out))
-        if not out.ok:
+        if not out.ok and args.cmd == "apply":
+            for pending_inventory, pending_name in batch[index + 1:]:
+                reason = f"not run after {inventory}/{name} failed"
+                eng._post(mr, eng.red.text(f"{pending_inventory}/{pending_name}: {reason}"))
+                outcomes.append((pending_inventory, pending_name, Outcome(False, args.cmd, reasons=[reason])))
             return _project_outcome(args.cmd, outcomes)
     result = _project_outcome(args.cmd, outcomes)
+    if args.cmd == "plan":
+        for inventory in targets:
+            eng.release_unused_lock(mr, sha, inventory)
     if args.cmd == "apply":
         # A selected project may succeed while other affected projects remain unapplied.
         # CI must not turn that partial apply into a green merge gate.
         completion_inventories = ([args.inventory] if args.inventory is not None
                                   else [inventory.name for inventory in eng.cfg.inventories])
         for inventory in completion_inventories:
-            complete, reasons = eng.project_gate(mr, sha, inventory)
+            complete, reasons = eng.project_gate(mr, sha, inventory, files=files)
             if not complete:
                 result.ok = False
                 result.reasons.extend(f"{inventory}: project {name} is missing or unapplied" for name in reasons)
@@ -796,7 +808,7 @@ def main(argv: list[str] | None = None) -> int:
         s.add_argument("--sha")
         s.add_argument("--user")
         s.add_argument("--summary", help="write a JSON summary here (CI artifact)")
-        s.add_argument("-p", "--playbook", default=_env("FERRY_PLAYBOOK") or None,
+        s.add_argument("-p", "--playbook", default=None,
                        help="configured playbook/project name (default: FERRY_PLAYBOOK)")
         if name == "plan":
             s.add_argument("--limit", default=_env("FERRY_LIMIT") or None,
@@ -851,6 +863,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--reason", help="shown on the PR when a command is refused")
 
     args = p.parse_args(argv)
+    if (args.cmd in ("plan", "apply") and args.playbook is None
+            and not (args.cmd == "plan" and _env("CI_PIPELINE_SOURCE") in ("push", "merge_request_event"))):
+        args.playbook = _env("FERRY_PLAYBOOK") or None
 
     if args.cmd == "version":
         from . import __version__
@@ -926,7 +941,7 @@ def main(argv: list[str] | None = None) -> int:
         # terminal/manual/triggered plans can narrow tasks (the listener uses trigger pipelines).
         tags, skip_tags, playbook = args.tags, args.skip_tags, args.playbook
         if _env("CI_PIPELINE_SOURCE") in ("push", "merge_request_event"):
-            tags = skip_tags = playbook = None
+            tags = skip_tags = None
         out = eng.plan(mr, sha, user, args.inventory, limit=args.limit, tags=tags, skip_tags=skip_tags,
                        playbook=playbook)
     else:

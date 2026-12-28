@@ -41,8 +41,15 @@ def driver(monkeypatch):
         refused = None
         failed = None
         complete = True
+        vcs = SimpleNamespace(changed_files=lambda mr: [])
 
-        def project_targets(self, mr, inventory, playbook=None, autoplan=False):
+        def project_notices(self, mr, inventory, files):
+            return []
+
+        def release_unused_lock(self, mr, sha, inventory):
+            pass
+
+        def project_targets(self, mr, inventory, playbook=None, autoplan=False, files=None):
             return [p.name for p in self.cfg.projects(inventory)
                     if (p.name == playbook if playbook is not None else not autoplan or p.autoplan)]
 
@@ -69,7 +76,7 @@ def driver(monkeypatch):
         def _post(self, mr, body):
             self.notices = getattr(self, "notices", []) + [body]
 
-        def project_gate(self, mr, sha, inventory):
+        def project_gate(self, mr, sha, inventory, files=None):
             return self.complete, [] if self.complete else ["other projects remain unapplied"]
 
     eng = Engine()
@@ -196,7 +203,7 @@ def test_bare_plan_names_manual_projects(driver):
 def test_selected_apply_checks_all_unfiltered_inventory_gates(driver):
     checked = []
 
-    def gate(mr, sha, inventory):
+    def gate(mr, sha, inventory, files=None):
         checked.append(inventory)
         return inventory == "edge", [] if inventory == "edge" else ["base"]
 
@@ -236,3 +243,33 @@ def test_missing_automatic_plan_still_prechecks_and_refuses_entire_ci_batch(driv
     assert cli.main(["apply"]) == 1
     assert driver.calls == [("precheck", "lab", "base"), ("precheck", "lab", "manual"),
                             ("precheck", "edge", "apps")]
+
+
+def test_explicit_manual_selector_survives_merge_request_pipeline(driver, monkeypatch):
+    monkeypatch.setenv('CI_PIPELINE_SOURCE', 'merge_request_event')
+    monkeypatch.setenv('FERRY_PLAYBOOK', 'apps')
+    assert cli.main(['plan', '-p', 'manual']) == 0
+    assert [call[2]['playbook'] for call in driver.calls] == ['manual']
+
+
+def test_failed_plan_does_not_stop_later_projects(driver, monkeypatch):
+    def plan(mr, sha, user, inventory, **options):
+        driver.calls.append(('plan', inventory, options))
+        return Outcome(options['playbook'] != 'base', 'plan')
+    monkeypatch.setattr(driver, 'plan', plan)
+    assert cli.main(['plan']) == 1
+    assert [call[2]['playbook'] for call in driver.calls] == ['base', 'apps']
+
+
+@pytest.mark.parametrize('failure', ['apply', 'precheck'])
+def test_failed_apply_names_projects_not_run(driver, tmp_path, failure):
+    import json
+    if failure == 'apply':
+        driver.failed = 'manual'
+    else:
+        driver.refused = 'manual'
+    summary = tmp_path / 'summary.json'
+    assert cli.main(['apply', '--summary', str(summary)]) == 1
+    projects = json.loads(summary.read_text())['projects']
+    assert any(p['playbook'] == 'apps' and not p['ok'] and 'not run' in ' '.join(p['reasons'])
+               for p in projects)

@@ -610,17 +610,23 @@ class Engine:
         self._post(cr_id, body)
         return Outcome(run.clean, "plan", run=run, note_body=body, extra=meta)
 
+    def release_unused_lock(self, cr_id: int, sha: str, inventory: str) -> None:
+        """A no-host plan gives back only this change's lock, never an apply's or a sibling's."""
+        if self.locks is None or self._has_applied(cr_id, inventory):
+            return
+        current = [self.latest_plan(cr_id, inventory, p.name) for p in self.cfg.projects(inventory)]
+        if not any(plan and plan.get("sha") == sha and not matched_no_hosts(plan) for plan in current):
+            self.locks.release(inventory, cr_id)
+
+
     def _noop_plan(self, cr_id: int, inventory: str, sha: str, sc, meta: dict, warnings: list[str]) -> Outcome:
         meta["clean"] = True
         body = render.plan_comment(inventory, sha, sc, None, meta, self.red, self.cfg.max_comment_chars, self.job_url,
                                    warnings=warnings, marker_key=self.marker_key, trace_id=tracing.trace_id(),
                                    **self._apply_how())
         self._post(cr_id, body)
-        if self.locks is not None and not self.cfg.playbooks and not self._has_applied(cr_id, inventory):
-            # #123: a plan that reaches no host here needs no lock. Give back one this MR holds
-            # (serve's, taken before scoping, or an earlier plan's), never anyone else's. A later
-            # push that reaches hosts plans again and takes the lock then.
-            self.locks.release(inventory, cr_id)
+        if not self.cfg.playbooks:
+            self.release_unused_lock(cr_id, sha, inventory)
         return Outcome(True, "plan", note_body=body, extra=meta)
 
     def apply_checks(self, cr_id: int, sha: str, user: str, inventory: str, playbook: str | None = None) -> tuple[list[str], dict | None]:
