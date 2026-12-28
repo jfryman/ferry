@@ -103,9 +103,14 @@ if os.environ.get("TEST_FAIL_THREAD"):
     import threading
     start_thread = threading.Thread.start
     def start(self):
-        if self.name == os.environ["TEST_FAIL_THREAD"]:
+        global failed
+        # "NAME": only that thread. "NAME+": that one and every later one, as when the limit is reached.
+        name = os.environ["TEST_FAIL_THREAD"]
+        failed = failed or self.name == name.rstrip("+")
+        if self.name == name or (failed and name.endswith("+")):
             raise RuntimeError("can't start new thread")
         start_thread(self)
+    failed = False
     threading.Thread.start = start
 if os.environ.get("TEST_LIVE_RUN"):
     from ferry.sanitize import Redactor
@@ -328,6 +333,38 @@ def test_a_thread_that_cannot_start_ends_ferry_and_frees_the_state(tmp_path, ser
     process, _, _ = service(wait=False, TEST_FAIL_THREAD=thread)
     assert process.wait(timeout=15) != 0
     assert released(tmp_path), (tmp_path / "child.log").read_text()
+
+
+def test_a_takeover_without_free_threads_ends_ferry_and_frees_the_state(tmp_path, service):
+    """The scheduler can't start and neither can anything after it, so stopping may not need a thread."""
+    holder = subprocess.Popen([sys.executable, "-c", HOLDER, str(tmp_path)])
+    try:
+        assert until((tmp_path / "owner-ready").exists)
+        process, port, _ = service(wait=False, TEST_FAIL_THREAD="ferry-drift+")
+        assert until(lambda: get(port, "/healthz")[0] == 200), (tmp_path / "child.log").read_text()
+    finally:
+        holder.kill()
+        holder.wait()
+    assert process.wait(timeout=15) != 0
+    assert released(tmp_path), (tmp_path / "child.log").read_text()
+
+
+def test_a_request_whose_thread_cannot_start_does_not_break_the_stop(monkeypatch):
+    from http.server import BaseHTTPRequestHandler
+
+    from ferry.service import BoundedHTTPServer
+    server = BoundedHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler, max_connections=1)
+    with monkeypatch.context() as patch, socket.create_connection(server.server_address):
+        patch.setattr("threading.Thread.start", lambda self: (_ for _ in ()).throw(RuntimeError("can't start new thread")))
+        request, client = server.get_request()
+        with pytest.raises(RuntimeError, match="new thread"):
+            server.process_request(request, client)
+        server.shutdown_request(request)
+    assert not server._open, "the request is forgotten"
+    assert server._slots.acquire(blocking=False), "its slot is free again"
+    server._slots.release()
+    server.stop()
+    server.finish_requests(1)
 
 
 @pytest.mark.parametrize("listener", ["main", "audit"])

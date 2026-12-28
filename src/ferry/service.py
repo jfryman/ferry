@@ -2191,6 +2191,10 @@ class BoundedHTTPServer(ThreadingHTTPServer):
         try:
             super().process_request(request, client_address)
         except BaseException:
+            # A handler thread that never started: server_close() would raise when it joins it.
+            reap = getattr(self._threads, "reap", None)
+            if callable(reap):
+                reap()
             self._forget(request)
             self._slots.release()
             raise
@@ -2281,7 +2285,10 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
         """The worker can't work: stop, and let serve() raise."""
         log.exception(what)
         startup_errors.append(error)
-        terminate(None, None)
+        # Not terminate(): that starts a thread, and running out of threads may be why we are here.
+        stop.set()
+        if httpd is not None:
+            httpd.stop()  # fine from the worker: only the serving thread can't call it
 
     def finish():
         """The running job ends, however long the runtime lets it; the port stays open for operator
