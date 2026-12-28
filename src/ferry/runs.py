@@ -95,6 +95,12 @@ class Runs:
     def complete(self, run, result):
         # Record before releasing the lock; a failed audit write fails closed.
         now = self.svc.clock()
+        if result == 'error' and run['mode'] == 'apply' and run.get('state', 'active') == 'active':
+            self.svc.inventory_blocks.put(
+                dict(run_id=run['run_id'], inventory=run['inventory'], sha=run['sha'],
+                     hosts=run.get('limit_hosts') or [], job=None, pr=None, started=run['started'],
+                     deadline=run.get('certificate_expires_at')),
+                'ferry ended while it ran')
         self.svc.state.record_job({**run, 'action': 'apply' if run['mode'] == 'apply' else 'plan',
             'trigger': 'cli', 'user': run['subject'], 'result': result,
             'seconds': max(0, now-run['started'])})
@@ -313,6 +319,9 @@ class Runs:
         identities = {claims['sub'], *(g for g in claims.get('groups', []) if g)}
         if not identities.intersection(allowed):
             raise RunError(403, 'inventory not allowed')
+        blocked = svc.inventory_blocks.refusal(inv.name) if data['mode'] == 'apply' else None
+        if blocked:
+            raise RunError(409, blocked)
         if svc._disabled('apply'):
             raise RunError(403, 'CLI runs disabled while applies are disabled: check/apply is client-chosen')
         now = svc.clock()
@@ -329,6 +338,11 @@ class Runs:
         # Same table/transaction as PR locks. Persist the initial lease atomically with acquire:
         # a service crash between separate inserts must not leave an immortal operator holder.
         with self.mutex, closing(self.db()) as db:
+            # Expiry can release the old lock after the earlier guard. Recheck while holding the
+            # same mutex as expiry, so a newly quarantined inventory never reaches signing.
+            blocked = svc.inventory_blocks.refusal(inv.name) if data['mode'] == 'apply' else None
+            if blocked:
+                raise RunError(409, blocked)
             db.execute('BEGIN IMMEDIATE')
             try:
                 held = db.execute('SELECT holder FROM locks WHERE key = ?', (inv.name,)).fetchone()
@@ -367,6 +381,9 @@ class Runs:
             with self.mutex:
                 # Expiry skips in-flight signing so no certificate is minted after releasing its
                 # lock. A slow start still fails, rather than resurrecting an elapsed initial lease.
+                blocked = svc.inventory_blocks.refusal(inv.name) if data['mode'] == 'apply' else None
+                if blocked:
+                    raise RunError(409, blocked)
                 if svc.clock() >= run['lease_expires_at'] or svc.clock() >= expires:
                     raise RunError(503, 'initial lease expired')
                 with closing(self.db()) as db:

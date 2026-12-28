@@ -57,6 +57,7 @@ from typing import Callable
 from . import config as config_mod
 from . import limits as limits_mod, render, tracing
 from .credentials import OpenBao, job_credentials
+from .inventory_blocks import InventoryBlocks
 from .ssh import known_hosts, host_key_env
 from .engine import Engine, Outcome, matched_no_hosts, nothing_to_apply, unchanged
 from .locks import LockStore, Lock
@@ -360,6 +361,7 @@ class Service:
         self.jobs: "queue.Queue[Job | None]" = queue.Queue(maxsize=self.settings.max_queued_jobs)
         self.last_job: dict = {}
         self._job_red: Redactor | None = None  # the running job's redactor, for its error report
+        self.inventory_blocks = InventoryBlocks(self)
         self._drift_recovery_pending = True
         self._drift_recovery_mutex = threading.Lock()
         self.runs = None
@@ -653,6 +655,7 @@ class Service:
         live["ferry_deferred_hosts_pending"] = lambda: float(len(self.state.defer_rows()))
         live["ferry_deferred_hosts_overdue"] = lambda: float(len(self.overdue_hosts()))
         live["ferry_standby"] = lambda: float(self.standby)
+        live["ferry_inventory_blocks"] = lambda: float(len({r["inventory"] for r in self.state.blocks()}))
         if self.standby:
             live = {"ferry_standby": lambda: 1.0}
         return self.metrics.render(live, version=__version__)
@@ -770,6 +773,8 @@ class Service:
 
     def _on_other_command(self, number: int, user: str, kind: str, m, first_line: str,
                           delivery: str, comment_id: int = 0) -> tuple[int, str]:
+        if kind == "release":
+            return self._release_inventory(number, user, m)
         if kind in ("help", "bad"):
             now = self.clock()
             key = f"help:{self.settings.repo.lower()}:{number}:{int(now // self.HELP_INTERVAL)}"
@@ -782,6 +787,52 @@ class Service:
             self.vcs.post_note(number, f"`/ferry unlock` needs {self.access}; @{user} doesn't have it.")
             return 202, f"unlock refused: no {self.access}"
         return self._queue_unlock(number, user, m, delivery, comment_id)
+
+    def _release_inventory(self, number, user, match):
+        from .runs import clean_text
+        inventory = match.group(1)
+        reason = clean_text(match.group(2), 1024, spaces=True)
+        why = None
+        cr = self.vcs.get_change_request(number)
+        cfg = self._default_config()
+        if not cr.open:
+            why = "the change must be open"
+        elif not reason:
+            why = "a reason is required"
+        elif not self.vcs.can_apply(user):
+            why = "apply access is required"
+        elif not getattr(self.vcs, "is_human", lambda _: False)(user):
+            why = "only a human account may release a block; bots are refused"
+        elif cfg is None:
+            why = "trusted inventory configuration is unavailable"
+        else:
+            try:
+                allowed = cfg.apply_for(cfg.inventory(inventory).name).allowed_users
+                if allowed and user not in allowed:
+                    why = "not in apply.allowed_users for this inventory"
+            except KeyError:
+                why = "unknown inventory"
+        with self.inventory_blocks.mutex:
+            self.inventory_blocks.recover()
+            rows = [r for r in self.state.blocks() if r["inventory"] == inventory]
+            if why is None and not rows:
+                why = "inventory is not blocked"
+            if why is None and any(r.get("deadline") is None for r in rows):
+                why = ("the cut-off run had no recorded job limit; comment release is unavailable. "
+                       "An administrator must stop the old controller/executor, verify remote tasks have "
+                       "ended, and perform reviewed offline state recovery; restarting or setting a new "
+                       "limit does not bound the old run")
+            if why is None and any(self.clock() < r["deadline"] for r in rows):
+                why = "the cut-off run's job limit has not passed yet"
+            if why is None:
+                for row in rows:
+                    self.state.block_release(row, {**row, "who": user, "at": self.clock(), "reason": reason})
+                    log.warning("inventory block released: inventory=%s run=%s who=%s reason=%s",
+                                inventory, row["run_id"], user, reason)
+        text = (f"Inventory {render.inline(inventory)} block released; reason: {render.inline(reason)}." if why is None else
+                f"`/ferry release` refused: {why}.")
+        self.vcs.post_note(number, Redactor(values=list(self.startup_secret_values)).text(text))
+        return 202, "inventory block released" if why is None else "release refused"
 
     def _queue_unlock(self, number, user, m, delivery, comment_id):
         cr = self.vcs.get_change_request(number)
@@ -1131,6 +1182,8 @@ class Service:
         with the result they posted, or as errors. A change that can't be read keeps its comments and
         rows as they are; the worker asks again (`only`: those rows)."""
         try:
+            self.inventory_blocks.recover()
+            self.inventory_blocks.reconcile()
             with self._enqueue_mutex:  # this ferry's own jobs, taken while it waited for the last one, are fine
                 mine = {j.id for j in self._pending.values()} | set(self._unclosed)
                 rows = [r for r in self.state.unfinished_jobs()
@@ -1597,7 +1650,11 @@ class Service:
                       clock=self.clock, config_from_default_branch=True, apply_how="comment `/ferry apply` once the PR is approved",
                       default_branch=self.settings.default_branch, marker_key=self.marker_key(),
                       pushers=self.state.pushers, audit=self.audit,
-                      live=JobLive(self, job) if self.live is not None else None, stamp=stamp)
+                      live=JobLive(self, job) if self.live is not None else None, stamp=stamp,
+                      apply_guard=self.inventory_blocks.refusal,
+                      plan_guard=self.inventory_blocks.plan_refusal,
+                      plan_observer=self.inventory_blocks.planned,
+                      apply_context=lambda *args: self.inventory_blocks.execution(*args, job=job))
 
     def _report_moved(self, job: Job, why: str) -> None:
         self._report_not_run(job, f"{why}. Nothing ran against the hosts. Read the new commits, then "
@@ -1638,6 +1695,8 @@ class Service:
         # it's known, and nothing goes on that isn't saved as running (#197).
         if not job.saved:
             self._start_ack(job)
+        if job.action == "apply":
+            self.state.update_job(job.id, {"apply_tracked": True})
         rebased = self._auto_rebase(cfg, cr, job)
         if rebased is not None:
             return rebased
@@ -1684,7 +1743,8 @@ class Service:
                 pre = Engine(cfg, checkout, _NoRunner(), _JobVCS(self, job), self.locks, self._redactor(cfg, env),
                              clock=self.clock, default_branch=self.settings.default_branch,
                              marker_key=self.marker_key(), pushers=self.state.pushers,
-                             config_from_default_branch=True)
+                             config_from_default_branch=True, apply_guard=self.inventory_blocks.refusal,
+                             plan_guard=self.inventory_blocks.plan_refusal)
                 bare = pre.bare_apply_reason(job.inventory)
                 if bare:  # apply.require_inventory (#27): nothing runs, not even the first one
                     out = pre.apply_precheck(job.pr, job.sha, job.user, None)
@@ -1873,6 +1933,9 @@ class Service:
         if out.run is None:
             return None
         now = self.clock()
+        tree = self._tree(checkout)
+        # A signed late result must retain content identity across a merge commit's new SHA.
+        out.extra["tree"] = tree
         deferred = dict(plan.get("deferred") or {}) if isinstance(plan.get("deferred"), dict) else {}
         deferred.update(out.extra.get("deferred") or {})
         skipped = sorted(set(out.extra.get("skipped_deferred") or []) | set(out.extra.get("deferred") or {}))
@@ -1901,7 +1964,7 @@ class Service:
                 self._followup(row, "covered", [row["host"]], job.sha, note=f"applied by #{job.pr}")
             if out.ok:
                 hist = (self.state.applied_get(inv) or {}).get("history") or []
-                hist = ([{"sha": job.sha, "tree": self._tree(checkout), "pr": job.pr, "at": now}]
+                hist = ([{"sha": job.sha, "tree": tree, "pr": job.pr, "at": now}]
                         + hist)[:self.APPLIED_HISTORY]
                 self.state.applied_put(inv, {"history": hist})
         except Exception:
@@ -2009,6 +2072,9 @@ class Service:
                 self._catchup_queued.discard(inv)
 
     def _catchup_run(self, inv: str) -> dict:
+        blocked = self.inventory_blocks.refusal(inv)
+        if blocked:
+            return {"ok": False, "skipped": "inventory blocked", "reasons": [blocked]}
         now = self.clock()
         rows = [r for r in self.state.defer_rows(inv)
                 if r.get("state") == "pending" and float(r.get("next_check") or 0) <= now]
@@ -2057,6 +2123,9 @@ class Service:
         result: dict = {"ok": True, "sha": sha[:12], "applied": [], "deferred": [], "not_clean": [],
                         "apply_failed": []}
         try:
+            blocked = self.inventory_blocks.refusal(inv)
+            if blocked:
+                return {"ok": False, "skipped": "inventory blocked", "reasons": [blocked]}
             host_env = host_key_env(known_hosts(cfg, main_dir)[0])
             env = {**self._collections(main_dir), **host_env}
             with job_credentials(self.bao, self.settings.ssh_user) as creds:
@@ -2064,7 +2133,9 @@ class Service:
                 red = self._redactor(cfg, job_env)
                 eng = Engine(cfg, main_dir, self._runner(cfg, main_dir, job_env, red), redactor=red,
                              clock=self.clock, audit=self.audit,
-                             live=JobLive(self, None) if self.live is not None else None)
+                             live=JobLive(self, None) if self.live is not None else None,
+                             apply_guard=self.inventory_blocks.refusal,
+                             apply_context=self.inventory_blocks.execution)
                 by_run: dict = {}
                 for r in rows:
                     by_run.setdefault((r.get("run_id"), r.get("pr")), []).append(r)
@@ -2156,7 +2227,7 @@ class Service:
     def worker(self, stop: threading.Event) -> None:
         while not stop.is_set():
             # Here, so never beside a running job.
-            if (self._unread is None or self._unread) and self.clock() >= self._reread_at:
+            if self.clock() >= self._reread_at:
                 self.recover_acks(only=self._unread)
             if self._unclosed and self.clock() >= self._reclose_at:
                 try:
@@ -2392,7 +2463,9 @@ def make_handler(service: Service, max_body: int | None = None):
                 except ValueError:
                     return self._send(400, "bad limit")
                 self._send(200, json.dumps({"jobs": service.state.jobs(limit),
-                                            "active": service.active_jobs()}), "application/json")
+                                            "active": service.active_jobs(),
+                                            "inventory_blocks": [{k: r.get(k) for k in ("inventory", "run_id", "job", "at")}
+                                                                 for r in service.state.blocks()]}), "application/json")
             elif (path == "/runs" or path.startswith("/runs/")) and (service.audit or service.settings.audit_db) and not service.settings.audit_port:
                 _audit_get(self, service, path, query)
             else:
@@ -2554,6 +2627,7 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
 
     def recover():
         service.open_stores()
+        service.inventory_blocks.recover()
         if webhook:
             service.recover_acks()  # before the worker: jobs the last run left queued or running (#89)
         if service.live is not None:
