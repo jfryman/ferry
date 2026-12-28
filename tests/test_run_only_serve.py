@@ -99,6 +99,10 @@ def test_drift_is_not_a_run_only_feature(run_only_env, monkeypatch):
 
 def test_webhook_not_mounted_and_api_still_authenticates(run_only_env):
     svc = cli.build_service()
+    assert svc.standby
+    assert svc.state.claim()
+    svc.open_stores()
+    svc.standby = False
     svc.receive = Mock(side_effect=AssertionError('webhook intake must not be called'))
     server = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(svc))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -123,6 +127,7 @@ def test_webhook_not_mounted_and_api_still_authenticates(run_only_env):
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)
+        svc.state.release_claim()
 
 
 def test_run_only_does_not_start_webhook_workers(run_only_env, monkeypatch):
@@ -135,6 +140,7 @@ def test_run_only_does_not_start_webhook_workers(run_only_env, monkeypatch):
     class Thread:
         def __init__(self, *, name, **kw): names.append(name)
         def start(self): pass
+        def join(self): pass
     class Server:
         def __init__(self, *args): pass
         def serve_forever(self): pass
