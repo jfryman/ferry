@@ -167,8 +167,8 @@ note, and so is a pattern that fails the character check. `--tags LIST` / `--tag
 `--skip-tags LIST` / `--skip-tags=LIST` accept bounded comma-separated tag names, with the same
 validation as `ferry run`. Options may appear in any order after the inventory. Apply refuses
 `--tags` and `--skip-tags`: change task selection by planning again. Plan and apply comments
-show both selections; `/jobs` records them, without adding metric labels. Commands run only on
-open changes.
+show both selections; `/jobs` records them, without adding metric labels. Plans and applies run only
+on open changes; `/ferry unlock` also works on a closed or merged one.
 
 **A command runs the commit it was written about.** `/ferry plan` and `/ferry apply` are pinned to
 the head as of the comment's creation time. ferry knows when each head arrived from the signed
@@ -243,6 +243,19 @@ applied, are saved before its result is posted. If that fails, the result says "
 hosts, the commit status is a failure, the job ends as `error`, and an apply of several inventories stops
 there. Comment `/ferry apply` again before the merge, once the file can be written: that saves them. The ack's comment id is stored with the job in the
 state file; `/jobs` never shows it.
+
+The unlock after a close or merge is the exception: nobody comments on a closed change again, so ferry
+saves it and runs it after the restart, before other jobs. It first reads the change. A change that was
+reopened in the meantime keeps its locks. So does one that can't be read, until it can: ferry asks again
+every minute. Locks that another change holds by then are never touched.
+
+Neither this unlock nor `/ferry unlock` frees a lock while a plan or apply from before the restart may still be
+going on the hosts: it is the lock that keeps an operator's run away from them. Three other ways don't wait for
+that yet: another change's plan that takes over the lock of a closed one, catch-up that does the same, and the
+new plan of a reopened change that reaches no host. With an executor (`FERRY_EXECUTOR_SOCKET`) ferry waits
+until the executor is idle, also for a change that is closed after the restart, and refuses `/ferry unlock`
+until then. Without one it can't tell. The lock then stays, and the service log names the change and the
+inventory: see [Release a stuck lock](operations.md#release-a-stuck-lock).
 
 ## Credentials from OpenBao
 
@@ -381,6 +394,13 @@ secret token in a header, compared in constant time.
 is not covered by GitHub's signature, so the id alone cannot identify a replay. Seen deliveries are
 kept in the state file for 7 days, across restarts. Comment commands are also deduplicated on the
 comment or note id, so a comment re-encoded under a fresh delivery id still runs at most once.
+
+**Redeliveries.** If ferry fails while it handles a delivery and no job was queued (the code host's API was
+down during the access check, for example), it forgets the delivery. Redeliver it from the webhook's page
+on the code host while the event is younger than `FERRY_WEBHOOK_MAX_AGE_MINUTES`, or comment again. This
+also holds on GitLab, where ferry may have answered 202 before the failure: the note on the MR tells you.
+If ferry is killed at that moment, the delivery still counts as seen: comment again. A comment that ferry
+has refused stays refused, also when the reply couldn't be posted (the log has it then).
 
 **Repeated plans.** While a plan is queued or running, another request for the same change
 and head with identical limit, tags and skip-tags shares it. A whole-change plan covers a single
@@ -622,7 +642,7 @@ On SIGTERM (`docker stop`, a rolling update, a drained node) ferry lets the job 
 and report, then exits. A second SIGTERM changes nothing. In the meantime:
 
 - **Queued jobs don't start.** Their acks say so at once, with the command to comment again. Nothing is
-  replayed after the restart.
+  replayed after the restart, except the unlock of a change that was closed or merged.
 - **Webhooks get 503.** A push or comment in that time is not acted on, and neither GitHub nor GitLab
   sends it again by itself. Comment again once ferry is back.
 - **Everything else keeps answering:** health, metrics, audit and live pages, and the lease renewals of

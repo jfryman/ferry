@@ -17,7 +17,7 @@ from test_executor import SRC, fake_playbook
 from test_service import World, clean_run, sign
 
 from ferry.executor import ExecutorRunner
-from ferry.locks import new_lock
+from ferry.locks import SQLiteLocks, new_lock
 from ferry.runner import RunRequest
 from ferry.service import Job
 from ferry.state import SQLiteState
@@ -47,7 +47,12 @@ w = Told(tmp / me / "repo", tmp / me / "w", runs=[clean_run() for _ in range(9)]
 if (tmp / "comments-before.json").exists():  # the code host remembers what another ferry posted
     for c in json.loads((tmp / "comments-before.json").read_text()):
         w._post("", {"body": c["body"]})
+w.closed = (tmp / "closed").exists()
 w.svc.state = SQLiteState(tmp / "state.db")
+if (tmp / "executor").exists():  # "busy" until the file says "idle"
+    import ferry.executor
+    w.svc.settings.executor_socket = "/executor.sock"
+    ferry.executor.idle_barrier = lambda path: (tmp / "executor").read_text() == "idle"
 w.svc.state.saw_head(1, w.sha, w.svc.clock() - 120)
 (tmp / (me + ".sha")).write_text(w.sha)
 run, n = w.runner.run, [0]
@@ -235,6 +240,34 @@ def test_a_job_that_hangs_is_killed_with_ferry_and_the_next_one_says_so(start):
     new = start("new")
     assert until(lambda: "may have stopped part-way" in new.said[0]), new.said
     assert "Nothing ran" in new.said[1]
+
+
+@pytest.mark.parametrize("sig", [signal.SIGKILL, signal.SIGTERM])
+def test_the_unlock_of_a_closed_change_outlives_the_process(start, sig):
+    """#196: closed while another job runs. The next ferry frees the lock, once that job is over in the executor."""
+    f = start()
+    busy(f)
+    sha = (f.tmp / "old.sha").read_text()
+    body = json.dumps({"action": "closed", "repository": {"full_name": "acme/ansible"}, "sender": {"login": "pip"},
+                       "pull_request": {"number": 1, "user": {"login": "pip"}, "updated_at": "2027-01-15T08:00:00Z",
+                                        "head": {"sha": sha}}}).encode()
+    assert f.post("/webhook", body, **{"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "closed",
+                                       "X-Hub-Signature-256": sign(body)}) == (202, "unlock queued")
+    f.proc.send_signal(sig)
+    f.release()
+    f.proc.wait(10)
+    (f.tmp / "closed").touch()
+    (f.tmp / "new/w/state").mkdir(parents=True)
+    locks = SQLiteLocks(f.tmp / "new/w/state/locks.db")  # each ferry of these tests has a locks file of its own
+    locks.try_acquire(new_lock("homelab", 1, sha, "pip"))
+    locks.try_acquire(new_lock("prod", 2, sha, "pip"))
+    (f.tmp / "executor").write_text("busy")
+    new = start("new")
+    time.sleep(1.5)
+    assert locks.get("homelab").holder == 1
+    (f.tmp / "executor").write_text("idle")
+    assert until(lambda: locks.get("homelab") is None), new.logs()
+    assert locks.get("prod").holder == 2
 
 
 # ---- old and new side by side ----------------------------------------------------------------------
