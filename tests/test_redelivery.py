@@ -96,6 +96,51 @@ def test_a_failure_after_the_access_check_can_be_redelivered(side, monkeypatch):
     assert side.send(event) == PLANNED and side.send(event) == (200, "duplicate delivery")
 
 
+def no_access(side):
+    side.svc.vcs.can_apply = lambda user: False
+
+
+def switched_off(side):
+    side.svc._disabled = lambda action: "applies are disabled on this ferry"
+
+
+def closed(side):
+    side.w.closed = True
+
+
+def head_too_new(side):
+    side.svc._head_since = lambda number, sha: None
+
+
+@pytest.mark.parametrize("what,why", [
+    ("/ferry apply", no_access), ("/ferry unlock", no_access), ("/ferry apply", switched_off),
+    ("/ferry apply", closed), ("/ferry unlock", closed), ("/ferry apply", head_too_new),
+    ("/ferry apply --tags x", None), ("/ferry plan --limit '@/etc/passwd'", None)])
+@pytest.mark.parametrize("arrived", [True, False])
+def test_a_refusal_is_final_even_if_the_reply_fails(side, monkeypatch, what, why, arrived):
+    """The answer to ferry's reply got lost, or the reply itself. What was refused then must not run when the
+    same event is sent again after someone got access, or an approval."""
+    event, real = side.event(what), side.svc.vcs.post_note
+
+    def lost(*a):
+        if arrived:
+            real(*a)
+        side.down()
+    with monkeypatch.context() as m:
+        m.setattr(side.svc.vcs, "post_note", lost)
+        before = dict(vars(side.svc)), dict(vars(side.svc.vcs))
+        if why:
+            why(side)
+        status, text = side.send(event)
+        vars(side.svc).clear(), vars(side.svc).update(before[0])
+        vars(side.svc.vcs).clear(), vars(side.svc.vcs).update(before[1])
+    side.w.closed = False
+    assert status == 202 and "refused" in text and side.svc.jobs.empty()
+    assert side.send(event) == (200, "duplicate delivery")
+    assert side.send(event, key="d2") == (200, "duplicate delivery") and side.svc.jobs.empty()
+    assert len(side.said) == int(arrived)
+
+
 def test_a_failed_help_reply_can_be_redelivered(side, monkeypatch):
     event = side.event("/ferry help")
     with side.failing(monkeypatch, "post_note"):

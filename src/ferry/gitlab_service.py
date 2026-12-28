@@ -247,7 +247,7 @@ class GitLabService(Service):
                 action = command_groups(m)[0] if kind == "run" else "unlock"
                 reason = f"{action} refused: no Developer access"
                 self._answer(reason)
-                self.vcs.post_note(iid, f"`/ferry {action}` needs Developer access to this project; @{user} doesn't have it.")
+                self._say_refused(iid, f"`/ferry {action}` needs Developer access to this project; @{user} doesn't have it.")
                 return 202, reason
             if kind == "run":
                 return self._accept(iid, lambda: self._on_note_command(p, m, delivery))
@@ -264,15 +264,15 @@ class GitLabService(Service):
         tags, skip_tags = opts.get("tags"), opts.get("skip-tags")
         bad_tags = self._tags_refusal(action, tags, skip_tags)
         if bad_tags:
-            self.vcs.post_note(iid, bad_tags)
+            self._say_refused(iid, bad_tags)
             return 202, f"{action} refused: bad tags"
         bad_limit = self._limit_refusal(action, limit)
         if bad_limit:  # before anything else: costs nothing, and says why
-            self.vcs.post_note(iid, bad_limit)
+            self._say_refused(iid, bad_limit)
             return 202, f"{action} refused: bad --limit"
         off = self._disabled(action)
         if off:
-            self.vcs.post_note(iid, f"`/ferry {action}` didn't run: {off}.")
+            self._say_refused(iid, f"`/ferry {action}` didn't run: {off}.")
             return 202, f"{action} refused: disabled"
         cr = self.vcs.get_change_request(iid)
         if not self._open_or_say(cr, action):

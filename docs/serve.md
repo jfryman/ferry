@@ -383,7 +383,8 @@ comment or note id, so a comment re-encoded under a fresh delivery id still runs
 down during the access check, for example), it forgets the delivery. Redeliver it from the webhook's page
 on the code host while the event is younger than `FERRY_WEBHOOK_MAX_AGE_MINUTES`, or comment again. This
 also holds on GitLab, where ferry may have answered 202 before the failure: the note on the MR tells you.
-If ferry is killed at that moment, the delivery still counts as seen: comment again.
+If ferry is killed at that moment, the delivery still counts as seen: comment again. A comment that ferry
+has refused stays refused, also when the reply couldn't be posted (the log has it then).
 
 **Repeated plans.** While a plan is queued or running, another request for the same change
 and head with identical limit, tags and skip-tags shares it. A whole-change plan covers a single

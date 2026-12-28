@@ -781,6 +781,14 @@ class Service:
                 p["issue"]["number"], user, kind, m, body.strip().splitlines()[0], delivery, comment_id=cid)
         return self._once(self._comment_key("comment", self.settings.repo.lower(), cid), dispatch)
 
+    def _say_refused(self, number: int, text: str) -> None:
+        """Why ferry doesn't do what a comment asks. That is decided, whether or not the reply gets out (#195):
+        if the same event came in again it could be decided otherwise, and an old apply would run."""
+        try:
+            self.vcs.post_note(number, text)
+        except Exception as e:
+            log.warning("couldn't tell #%s why its comment isn't acted on (%s): %s", number, type(e).__name__, text)
+
     # ---- /ferry unlock, /ferry help, and commands that don't parse (#30) -------------------------
 
     HELP_INTERVAL = 600  # at most one help reply per PR per 10 minutes: it can't make ferry spam
@@ -800,7 +808,7 @@ class Service:
             return 202, "help posted" if kind == "help" else "not understood: help posted"
         # unlock: frees a lock other changes wait on, so it needs write access like plan and apply.
         if not self.vcs.can_apply(user):
-            self.vcs.post_note(number, f"`/ferry unlock` needs {self.access}; @{user} doesn't have it.")
+            self._say_refused(number, f"`/ferry unlock` needs {self.access}; @{user} doesn't have it.")
             return 202, f"unlock refused: no {self.access}"
         return self._queue_unlock(number, user, m, delivery, comment_id)
 
@@ -819,21 +827,21 @@ class Service:
         tags, skip_tags = opts.get("tags"), opts.get("skip-tags")
         bad_tags = self._tags_refusal(action, tags, skip_tags)
         if bad_tags:
-            self.vcs.post_note(number, bad_tags)
+            self._say_refused(number, bad_tags)
             return 202, f"{action} refused: bad tags"
         user = p["comment"]["user"]["login"]
         bad_limit = self._limit_refusal(action, limit)
         if bad_limit:  # before anything else: costs nothing, and says why
-            self.vcs.post_note(number, bad_limit)
+            self._say_refused(number, bad_limit)
             return 202, f"{action} refused: bad --limit"
         # Both commands need write access, checked here: a refused request never costs a checkout or
         # a credential (the engine checks again, along with every other apply gate).
         if not self.vcs.can_apply(user):
-            self.vcs.post_note(number, f"`/ferry {action}` needs write access to this repo; @{user} doesn't have it.")
+            self._say_refused(number, f"`/ferry {action}` needs write access to this repo; @{user} doesn't have it.")
             return 202, f"{action} refused: no write access"
         off = self._disabled(action)
         if off:
-            self.vcs.post_note(number, f"`/ferry {action}` didn't run: {off}.")
+            self._say_refused(number, f"`/ferry {action}` didn't run: {off}.")
             return 202, f"{action} refused: disabled"
         cr = self.vcs.get_change_request(number)
         if not self._open_or_say(cr, action):
@@ -887,7 +895,7 @@ class Service:
         so a plan's lock would never be released."""
         if cr.open:
             return True
-        self.vcs.post_note(cr.id, f"`/ferry {action}` didn't run: this {self.noun} is {cr.state}.")
+        self._say_refused(cr.id, f"`/ferry {action}` didn't run: this {self.noun} is {cr.state}.")
         return False
 
     def _head_since(self, number: int, sha: str) -> float | None:
@@ -911,7 +919,7 @@ class Service:
             why = (f"the {self.noun} head `{head[:12]}` arrived after the comment" if since is not None else
                    f"ferry hasn't seen when the {self.noun} head `{head[:12]}` arrived, so it can't tell "
                    "whether the comment was about it")
-        self.vcs.post_note(cr.id, (
+        self._say_refused(cr.id, (
             f"`/ferry {action}` didn't run: {why}. Read the {self.noun}'s latest commits, then comment "
             f"again, or name the commit you read: `/ferry {action} --sha {head[:12]}`."))
         return None
