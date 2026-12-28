@@ -10,6 +10,7 @@ import json
 import logging
 import tempfile
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -72,6 +73,10 @@ class Engine:
         audit=None,
         live=None,
         stamp=None,
+        apply_guard=None,
+        apply_context=None,
+        plan_guard=None,
+        plan_observer=None,
     ):
         self.cfg = cfg
         self.repo = Path(repo_dir)
@@ -103,6 +108,10 @@ class Engine:
         # #194: `stamp(inventory, ok) -> dict`, what the driver adds to a result's signed marker to know
         # it again after a restart (the job it belongs to), or None.
         self.stamp = stamp
+        self.apply_guard = apply_guard
+        self.apply_context = apply_context
+        self.plan_guard = plan_guard
+        self.plan_observer = plan_observer
 
     # ---- helpers -------------------------------------------------------------------------------
 
@@ -477,6 +486,8 @@ class Engine:
             return self._noop_plan(cr_id, inv.name, sha, sc, meta, warnings)
         meta["clean"] = run.clean
         meta["counts"] = run.counts()
+        if self.plan_observer:
+            self.plan_observer(inv.name, sha, cr_id, sorted(run.hosts))
         if run.deferred:
             # #154: hosts a guard deferred. The plan stays clean; apply runs on the plan's hosts minus
             # these (a comma-separated limit, so it composes with the scope or a --limit).
@@ -511,6 +522,10 @@ class Engine:
     def apply_checks(self, cr_id: int, sha: str, user: str, inventory: str) -> tuple[list[str], dict | None]:
         assert self.vcs is not None
         reasons: list[str] = []
+        if self.apply_guard:
+            blocked = self.apply_guard(inventory)
+            if blocked:
+                return [blocked], None
         rules = self.cfg.apply_for(inventory)  # top-level apply rules plus this inventory's overrides
         cr = self.vcs.get_change_request(cr_id)
         if not cr.open:
@@ -591,6 +606,10 @@ class Engine:
         elif plan is None:
             reasons.append("no ferry plan on this MR yet")
         else:
+            if self.plan_guard:
+                stale = self.plan_guard(cr_id, inventory, plan)
+                if stale:
+                    reasons.append(stale)
             if plan.get("sha") != cr.head_sha:
                 reasons.append(f"latest plan is for `{str(plan.get('sha'))[:8]}`, not the MR head `{cr.head_sha[:8]}`: re-run the plan")
             if plan.get("config") != self.cfg.digest():
@@ -692,10 +711,20 @@ class Engine:
             self._live_close(live)
 
     def _apply_run(self, cr_id, inv, sha, user, plan, run_limit, live, ran=None) -> Outcome:
+        context = (self.apply_context(inv.name, sha, cr_id, [])
+                   if self.apply_context else nullcontext({}))
+        with context as execution:
+            return self._apply_run_result(cr_id, inv, sha, user, plan, run_limit, live, ran, execution)
+
+    def _apply_run_result(self, cr_id, inv, sha, user, plan, run_limit, live, ran, execution):
         run = self._run(RunRequest(self.cfg.playbook, inv.path, run_limit, check=False, diff=True,
                                    tags=plan.get("tags"), skip_tags=plan.get("skip_tags")), live)
+        execution.get("record_result", lambda result: None)(run)
+        execution["result"] = run
         meta = {"v": 1, "inventory": inv.name, "sha": sha, "limit": plan.get("limit"), "ok": run.clean,
-                "at": self.clock(), "user": user, "counts": run.counts()}
+                "at": self.clock(), "user": user, "counts": run.counts(), "killed_at_limit": run.timed_out}
+        if execution.get("run_id"):
+            meta["run_id"] = execution["run_id"]
         for key in ("tags", "skip_tags"):
             if key in plan:
                 meta[key] = plan[key]
@@ -743,7 +772,16 @@ class Engine:
             self._live_close(live)
 
     def _catchup_run(self, inv, inventory, sha, hosts, limit, check, change, catchup_of, user, exp, live):
+        context = (self.apply_context(inventory, sha, change, hosts)
+                   if not check and self.apply_context else nullcontext({}))
+        with context as execution:
+            return self._catchup_result(inv, inventory, sha, hosts, limit, check, change, catchup_of,
+                                        user, exp, live, execution)
+
+    def _catchup_result(self, inv, inventory, sha, hosts, limit, check, change, catchup_of, user, exp, live, execution):
         run = self._run(RunRequest(self.cfg.playbook, inv.path, limit, check=check, diff=True), live)
+        execution.get("record_result", lambda result: None)(run)
+        execution["result"] = run
         rid = None
         if self.audit is not None:
             # #158: a catch-up applies the original run's approved change set, so what that run expected
