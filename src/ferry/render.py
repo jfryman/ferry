@@ -12,9 +12,9 @@ from .results import RunResult
 from .sanitize import Redactor
 from .scope import Scope
 
-MARKER_RE = re.compile(r"<!-- ferry:(plan|apply|lock|unlock) (\{.*?\}) -->", re.DOTALL)
+MARKER_RE = re.compile(r"<!-- ferry:(plan|apply|apply_start|lock|unlock) (\{.*?\}) -->", re.DOTALL)
 # The one marker ferry trusts: the whole last line of a comment (#24).
-LAST_LINE_MARKER_RE = re.compile(r"\A<!-- ferry:(plan|apply|lock|unlock) (\{[^\n]*\}) -->\Z")
+LAST_LINE_MARKER_RE = re.compile(r"\A<!-- ferry:(plan|apply|apply_start|lock|unlock) (\{[^\n]*\}) -->\Z")
 ICON = {"ok": "✅", "changed": "🟡", "failed": "❌", "unreachable": "📵", "blocked": "⏸️", "deferred": "⏳",
         "excluded": "⏭️"}
 
@@ -128,11 +128,11 @@ def _tags_code(value: str, red: Redactor) -> str:
 
 
 def task_selection(meta: dict, red: Redactor) -> str:
-    """What the plan selected instead of the whole default playbook: an extra playbook, tags."""
+    """The project identity and any partial task selection bound into this result."""
     chosen = ""
     if meta.get("playbook") is not None:
-        chosen = (f"\n\n**Playbook:** {inline(red.text(str(meta['playbook'])))}. Apply runs exactly this one. "
-                  "The default playbook is not part of this plan.")
+        chosen = (f"\n\n**Playbook:** {inline(red.text(str(meta['playbook'])))}. This result covers only this playbook. "
+                  "The inventory gate covers all affected playbooks.")
     if not any(meta.get(k) is not None for k in ("tags", "skip_tags")):
         return chosen
     tags = _tags_code(meta["tags"], red) if meta.get("tags") is not None else "all (default)"

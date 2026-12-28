@@ -208,6 +208,13 @@ class _JobVCS:
         return getattr(self._svc.vcs, name)
 
     def post_note(self, cr_id: int, body: str):
+        marker = render.trusted_marker(body, self._svc.marker_key())
+        if marker and marker[0] == "apply_start":
+            # Attempt records must survive ack/error/restart edits, so never put one in an ack.
+            note = self._svc.vcs.post_note(cr_id, body)
+            # A final result must be newer than its start record, never an edit of an older ack.
+            self._svc._fence[cr_id] = self._svc._seq
+            return note
         return self._svc._post_result(self._job, cr_id, body)
 
 
@@ -586,7 +593,7 @@ class Service:
         for (sha, kind, inv) in list(self._running):
             self._status(sha, kind, inv, "canceled", f"rebased onto {cr.target_branch}"[:140])
         auto = self.switches()["autoplan"]
-        then = ("ferry plans the new head now" if auto else
+        then = ("ferry plans the new head now (automatic playbooks only; request manual playbooks again)" if auto else
                 "automatic plans are off: comment `/ferry plan` to plan the new head")
         if job.action == "apply":
             then += ("; your `/ferry apply` didn't run: apply again once the new plan is in "
@@ -827,10 +834,8 @@ class Service:
         in the job, before any lock or credential."""
         if playbook is None:
             return None
-        if action != "plan":
-            return (f"`/ferry {action}` takes no `--playbook`: it runs exactly the latest plan's playbook. "
-                    "To run another one, run `/ferry plan --playbook PATH`.")
-        bad = config_mod.playbook_problem(playbook)
+        import re
+        bad = None if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}", playbook) else "must be a playbook name"
         if bad:
             return f"`/ferry plan` didn't run: `--playbook` {bad}. Got: {render.inline(playbook[:120])}"
         return None
@@ -1392,7 +1397,8 @@ class Service:
         if why:
             raise NotHandled(why.replace("MR", self.noun))
         try:
-            job.playbook = cfg.select_playbook(job.playbook)
+            if job.playbook is not None:
+                job.playbook = cfg.select_playbook(job.playbook)
         except ValueError as e:  # before the checkout, the lock and any credential
             self._report_not_run(job, f"`--playbook` {render.inline(job.playbook[:120])}: {e}.")
             return {"ok": False, "reasons": [str(e)]}
@@ -1403,6 +1409,8 @@ class Service:
             checkout = self.workspace.pull_request(job.pr, job.sha)
         try:
             env = {**self._collections(checkout), **host_env}
+            if cfg.playbooks:
+                return self._projects_plan_or_apply(job, cfg, checkout, env)
             invs = [job.inventory] if job.inventory else [i.name for i in cfg.inventories]
             outcomes: dict = {}
             resolved: dict = {}
@@ -1533,6 +1541,153 @@ class Service:
                     "inventories": {inv: outcomes[inv] for inv in invs}}
         finally:
             self.workspace.discard(checkout)
+
+    def _projects_plan_or_apply(self, job: Job, cfg, checkout: Path, env: dict) -> dict:
+        """Named playbooks share inventory locks but never plan records or completion state."""
+        invs = [job.inventory] if job.inventory else [i.name for i in cfg.inventories]
+        pre = Engine(cfg, checkout, _NoRunner(), _JobVCS(self, job), self.locks,
+                     self._redactor(cfg, env), clock=self.clock,
+                     default_branch=self.settings.default_branch, marker_key=self.marker_key(),
+                     pushers=self.state.pushers, config_from_default_branch=True)
+        pairs = []
+        outcomes = {}
+        plans = {}
+        resolved = {}
+        failed_inventories = set()
+        try:
+            for inv in invs:
+                # A named project bound to another inventory is omitted from a bare inventory loop.
+                if job.playbook is not None and job.inventory is None:
+                    if job.playbook not in [p.name for p in cfg.projects(inv)]:
+                        continue
+                targets = pre.project_targets(job.pr, inv, job.playbook, autoplan=job.action == "plan")
+                pairs.extend((inv, name) for name in targets)
+                if job.action == "plan" and job.playbook is None:
+                    omitted = set(pre.project_targets(job.pr, inv)) - set(targets)
+                    if omitted:
+                        commands = ", ".join(f"`/ferry plan {inv} -p {name}`" for name in sorted(omitted))
+                        notice = ("### ferry: manual playbooks affected\n\n"
+                                  "Not planned automatically; the apply gate stays closed: " + commands + ".")
+                        self._post_result(job, job.pr, pre.red.text(notice))
+            # Project YAML order is primary, including across inventory boundaries.
+            order = {project.name: index for index, project in enumerate(cfg.projects())}
+            pairs.sort(key=lambda pair: order[pair[1]])
+            bare = pre.bare_apply_reason(job.inventory) if job.action == "apply" else None
+            if bare:
+                self._report_not_run(job, bare)
+                for inv in invs:
+                    self._refused_status(job.sha, inv, [bare])
+                return {"ok": False, "reasons": [bare]}
+        except (ValueError, KeyError) as exc:
+            self._report_not_run(job, str(exc))
+            return {"ok": False, "reasons": [str(exc)]}
+
+        def update_gate(engine, inv):
+            done, missing = engine.project_gate(job.pr, job.sha, inv)
+            if inv in failed_inventories:
+                self._status(job.sha, "apply", inv, "failure", "a project failed or was refused")
+                return False
+            description = "all affected playbooks applied or unchanged" if done else "not applied: " + ", ".join(missing)
+            # GitLab cannot transition running back to pending. A partial apply is a failed gate.
+            state = "success" if done else ("failure" if job.action == "apply" else "pending")
+            self._status(job.sha, "apply", inv, state, description[:140])
+            return done
+
+        all_pairs = list(pairs)
+        if job.action == "apply" and job.inventory is None and job.playbook is None:
+            for inv, name in pairs:
+                plan = pre.latest_plan(job.pr, inv, name)
+                _, missing = pre.project_gate(job.pr, job.sha, inv)
+                if (name not in missing and nothing_to_apply(
+                        plan, job.sha, cfg.digest(), cfg.apply_for(inv).auto_pass_unchanged)):
+                    outcomes[inv, name] = {"ok": True, "reasons": ["nothing to apply"], "skipped": True}
+            pairs = [pair for pair in pairs if pair not in outcomes]
+        if job.action == "apply":
+            for inv, name in pairs:
+                plan = pre.latest_plan(job.pr, inv, name)
+                out = pre.apply_precheck(job.pr, job.sha, job.user, inv, playbook=name)
+                if out is not None:
+                    self._refused_status(job.sha, inv, out.reasons)
+                    return {"ok": False, "inventories": {inv: {"ok": False, "reasons": out.reasons}}}
+                plans[inv, name] = plan
+            for inv, name in pairs:
+                if plans[inv, name].get("noop"):
+                    continue
+                reason = pre._lock_conflict(inv, job.pr, job.sha, job.user)
+                if reason:
+                    self._refused_status(job.sha, inv, [reason])
+                    self._report_not_run(job, reason)
+                    return {"ok": False, "reasons": [reason]}
+        else:
+            violations = pre.policy_check()
+            if violations:
+                self._report_not_run(job, "Policy check failed: " + "; ".join(violations))
+                for inv in invs:
+                    self._status(job.sha, "plan", inv, "failure", "policy check failed")
+                    self._status(job.sha, "apply", inv, "failure", "policy check failed")
+                return {"ok": False, "reasons": violations}
+            files = self.vcs.changed_files(job.pr)
+            for inv, name in pairs:
+                if pre.scope_for(files, inv, name).narrow and isinstance(pre.runner, _NoRunner):
+                    pre.runner = self._runner(cfg, checkout, env, self._redactor(cfg, env))
+                reaches, resolved[inv, name] = pre.reaches_hosts(job.pr, inv, files, name)
+                if reaches:
+                    reason = pre._lock_conflict(inv, job.pr, job.sha, job.user)
+                    if reason:
+                        self._report_not_run(job, reason)
+                        return {"ok": False, "reasons": [reason]}
+
+        if pairs:
+            with job_credentials(self.bao, self.settings.ssh_user) as creds:
+                eng = self._engine(cfg, checkout, {**env, **creds}, job)
+                if job.action == "apply":
+                    # Recheck the entire batch after credential minting, before its first run.
+                    for inv, name in pairs:
+                        out = eng.apply_precheck(job.pr, job.sha, job.user, inv, playbook=name)
+                        if out is not None or eng.latest_plan(job.pr, inv, name) != plans[inv, name]:
+                            reasons = out.reasons if out else ["latest plan changed since the apply precheck"]
+                            self._refused_status(job.sha, inv, reasons)
+                            return {"ok": False, "reasons": reasons}
+                for inv, name in pairs:
+                    if job.action == "plan":
+                        out = eng.plan(job.pr, job.sha, job.user, inv, limit=job.limit,
+                                       tags=job.tags, skip_tags=job.skip_tags,
+                                       resolved=resolved.get((inv, name)), playbook=name)
+                        self._status(job.sha, "plan", f"{inv}/{name}", "success" if out.ok else "failure",
+                                     "plan is clean" if out.ok else "plan failed or refused")
+                    else:
+                        self._status(job.sha, "apply", inv, "running", f"applying {name}")
+                        out = eng.apply(job.pr, job.sha, job.user, inv,
+                                        expected_plan=plans[inv, name], playbook=name)
+                        # Named projects are deliberately not catch-up tracked: a default-playbook
+                        # catch-up could execute different code on the deferred hosts.
+                    outcomes[inv, name] = {"ok": out.ok, "reasons": out.reasons}
+                    if not out.ok:
+                        failed_inventories.add(inv)
+                    update_gate(eng, inv)
+                    if not out.ok and job.action == "apply":
+                        break
+        if job.action == "plan":
+            for inv in invs:
+                # No-host batches may release only before this change has applied anything,
+                # and never while a sibling has a current nonempty signed plan.
+                current = [pre.latest_plan(job.pr, inv, project.name) for project in cfg.projects(inv)]
+                if not pre._has_applied(job.pr, inv) and not any(
+                    plan and plan.get("sha") == job.sha and not matched_no_hosts(plan) for plan in current
+                ):
+                    self.locks.release(inv, job.pr)
+        gates = {inv: update_gate(pre, inv) for inv in invs}
+        result = {inv: {"ok": all(outcomes.get((inv, name), {"ok": False})["ok"]
+                                 for target_inv, name in all_pairs if target_inv == inv),
+                        "playbooks": {name: outcomes.get((inv, name), {"ok": False, "reasons": ["not run after earlier failure"]})
+                                      for target_inv, name in all_pairs if target_inv == inv}}
+                  for inv in invs}
+        for inv in invs:
+            if job.action == "plan":
+                self._status(job.sha, "plan", inv, "success" if result[inv]["ok"] else "failure",
+                             "affected automatic playbooks planned" if result[inv]["ok"] else "plan failed")
+        return {"ok": all(v["ok"] for v in result.values()), "inventories": result,
+                "complete": all(gates.values())}
 
     def _collections(self, checkout: Path) -> dict:
         """The change's collections, installed on the executor's side when there is one (#26)."""
@@ -1740,6 +1895,14 @@ class Service:
         with tracing.span("ferry.checkout", {"ferry.checkout.ref": "default_branch"}):
             main_dir, sha = self.workspace.main(self.settings.default_branch)
         cfg = config_mod.load(main_dir / "ferry.yaml")
+        if cfg.playbooks:
+            # Legacy pending rows have no playbook identity. A named first project may differ
+            # from the playbook that deferred them, so retire them without running anything.
+            for row in rows:
+                self.state.defer_drop(inv, row["host"])
+                self._followup(row, "superseded", [row["host"]], sha,
+                               note="named project configuration: re-plan deferred hosts explicitly")
+            return {"ok": True, "skipped": "named projects require explicit deferred-host plans"}
         self._learn(cfg)
         if inv not in [i.name for i in cfg.inventories]:
             for r in rows:

@@ -1,179 +1,108 @@
-"""`/ferry plan --playbook PATH`: only listed playbooks run, apply runs the planned one, and a plan of an
-extra playbook never stands in for the default one."""
+"""Named playbooks have independent signed plans and one aggregate inventory gate."""
 
 import pytest
 
 from fakes import FakeRunner, FakeVCS
 from ferry import config, render
-from ferry.engine import Engine, matched_no_hosts, unchanged
-from ferry.locks import MemoryLocks
-from ferry.sanitize import Redactor
-from ferry.webhook import classify_command, command_options, parse_note_event, trigger_pipeline
-from test_plan_limit import NOW, SHA, SHA2, last_marker, plan_run
-from test_service import states
-from test_shared_plans import Side, kind  # noqa: F401 - kind is a fixture
-
-USERS = "users.yml"
-CHRONY = ["roles/chrony/tasks/main.yml"]
+from ferry.engine import Engine
+from ferry.locks import MemoryLocks, new_lock
+from test_plan_limit import NOW, SHA, SHA2, plan_run
+from test_service import states, clean_run, failed_run
+from test_shared_plans import Side, kind  # noqa: F401
 
 
 @pytest.fixture
 def repo(repo):
-    """The usual repo, with an extra playbook that only the printers group and one role are in."""
-    (repo / USERS).write_text("- name: Users\n  hosts: printers\n  roles: [unused]\n")
-    (repo / "ferry.yaml").write_text(f"playbooks: [{USERS}]\n" + (repo / "ferry.yaml").read_text())
+    (repo / "users.yml").write_text("- name: Users\n  hosts: printers\n  roles: [unused]\n")
+    (repo / "ferry.yaml").write_text(
+        "playbooks:\n  - {name: site, path: site.yml}\n  - {name: users, path: users.yml}\n"
+        + (repo / "ferry.yaml").read_text())
     return repo
 
 
 @pytest.fixture
 def env(repo):
-    (repo / "ferry.yaml").write_text((repo / "ferry.yaml").read_text() + "  min_approvals: 0\n")
     cfg = config.load(repo / "ferry.yaml")
+    cfg.apply.min_approvals = 0
     vcs, locks = FakeVCS(), MemoryLocks()
-    red = Redactor(cfg.redact.patterns, cfg.redact.env_vars, cfg.redact.sensitive_paths, environ={})
+    vcs.developers.add("operator")
+    vcs.add_cr(1, SHA, author="author", files=["roles/chrony/tasks/main.yml", "roles/unused/tasks/main.yml"])
 
     def make(*runs):
         runner = FakeRunner(*runs)
-        return Engine(cfg, repo, runner, vcs, locks, red, lambda: NOW), runner
-
-    return vcs, make
-
-
-# ---- ferry.yaml and the command ------------------------------------------------------------------
-
-@pytest.mark.parametrize("value", [
-    "users.yml", "[users]", "[/etc/users.yml]", "[../users.yml]", "[a/../users.yml]", "[./users.yml]",
-    "['-e.yml']", "['a b.yml']", "['{{ x }}.yml']", "[7]", "[users.yml, users.yml]", "[site.yml]"])
-def test_bad_playbooks_in_ferry_yaml_are_an_error(tmp_path, value):
-    (tmp_path / "ferry.yaml").write_text(f"playbooks: {value}\n")
-    with pytest.raises(ValueError, match="playbooks"):
-        config.load(tmp_path / "ferry.yaml")
+        return Engine(cfg, repo, runner, vcs, locks, clock=lambda: NOW), runner
+    return cfg, vcs, locks, make
 
 
-def test_the_list_is_part_of_the_config_digest(tmp_path):
-    before = config.load(tmp_path / "ferry.yaml").digest()
-    (tmp_path / "ferry.yaml").write_text("playbooks: [users.yml]\n")
-    assert config.load(tmp_path / "ferry.yaml").digest() != before
+def test_replan_keeps_sibling_and_apply_selects_exact_project(env):
+    cfg, vcs, locks, make = env
+    eng, runner = make(plan_run(), plan_run(), plan_run(), plan_run())
+    assert eng.plan(1, SHA, "operator", playbook="site").ok
+    site = eng.latest_plan(1, "homelab", "site")
+    assert eng.plan(1, SHA, "operator", playbook="users").ok
+    assert eng.plan(1, SHA, "operator", playbook="users").ok
+    assert eng.latest_plan(1, "homelab", "site") == site
+    assert eng.apply(1, SHA, "operator", playbook="users").ok
+    assert [r.playbook for r in runner.requests] == ["site.yml", "users.yml", "users.yml", "users.yml"]
+    assert not runner.requests[-1].check
+    assert eng.project_gate(1, SHA, "homelab") == (False, ["site"])
 
 
-@pytest.mark.parametrize("option", ["--playbook users.yml", "--playbook=users.yml", "--playbook 'users.yml'"])
-def test_parse_option(option):
-    what, match = classify_command(f"/ferry plan homelab {option} --limit all")
-    assert what == "run" and command_options(match) == {"playbook": "users.yml", "limit": "all"}
+def test_inventory_gate_requires_all_current_plans_and_applies(env):
+    cfg, vcs, locks, make = env
+    eng, _ = make(*[plan_run() for _ in range(6)])
+    for name in ("site", "users"):
+        assert eng.plan(1, SHA, "operator", playbook=name).ok
+    assert eng.apply(1, SHA, "operator", playbook="site").ok
+    assert eng.project_gate(1, SHA, "homelab") == (False, ["users"])
+    assert eng.apply(1, SHA, "operator", playbook="users").ok
+    assert eng.project_gate(1, SHA, "homelab") == (True, [])
+    assert eng.plan(1, SHA, "operator", playbook="users").ok
+    assert eng.project_gate(1, SHA, "homelab") == (False, ["users"])
 
 
-@pytest.mark.parametrize("text", ["--playbook", "--playbook a.yml --playbook b.yml", "--playbook a.yml b.yml"])
-def test_bad_syntax(text):
-    assert classify_command("/ferry plan " + text)[0] == "bad"
-
-
-# ---- the engine ----------------------------------------------------------------------------------
-
-def test_apply_runs_exactly_the_planned_playbook(env):
-    vcs, make = env
-    vcs.add_cr(1, SHA, files=["roles/unused/tasks/main.yml"])
-    eng, runner = make(plan_run())
-    assert eng.plan(1, SHA, "pip", playbook=USERS).ok
-    assert (runner.requests[0].playbook, runner.requests[0].limit) == (USERS, "printers")
-    planned = last_marker(vcs)[1]
-    assert planned["playbook"] == USERS
-    eng, runner = make(plan_run())
-    assert eng.apply(1, SHA, "james", expected_plan=planned).ok
-    assert (runner.requests[0].playbook, runner.requests[0].check) == (USERS, False)
-    assert last_marker(vcs)[1]["playbook"] == USERS
-    assert all("**Playbook:**" in n.body and "default playbook is not part" in n.body for n in vcs.notes[1])
-
-
-def test_scope_comes_from_the_selected_playbook(env):
-    """chrony is in site.yml and not in users.yml; `unused` is the other way round."""
-    vcs, make = env
-    eng, _ = make()
-    assert eng.scope_for(CHRONY).everything and eng.scope_for(CHRONY, playbook=USERS).empty
-    other = ["roles/unused/tasks/main.yml"]
-    assert eng.scope_for(other).empty and eng.scope_for(other, playbook=USERS).limit == "printers"
-
-
-def test_naming_the_default_playbook_is_an_ordinary_plan(env):
-    vcs, make = env
-    vcs.add_cr(1, SHA, files=CHRONY)
-    eng, runner = make(plan_run())
-    assert eng.plan(1, SHA, "pip", playbook="site.yml").ok
-    assert runner.requests[0].playbook == "site.yml" and "playbook" not in last_marker(vcs)[1]
-
-
-@pytest.mark.parametrize("name", ["other.yml", "playbooks/base.yml", "", "../users.yml", 7])
-def test_an_unlisted_playbook_is_refused(env, name):
-    vcs, make = env
-    vcs.add_cr(1, SHA, files=CHRONY)
-    eng, runner = make()
-    out = eng.plan(1, SHA, "pip", playbook=name)
-    assert not out.ok and "isn't in ferry.yaml's `playbooks`" in out.reasons[0]
-    assert not runner.requests and eng.locks.get("homelab") is None
-
-
-@pytest.mark.parametrize("value", ["other.yml", None, ["users.yml"], ""])
-def test_apply_refuses_a_plan_whose_playbook_is_not_listed(env, value):
-    vcs, make = env
-    vcs.add_cr(1, SHA, files=CHRONY)
+def test_old_markers_without_identity_belong_to_default_only(env):
+    cfg, vcs, locks, make = env
     eng, _ = make(plan_run())
-    eng.plan(1, SHA, "pip")
-    vcs.post_note(1, render.marker("plan", {**last_marker(vcs)[1], "playbook": value}))
-    eng, runner = make()
-    out = eng.apply(1, SHA, "james")
-    assert not out.ok and "playbook isn't in ferry.yaml" in " ".join(out.reasons) and not runner.requests
+    eng.plan(1, SHA, "operator", playbook="site")
+    old = eng.latest_plan(1, "homelab", "site")
+    old.pop("playbook")
+    vcs.post_note(1, render.marker("plan", old))
+    assert eng.latest_plan(1, "homelab", "site") == old
+    assert eng.latest_plan(1, "homelab", "users") is None
 
 
-def test_a_new_plan_drops_the_selection(env):
-    vcs, make = env
-    vcs.add_cr(1, SHA, files=["ferry.yaml"])
-    eng, _ = make(plan_run())
-    eng.plan(1, SHA, "pip", playbook=USERS)
-    reviewed = last_marker(vcs)[1]
-    eng, runner = make(plan_run(), plan_run())
-    eng.plan(1, SHA, "pip")
-    stale = eng.apply(1, SHA, "james", expected_plan=reviewed)
-    assert not stale.ok and "plan changed" in " ".join(stale.reasons)
-    assert eng.apply(1, SHA, "james").ok
-    assert [r.playbook for r in runner.requests] == ["site.yml", "site.yml"]
+def test_no_host_sibling_does_not_release_applied_inventory(env):
+    cfg, vcs, locks, make = env
+    vcs.files[1] = ["roles/unused/tasks/main.yml"]
+    eng, _ = make(plan_run(), plan_run())
+    eng.plan(1, SHA, "operator", playbook="users")
+    assert eng.apply(1, SHA, "operator", playbook="users").ok
+    assert eng.plan(1, SHA, "operator", playbook="site").extra["noop"]
+    assert locks.get("homelab").holder == 1
 
 
-def test_an_extra_playbook_never_auto_passes():
-    counts = {"hosts": 2, "changed_tasks": 0, "failed_tasks": 0}
-    plan = {"clean": True, "counts": counts}
-    assert unchanged(plan) and not unchanged({**plan, "playbook": USERS})
-    noop = {"clean": True, "noop": True}
-    assert matched_no_hosts(noop) and not matched_no_hosts({**noop, "playbook": USERS})
-
-
-def test_drift_runs_the_default_playbook(env):
-    vcs, make = env
+def test_unplanned_project_refused_and_drift_uses_first_project(env):
+    cfg, vcs, locks, make = env
     eng, runner = make(plan_run())
+    out = eng.apply(1, SHA, "operator", playbook="users")
+    assert not out.ok and not runner.requests
+    assert "no ferry plan" in " ".join(out.reasons)
     eng.drift(SHA2, write_report=False)
-    assert [r.playbook for r in runner.requests] == ["site.yml"]
-
-
-# ---- the service, on both code hosts -------------------------------------------------------------
-
-def record(side):
-    posted = []
-    side.svc.settings.commit_status = True
-
-    def spy(sha, name, state, description, url=None):
-        posted.append({"context": name, "state": state, "description": description})
-    side.svc.vcs.set_status = spy
-    return posted
+    assert runner.requests[0].playbook == "site.yml"
 
 
 @pytest.fixture
 def side(kind, repo, tmp_path):  # noqa: F811
-    return Side(kind, repo, tmp_path)
+    return Side(kind, repo, tmp_path, runs=[clean_run() for _ in range(12)])
 
 
-def approve(side):
-    if side.gitlab:
-        side.w.approved_by = [{"user": {"username": "alice"}, "approved_at": "2026-11-20T12:05:00Z"}]
-    else:
-        side.approve()
+def record(side):
+    posted = []
+    side.svc.settings.commit_status = True
+    side.svc.vcs.set_status = lambda sha, name, state, description, url=None: posted.append(
+        {"context": name, "state": state, "description": description})
+    return posted
 
 
 def files(side, *names):
@@ -185,102 +114,417 @@ def files(side, *names):
         side.w.gh.routes[("GET", f"{R}/pulls/1/files")] = [{"filename": n} for n in names]
 
 
-def test_plan_and_apply_through_the_service(side):
-    files(side, "roles/unused/tasks/main.yml")
+def approve(side):
+    if side.gitlab:
+        side.w.approved_by = [{"user": {"username": side.first}, "approved_at": "2026-11-20T12:05:00Z"}]
+    else:
+        side.approve()
+
+
+def affected_both(side):
+    files(side, "roles/chrony/tasks/main.yml", "roles/unused/tasks/main.yml")
+
+
+def test_bare_plan_and_apply_every_affected_project_in_order(side):
+    affected_both(side)
     posted = record(side)
-    side.say(f"/ferry plan --playbook {USERS}")
+    side.say("/ferry plan")
     assert side.one()["ok"]
+    assert [r.playbook for r in side.runner.requests] == ["site.yml", "users.yml"]
     approve(side)
     side.say("/ferry apply")
     assert side.one()["ok"]
-    assert [(r.playbook, r.check) for r in side.runner.requests] == [(USERS, True), (USERS, False)]
-    assert [j["playbook"] for j in side.svc.state.jobs()] == [USERS, USERS]
-    # The merge gate means the default playbook: applying another one must not pass it.
-    apply_states = states(posted, "ferry/apply: homelab")
-    assert "success" not in [s for s, _ in apply_states]
-    assert apply_states[-1] == ("failure", f"only {USERS} applied; plan the default playbook next")
+    assert [(r.playbook, r.check) for r in side.runner.requests] == [
+        ("site.yml", True), ("users.yml", True), ("site.yml", False), ("users.yml", False)]
+    assert states(posted, "ferry/apply: homelab")[-1][0] == "success"
 
 
-def test_a_playbook_that_reaches_no_host_does_not_pass_the_merge_gate(side):
-    files(side, *CHRONY)  # in site.yml, not in users.yml
+def test_selected_apply_runs_one_and_gate_stays_closed(side):
+    affected_both(side)
     posted = record(side)
-    side.say(f"/ferry plan --playbook {USERS}")
+    side.say("/ferry plan")
     assert side.one()["ok"]
     approve(side)
-    side.say("/ferry apply")
+    side.say("/ferry apply -p users")
     assert side.one()["ok"]
-    assert not side.runner.requests and "Nothing to apply" in side.said[-1]["body"]
-    assert "success" not in [s for s, _ in states(posted, "ferry/apply: homelab")]
+    assert [r.playbook for r in side.runner.requests if not r.check] == ["users.yml"]
+    assert states(posted, "ferry/apply: homelab")[-1][0] == "failure"
+    side.say("/ferry apply --playbook site")
+    assert side.one()["ok"]
+    assert states(posted, "ferry/apply: homelab")[-1][0] == "success"
 
 
-@pytest.mark.parametrize("command, why", [
-    ("plan --playbook other.yml", "isn't in ferry.yaml's `playbooks`"),
-    ("plan --playbook ../users.yml", "didn't run: `--playbook` must be a plain path"),
-    ("plan --playbook users", "didn't run: `--playbook` must be a .yml"),
-    (f"apply --playbook {USERS}", "takes no `--playbook`")])
-def test_refusals_cost_no_lock_and_no_run(side, monkeypatch, command, why):
+def test_missing_second_plan_refuses_entire_batch_before_credentials(side, monkeypatch):
     from ferry import service
-    monkeypatch.setattr(service, "job_credentials", lambda *a, **k: pytest.fail("no credentials"))
-    side.say(f"/ferry {command}")
-    if not side.svc.jobs.empty():
-        assert not side.one()["ok"]
-    assert why in side.said[-1]["body"]
-    assert not side.runner.requests and side.w.locks.get("homelab") is None
+    affected_both(side)
+    side.say("/ferry plan -p site")
+    assert side.one()["ok"]
+    before = len(side.runner.requests)
+    approve(side)
+    monkeypatch.setattr(service, "job_credentials", lambda *a, **k: pytest.fail("no credentials on refusal"))
+    side.say("/ferry apply")
+    assert not side.one()["ok"]
+    assert len(side.runner.requests) == before
 
 
-@pytest.mark.parametrize("held, asked", [("plan", f"plan --playbook {USERS}"), (f"plan --playbook {USERS}", "plan")])
-def test_a_plan_of_another_playbook_is_not_shared(side, held, asked):
-    side.say(f"/ferry {held}")
-    side.say(f"/ferry {asked}")
-    assert side.svc.jobs.qsize() == 2
+def test_all_approval_gates_checked_before_any_apply(side, monkeypatch):
+    from ferry import service
+    affected_both(side)
+    side.say("/ferry plan")
+    assert side.one()["ok"]
+    monkeypatch.setattr(service, "job_credentials", lambda *a, **k: pytest.fail("no credentials on refusal"))
+    side.say("/ferry apply")
+    assert not side.one()["ok"]
+    assert all(r.check for r in side.runner.requests)
 
 
-def test_catch_up_ignores_an_extra_playbooks_apply(side):
-    """Catch-up runs the default playbook, so this apply must neither clear nor add pending hosts."""
-    # ntp-1 waits for another change's default playbook; this apply reaches it with a different one.
-    side.svc.state.defer_put({"inventory": "homelab", "host": "ntp-1", "pr": 9, "state": "merge", "sha": "a" * 40})
-    before = side.svc.state.defer_rows()
-    assert before
+def test_failure_stops_before_next_project(side):
+    affected_both(side)
+    posted = record(side)
+    side.say("/ferry plan")
+    assert side.one()["ok"]
+    approve(side)
+    side.runner.queue = [failed_run(), clean_run()]
+    side.say("/ferry apply")
+    assert not side.one()["ok"]
+    assert [r.playbook for r in side.runner.requests if not r.check] == ["site.yml"]
+    assert states(posted, "ferry/apply: homelab")[-1][0] == "failure"
+
+
+def test_sibling_noop_plan_keeps_lock_after_apply(side):
     files(side, "roles/unused/tasks/main.yml")
-    side.say(f"/ferry plan --playbook {USERS}")
-    side.one()
+    side.say("/ferry plan -p users")
+    assert side.one()["ok"]
+    approve(side)
+    side.say("/ferry apply -p users")
+    assert side.one()["ok"]
+    side.say("/ferry plan -p site")
+    assert side.one()["ok"]
+    assert side.w.locks.get("homelab").holder == 1
+
+
+def test_named_projects_never_catch_up_using_the_default(side):
+    side.svc.state.defer_put({"inventory": "homelab", "host": "example-host", "pr": 9,
+                              "state": "merge", "sha": "a" * 40})
+    before = side.svc.state.defer_rows()
+    files(side, "roles/unused/tasks/main.yml")
+    side.say("/ferry plan -p users")
+    assert side.one()["ok"]
+    approve(side)
+    side.say("/ferry apply -p users")
+    assert side.one()["ok"]
+    assert side.svc.state.defer_rows() == before
+    assert side.svc.state.applied_get("homelab") is None
+
+
+@pytest.fixture
+def manual_side(kind, repo, tmp_path):
+    cfg = repo / "ferry.yaml"
+    cfg.write_text(cfg.read_text().replace("name: users, path: users.yml", "name: users, path: users.yml, autoplan: false"))
+    return Side(kind, repo, tmp_path, runs=[clean_run() for _ in range(10)])
+
+
+def test_manual_project_is_named_and_never_silently_passes(manual_side):
+    side = manual_side
+    affected_both(side)
+    posted = record(side)
+    side.say("/ferry plan")
+    assert side.one()["ok"]
+    assert [r.playbook for r in side.runner.requests] == ["site.yml"]
+    assert any("/ferry plan homelab -p users" in n["body"] for n in side.said)
+    approve(side)
+    side.say("/ferry apply -p site")
+    assert side.one()["ok"]
+    assert states(posted, "ferry/apply: homelab")[-1][0] == "failure"
+    side.say("/ferry apply")
+    assert not side.one()["ok"]
+    side.say("/ferry plan -p users")
+    assert side.one()["ok"]
+    side.say("/ferry apply -p users")
+    assert side.one()["ok"]
+    assert states(posted, "ferry/apply: homelab")[-1][0] == "success"
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("sha", "f" * 40, "not the MR head"),
+    ("config", "obsolete", "config changed"),
+    ("clean", False, "not clean"),
+    ("at", 1, "old"),
+    ("limit", "wrong-group", "scope differs"),
+    ("tags", "-bad", "tags can't be read"),
+])
+def test_second_project_gates_refuse_before_any_credential_or_apply(side, monkeypatch, field, value, reason):
+    from ferry import service
+    affected_both(side)
+    side.say("/ferry plan")
+    assert side.one()["ok"]
+    for note in reversed(side.said):
+        marker = render.trusted_marker(note["body"], side.svc.marker_key())
+        if marker and marker[0] == "plan" and marker[1].get("playbook") == "users":
+            data = {k: v for k, v in marker[1].items() if k != "mac"}
+            data[field] = value
+            note["body"] = render.marker("plan", data, side.svc.marker_key())
+            break
+    else:
+        pytest.fail("users signed plan missing")
+    approve(side)
+    monkeypatch.setattr(service, "job_credentials", lambda *a, **k: pytest.fail("no credentials on refusal"))
+    side.say("/ferry apply")
+    result = side.one()
+    assert not result["ok"]
+    assert all(r.check for r in side.runner.requests)
+    assert any(reason in n["body"] for n in side.said)
+
+
+def test_unlock_invalidates_every_project(side, monkeypatch):
+    from ferry import service
+    affected_both(side)
+    side.say("/ferry plan")
+    assert side.one()["ok"]
+    approve(side)
+    side.say("/ferry unlock")
+    if not side.svc.jobs.empty():
+        side.one()
+    monkeypatch.setattr(service, "job_credentials", lambda *a, **k: pytest.fail("no credentials after unlock"))
+    side.say("/ferry apply -p users")
+    assert not side.one()["ok"]
+    assert all(r.check for r in side.runner.requests)
+
+
+def test_failed_retry_closes_previously_successful_gate(side):
+    files(side, "roles/unused/tasks/main.yml")
+    posted = record(side)
+    side.say("/ferry plan -p users")
+    assert side.one()["ok"]
+    approve(side)
+    side.say("/ferry apply -p users")
+    assert side.one()["ok"]
+    assert states(posted, "ferry/apply: homelab")[-1][0] == "success"
+    side.runner.queue = [failed_run()]
+    side.say("/ferry apply -p users")
+    assert not side.one()["ok"]
+    assert states(posted, "ferry/apply: homelab")[-1][0] == "failure"
+    # A later sibling result must not forget that the latest retry failed.
+    side.say("/ferry plan -p site")
+    assert side.one()["ok"]
+    assert states(posted, "ferry/apply: homelab")[-1][0] != "success"
+
+
+def test_inventory_bound_project_refused_before_credentials(side, monkeypatch):
+    from ferry import service
+    monkeypatch.setattr(service, "job_credentials", lambda *a, **k: pytest.fail("no credentials for unknown project"))
+    side.say("/ferry plan -p unknown")
+    assert not side.one()["ok"]
+    assert not side.runner.requests
+
+
+def test_named_catchup_does_not_replay_legacy_pending_rows(side, monkeypatch):
+    from ferry import service
+    side.svc.state.defer_put({"inventory": "homelab", "host": "example-host", "pr": 1,
+                              "state": "pending", "sha": side.w.sha, "next_check": 0})
+    side.svc.state.applied_put("homelab", {"history": [{"sha": side.w.sha}]})
+    monkeypatch.setattr(service, "job_credentials", lambda *a, **k: pytest.fail("no catch-up credentials"))
+    result = side.svc._catchup_run("homelab")
+    assert result["ok"] and "named projects" in result.get("skipped", "")
+    assert not side.runner.requests and side.svc.state.defer_rows() == []
+
+
+def test_bare_apply_reports_the_missing_project_name(side):
+    affected_both(side)
+    side.say("/ferry plan -p site")
+    assert side.one()["ok"]
+    approve(side)
+    side.say("/ferry apply")
+    assert not side.one()["ok"]
+    assert any("no ferry plan" in n["body"] and "users" in n["body"] for n in side.said)
+
+
+def test_inventory_lock_conflict_prevents_any_project_apply(side, monkeypatch):
+    from ferry import service
+    affected_both(side)
+    side.say("/ferry plan")
+    assert side.one()["ok"]
+    approve(side)
+    side.w.locks.release("homelab", 1)
+    side.w.locks.try_acquire(new_lock("homelab", "run:other", side.w.sha, "operator"))
+    monkeypatch.setattr(service, "job_credentials", lambda *a, **k: pytest.fail("no credentials with lock conflict"))
+    side.say("/ferry apply")
+    assert not side.one()["ok"]
+    assert all(r.check for r in side.runner.requests)
+
+
+def test_project_yaml_order_is_primary_across_inventories(kind, repo, tmp_path):
+    cfg = repo / "ferry.yaml"
+    text = cfg.read_text().replace("name: site, path: site.yml", "name: site, path: site.yml, inventory: homelab")
+    text = text.replace("name: users, path: users.yml", "name: users, path: users.yml, inventory: edge")
+    text = text.replace("  - {name: site, path: site.yml, inventory: homelab}\n  - {name: users, path: users.yml, inventory: edge}",
+                        "  - {name: users, path: users.yml, inventory: edge}\n  - {name: site, path: site.yml, inventory: homelab}")
+    text = text.replace("  - {name: homelab, path: inventories/homelab}",
+                        "  - {name: homelab, path: inventories/homelab}\n  - {name: edge, path: inventories/edge}")
+    cfg.write_text(text)
+    directory = repo / "inventories/edge"
+    directory.mkdir(parents=True)
+    (directory / "hosts.yml").write_text("all: {children: {printers: {hosts: {example: {}}}}}\n")
+    side = Side(kind, repo, tmp_path, runs=[clean_run() for _ in range(6)])
+    affected_both(side)
+    side.say("/ferry plan")
+    assert side.one()["ok"]
     approve(side)
     side.say("/ferry apply")
     assert side.one()["ok"]
-    assert side.svc.state.defer_rows() == before and side.svc.state.applied_get("homelab") is None
+    assert [(r.playbook, r.inventory, r.check) for r in side.runner.requests] == [
+        ("users.yml", "inventories/edge", True), ("site.yml", "inventories/homelab", True),
+        ("users.yml", "inventories/edge", False), ("site.yml", "inventories/homelab", False)]
 
 
-# ---- the CI driver -------------------------------------------------------------------------------
-
-def test_ci_listener_round_trip():
-    note = {"object_kind": "note", "user": {"username": "pip"},
-            "object_attributes": {"noteable_type": "MergeRequest", "note": f"/ferry plan --playbook {USERS}"},
-            "merge_request": {"iid": 1, "state": "opened", "source_branch": "feature",
-                              "source_project_id": 1, "target_project_id": 1}}
-
-    class Client:
-        def request(self, method, path, data):
-            assert data["variables"]["FERRY_PLAYBOOK"] == USERS
-            return {"id": 1}
-    assert trigger_pipeline(Client(), "example", "token", parse_note_event(note, "ferry")) == 1
-    for text in (f"/ferry apply --playbook {USERS}", "/ferry plan --playbook ../users.yml"):
-        note["object_attributes"]["note"] = text
-        assert parse_note_event(note, "ferry") is None
+def test_wrong_inventory_binding_refused_without_credentials(kind, repo, tmp_path, monkeypatch):
+    from ferry import service
+    cfg = repo / "ferry.yaml"
+    cfg.write_text(cfg.read_text().replace("name: users, path: users.yml", "name: users, path: users.yml, inventory: homelab")
+                   .replace("  - {name: homelab, path: inventories/homelab}",
+                            "  - {name: homelab, path: inventories/homelab}\n  - {name: edge, path: inventories/edge}"))
+    side = Side(kind, repo, tmp_path)
+    monkeypatch.setattr(service, "job_credentials", lambda *a, **k: pytest.fail("wrong inventory must not mint"))
+    side.say("/ferry plan edge -p users")
+    assert not side.one()["ok"]
+    assert not side.runner.requests
+    assert any("does not run on this inventory" in n["body"] for n in side.said)
 
 
-@pytest.mark.parametrize("source, expected", [(None, USERS), ("push", None), ("merge_request_event", None)])
-def test_automatic_ci_plans_use_the_default_playbook(monkeypatch, source, expected):
-    from ferry import cli
-    from ferry.engine import Outcome
+def test_no_host_new_head_keeps_previously_applied_inventory_lock(side):
+    files(side, "roles/unused/tasks/main.yml")
+    side.say("/ferry plan -p users")
+    assert side.one()["ok"]
+    approve(side)
+    side.say("/ferry apply -p users")
+    assert side.one()["ok"]
+    files(side, "README.md")
+    side.force_push()
+    assert side.one()["ok"]
+    assert side.w.locks.get("homelab").holder == 1
 
-    class Fake:
-        def plan(self, *args, **kwargs):
-            assert kwargs["playbook"] == expected
-            return Outcome(True, "plan")
-    monkeypatch.setattr(cli, "build_engine", lambda args: Fake())
-    monkeypatch.setattr(cli, "_mr_args", lambda args: (1, SHA, "operator"))
-    monkeypatch.delenv("CI_PIPELINE_SOURCE", raising=False)
-    if source:
-        monkeypatch.setenv("CI_PIPELINE_SOURCE", source)
-    monkeypatch.setenv("FERRY_PLAYBOOK", USERS)
-    assert cli.main(["plan"]) == 0
+
+def test_entire_batch_rechecked_after_credentials_before_first_apply(side, monkeypatch):
+    from contextlib import contextmanager
+    from ferry import service
+
+    affected_both(side)
+    side.say("/ferry plan")
+    assert side.one()["ok"]
+    approve(side)
+    original = service.job_credentials
+
+    @contextmanager
+    def change_second_plan(*args, **kwargs):
+        with original(*args, **kwargs) as creds:
+            for note in reversed(side.said):
+                marker = render.trusted_marker(note["body"], side.svc.marker_key())
+                if marker and marker[0] == "plan" and marker[1].get("playbook") == "users":
+                    data = {k: v for k, v in marker[1].items() if k != "mac"}
+                    data["tags"] = "changed-selection"
+                    note["body"] = render.marker("plan", data, side.svc.marker_key())
+                    break
+            yield creds
+
+    monkeypatch.setattr(service, "job_credentials", change_second_plan)
+    side.say("/ferry apply")
+    assert not side.one()["ok"]
+    assert all(r.check for r in side.runner.requests)
+
+
+def test_replan_expected_binding_refuses_changed_selection(env):
+    cfg, vcs, locks, make = env
+    eng, runner = make(plan_run(), plan_run())
+    eng.plan(1, SHA, "operator", playbook="users")
+    expected = eng.latest_plan(1, "homelab", "users")
+    eng.plan(1, SHA, "operator", playbook="users", tags="selected")
+    before = len(runner.requests)
+    refused = eng.apply(1, SHA, "operator", playbook="users", expected_plan=expected)
+    assert not refused.ok and "latest plan changed" in " ".join(refused.reasons)
+    assert len(runner.requests) == before
+
+
+def test_old_apply_cannot_complete_new_plan_even_at_same_timestamp(env):
+    cfg, vcs, locks, make = env
+    vcs.files[1] = ["roles/unused/tasks/main.yml"]
+    eng, _ = make(plan_run(), plan_run(), plan_run())
+    eng.plan(1, SHA, "operator", playbook="users")
+    eng.apply(1, SHA, "operator", playbook="users")
+    old_apply = vcs.notes[1][-1].body
+    eng.plan(1, SHA, "operator", playbook="users", tags="new-selection")
+    vcs.post_note(1, old_apply)
+    assert eng.project_gate(1, SHA, "homelab") == (False, ["users"])
+
+
+def test_interrupted_retry_keeps_gate_closed_after_sibling_refresh(side, monkeypatch):
+    files(side, "roles/unused/tasks/main.yml")
+    posted = record(side)
+    side.say("/ferry plan -p users")
+    assert side.one()["ok"]
+    approve(side)
+    side.say("/ferry apply -p users")
+    assert side.one()["ok"]
+    assert states(posted, "ferry/apply: homelab")[-1][0] == "success"
+    original = side.runner.run
+
+    def interrupted(request):
+        if not request.check:
+            raise RuntimeError("executor connection closed")
+        return original(request)
+
+    monkeypatch.setattr(side.runner, "run", interrupted)
+    side.say("/ferry apply -p users")
+    assert not side.one()["ok"]
+    side.say("/ferry plan -p site")
+    assert side.one()["ok"]
+    assert states(posted, "ferry/apply: homelab")[-1][0] != "success"
+    starts = [render.trusted_marker(n["body"], side.svc.marker_key()) for n in side.said]
+    assert any(marker and marker[0] == "apply_start" for marker in starts)
+    assert side.w.locks.get("homelab").holder == 1
+
+
+def test_bare_apply_skips_current_unchanged_projects_without_credentials(kind, repo, tmp_path, monkeypatch):
+    from ferry import service
+    from fakes import ev_result, ev_stats, stats
+
+    cfg = repo / "ferry.yaml"
+    cfg.write_text(cfg.read_text() + "  auto_pass_unchanged: true\n")
+    unchanged_run = ([ev_result("example-host", "No changes", "ok"),
+                      ev_stats(**{"example-host": stats()})], 0)
+    side = Side(kind, repo, tmp_path, runs=[unchanged_run, unchanged_run])
+    affected_both(side)
+    posted = record(side)
+    side.say("/ferry plan")
+    assert side.one()["ok"]
+    assert states(posted, "ferry/apply: homelab")[-1][0] == "success"
+    monkeypatch.setattr(service, "job_credentials", lambda *a, **k: pytest.fail("unchanged batch needs no credentials"))
+    side.say("/ferry apply")
+    assert side.one()["ok"]
+    assert all(request.check for request in side.runner.requests)
+
+
+def test_apply_start_survives_restart_ack_recovery(side, monkeypatch):
+    files(side, "roles/unused/tasks/main.yml")
+    posted = record(side)
+    side.say("/ferry plan -p users")
+    assert side.one()["ok"]
+    approve(side)
+    side.say("/ferry apply -p users")
+    assert side.one()["ok"]
+    original = side.runner.run
+
+    def process_exit(request):
+        if not request.check:
+            raise SystemExit("simulated process termination")
+        return original(request)
+
+    monkeypatch.setattr(side.runner, "run", process_exit)
+    side.say("/ferry apply -p users")
+    with pytest.raises(SystemExit, match="simulated process termination"):
+        side.one()
+    assert side.svc.state.unfinished_jobs()
+    side.svc.recover_acks()
+    assert not side.svc.state.unfinished_jobs()
+    side.say("/ferry plan -p site")
+    assert side.one()["ok"]
+    assert states(posted, "ferry/apply: homelab")[-1][0] != "success"
