@@ -15,6 +15,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 - **A kill after an apply no longer loses its deferred hosts** (#194). They, and the commit that was applied,
   are now saved before the result is posted, so catch-up after the merge still finds them. If an apply by
   0.18.2 or earlier was cut off there, the next start names the hosts that need a new plan.
+- **An apply no longer starts when ferry can't save that it runs** (#197). With a full disk, for example, the
+  apply ran, and the next start said "Nothing ran" over its result. Plans and applies now stop there, before
+  credentials are fetched, and say so on the change. Free the disk, then comment again.
+  An unwritable file could also end ferry's worker, so that no job ran until a restart; it goes on now.
 
 ## [0.18.2] - 2026-12-28
 

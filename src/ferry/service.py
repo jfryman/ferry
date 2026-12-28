@@ -161,6 +161,10 @@ class NotOpen(Exception):
     """The PR was closed or merged before the job ran."""
 
 
+class NotSaved(Exception):
+    """The state file can't say that the job runs, so it doesn't run (#197)."""
+
+
 class NotHandled(Exception):
     """The PR targets a base branch ferry doesn't handle."""
 
@@ -1005,14 +1009,16 @@ class Service:
             lines.append(f"❌ 1 host failed so far: `{red.text(job.live_failed)}`")
         return "\n\n".join(lines)
 
+    def _open_row(self, job: Job) -> dict:
+        return {"action": job.action, "pr": job.pr, "sha": job.sha[:12] or None, "user": job.user or None,
+                "inventory": job.inventory, "limit": job.limit, "tags": job.tags, "skip_tags": job.skip_tags,
+                "started": self.clock(), "trigger": "webhook"}
+
     def _open_ack(self, job: Job) -> None:
         """A row in the job history and the ack comment. Neither may stop the job: without an ack,
         its results are new comments, as before #89."""
         try:
-            job.id = self.state.open_job({"action": job.action, "pr": job.pr, "sha": job.sha[:12] or None,
-                                          "user": job.user or None, "inventory": job.inventory,
-                                          "limit": job.limit, "tags": job.tags, "skip_tags": job.skip_tags,
-                                          "started": self.clock(), "trigger": "webhook"})
+            job.id = self.state.open_job(self._open_row(job))
         except Exception:
             log.exception("couldn't record queued job %s for #%s", job.action, job.pr)
         ahead = self.jobs.qsize()
@@ -1073,11 +1079,16 @@ class Service:
         self._bases = frozenset({self.settings.default_branch, *cfg.base_branches})
 
     def _start_ack(self, job: Job) -> None:
-        if job.id:
-            try:
-                self.state.update_job(job.id, {"result": "running"})
-            except Exception:
-                log.exception("couldn't mark job %s running", job.id)
+        """Save that the job runs, then say so. Unsaved, a restart would say "Nothing ran" over a run, so a
+        plan or an apply doesn't start (#197). An unlock does: it runs nothing against hosts."""
+        try:
+            if not job.id:  # its row couldn't be written when it was queued
+                job.id = self.state.open_job(self._open_row(job))
+            self.state.update_job(job.id, {"result": "running", "ack": job.ack or None})
+        except Exception as e:
+            log.exception("couldn't save that job %s (%s for #%s) runs", job.id or "without a row", job.action, job.pr)
+            if job.action in COMMANDS:
+                raise NotSaved("ferry couldn't write its state file") from e
         if job.ack:
             self._edit_ack(job, self._ack_body(job, "running"))
         for inv in ([job.inventory] if job.inventory else self._inventories):
@@ -1380,17 +1391,20 @@ class Service:
     vcs_kind = "github"
 
     def _run_job(self, job: Job) -> dict:
-        if self.runs:
-            self.runs.expire()
-        self.recover_drift()
+        try:
+            if self.runs:
+                self.runs.expire()
+            self.recover_drift()
+        except Exception:  # what they would have freed stays locked; the worker must live to say so (#197)
+            log.exception("couldn't clean up old leases and drift locks before job %s", job.id or job.action)
         started = self.clock()
         result = {"job": job.action, "pr": job.pr, "sha": job.sha[:12], "ok": False}
         self._job_red = None
         self._running = {}
-        if self._acked(job):
-            with tracing.span("ferry.ack", {"ferry.ack.state": "running"}):
-                self._start_ack(job)
         try:
+            if self._acked(job):
+                with tracing.span("ferry.ack", {"ferry.ack.state": "running"}):
+                    self._start_ack(job)
             off = self._disabled(job.action) if job.action in COMMANDS else None
             if job.action == "plan" and not job.pinned and not self.switches()["autoplan"]:
                 result.update(error="autoplan disabled", skipped=True)  # switched off while queued
@@ -1418,6 +1432,16 @@ class Service:
             result.update(error=str(e), skipped=True)
             if job.pinned:
                 self._report_not_run(job, f"{e}. Nothing ran against the hosts.")
+        except NotSaved as e:
+            result["error"] = str(e)
+            log.error("job %s (%s for #%s) not started: %s", job.id, job.action, job.pr, e)
+            for inv in ([job.inventory] if job.inventory else self._inventories):
+                if inv in self._inventories:
+                    self._status(job.sha, job.action, inv, "error", "not run: ferry couldn't save its state")
+            self._report_not_run(job, (
+                f"{e}, so it didn't start this {job.action}: after a restart it couldn't have told that it had. "
+                "Nothing ran against the hosts. The service log has the reason (a full disk, for example). Once "
+                f"that is mended, comment `/ferry {job.action}` again."))
         except NotHandled as e:
             result.update(error=str(e), skipped=True)
             log.info("job %s for #%s not run: %s", job.action, job.pr, e)

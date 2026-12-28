@@ -208,6 +208,7 @@ When ferry cannot determine something, it refuses. This is a rule, and changes m
 | The switch directory | Counts as switched off |
 | The identity issuer's keys, with nothing cached within the hour | Run refused |
 | Whether an old drift run is gone after a restart, without an executor | The drift lock is kept |
+| Whether the state file took the note that a plan or apply runs | The job doesn't start |
 | What a job had posted before a restart | Its comments and its unfinished record are left as they are, and read again later |
 
 ## Secrets handling

@@ -3,12 +3,14 @@
 except `finally`. Every case runs against both backends."""
 
 import json
+import sqlite3
+from contextlib import closing
 
 import pytest
 from fakes import ev_stats, stats
 from test_catchup import applied, plan_with_deferred
 from test_gitlab_service import P as GL_P
-from test_service import NOW, R, clean_run, failed_run
+from test_service import NOW, R, clean_run, count_credentials, failed_run
 from test_shared_plans import Side
 
 from ferry import render
@@ -206,6 +208,121 @@ def test_a_posted_refusal_stays(side, monkeypatch):
     assert "refused" in side.bodies()[1] and "restarted before it closed this job" in side.bodies()[2]
     side.restart()
     assert len(side.said) == 3 and side.rows == ["ok", "error"]
+
+
+# ---- "running" couldn't be saved (#197) -----------------------------------------------------------
+
+def disk_full(*a):
+    raise sqlite3.OperationalError("database or disk is full")
+
+
+@pytest.fixture
+def minted(monkeypatch):
+    return count_credentials(monkeypatch)
+
+
+@pytest.mark.parametrize("action", ["plan", "apply"])
+def test_nothing_starts_that_a_restart_would_deny(side, monkeypatch, minted, action):
+    if action == "apply":
+        side.planned()
+    else:
+        side.svc._inventories = ("homelab",)  # an earlier job read ferry.yaml
+    runs, creds, held = len(side.runner.requests), len(minted), side.w.locks.get("homelab")
+    side.say(f"/ferry {action}")
+    with monkeypatch.context() as m:
+        m.setattr(side.svc.state, "update_job", disk_full)
+        result = side.one()
+    assert (result["result"], result["error"]) == ("error", "ferry couldn't write its state file")
+    assert len(side.runner.requests) == runs and len(minted) == creds
+    said = side.bodies()[-1]
+    assert "not run" in said and "Nothing ran against the hosts" in said and f"`/ferry {action}` again" in said
+    assert side.statuses(f"ferry/{action}: homelab")[-1][1] == "not run: ferry couldn't save its state"
+    assert side.w.locks.get("homelab") == held and side.svc._pending == {}
+    assert side.rows[-1] == "queued"  # that is still what the file says ...
+    before = side.bodies()
+    side.restart()
+    assert side.bodies() == before and side.rows[-1] == "error"  # ... and a restart agrees with the comment
+    side.say(f"/ferry {action}")
+    assert side.one()["ok"] and side.rows[-1] == "ok"
+
+
+def test_the_next_apply_works_without_a_restart(side, monkeypatch):
+    side.planned()
+    side.say("/ferry apply")
+    with monkeypatch.context() as m:
+        m.setattr(side.svc.state, "update_job", disk_full)
+        side.one()
+    side.say("/ferry apply")
+    assert side.one()["ok"] and [r.check for r in side.runner.requests] == [True, False]
+
+
+def test_a_refused_start_that_cannot_be_told_is_in_the_log(side, monkeypatch, caplog):
+    side.planned()
+    side.say("/ferry apply")
+    with monkeypatch.context() as m:
+        m.setattr(side.svc.state, "update_job", disk_full)
+        for name in ("edit_note", "post_note"):
+            m.setattr(side.svc.vcs, name, lambda *a: 1 / 0)
+        side.one()
+    assert "job 2 (apply for #1) not started: ferry couldn't write its state file" in caplog.text
+    assert "disk is full" in caplog.text and "couldn't report on #1" in caplog.text
+    assert len(side.runner.requests) == 1
+
+
+def test_an_apply_whose_row_could_not_be_opened_gets_one_before_it_runs(side, monkeypatch):
+    side.planned()
+    with monkeypatch.context() as m:
+        m.setattr(side.svc.state, "open_job", disk_full)
+        side.say("/ferry apply")
+    side.killed_at(monkeypatch, side.runner, "run")
+    side.restart()
+    assert "may have stopped part-way" in side.bodies()[-1] and side.rows == ["ok", "error"]
+
+
+def test_an_apply_without_a_row_does_not_start(side, monkeypatch):
+    side.planned()
+    with monkeypatch.context() as m:
+        m.setattr(side.svc.state, "open_job", disk_full)
+        side.say("/ferry apply")
+        assert side.one()["result"] == "error"
+    assert len(side.runner.requests) == 1 and "Nothing ran against the hosts" in side.bodies()[-1]
+
+
+def test_a_real_unwritable_file(side):
+    """Not a stand-in: another program holds the write lock, and SQLite gives up waiting."""
+    side.planned()
+    side.say("/ferry apply")
+    real = side.svc.state._connect
+    side.svc.state._connect = lambda: sqlite3.connect(side.db, timeout=0, isolation_level=None)
+    with closing(sqlite3.connect(side.db, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        assert side.one()["result"] == "error"
+    side.svc.state._connect = real
+    assert len(side.runner.requests) == 1 and "Nothing ran against the hosts" in side.bodies()[-1]
+    side.say("/ferry apply")
+    assert side.one()["ok"]
+
+
+def test_the_worker_outlives_a_failed_clean_up(side, monkeypatch):
+    """Found in the lab: on an unwritable file, giving back a stale drift lock raised, and no job ran after it."""
+    side.planned()
+    side.say("/ferry apply")
+    with monkeypatch.context() as m:
+        m.setattr(side.svc, "recover_drift", disk_full)
+        m.setattr(side.svc.state, "update_job", disk_full)
+        assert side.one()["result"] == "error"
+    assert "Nothing ran against the hosts" in side.bodies()[-1]
+
+
+def test_an_unlock_runs_all_the_same(side, monkeypatch):
+    side.planned()
+    side.say("/ferry unlock")
+    with monkeypatch.context() as m:
+        m.setattr(side.svc.state, "update_job", disk_full)
+        assert side.one()["released"] == ["homelab"]
+    before = side.bodies()
+    side.restart()
+    assert side.bodies() == before and side.rows == ["ok", "ok"]  # its result was posted, whatever the row says
 
 
 # ---- several inventories -------------------------------------------------------------------------

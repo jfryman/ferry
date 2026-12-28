@@ -135,6 +135,10 @@ A drift run is in progress. If the service was restarted mid-run, see
 **"`/ferry unlock`: this PR doesn't hold any inventory lock"**
 Comment on the change that holds the lock, not the one that is blocked.
 
+**"ferry couldn't write its state file, so it didn't start this apply"**
+Nothing ran, and no credentials were fetched. The service log has the reason: a full or read-only
+disk, or another program that holds the file. Once it can be written, comment `/ferry apply` again.
+
 ## Service problems
 
 **The service exits at startup with "missing ..."**

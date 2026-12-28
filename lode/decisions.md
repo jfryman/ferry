@@ -689,3 +689,15 @@ and inventory must match too.
   if it named one inventory or `ferry.yaml` has one.
 - **Not covered:** a refusal and "nothing to apply" carry no marker, so their jobs are recorded as `error`;
   statuses of inventories without a result stay as the kill left them.
+
+## No run without its row (#197)
+"Nothing ran" after a restart is only as true as the last write. So `_start_ack` saves `running` first, and
+a failure ends the job before statuses, checkout, locks or credentials: there is nothing to give back but
+the queue place, and the change's lock from its plan stays, as after any refused apply. A row that couldn't
+be written when the job was queued is written then.
+
+**Plans too.** Check mode is not "nothing": tasks with `check_mode: false`, lookups and plugins run for real
+with root SSH access, so "Nothing ran" would be false for them as well. It costs little, because a plan that
+reaches a host needs the inventory lock, which is in the same file. `/ferry unlock` goes on: it runs nothing
+against hosts, and its signed comment tells a restart what it did. Scheduled drift and catch-up have no row
+to be wrong about: a restart claims nothing about them.
