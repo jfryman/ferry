@@ -58,6 +58,11 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   Recovery preserves posted results, names projects without final results, and recomputes the
   inventory apply gate. An interrupted retry cannot reuse an older selected sibling's success;
   results marked `unsaved` keep the gate closed. Recovery never reruns Ansible.
+
+- **A webhook that failed can be redelivered** (#195). If the code host's API failed while ferry checked who
+  may plan, for example, ferry still counted the delivery as seen: a redelivery got "duplicate delivery", and
+  nothing ran. Now it runs, on GitHub and GitLab. A delivery whose job was queued still runs only once. A
+  refused comment stays refused, even if ferry's reply couldn't be posted: comment again to ask again.
 - **A restart no longer writes over a result that was already posted** (#194). If ferry was killed between
   posting a plan's or apply's result and saving it, the next start replaced the comment with "may have
   stopped part-way", and a plan had to be run again. Now the start reads the change first. A result signed
@@ -86,6 +91,15 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   start tells it then. Before, the job was closed without a word.
 - **A job whose end couldn't be saved is closed as soon as the state file can be written again** (#194). It
   stayed open until the next restart, which then told the change that it had interrupted the job.
+- **A restart no longer loses the unlock of a closed or merged change** (#196). It was only in memory. If ferry
+  stopped first, or couldn't write its state file, the lock stayed until another change was planned on that
+  inventory: scheduled drift skipped it, and `ferry run` was refused. Now ferry tries again, also after a
+  restart, unless the change was reopened. It waits until the executor says that no plan or apply from before
+  the restart is still going. Without an executor (`FERRY_EXECUTOR_SOCKET`) ferry can't know that: the lock
+  stays, and the log says so. In `/jobs` such an unlock has `"reason": "closed"`. Locks that an earlier
+  version left behind stay: another plan on that inventory takes them over.
+- **`/ferry unlock` works on a closed or merged change** (#196). It was refused there, though such a change can
+  hold a lock. Right after a restart it is refused until the executor is idle.
 
 ## [0.18.2] - 2026-12-28
 
