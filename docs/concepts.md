@@ -137,17 +137,22 @@ project. With only the legacy `playbook` key, the single-playbook workflow is un
   applies only its reviewed plan. Selection uses the name, never an arbitrary path. Without a host
   limit, it covers all hosts in that project's change-derived scope, not just a sample.
 - Bare and automatic plans discover affected projects with `autoplan: true`. Each gets a separate
-  signed marker and independently computed scope: changing one project's file or role does not
-  expand a sibling's scope. Shared inventory variables can affect several projects.
+  signed marker and independently computed scope. Files in another configured playbook's import
+  graph do not widen this project's scope unless they are also in this project's graph. Shared
+  roles and inventory variables can affect several projects.
 - Affected projects with `autoplan: false` are named in a notice with commands such as
   `/ferry plan lab -p replica`. They are not silently ignored: the inventory's merge gate stays
   closed until they have been planned and applied, or have a qualifying nothing-to-apply plan.
 - Plans are indexed by inventory **and project**. Replanning `users` preserves `site`'s plan;
   apply still verifies each project's SHA, configuration, scope, age and live gates.
-- Bare apply selects all affected projects, including manual ones, in `playbooks` YAML order
-  across inventories, visiting each project's inventories in inventory YAML order. Every selected
-  project's gates are prechecked before the first apply; any refusal prevents the batch from starting. Execution stops
-  on the first failure, with later projects reported as not run. There is no automatic rollback.
+- Bare apply selects every affected `autoplan: true` project, even if its plan is missing or stale.
+  It selects affected `autoplan: false` projects only when they have a trusted plan for the current
+  head. Omitted manual projects are listed with explicit plan commands and keep the aggregate gate
+  closed. Selection alone does not validate a plan: configuration, scope, age and applicability
+  are checked with all other apply gates before any selected apply runs. Any refusal prevents
+  the batch from starting. Execution follows `playbooks` YAML order across inventories, visiting
+  each project's inventories in inventory YAML order, and stops on the first failure. Later
+  projects are reported as not run. There is no automatic rollback.
 - `ferry/apply: <inventory>` is an **aggregate** merge gate. One project's successful apply cannot
   turn it green while an affected sibling is missing or unapplied. A current clean no-host/noop
   plan counts as nothing to apply; `apply.auto_pass_unchanged` also permits a qualifying unchanged
@@ -341,10 +346,12 @@ ferry maps the files a change touches to the hosts and groups they affect. The r
 
 Scope over-approximates. A play with a complex host pattern (`a:&b`, `!c`, globs, templates)
 widens to every host instead of risking a plan that covers less than the apply.
-Named projects isolate static file ownership, including imported tasks and variable directories,
-even when a dependency was deleted or renamed. Dynamic dependencies and alternate `action` /
-`local_action` syntax cannot prove exclusive file or role ownership: ferry conservatively widens
-rather than omitting potential users, which can plan unrelated hosts or projects.
+For named projects, a file in another configured playbook's `import_playbook` graph does not
+widen this project's scope unless it is also in this project's graph. The role, host-variable,
+group-variable and unknown-file rules above are unchanged. An unknown file outside every
+configured playbook's import graph means every host.
+
+A play that reads another role’s files by path is not planned when only those files change.
 
 The plan then asks Ansible which hosts those patterns reach in its inventory (each pattern on its
 own, with Ansible's own parser, in the runner). If they reach none, the inventory is out of scope:

@@ -1579,6 +1579,15 @@ class Service:
                     if job.playbook not in [p.name for p in cfg.projects(inv)]:
                         continue
                 targets = pre.project_targets(job.pr, inv, job.playbook, autoplan=job.action == "plan")
+                if job.action == "apply" and job.playbook is None:
+                    affected = targets
+                    targets = pre.project_apply_targets(job.pr, job.sha, inv)
+                    omitted = [name for name in affected if name not in targets]
+                    if omitted:
+                        commands = ", ".join(f"`/ferry plan {inv} -p {name}`" for name in omitted)
+                        notice = ("### ferry: manual playbooks not applied\n\n"
+                                  "No trusted current-HEAD plan; the apply gate stays closed: " + commands + ".")
+                        self._post_result(job, job.pr, pre.red.text(notice))
                 pairs.extend((inv, name) for name in targets)
                 if job.action == "plan" and job.playbook is None:
                     omitted = set(pre.project_targets(job.pr, inv)) - set(targets)

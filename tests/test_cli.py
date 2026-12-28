@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from ferry import cli
-from ferry.engine import Outcome
+from ferry.engine import Engine as ProjectEngine, Outcome
 
 
 @pytest.fixture
@@ -34,6 +34,7 @@ def driver(monkeypatch):
             return name
 
     class Engine:
+        project_apply_targets = ProjectEngine.project_apply_targets
         cfg = Config()
         red = SimpleNamespace(text=lambda text: text)
         calls = []
@@ -72,6 +73,7 @@ def driver(monkeypatch):
             return self.complete, [] if self.complete else ["other projects remain unapplied"]
 
     eng = Engine()
+    eng.cfg.playbooks = projects
     monkeypatch.setattr(cli, "build_engine", lambda args: eng)
     monkeypatch.setattr(cli, "_mr_args", lambda args: (1, "a" * 40, "operator"))
     for name in ("FERRY_PLAYBOOK", "FERRY_LIMIT", "FERRY_TAGS", "FERRY_SKIP_TAGS", "CI_PIPELINE_SOURCE"):
@@ -211,3 +213,26 @@ def test_bare_apply_skips_unchanged_projects(driver):
         "counts": {"hosts": 1, "changed_tasks": 0, "failed_tasks": 0}}
     assert cli.main(["apply"]) == 0
     assert driver.calls == []
+
+
+@pytest.mark.parametrize("manual_plan", [None, {"sha": "b" * 40}])
+def test_bare_apply_omits_unplanned_manual_and_keeps_ci_gate_closed(driver, manual_plan):
+    latest = driver.latest_plan
+    driver.latest_plan = lambda mr, inventory, playbook=None: (
+        manual_plan if playbook == "manual" else latest(mr, inventory, playbook))
+    driver.complete = False
+    assert cli.main(["apply"]) == 1
+    assert driver.calls == [(action, inventory, name)
+                            for action in ("precheck", "apply")
+                            for inventory, name in (("lab", "base"), ("edge", "apps"))]
+    assert any("/ferry plan lab -p manual" in note for note in driver.notices)
+
+
+def test_missing_automatic_plan_still_prechecks_and_refuses_entire_ci_batch(driver):
+    latest = driver.latest_plan
+    driver.latest_plan = lambda mr, inventory, playbook=None: (
+        None if playbook == "apps" else latest(mr, inventory, playbook))
+    driver.refused = "apps"
+    assert cli.main(["apply"]) == 1
+    assert driver.calls == [("precheck", "lab", "base"), ("precheck", "lab", "manual"),
+                            ("precheck", "edge", "apps")]

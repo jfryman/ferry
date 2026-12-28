@@ -120,11 +120,11 @@ print(yaml.safe_dump(config, sort_keys=False), end="")
   "$0" push "$batch_text" >/dev/null
   expect projects-both-planned '^site,note$' "$(project_marker_names plan "$first_comment")"
   expect projects-gate-pending '^pending$' "$(project_apply_status)"
-  curl --fail --silent --request POST localhost:18999/_approve --data '{"user":"carol"}' >/dev/null
+  curl --fail --silent --request POST localhost:18999/_approve --data '{"user":"james"}' >/dev/null
 
   # Step 3: bare apply must run the entire batch in project YAML order, not just its last plan.
   first_comment=$(project_comment_count)
-  comment carol "/ferry apply" >/dev/null
+  comment james "/ferry apply" >/dev/null
   wait_idle >/dev/null
   expect projects-bare-apply-order '^site,note$' "$(project_marker_names apply "$first_comment")"
   expect projects-bare-site "^$batch_text$" "$(docker exec ferry-lab-target cat /etc/motd)"
@@ -137,14 +137,14 @@ print(yaml.safe_dump(config, sort_keys=False), end="")
   "$0" push "$selected_text" >/dev/null
   expect projects-new-head-planned '^site,note$' "$(project_marker_names plan "$first_comment")"
   first_comment=$(project_comment_count)
-  comment carol "/ferry plan -p site" >/dev/null
+  comment james "/ferry plan -p site" >/dev/null
   wait_idle >/dev/null
   expect projects-replan-only-site '^site$' "$(project_marker_names plan "$first_comment")"
-  curl --fail --silent --request POST localhost:18999/_approve --data '{"user":"carol"}' >/dev/null
+  curl --fail --silent --request POST localhost:18999/_approve --data '{"user":"james"}' >/dev/null
 
   # Step 5: selected apply changes only site, and must not green the inventory merge gate.
   first_comment=$(project_comment_count)
-  comment carol "/ferry apply --playbook site" >/dev/null
+  comment james "/ferry apply --playbook site" >/dev/null
   wait_idle >/dev/null
   expect projects-selected-apply '^site$' "$(project_marker_names apply "$first_comment")"
   expect projects-selected-site "^$selected_text$" "$(docker exec ferry-lab-target cat /etc/motd)"
@@ -153,7 +153,7 @@ print(yaml.safe_dump(config, sort_keys=False), end="")
 
   # Step 6: the retained sibling plan still applies, and only then does the aggregate gate pass.
   first_comment=$(project_comment_count)
-  comment carol "/ferry apply -p note" >/dev/null
+  comment james "/ferry apply -p note" >/dev/null
   wait_idle >/dev/null
   expect projects-retained-sibling-plan '^note$' "$(project_marker_names apply "$first_comment")"
   expect projects-final-note "^$selected_text$" "$(docker exec ferry-lab-target cat /etc/lab-note)"
@@ -261,14 +261,15 @@ case "${1:-help}" in
             expect ack-marker "<!-- ferry:plan " "$(last_comment | tail -1)"
             expect ack-reaction "eyes" "$(curl -s localhost:18999/_state | python3 -c 'import json,sys; print(json.load(sys.stdin).get("reactions", [])[-1:])')" ;;
   tags)     # Native task selection through the executor, with unrelated real drift left alone.
+            # Force a real partial apply even when an earlier scenario already applied this head.
             docker exec ferry-lab-target sh -c 'echo selected-task-drift > /etc/motd'
-            comment carol "/ferry plan -p site --tags=motd --skip-tags vault" >/dev/null; wait_idle >/dev/null
+            comment james "/ferry plan --tags=motd --skip-tags vault" >/dev/null; wait_idle >/dev/null
             expect tags-plan "Partial task selection.*tags: .motd.; skip-tags: .vault." "$(last_comment)"
             expect tags-clean "plan is clean" "$(last_comment)"
             expect tags-no-secret-task 'Write the motd' "$(last_comment)"
             docker exec ferry-lab-target sh -c 'echo unrelated-drift > /etc/lab-secret'
-            curl -s -X POST localhost:18999/_approve -d '{"user":"carol"}' >/dev/null
-            comment carol "/ferry apply -p site" >/dev/null; wait_idle >/dev/null
+            curl -s -X POST localhost:18999/_approve -d '{"user":"james"}' >/dev/null
+            comment james "/ferry apply" >/dev/null; wait_idle >/dev/null
             expect tags-apply "applied" "$(last_comment)"
             expect tags-apply-selection "Partial task selection.*tags: .motd.; skip-tags: .vault." "$(last_comment)"
             expect tags-unrelated-drift-untouched '^unrelated-drift$' "$(docker exec ferry-lab-target cat /etc/lab-secret)"

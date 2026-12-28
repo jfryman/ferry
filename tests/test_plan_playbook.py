@@ -237,12 +237,76 @@ def test_manual_project_is_named_and_never_silently_passes(manual_side):
     assert side.one()["ok"]
     assert states(posted, "ferry/apply: homelab")[-1][0] == "failure"
     side.say("/ferry apply")
-    assert not side.one()["ok"]
+    result = side.one()
+    assert result["ok"] and not result["complete"]
     side.say("/ferry plan -p users")
     assert side.one()["ok"]
     side.say("/ferry apply -p users")
     assert side.one()["ok"]
     assert states(posted, "ferry/apply: homelab")[-1][0] == "success"
+
+
+def test_bare_apply_includes_current_planned_manual_in_yaml_order(manual_side):
+    side = manual_side
+    affected_both(side)
+    posted = record(side)
+    side.say("/ferry plan -p users")
+    assert side.one()["ok"]
+    side.say("/ferry plan")
+    assert side.one()["ok"]
+    approve(side)
+    side.say("/ferry apply")
+    result = side.one()
+    assert result["ok"] and result["complete"]
+    assert [r.playbook for r in side.runner.requests if not r.check] == ["site.yml", "users.yml"]
+    assert states(posted, "ferry/apply: homelab")[-1][0] == "success"
+
+
+@pytest.mark.parametrize("manual_plan", ["absent", "stale", "unsigned", "tampered"])
+def test_bare_apply_omits_manual_without_trusted_head_plan(manual_side, manual_plan):
+    side = manual_side
+    affected_both(side)
+    posted = record(side)
+    if manual_plan != "absent":
+        side.say("/ferry plan -p users")
+        assert side.one()["ok"]
+        for note in reversed(side.said):
+            marker = render.trusted_marker(note["body"], side.svc.marker_key())
+            if marker and marker[0] == "plan" and marker[1].get("playbook") == "users":
+                data = {k: v for k, v in marker[1].items() if k != "mac"}
+                if manual_plan == "stale":
+                    data["sha"] = "f" * 40
+                    note["body"] = render.marker("plan", data, side.svc.marker_key())
+                elif manual_plan == "unsigned":
+                    note["body"] = render.marker("plan", data)
+                else:
+                    note["body"] = render.marker("plan", data, b"wrong-key")
+                break
+        else:
+            pytest.fail("manual plan marker missing")
+    side.say("/ferry plan")
+    assert side.one()["ok"]
+    approve(side)
+    before = len(side.said)
+    side.say("/ferry apply")
+    result = side.one()
+    assert result["ok"] and not result["complete"]
+    assert [r.playbook for r in side.runner.requests if not r.check] == ["site.yml"]
+    assert any("/ferry plan homelab -p users" in note["body"] for note in side.said[before:])
+    assert states(posted, "ferry/apply: homelab")[-1][0] == "failure"
+
+
+def test_missing_automatic_plan_with_planned_manual_refuses_before_credentials(manual_side, monkeypatch):
+    from ferry import service
+    side = manual_side
+    affected_both(side)
+    side.say("/ferry plan -p users")
+    assert side.one()["ok"]
+    approve(side)
+    monkeypatch.setattr(service, "job_credentials", lambda *a, **k: pytest.fail("no credentials on refusal"))
+    side.say("/ferry apply")
+    assert not side.one()["ok"]
+    assert all(r.check for r in side.runner.requests)
 
 
 @pytest.mark.parametrize("field,value,reason", [

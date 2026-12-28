@@ -3,6 +3,20 @@ import pytest
 from ferry.webhook import classify_command, command_options, parse_note_event, trigger_pipeline
 
 
+def test_command_help_describes_named_projects_and_bare_selection():
+    from ferry.render import help_comment
+
+    body = help_comment()
+    for action in ("plan", "apply"):
+        command = next(line for line in body.splitlines() if line.startswith(f"- `/ferry {action} "))
+        assert "[-p NAME]" in command
+    assert "--playbook NAME" in body and "--playbook PATH" not in body
+    assert "plan affected automatic projects" in body
+    assert "select all affected automatic projects and manual projects with trusted" in body
+    assert "current-head plans" in body
+    assert "Omitted manual projects keep the inventory apply gate closed" in body
+
+
 @pytest.mark.parametrize("action", ["plan", "apply"])
 @pytest.mark.parametrize("option", ["-p base", "-p   base", "--playbook base", "--playbook=base"])
 def test_shared_project_selector(action, option):

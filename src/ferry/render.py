@@ -298,13 +298,17 @@ def ack_comment(action: str, inventory: str | None, sha: str, state: str, job_id
 
 HELP = """### ferry commands
 
-- `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN] [--tags LIST] [--skip-tags LIST] [--playbook PATH]`: check-mode run of this change (needs
-  write access). `--limit` takes an Ansible host pattern, e.g. `--limit 'all:!HOST'` to leave out a
-  host that is down on purpose; the hosts it leaves out are listed as excluded.
+- `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN] [--tags LIST] [--skip-tags LIST] [-p NAME]`: check-mode run of this change (needs
+  write access). Without a project name, plan affected automatic projects.
+  `--limit` takes an Ansible host pattern, e.g. `--limit 'all:!HOST'` to leave out a host that is
+  down on purpose; the hosts it leaves out are listed as excluded.
   `--tags` selects tasks; `--skip-tags` skips tasks (comma-separated tag names).
-  `--playbook` runs one of the `playbooks` in ferry.yaml instead of the default one.
-- `/ferry apply [inventory] [--sha COMMIT]`: apply the latest clean plan, once it's approved, with
-  exactly that plan's playbook, limit, tags and skip-tags (to change selection, plan again).
+- `/ferry apply [inventory] [--sha COMMIT] [-p NAME]`: apply reviewed plans once approved, with
+  exactly each plan's playbook, limit, tags and skip-tags (to change selection, plan again).
+  Without a project name, select all affected automatic projects and manual projects with trusted
+  current-head plans. Omitted manual projects keep the inventory apply gate closed.
+
+`-p` / `--playbook NAME` selects one configured project by name on plan or apply, never a path.
 - `/ferry unlock [inventory]`: release the inventory lock this change holds, so another change can
   plan. The plan on this change can't be applied after that: plan it again first.
 - `/ferry help`: this list.

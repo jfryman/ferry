@@ -678,12 +678,21 @@ name on both plan and apply. Repositories with only `playbook` keep their single
 Bare and automatic plans discover affected automatic projects, compute each scope independently,
 and produce one signed marker per inventory/project. Replanning one retains siblings' markers.
 Affected manual projects are listed with explicit plan commands and remain part of the inventory's
-merge requirement. Bare apply selects all affected projects in project YAML order across inventories,
-visiting inventories in their configured order for each project. It prechecks the entire batch before
-running any, and stops at the first execution failure.
+merge requirement. Bare apply selects every affected automatic project, even with no plan or a
+stale plan. It selects affected manual projects only with a trusted current-head plan; omitted
+manual projects keep the aggregate gate closed. Configuration, scope, age, applicability and all
+other gates are prechecked for the entire selected batch before running any. Execution follows
+project YAML order across inventories, visiting inventories in their configured order for each
+project, and stops at the first execution failure.
 Each apply is tied to its own exact signed plan digest; a failed batch does not roll back earlier applies.
 A durable signed apply-start record invalidates prior completion before the runner starts. It is never
 stored in an editable ack, and only a later clean result reopens that project's gate.
+
+Scope adds one named-project rule: a file in another configured playbook's `import_playbook`
+graph does not widen this project's scope unless it is also in this project's graph. Role,
+host-variable, group-variable and unknown-file rules are unchanged. An unknown file outside
+every configured playbook's import graph means every host.
+A play that reads another role’s files by path is not planned when only those files change.
 
 `ferry/apply: <inventory>` is the intersection of completion for every affected project: an apply
 matching its current plan, a clean no-host/noop plan, or a qualifying unchanged plan when

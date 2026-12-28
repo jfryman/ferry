@@ -74,11 +74,14 @@ paths. Include the former default as a named project when migrating; it is not a
 | `autoplan` | `true` | Include this project when affected in bare and automatic plans. `false` requires an explicit `-p NAME` plan; it does not remove the project from the inventory apply gate. |
 
 `/ferry plan -p users` and `/ferry apply --playbook users` select the **name**, not the path.
-Each project has its own scope and signed plan. Bare apply executes affected projects in YAML order
-across inventories, visiting each project's inventories in inventory order, after prechecking every selected apply gate. The
-inventory status is aggregate: every affected project must have applied or qualify as nothing to
-apply. Affected `autoplan: false` projects are listed with explicit plan commands and keep that gate
-closed until handled. See [Named playbook projects](concepts.md#named-playbook-projects).
+Each project has its own scope and signed plan. Bare apply selects every affected `autoplan: true`
+project; a missing or stale plan still causes a precheck refusal. Affected `autoplan: false` projects
+are selected only with a trusted current-head plan. Omitted manual projects are listed with explicit
+plan commands and keep the aggregate inventory gate closed. All selected apply gates, including
+configuration, scope, age and applicability, are prechecked before execution. Projects then run in
+YAML order across inventories, visiting each project's inventories in inventory order. Every
+affected project must have applied or qualify as nothing to apply for the inventory gate to pass.
+See [Named playbook projects](concepts.md#named-playbook-projects) for scope rules and limits.
 
 The first project's path remains the drift default. Named projects are not added to deferred-host
 catch-up tracking, including the first project. Re-plan open changes after migration or upgrade:

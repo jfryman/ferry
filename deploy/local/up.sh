@@ -100,9 +100,6 @@ say "Config repo with one PR, and its git remote"
   cat > ferry.yaml <<'YAML'
 inventories:
   - {name: lab, path: inventories/lab}
-playbooks:
-  - {name: site, path: site.yml}
-  - {name: note, path: note.yml}
 YAML
   printf 'apply:\n  run_allowed: ["%s"]\n' "$(cat "$LAB/operators/demo.entity")" >> ferry.yaml
   cat > inventories/lab/hosts.yml <<'YAML'

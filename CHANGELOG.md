@@ -8,10 +8,12 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 - **Named playbook projects with independent plans** (#191): configure `playbooks` as ordered
   `{name, path, inventory?, autoplan?}` mappings and select a project with `-p`/`--playbook NAME`
-  on plan or apply. Bare/automatic plans cover affected automatic projects; bare apply prechecks
-  all affected projects, then runs them in project YAML order across inventories. Manual projects keep
-  the aggregate `ferry/apply: <inventory>` gate closed until applied or qualifying as nothing to
-  apply. Replanning one project retains sibling plans, and shared inventory locks survive apply.
+  on plan or apply. Bare/automatic plans cover affected automatic projects. Bare apply selects
+  every affected automatic project and only manual projects with trusted current-head plans,
+  prechecks every selected project, then runs them in project YAML order across inventories.
+  Omitted manual projects are listed with explicit plan commands and keep the aggregate
+  `ferry/apply: <inventory>` gate closed until applied or qualifying as nothing to apply.
+  Replanning one project retains sibling plans, and shared inventory locks survive apply.
   Drift still checks only the first project; named projects are not deferred-host/catch-up tracked.
   Legacy `playbook`-only configuration is unchanged. **Re-plan open changes after upgrading:**
   the schema changes the effective config digest. Use `playbooks` or `playbook`, not both; entries

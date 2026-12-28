@@ -703,6 +703,17 @@ def _run_projects(eng, args, mr: int, sha: str, user: str):
         bare = eng.bare_apply_reason(args.inventory)
         if bare:
             return Outcome(False, args.cmd, reasons=[bare])
+        if selected is None:
+            for inventory in targets:
+                affected = targets[inventory]
+                targets[inventory] = eng.project_apply_targets(mr, sha, inventory)
+                omitted = [name for name in affected if name not in targets[inventory]]
+                if omitted:
+                    commands = ", ".join(f"`/ferry plan {inventory} -p {name}`" for name in omitted)
+                    notice = ("### ferry: manual playbooks not applied\n\n"
+                              "No trusted current-HEAD plan; the apply gate stays closed: " + commands + ".")
+                    eng._post(mr, eng.red.text(notice))
+            batch = [(inventory, name) for inventory, name in batch if name in targets[inventory]]
     elif selected is None:
         for inventory in targets:
             omitted = set(eng.project_targets(mr, inventory)) - set(targets[inventory])

@@ -398,6 +398,24 @@ class Engine:
         return [p.name for p in projects if (not autoplan or p.autoplan)
                 and not self.scope_for(files, inventory, p.name).empty]
 
+    def project_apply_targets(self, cr_id: int, sha: str, inventory: str) -> list[str | None]:
+        """Automatic projects require plans; manual projects opt in with a trusted head plan.
+
+        Selection does not validate applicability: the batch prechecks still enforce configuration,
+        approval, scope, lock and plan freshness gates before any credentials or runs.
+        """
+        affected = self.project_targets(cr_id, inventory)
+        if not self.cfg.playbooks:
+            return affected
+        targets = []
+        for project in self.cfg.projects(inventory):
+            if project.name not in affected:
+                continue
+            plan = self.latest_plan(cr_id, inventory, project.name) if not project.autoplan else None
+            if project.autoplan or (plan and plan.get("sha") == sha):
+                targets.append(project.name)
+        return targets
+
     def project_gate(self, cr_id: int, sha: str, inventory: str) -> tuple[bool, list[str]]:
         """Inventory success is the intersection of all affected projects, never the last result."""
         missing = []
