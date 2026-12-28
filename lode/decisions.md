@@ -595,6 +595,27 @@ the audit record. Design: docs/design/live-run-view.md (with its "As built" list
 - **ETA:** middle half of the last five sealed runs with the same action, inventory and scope; none
   under three. History starts with 0.17.0 (no backfill from old records: they don't carry a start).
 
+## A page per job, beside the run's (#198)
+
+One link from the first comment on needs an address before there is a run. The run id stays late (above): a
+refused run would else need a page where a record belongs. So the job has its own page, `/runs/job/<ULID>`,
+and `JobPage.target` leads to the run while the job has one inventory, live or recorded.
+
+- **Under `/runs/`**, so that a proxy rule and the login for the records cover it. Not `/jobs`: that path is
+  the unauthenticated history.
+- **A redirect, not a copy of the run's page:** a fresh request gets 302 to `/runs/<id>`; an open page fetches its
+  own address again and swaps `#main`, as the seal does. One renderer for each page, one address for each record.
+- **State is one JSON row** (`live_jobs`), rewritten at every step, in the audit database: the page has to answer
+  after a restart, and the state file's job rows are pruned and their numbers start again when it is lost. A
+  row is found by number *and* action, change and commit. It is outside every hash, like `live_runs`.
+- **The page is stored before its link is posted.** Not stored: no link, and the job runs as it would without.
+  A page error never stops a job (`Service._page`).
+- **Its reason is the comment's text,** redacted again and saved before the comment is posted (`tell`), so the
+  page never says more than the change does, and a kill in between doesn't lose it.
+- **The stream sends the whole small page at every change,** not patches from a log: the last state is all a
+  late viewer needs. Same caps, same slot handling as a run's stream.
+- **Edits per job are unchanged:** the link is in the text of edits that were made anyway.
+
 ## In-flight plans (#136)
 
 Match after authorization and head pinning, under the producer mutex, through the end of the run.

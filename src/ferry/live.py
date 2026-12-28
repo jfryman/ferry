@@ -739,6 +739,7 @@ class LiveHub:
         self.heartbeat = heartbeat
         self.gap = STREAM_GAP_SECONDS
         self.runs: dict[str, LiveRun] = {}
+        self.jobs: dict[str, JobPage] = {}  # #198: the pages of jobs queued, running or just ended
         self.subscribers = 0
         self._lock = threading.Lock()
         self._pending: list[tuple[str, int, str]] = []
@@ -797,14 +798,79 @@ class LiveHub:
         for rid, r in list(self.runs.items()):
             if r.ended is not None and now - r.ended > KEEP_SEALED_SECONDS and r.subscribers == 0:
                 del self.runs[rid]
+        for pid, p in list(self.jobs.items()):
+            if p.ended is not None and now - p.ended > KEEP_SEALED_SECONDS and p.subscribers == 0:
+                del self.jobs[pid]
 
     def recover(self) -> int:
         """At startup: runs the last process left unended were cut off by the restart."""
+        from .job_page import JobPage
         n = 0
         for row in self.store.live_unended():
             self.store.live_end(row["id"], self.clock(), "interrupted")
             n += 1
+        for row in self.store.live_jobs_unended():  # the ones no unfinished job in the state file names
+            if row["id"] not in self.jobs:
+                JobPage(self, row["id"], row["state"]).end("interrupted", "ferry restarted before this job finished.")
         return n
+
+    # -- a job's own page (#198) --
+
+    def open_job(self, meta: dict, base: str = "") -> JobPage:
+        """A page for a job, stored before its link goes out: a link never leads nowhere. Raises if it
+        can't be stored."""
+        from .audit import new_run_id
+        from .job_page import JobPage, new_state
+        now = self.clock()
+        page = JobPage(self, new_run_id(now), new_state(meta, now), base)
+        self.store.live_job_begin(page.id, page.state)
+        with self._lock:
+            self._sweep(now)
+            self.jobs[page.id] = page
+        return page
+
+    def save_job(self, page: JobPage) -> None:
+        try:
+            self.store.live_job_save(page.id, page.state)
+        except Exception:  # noqa: BLE001 - memory still has it; after a restart the page says less
+            log.exception("job page %s not saved", page.id)
+
+    def job(self, pid: str, base: str = "") -> JobPage | None:
+        """A job's page: the one viewers follow, or, for a job of an earlier process, as it was stored."""
+        with self._lock:
+            page = self.jobs.get(pid)
+        if page is None:
+            from .job_page import JobPage
+            state = self.store.live_job_get(pid)
+            page = JobPage(self, pid, state, base) if state is not None else None
+        return page
+
+    def job_stream(self, pid: str, last: int = 0):
+        """SSE frames for a job's page after version `last`: the current state at every change, heartbeats
+        while quiet. `move` tells the page to fetch itself again: it leads to a run now, or the job ended
+        in an earlier process."""
+        with self._lock:
+            page = self.jobs.get(pid)
+        if page is None:
+            yield sse(None, "move", "{}")
+            return
+        self.acquire(page)
+        try:
+            head = b"retry: 3000\n\n"  # with the first frame: a stopping ferry sends no second one
+            while True:
+                last, frame, done = page.frame(last)
+                if head or frame:
+                    yield head + frame
+                    if done:
+                        return
+                    if frame and self.gap:
+                        time.sleep(self.gap)
+                    head = b""
+                    continue
+                page.wait(last, self.heartbeat)
+                yield b": hb\n\n"
+        finally:
+            self.release(page)
 
     # -- subscribing --
 

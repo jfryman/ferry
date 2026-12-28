@@ -4,6 +4,27 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Added
+
+- **One link per plan and apply, from the first comment on** (#198): with audit pages on, the "queued"
+  comment already links a page that says how many jobs are ahead, then what ferry prepares, then shows
+  the run, and leads to its record. It moves on by itself. Several inventories get an overview that
+  leads to each. A job that is refused, fails, has nothing to plan or is cut off by a restart ends there with
+  the reason its comment gives. The page is `<FERRY_AUDIT_URL>/runs/job/<id>`, behind the same login as
+  the records; a proxy that lets `/runs/` through needs no change.
+- **Commit statuses link that page** (#198), and the record of their inventory once there is one, on GitHub
+  and GitLab. Before, they had no link.
+
+### Changed
+
+- **The "running" comment links the job instead of the run** (#198), and says since when each inventory runs.
+  Links to `/runs/<id>` in older comments keep working. If you read comments with a script, the
+  result comment's `🔒 Audit:` link is as before.
+- **An open page survives a restart behind a proxy** (#198): when the stream ends with an HTTP error, the page
+  asks again after 5 to 60 seconds. Before, it stopped until you reloaded it.
+- **Without audit storage, ferry says so once at startup** (#198), with `FERRY_AUDIT_DB` and
+  `FERRY_AUDIT_URL`, which turn on the pages and the live view. Comments and statuses are as before then.
+
 ## [0.18.2] - 2026-12-28
 
 One fix. No new setting, and plans made by 0.18.1 stay valid. This upgrade needs a full stop: drain, stop

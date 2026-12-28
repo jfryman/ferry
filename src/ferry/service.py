@@ -194,6 +194,7 @@ class Job:
     # #156: (inventory, url, LiveRun) of each run this job started, and the first host that failed.
     live: list = field(default_factory=list)
     live_failed: str = ""
+    page: object = None  # #198: the job's own page (job_page.JobPage), linked from its first comment on
     queued_at: float = 0
     running_at: float | None = None
 
@@ -238,6 +239,7 @@ class JobLive:
         job = self._job
         if job is None or not job.pr or change != job.pr:
             return run
+        svc._page(job, "run", inventory, rid)
         if job.ack and not job.ack_used:
             job.live.append((inventory, svc.audit.url(rid), run))
             svc._edit_ack(job, svc._ack_body(job, "running", svc._live_note(job)))
@@ -365,6 +367,7 @@ class Service:
             self.runs = Runs(self)
         self._status_off = False  # the code host refused a status for lack of permission: stop trying
         self._running: dict[tuple, str] = {}  # statuses this job set to running: (sha, kind, inv) -> kind
+        self._current: Job | None = None  # the job whose statuses _status posts: they link its page (#198)
         # Acks (#89): posted and queued under one mutex, so the acks on a PR are in queue order and an
         # edited result sits where a new comment would have. A result that has to go to a new
         # comment (an edit failed, a second inventory) is newer than the acks of every job queued
@@ -529,15 +532,17 @@ class Service:
             self._running[key] = kind
         else:
             self._running.pop(key, None)
-        self._post_status(sha, kind, inv, state, description)
+        self._post_status(sha, kind, inv, state, description, self._current)
 
-    def _post_status(self, sha: str, kind: str, inv: str, state: str, description: str) -> None:
+    def _post_status(self, sha: str, kind: str, inv: str, state: str, description: str,
+                     job: Job | None = None) -> None:
         if not self.settings.commit_status or self._status_off or not sha:
             return
         try:
             with tracing.span("ferry.status", {"ferry.status.kind": kind, "ferry.inventory": inv,
                                                "ferry.status.state": state}):
-                self.vcs.set_status(sha, f"ferry/{kind}: {inv}", state, description)
+                self.vcs.set_status(sha, f"ferry/{kind}: {inv}", state, description,
+                                    self._status_link(job, inv, state))
         except Exception as e:
             code = getattr(e, "status", None)
             if code in (401, 403, 404):
@@ -601,11 +606,12 @@ class Service:
         if job.action == "apply":
             then += ("; your `/ferry apply` didn't run: apply again once the new plan is in "
                      "(an approval of the same diff still counts where `apply.keep_approval_on_same_diff` is on)")
-        self._post_result(job, job.pr, (
-            f"### ferry: rebased onto `{cr.target_branch}`\n\nThis {self.noun} was {behind} commit(s) behind "
-            f"`{cr.target_branch}`, so ferry rebased it with the code host's own rebase (no force-push) "
-            f"instead of {'refusing the apply' if job.action == 'apply' else 'planning a stale branch'}: "
-            f"`{cr.head_sha[:12]}` → `{new[:12]}`. {then[0].upper() + then[1:]}."))
+        why = (
+            f"This {self.noun} was {behind} commit(s) behind `{cr.target_branch}`, so ferry rebased it with "
+            f"the code host's own rebase (no force-push) instead of {'refusing the apply' if job.action == 'apply' else 'planning a stale branch'}: "
+            f"`{cr.head_sha[:12]}` → `{new[:12]}`. {then[0].upper() + then[1:]}.")
+        self._page_reason(job, why)
+        self._post_result(job, job.pr, f"### ferry: rebased onto `{cr.target_branch}`\n\n{why}")
         self.metrics.inc("ferry_rebases_total")
         why = f"rebased onto `{cr.target_branch}` (now `{new[:12]}`); apply again once it is planned"
         if job.action == "apply":
@@ -983,6 +989,11 @@ class Service:
         return job.action in COMMANDS and (job.pinned or not job.base or job.base in self._bases)
 
     def _ack_body(self, job: Job, state: str, note: str = "") -> str:
+        if job.page is not None:
+            url = self.audit.job_url(job.page.id)
+            link = (f"Live: {url} (this job from here to its audit record)" if state in ("queued", "running")
+                    else f"Details: {url}")
+            note = f"{note}\n\n{link}" if note else link
         return render.ack_comment(job.action, job.inventory, job.sha, state, job.id or None, note,
                                   limit=job.limit, tags=job.tags, skip_tags=job.skip_tags)
 
@@ -995,6 +1006,9 @@ class Service:
             since = time.strftime("%H:%M UTC", time.gmtime(run.started))
             eta = run.meta.get("eta")
             usual = f" · usually {eta['usually']}" if eta else ""
+            if job.page is not None:  # the job's link leads to the run (#198)
+                lines.append(f"`{inv}` runs since {since}{usual}")
+                continue
             what = f"`{inv}` " if not job.inventory else ""  # a job over several inventories names it
             lines.append(f"Live: {what}{url} (running since {since}{usual}; it becomes the audit record when the run ends)")
         if job.live_failed:
@@ -1011,6 +1025,10 @@ class Service:
                                           "started": self.clock(), "trigger": "webhook"})
         except Exception:
             log.exception("couldn't record queued job %s for #%s", job.action, job.pr)
+        self._open_page(job)
+        before = self._pending.values()  # _enqueue holds the mutex
+        running = sum(j.running_at is not None for j in before)
+        self._page(job, "queue", running, len(before) - running)
         ahead = self.jobs.qsize()
         note = f"{ahead} job(s) ahead of it." if ahead else ""
         try:
@@ -1032,7 +1050,99 @@ class Service:
         known = self._inventories
         for inv in ([job.inventory] if job.inventory else known):
             if inv in known:
-                self._post_status(job.sha, job.action, inv, "pending", "queued")
+                self._post_status(job.sha, job.action, inv, "pending", "queued", job)
+
+    # ---- a job's own page (#198) ------------------------------------------------------------------
+    # One link per job, in its first comment and on its statuses: job_page.JobPage behind it. Without
+    # audit storage there is none, and comments and statuses are as before.
+
+    def _open_page(self, job: Job) -> None:
+        if self.live is None or self.audit is None or job.page is not None or job.action not in COMMANDS:
+            return
+        try:
+            job.page = self.live.open_job(
+                {"job": job.id or None, "action": job.action, "repo": self.audit.repo, "change": job.pr,
+                 "sha": job.sha, "user": job.user, "inventory": job.inventory, "limit": job.limit,
+                 "tags": job.tags, "skip_tags": job.skip_tags}, self.audit.base_path)
+        except Exception:  # no page, no link: the job runs as it would without audit storage
+            log.exception("couldn't open the page of job %s for #%s", job.id, job.pr)
+
+    def _page(self, job: Job | None, what: str, *args, **kw) -> None:
+        """Tell a job's page something. The page never stops a job."""
+        if job is None or job.page is None:
+            return
+        try:
+            getattr(job.page, what)(*args, **kw)
+        except Exception:
+            log.exception("job page %s: %s not shown", job.page.id, what)
+
+    def _tell_queue(self) -> None:
+        """The waiting jobs' pages say how many are ahead of them."""
+        with self._enqueue_mutex:
+            jobs = list(self._pending.values())
+        running, waiting = sum(j.running_at is not None for j in jobs), 0
+        for j in jobs:
+            if j.running_at is None:
+                self._page(j, "queue", running, waiting)
+                waiting += 1
+
+    def _status_link(self, job: Job | None, inv: str, state: str) -> str | None:
+        """Where a job's status leads: a finished one to its inventory's record, any other to the job."""
+        if job is None or job.page is None:
+            return None
+        rid = job.page.record(inv) if state not in ("pending", "running") else None
+        return self.audit.url(rid) if rid else self.audit.job_url(job.page.id)
+
+    def _settle(self, job: Job, inv: str, ok: bool, reasons: list[str], out=None) -> None:
+        """An inventory of the job is done: its record, or why it has none, as the change is told."""
+        if job.page is None:
+            return
+        red = self._job_red or Redactor(values=list(self.startup_secret_values))
+        reasons = [red.text(str(r)) for r in reasons]
+        if out is not None and out.run is not None:
+            rid = ((out.extra or {}).get("audit") or {}).get("id")
+            if rid:
+                return self._page(job, "settle", inv, "record", run=rid)
+            return self._page(job, "settle", inv, "unrecorded", ["It ran, but its record couldn't be stored. "
+                                                                 "The result is in the change's comment."])
+        if ok:
+            nothing = ("Nothing to plan: no host is affected by this change." if job.action == "plan" else
+                       "Nothing to apply: no host is affected.")
+            return self._page(job, "settle", inv, "nothing", reasons or [nothing])
+        self._page(job, "settle", inv, "refused", reasons)
+
+    def _page_reason(self, job: Job, text: str) -> None:
+        """What the change is told in place of a result, for the job's page."""
+        red = self._job_red or Redactor(values=list(self.startup_secret_values))
+        self._page(job, "tell", red.text(text))
+
+    def _end_page(self, job: Job, result: dict) -> None:
+        if job.page is None:
+            return
+        outcomes, why = result.get("inventories") or {}, ""  # `why` counts where the change was told nothing else
+        for inv, o in outcomes.items():
+            if inv != "*":
+                self._settle(job, inv, o["ok"], o["reasons"])
+            else:
+                why = "\n".join(f"- {r}" for r in o["reasons"])
+        if result.get("skipped") is True:
+            why = self._skipped_why(result)
+        elif not outcomes and result["result"] != "ok":
+            why = NO_RESULT
+        red = self._job_red or Redactor(values=list(self.startup_secret_values))
+        self._page(job, "end", result["result"], red.text(why))
+
+    def _find_page(self, job: Job) -> None:
+        """The page of a job from before a restart (`job.sha` is the state file's short one)."""
+        if self.live is None or self.audit is None or not job.id:
+            return
+        try:
+            found = self.audit.store.live_job_of(job.id)
+            if found and (found[1]["action"], found[1]["change"]) == (job.action, job.pr) \
+                    and str(found[1]["sha"]).startswith(job.sha):
+                job.page = self.live.job(found[0], self.audit.base_path)
+        except Exception:
+            log.exception("couldn't find the page of job %s", job.id)
 
     def _edit_ack(self, job: Job, body: str) -> bool:
         """Replace the ack's body; False (and the ack forgotten) if the code host won't."""
@@ -1087,14 +1197,17 @@ class Service:
         if job.posted:
             body = self._ack_body(job, "done", "The result is in the comment below.")
         elif result.get("skipped") is True and not job.pinned:
-            why = ("automatic plans were switched off while it waited" if result.get("error") == "autoplan disabled"
-                   else f"the {self.noun} moved on, was closed, or isn't one ferry plans")
-            body = self._ack_body(job, "skipped", f"Nothing ran: {why}.")
+            body = self._ack_body(job, "skipped", self._skipped_why(result))
         elif result.get("result") == "ok":
             body = self._ack_body(job, "done")
         else:
-            body = self._ack_body(job, "stopped", "ferry didn't report a result; check the service log.")
+            body = self._ack_body(job, "stopped", NO_RESULT)
         self._edit_ack(job, body)
+
+    def _skipped_why(self, result: dict) -> str:
+        why = ("automatic plans were switched off while it waited" if result.get("error") == "autoplan disabled"
+               else f"the {self.noun} moved on, was closed, or isn't one ferry plans")
+        return f"Nothing ran: {why}."
 
     def recover_acks(self) -> None:
         """At startup: jobs the last run of the service queued or started but never finished (it was
@@ -1114,8 +1227,10 @@ class Service:
                         f"service log, then run `/ferry {job.action}` again.")
             else:
                 note = f"ferry restarted before this job ran. Nothing ran: comment `/ferry {job.action}` to run it."
+            self._find_page(job)
             if job.ack and job.pr:
                 self._edit_ack(job, self._ack_body(job, "stopped", note))
+            self._page(job, "end", "interrupted", note)
             try:
                 self.state.update_job(job.id, {"result": "error"})
             except Exception:
@@ -1140,13 +1255,14 @@ class Service:
         with self._enqueue_mutex:  # after it, the worker takes no new job
             waiting = [j for j in self._pending.values() if j is not self._active]
         for job in waiting:
+            why = ("ferry is stopping (an update or a restart). Nothing ran: comment "
+                   f"`/ferry {job.action}` again in a few minutes.")
             if job.ack:
-                self._edit_ack(job, self._ack_body(job, "stopped", (
-                    "ferry is stopping (an update or a restart). Nothing ran: comment "
-                    f"`/ferry {job.action}` again in a few minutes.")))
+                self._edit_ack(job, self._ack_body(job, "stopped", why))
+            self._page(job, "end", "stopped", why)
             for inv in ([job.inventory] if job.inventory else self._inventories):
                 if job.ack and job.action in COMMANDS and inv in self._inventories:
-                    self._post_status(job.sha, job.action, inv, "canceled", "ferry stopped before this ran")
+                    self._post_status(job.sha, job.action, inv, "canceled", "ferry stopped before this ran", job)
             with self._enqueue_mutex:
                 self._pending.pop(job.seq, None)
             if job.id:
@@ -1181,10 +1297,14 @@ class Service:
             try:
                 with self._enqueue_mutex:
                     job.running_at = self.clock()
+                self._page(job, "begin")
+                self._tell_queue()
                 result = self._run_job(job)
             finally:
                 with self._enqueue_mutex:
                     self._pending.pop(job.seq, None)
+                self._current = None
+                self._tell_queue()
             root.set_attributes({"ferry.result": result.get("result"), "ferry.seconds": result.get("seconds")})
             if result.get("result") == "error":
                 root.error("job error")
@@ -1205,6 +1325,7 @@ class Service:
         result = {"job": job.action, "pr": job.pr, "sha": job.sha[:12], "ok": False}
         self._job_red = None
         self._running = {}
+        self._current = job
         if self._acked(job):
             with tracing.span("ferry.ack", {"ferry.ack.state": "running"}):
                 self._start_ack(job)
@@ -1263,6 +1384,10 @@ class Service:
                 self._close_ack(job, result)
         except Exception:  # an ack never fails a job
             log.exception("couldn't close the ack of job %s for #%s", job.action, job.pr)
+        try:
+            self._end_page(job, result)
+        except Exception:  # nor does its page
+            log.exception("couldn't close the page of job %s for #%s", job.action, job.pr)
         self.last_job = result
         log.info("job done: %s", result)
         try:
@@ -1348,6 +1473,7 @@ class Service:
                                   f"comment `/ferry {job.action}` again.")
 
     def _report_not_run(self, job: Job, text: str) -> None:
+        self._page_reason(job, text)
         try:
             self._post_result(job, job.pr, f"### ferry {job.action}: not run\n\n{text}")
         except Exception:
@@ -1358,6 +1484,7 @@ class Service:
         if bad_tags:
             self._report_not_run(job, bad_tags)
             return {"ok": False, "reasons": [bad_tags]}
+        self._page(job, "step", "Reading the change")
         with tracing.span("ferry.change_lookup"):
             cr = self.vcs.get_change_request(job.pr)
         if not cr.open:  # closed while queued: no checkout, no credentials, no lock
@@ -1367,6 +1494,7 @@ class Service:
             if head != job.sha:
                 raise HeadMoved(f"the {self.noun} head moved from `{job.sha[:12]}` to `{head[:12]}` "
                                 f"after the `/ferry {job.action}` comment")
+        self._page(job, "step", "Checking out the default branch")
         with tracing.span("ferry.checkout", {"ferry.checkout.ref": "default_branch"}):
             main_dir, _ = self.workspace.main(self.settings.default_branch)
         cfg = config_mod.load(main_dir / "ferry.yaml")  # from the default branch, never the PR
@@ -1378,12 +1506,17 @@ class Service:
         why = Engine(cfg, main_dir, _NoRunner(), default_branch=self.settings.default_branch).base_reason(cr)
         if why:
             raise NotHandled(why.replace("MR", self.noun))
+        self._open_page(job)  # it had none if ferry.yaml took this base branch since it was queued
+        self._page(job, "inventories", [job.inventory] if job.inventory else [i.name for i in cfg.inventories])
         rebased = self._auto_rebase(cfg, cr, job)
         if rebased is not None:
             return rebased
+        self._page(job, "step", "Checking out the change")
         with tracing.span("ferry.checkout", {"ferry.checkout.ref": "change"}):
             checkout = self.workspace.pull_request(job.pr, job.sha)
         try:
+            if self.settings.galaxy != "skip" and (checkout / "requirements.yml").is_file():
+                self._page(job, "step", "Installing the collections of requirements.yml")
             env = {**self._collections(checkout), **host_env}
             invs = [job.inventory] if job.inventory else [i.name for i in cfg.inventories]
             outcomes: dict = {}
@@ -1417,6 +1550,7 @@ class Service:
                             outcomes[inv] = {"ok": True, "reasons": ["nothing to apply: its plan changed nothing"]}
                             self._status(job.sha, "apply", inv, "success", AUTO_PASS)
                         continue
+                    self._page(job, "step", f"Checking whether {inv} may be applied")
                     with tracing.span("ferry.apply_checks", {"ferry.inventory": inv}):
                         out = pre.apply_precheck(job.pr, job.sha, job.user, inv)
                     if out is None:
@@ -1424,6 +1558,7 @@ class Service:
                         selections[inv] = {k: plan.get(k) for k in ("tags", "skip_tags")}
                     if out is not None:
                         outcomes[inv] = {"ok": False, "reasons": out.reasons}
+                        self._settle(job, inv, False, out.reasons)
                         self._refused_status(job.sha, inv, out.reasons)
                         culprit, why = inv, "was refused"
                         break  # in order: what comes after a refused inventory doesn't run (#27)
@@ -1441,6 +1576,7 @@ class Service:
                     eng = self._engine(cfg, checkout, env, job)
                     for inv in todo:
                         out = eng._refuse("plan", job.pr, inv, job.sha, reasons)
+                        self._settle(job, inv, False, out.reasons)
                         self._plan_status(job.sha, inv, out, cfg.apply_for(inv), job.pr)
                         outcomes[inv] = {"ok": False, "reasons": out.reasons}
                     return {"ok": False, "inventories": {inv: outcomes[inv] for inv in invs}}
@@ -1452,6 +1588,7 @@ class Service:
                 with tracing.span("ferry.changed_files"):
                     files = self.vcs.changed_files(job.pr)
                 for inv in todo:
+                    self._page(job, "step", f"Working out the hosts of {inv} and taking its lock")
                     with tracing.span("ferry.reach", {"ferry.inventory": inv}) as reach_span:
                         if pre.scope_for(files, inv).narrow and isinstance(pre.runner, _NoRunner):
                             pre.runner = self._runner(cfg, checkout, env, self._redactor(cfg, env))  # no credentials
@@ -1470,9 +1607,11 @@ class Service:
                 if job.action == "plan":
                     for inv in todo:
                         self._status(job.sha, "plan", inv, "running", "running")
+                self._page(job, "step", "Getting the job's credentials")
                 with job_credentials(self.bao, self.settings.ssh_user) as creds:
                     eng = self._engine(cfg, checkout, {**env, **creds}, job)
                     for inv in todo:
+                        self._page(job, "step", f"Starting {inv}")
                         if job.action == "plan":
                             out = eng.plan(job.pr, job.sha, job.user, inv, limit=job.limit,
                                            tags=job.tags, skip_tags=job.skip_tags, resolved=resolved.get(inv))
@@ -1480,10 +1619,12 @@ class Service:
                                 # Refused before it ran (policy, limit, ...): there is no plan to apply,
                                 # so the lock this plan took must not hold the inventory (#154 spike).
                                 self.locks.release(inv, job.pr)
+                            self._settle(job, inv, out.ok, out.reasons, out)
                             self._plan_status(job.sha, inv, out, cfg.apply_for(inv), job.pr)
                         else:
                             self._status(job.sha, "apply", inv, "running", "running")
                             out = eng.apply(job.pr, job.sha, job.user, inv, expected_plan=planned[inv])
+                            self._settle(job, inv, out.ok, out.reasons, out)
                             self._apply_status(job.sha, inv, out, job.user)
                             try:
                                 self._track_deferred(job, inv, out, planned[inv], checkout)
@@ -1498,6 +1639,7 @@ class Service:
             skipped = [inv for inv in invs if inv not in outcomes]
             for inv in skipped:
                 outcomes[inv] = {"ok": False, "reasons": [f"not run: `{culprit}` {why}"]}
+                self._page(job, "settle", inv, "notrun", [f"`{culprit}` {why}"])
                 if job.action == "apply":
                     self._status(job.sha, "apply", inv, "canceled", f"not run: `{culprit}` {why}")
             if skipped:
@@ -1843,10 +1985,11 @@ class Service:
         # The job's own redactor (ferry.yaml patterns, its credentials and vault password), or, if the
         # job failed before it had one, the built-in patterns and the service's environment.
         red = self._job_red or Redactor(values=list(self.startup_secret_values))
+        why = (f"ferry couldn't finish: `{red.text(error)[:500]}`. Check the service log, then try "
+               f"`/ferry {job.action}` again.")
+        self._page_reason(job, why)
         try:
-            self._post_result(job, job.pr, f"### ferry {job.action}: error\n\nferry couldn't finish: "
-                                       f"`{red.text(error)[:500]}`. Check the service log, then try "
-                                       f"`/ferry {job.action}` again.")
+            self._post_result(job, job.pr, f"### ferry {job.action}: error\n\n{why}")
         except Exception:
             log.exception("couldn't report the error on #%s", job.pr)
 
@@ -1887,6 +2030,9 @@ def _audit_get(handler, service: Service, path: str, query: dict) -> None:
     m = re.fullmatch(r"/runs/([0-9A-Z]{26})/events", path)
     if m:
         return _live_events(handler, service, m.group(1), query, who)
+    m = re.fullmatch(r"/runs/job/([0-9A-Z]{26})(/events)?", path)
+    if m:
+        return _job_page(handler, service, m.group(1), bool(m.group(2)), query, who)
     if path in ("/runs", "/runs/"):
         repo = (query.get("repo") or [None])[0] or None
         raw = (query.get("change") or query.get("pr") or query.get("mr") or [""])[0]
@@ -1933,6 +2079,33 @@ def _audit_get(handler, service: Service, path: str, query: dict) -> None:
     handler._send_bytes(200 if stored.intact else 409, page.encode(), "text/html; charset=utf-8")
 
 
+def _job_page(handler, service: Service, pid: str, events: bool, query: dict, who: str) -> None:
+    """GET /runs/job/<id> (#198): what a job waits for, prepares or ended with. While its only inventory
+    runs, and once that run is recorded, it leads to the run's page. /events: its stream."""
+    from . import audit as audit_mod
+    from .job_page import render_job_page
+    hub = getattr(service, 'live', None)
+    page = hub.job(pid, service.audit.base_path) if hub is not None else None
+    if page is None:
+        return handler._send(404, "not found")
+    if events:
+        last = _last_event(handler, query)
+        return _stream(handler, service, hub.job_stream(pid, last), f"job page {pid} followed by {who} after {last}")
+    rid = page.target()
+    if rid:
+        return handler._send_bytes(302, b"", "text/plain", {"Location": f"{service.audit.base_path}/runs/{rid}"})
+    log.info("job page %s read by %s", pid, who)
+    handler._send_bytes(200, render_job_page(page, audit_mod._page).encode(), "text/html; charset=utf-8")
+
+
+def _last_event(handler, query: dict) -> int:
+    raw = handler.headers.get("Last-Event-ID") or (query.get("after") or ["0"])[0]
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
 def _live_events(handler, service: Service, rid: str, query: dict, who: str) -> None:
     """GET /runs/<id>/events (#156): the run's stream as server-sent events. Resumes after Last-Event-ID
     (or ?after=N, the page's snapshot), heartbeats every 15 s, ends with the seal. A stream holds its
@@ -1941,12 +2114,7 @@ def _live_events(handler, service: Service, rid: str, query: dict, who: str) -> 
     hub = getattr(service, 'live', None)
     if hub is None:
         return handler._send(404, "not found")
-    raw = handler.headers.get("Last-Event-ID") or (query.get("after") or ["0"])[0]
-    try:
-        last = max(0, int(raw))
-    except ValueError:
-        last = 0
-    frames = None
+    last = _last_event(handler, query)
     if hub.get(rid) is None and service.audit.store.live_get(rid) is None:
         stored = service.audit.store.get(rid)
         if stored is None:
@@ -1956,13 +2124,18 @@ def _live_events(handler, service: Service, rid: str, query: dict, who: str) -> 
                                                     "url": service.audit.url(rid)}))])
     else:
         frames = hub.stream(rid, last)
+    _stream(handler, service, frames, f"live stream {rid} opened by {who} after {last}")
+
+
+def _stream(handler, service: Service, frames, what: str) -> None:
+    """Send server-sent events until they end, ferry stops or the browser goes away."""
     try:
         first = next(frames)
     except TooMany as e:
         return handler._send_bytes(503, (str(e) + "\n").encode(), "text/plain", {"Retry-After": "30"})
     except StopIteration:
         first = b""
-    log.info("live stream %s opened by %s after %s", rid, who, last)
+    log.info("%s", what)
     handler.send_response(200)
     for k, v in {**_AUDIT_HEADERS, "Content-Type": "text/event-stream; charset=utf-8",
                  "Cache-Control": "private, no-store, no-transform", "X-Accel-Buffering": "no"}.items():
@@ -2131,6 +2304,7 @@ def make_handler(service: Service, max_body: int | None = None):
     return Handler
 
 
+NO_RESULT = "ferry didn't report a result; check the service log."
 STANDBY = "another ferry owns the state file, try again later"
 STOPPING = "ferry is stopping, try again later"
 
@@ -2343,6 +2517,9 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
             start(audit_httpd.serve_forever, name="ferry-audit")
             log.info("ferry audit pages on %s:%s", host, service.settings.audit_port)
         log.info("ferry service for %s listening on %s:%s", service.settings.repo, host, port)
+        if webhook and not service.settings.audit_db:  # #198
+            log.info("no live view: set FERRY_AUDIT_DB and FERRY_AUDIT_URL to link every plan and apply to a page "
+                     "that shows it from the queue to its record")
         if not stop.is_set():  # a SIGTERM while starting
             httpd.serve_forever()
     finally:
