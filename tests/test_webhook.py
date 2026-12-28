@@ -1,3 +1,39 @@
+import pytest
+
+from ferry.webhook import classify_command, command_options, parse_note_event, trigger_pipeline
+
+
+@pytest.mark.parametrize("action", ["plan", "apply"])
+@pytest.mark.parametrize("option", ["-p base", "-p   base", "--playbook base", "--playbook=base"])
+def test_shared_project_selector(action, option):
+    kind, match = classify_command(f"/ferry {action} lab {option}")
+    assert kind == "run"
+    assert command_options(match) == {"playbook": "base"}
+
+
+@pytest.mark.parametrize("options", ["-p base --playbook apps", "--playbook base -p apps", "-p base -p apps"])
+def test_project_alias_duplicates_refused(options):
+    assert classify_command(f"/ferry plan {options}") == ("bad", None)
+
+
+@pytest.mark.parametrize("action", ["plan", "apply"])
+def test_ci_listener_round_trips_named_project(action):
+    payload = {"object_kind": "note", "user": {"username": "operator"},
+               "object_attributes": {"noteable_type": "MergeRequest", "note": f"/ferry {action} -p base"},
+               "merge_request": {"iid": 2, "state": "opened", "source_branch": "feature",
+                                 "source_project_id": 1, "target_project_id": 1}}
+    command = parse_note_event(payload, "ferry")
+    assert command is not None and command.playbook == "base" and command.action == action
+
+    class Client:
+        def request(self, method, path, data):
+            assert data["variables"]["FERRY_PLAYBOOK"] == "base"
+            return {"id": 12}
+
+    assert trigger_pipeline(Client(), "example", "token", command) == 12
+    for option in ("--limit all", "--tags base", "--skip-tags base"):
+        payload["object_attributes"]["note"] = f"/ferry apply -p base {option}"
+        assert parse_note_event(payload, "ferry") is None
 
 
 def test_classify_command():

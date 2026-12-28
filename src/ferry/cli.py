@@ -1,8 +1,8 @@
 """Command line / GitLab CI driver.
 
-  ferry plan    [--inventory NAME] [--limit PATTERN] [--tags LIST] [--skip-tags LIST] [--playbook PATH]
+  ferry plan    [--inventory NAME] [--limit PATTERN] [--tags LIST] [--skip-tags LIST] [-p NAME]
                                          MR pipeline: check+diff the affected hosts, comment the plan
-  ferry apply   [--inventory NAME]       MR pipeline (manual job): apply if the plan is current
+  ferry apply   [--inventory NAME] [-p NAME] MR pipeline: apply if the plan is current
   ferry drift   [--inventory NAME]       main (scheduled): check mode on every host, write metrics
   ferry unlock  [--commit SHA]           main: release locks held by the MR(s) that merged SHA
   ferry scope   FILE...                  print the --limit a set of changed files maps to
@@ -661,6 +661,106 @@ def run_executor() -> int:
     return 0
 
 
+def _run_projects(eng, args, mr: int, sha: str, user: str):
+    """Run named projects in configuration order; preflight the entire apply batch first."""
+    from .engine import Outcome
+
+    playbook = args.playbook
+    automatic = args.cmd == "plan" and _env("CI_PIPELINE_SOURCE") in ("push", "merge_request_event")
+    if automatic:
+        playbook = None
+    try:
+        selected = eng.cfg.select_playbook(playbook) if playbook is not None else None
+        if args.inventory is not None:
+            eng.cfg.inventory(args.inventory)
+        projects = [project for project in eng.cfg.projects(args.inventory)
+                    if selected is None or project.name == selected]
+        if selected is not None and not projects:
+            raise ValueError("that playbook does not run on this inventory")
+        pairs = [(inventory.name, project.name) for project in projects
+                 for inventory in eng.cfg.inventories
+                 if (args.inventory is None or inventory.name == args.inventory)
+                 and project.inventory in (None, inventory.name)]
+        targets = {}
+        for inventory, _ in pairs:
+            if inventory not in targets:
+                targets[inventory] = eng.project_targets(
+                    mr, inventory, playbook=selected,
+                    autoplan=args.cmd == "plan" and selected is None)
+        batch = [(inventory, name) for inventory, name in pairs if name in targets[inventory]]
+    except (KeyError, ValueError) as error:
+        return Outcome(False, args.cmd, reasons=[str(error)])
+
+    outcomes = []
+    if args.cmd == "apply":
+        bare = eng.bare_apply_reason(args.inventory)
+        if bare:
+            return Outcome(False, args.cmd, reasons=[bare])
+    elif selected is None:
+        for inventory in targets:
+            omitted = set(eng.project_targets(mr, inventory)) - set(targets[inventory])
+            if omitted:
+                commands = ", ".join(f"`/ferry plan {inventory} -p {name}`" for name in sorted(omitted))
+                notice = ("### ferry: manual playbooks affected\n\n"
+                          "Not planned automatically; the apply gate stays closed: " + commands + ".")
+                eng._post(mr, eng.red.text(notice))
+    if args.cmd == "apply":
+        if args.inventory is None and selected is None:
+            from .engine import nothing_to_apply
+            runnable = []
+            for inventory, name in batch:
+                plan = eng.latest_plan(mr, inventory, playbook=name)
+                _, missing = eng.project_gate(mr, sha, inventory)
+                if (name not in missing and nothing_to_apply(
+                        plan, sha, eng.cfg.digest(), eng.cfg.apply_for(inventory).auto_pass_unchanged)):
+                    outcomes.append((inventory, name, Outcome(True, "apply", extra={"skipped": True})))
+                else:
+                    runnable.append((inventory, name))
+            batch = runnable
+        # Pin each reviewed plan before checking gates. apply() refuses if it changes afterwards.
+        plans = {(inventory, name): eng.latest_plan(mr, inventory, playbook=name)
+                 for inventory, name in batch}
+        for inventory, name in batch:
+            refused = eng.apply_precheck(mr, sha, user, inventory, playbook=name)
+            if refused is not None:
+                outcomes.append((inventory, name, refused))
+        if any(not out.ok for _, _, out in outcomes):
+            return _project_outcome(args.cmd, outcomes)
+    for inventory, name in batch:
+        if args.cmd == "plan":
+            out = eng.plan(mr, sha, user, inventory, limit=args.limit,
+                           tags=None if automatic else args.tags,
+                           skip_tags=None if automatic else args.skip_tags, playbook=name)
+        else:
+            out = eng.apply(mr, sha, user, inventory,
+                            expected_plan=plans[inventory, name], playbook=name)
+        outcomes.append((inventory, name, out))
+        if not out.ok:
+            return _project_outcome(args.cmd, outcomes)
+    result = _project_outcome(args.cmd, outcomes)
+    if args.cmd == "apply":
+        # A selected project may succeed while other affected projects remain unapplied.
+        # CI must not turn that partial apply into a green merge gate.
+        completion_inventories = ([args.inventory] if args.inventory is not None
+                                  else [inventory.name for inventory in eng.cfg.inventories])
+        for inventory in completion_inventories:
+            complete, reasons = eng.project_gate(mr, sha, inventory)
+            if not complete:
+                result.ok = False
+                result.reasons.extend(f"{inventory}: project {name} is missing or unapplied" for name in reasons)
+    return result
+
+
+def _project_outcome(action, outcomes):
+    from .engine import Outcome
+
+    return Outcome(all(out.ok for _, _, out in outcomes), action,
+                   reasons=[reason for _, _, out in outcomes for reason in out.reasons],
+                   extra={"projects": [{"inventory": inventory, "playbook": name,
+                                        "ok": out.ok, "reasons": out.reasons, **out.extra}
+                                       for inventory, name, out in outcomes]})
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="ferry")
     p.add_argument("--repo", default=".", help="config repo checkout (default: cwd)")
@@ -678,6 +778,8 @@ def main(argv: list[str] | None = None) -> int:
         s.add_argument("--sha")
         s.add_argument("--user")
         s.add_argument("--summary", help="write a JSON summary here (CI artifact)")
+        s.add_argument("-p", "--playbook", default=_env("FERRY_PLAYBOOK") or None,
+                       help="configured playbook/project name (default: FERRY_PLAYBOOK)")
         if name == "plan":
             s.add_argument("--limit", default=_env("FERRY_LIMIT") or None,
                            help="Ansible host pattern that narrows the plan (default: FERRY_LIMIT); "
@@ -686,9 +788,6 @@ def main(argv: list[str] | None = None) -> int:
                            help="Ansible task tags (default: FERRY_TAGS); apply uses the plan's")
             s.add_argument("--skip-tags", default=_env("FERRY_SKIP_TAGS") or None,
                            help="Ansible task tags to skip (default: FERRY_SKIP_TAGS); apply uses the plan's")
-            s.add_argument("--playbook", default=_env("FERRY_PLAYBOOK") or None,
-                           help="one of ferry.yaml's playbooks, instead of the default one "
-                                "(default: FERRY_PLAYBOOK); apply uses the plan's")
 
     s = sub.add_parser("drift")
     s.add_argument("--inventory")
@@ -799,7 +898,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     mr, sha, user = _mr_args(args)
-    if args.cmd == "plan":
+    cfg = getattr(eng, "cfg", None)
+    projects = cfg.projects() if cfg is not None else []
+    named_projects = any(project.name is not None for project in projects)
+    if named_projects:
+        out = _run_projects(eng, args, mr, sha, user)
+    elif args.cmd == "plan":
         # Push/MR automatic plans must not inherit global CI selectors (tags, playbook). Only explicit
         # terminal/manual/triggered plans can narrow tasks (the listener uses trigger pipelines).
         tags, skip_tags, playbook = args.tags, args.skip_tags, args.playbook
@@ -808,7 +912,10 @@ def main(argv: list[str] | None = None) -> int:
         out = eng.plan(mr, sha, user, args.inventory, limit=args.limit, tags=tags, skip_tags=skip_tags,
                        playbook=playbook)
     else:
-        out = eng.apply(mr, sha, user, args.inventory)
+        if args.playbook is None:
+            out = eng.apply(mr, sha, user, args.inventory)
+        else:
+            out = eng.apply(mr, sha, user, args.inventory, playbook=args.playbook)
     _write_summary(args.summary, out)
     for r in out.reasons:
         print(f"ferry {args.cmd}: {r}", file=sys.stderr)

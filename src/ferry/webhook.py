@@ -25,8 +25,10 @@ from .vcs.gitlab import GitLabClient
 
 # Options may appear in any order. Keep raw values for validation/refusal by the services.
 _VALUE = r"('[^']*'|\"[^\"]*\"|[^\s'\"]+)"
+_OPTION = rf"(?:--(?:sha|limit|tags|skip-tags|playbook)[ =]|-p\s+){_VALUE}"
+_OPTION_VALUE = re.compile(r"(--(?:sha|limit|tags|skip-tags|playbook)|-p)(?:\s+|=)" + _VALUE)
 COMMAND_RE = re.compile(r"^\s*/(?:ferry\s+)?(plan|apply)(?:\s+(?:-i\s+|--inventory[ =])?(?!-)([A-Za-z0-9_.-]+))?"
-                        rf"((?:\s+--(?:sha|limit|tags|skip-tags|playbook)[ =]{_VALUE})*)\s*$")
+                        rf"((?:\s+{_OPTION})*)\s*$")
 # /ferry unlock [inventory] (#30): group 1 the inventory.
 UNLOCK_RE = re.compile(r"^\s*/ferry\s+unlock(?:\s+(?:-i\s+|--inventory[ =])?([A-Za-z0-9_.-]+))?\s*$")
 HELP_RE = re.compile(r"^\s*/ferry(?:\s+(?:help|--help|-h))\s*$")
@@ -36,8 +38,8 @@ FERRY_PREFIX_RE = re.compile(r"^/ferry(?:\s|$)")
 def command_options(m) -> dict:
     """Unquoted options; duplicate options are syntax errors, not last-value-wins."""
     from .limits import unquote
-    return {name: unquote(value) for name, value in
-            re.findall(r"--(sha|limit|tags|skip-tags|playbook)[ =]" + _VALUE, m.group(3))}
+    return {("playbook" if name == "-p" else name[2:]): unquote(value)
+            for name, value in _OPTION_VALUE.findall(m.group(3))}
 
 
 def command_groups(m) -> tuple[str, str | None, str | None, str | None]:
@@ -47,7 +49,8 @@ def command_groups(m) -> tuple[str, str | None, str | None, str | None]:
 
 
 def valid_command_options(m) -> bool:
-    names = re.findall(r"--(sha|limit|tags|skip-tags|playbook)[ =]", m.group(3))
+    names = [("playbook" if name == "-p" else name[2:])
+             for name, _ in _OPTION_VALUE.findall(m.group(3))]
     sha = command_options(m).get("sha")
     return (len(names) == len(set(names)) and
             (sha is None or re.fullmatch(r"[0-9a-fA-F]{7,40}", sha) is not None))
@@ -112,9 +115,10 @@ def parse_note_event(payload: dict, bot_username: str) -> Command | None:
         validate_tags(skip_tags)
     except ValueError:
         return None
-    if playbook is not None and playbook_problem(playbook):
+    if (playbook is not None and playbook_problem(playbook)
+            and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}", playbook) is None):
         return None
-    if any(v is not None for v in (limit, tags, skip_tags, playbook)) and action != "plan":
+    if any(v is not None for v in (limit, tags, skip_tags)) and action != "plan":
         return None  # apply takes the plan's options; the engine applies exactly what was planned
     return Command(action, int(mr["iid"]), mr["source_branch"], user, inventory, limit, tags, skip_tags, playbook)
 
