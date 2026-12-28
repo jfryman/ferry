@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise conditional S3 saves and show that seven safety mutations fail tests.
+"""Exercise conditional S3 saves and show that eight safety mutations fail tests.
 
 Why: leases need a winner that knows it won, even when the PUT reply disappears.
 Who: maintainers, with Docker and this repository's test environment.
@@ -30,6 +30,9 @@ ROOT = Path(__file__).resolve().parents[2]
 def run_mutations():
     """Patch only the child interpreter's module; the worktree stays untouched."""
     mutations = {
+        "400 retry loses save": (
+            'if status not in (200, 201, 409, 412) and status < 500:\n                raise Undecided(save) if resuming else WriteRefused(save)',
+            'if status not in (200, 201, 409, 412) and status < 500:\n                raise StoreError("S3 write refused")'),
         "Lost without etag comparison": (
             'and observed[0].etag.strip(\'"\') == save.condition[1].strip(\'"\'))',
             "and False)"),
@@ -163,6 +166,18 @@ def run_inside(rounds):
     else:
         raise RuntimeError("Ceph did not become ready")
     subprocess.run(["ceph", "--version"], check=True)
+    # Observe real RGW authentication errors without printing response bodies.
+    for label, credentials in (
+            ("unknown-access-key", lambda: ("unknown-key", "unknown-secret", None)),
+            ("bad-session-token", lambda: ("testkey", "testsecret", "bad-token"))):
+        diagnostic = S3Store(endpoint, bucket, credentials)
+        status, _, body = diagnostic._request("PUT", "diagnostic/" + uuid.uuid4().hex, b"diagnostic")
+        try:
+            import xml.etree.ElementTree as ET
+            code = ET.fromstring(body).findtext("Code")
+        except ET.ParseError:
+            code = None
+        print("RGW {}: status={} code={}".format(label, status, code), flush=True)
     races(endpoint, bucket, rounds, False)
     # Python 3.9 has not yet made socket.timeout an alias of TimeoutError.
     # Supply the old name in the harness namespace without changing its file.

@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from ferry.s3store import AccessDenied, LOST, S3Store, StoreError, Undecided, Written, sign
+from ferry.s3store import AccessDenied, LOST, S3Store, StoreError, Undecided, WriteRefused, Written, sign
 
 
 @contextmanager
@@ -23,6 +23,8 @@ def server():
             self.send_response(status)
             self.send_header("Content-Length", str(len(body) + int(truncated)))
             for name, value in (headers or {}).items():
+                if "\r" in name or "\n" in name or "\r" in value or "\n" in value:
+                    raise ValueError("invalid test response header")
                 self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
@@ -34,6 +36,8 @@ def server():
             state["put_requests"].append((body, self.headers.get("x-amz-meta-ferry-save-id"),
                                            self.headers.get("If-Match"), self.headers.get("If-None-Match")))
             mode = state["modes"].pop(0) if state["modes"] else "normal"
+            if isinstance(mode, tuple):
+                return self.answer(*mode)
             if isinstance(mode, int):
                 return self.answer(mode)
             if mode == "before":
@@ -86,6 +90,8 @@ def server():
             if mode == "drop":
                 self.close_connection = True
                 return
+            if isinstance(mode, tuple):
+                return self.answer(*mode)
             if isinstance(mode, int):
                 return self.answer(mode)
             if state["get_fail"]:
@@ -287,6 +293,7 @@ def test_wrong_ca_tls_handshake(tmp_path):
     other_path.write_bytes(other.public_bytes(serialization.Encoding.PEM))
     with server() as (_, state, httpd):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(cert_path, key_path)
         httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
         client = S3Store(f"https://localhost:{httpd.server_port}", "test", lambda: ("access", "secret", None),
@@ -572,4 +579,70 @@ def test_probe_proven_other_winner_stops_without_fallback(monkeypatch, status):
         with pytest.raises(StoreError, match="probe failed"):
             client.probe()
         assert len(state["put_requests"]) == 3
+        assert client._quoted is None
+
+
+CREDENTIAL_CODES = ["ExpiredToken", "TokenRefreshRequired", "InvalidToken", "InvalidAccessKeyId",
+                    "SignatureDoesNotMatch", "RequestTimeTooSkewed", "AccessDenied"]
+
+
+@pytest.mark.parametrize("code", CREDENTIAL_CODES)
+@pytest.mark.parametrize("resuming", [False, True])
+def test_credential_xml_error_retains_save_and_can_retry(code, resuming):
+    with server() as (client, state, _):
+        if resuming:
+            state["modes"] = ["before"]
+            with pytest.raises(Undecided) as first:
+                client.create("k", b"one")
+            save = first.value.save
+        state["modes"] = [(400, ('<Error><Code>' + code + '</Code><Message>private</Message></Error>').encode())]
+        with pytest.raises(AccessDenied) as denied:
+            client.retry(save) if resuming else client.create("k", b"one")
+        assert "private" not in str(denied.value)
+        if resuming:
+            assert denied.value.save is save
+        save = denied.value.save
+        client.credentials = lambda: ("new-access", "new-secret", "new-token")
+        assert isinstance(client.retry(save), Written)
+        assert all(request[1] == save.save_id for request in state["put_requests"])
+        assert "Credential=new-access/" in state["auth"][-1]["authorization"]
+
+
+@pytest.mark.parametrize("body", [b"<Error><Code>UnknownError</Code><Message>private</Message></Error>",
+                                  b"<Error><Code>RequestTimeout</Code></Error>", b"private <broken",
+                                  b'<?xml version="1.0" encoding="unknown-private-encoding"?><Error/>'])
+@pytest.mark.parametrize("resuming", [False, True])
+def test_other_4xx_keeps_save_without_guessing(body, resuming):
+    with server() as (client, state, _):
+        if resuming:
+            state["modes"] = ["before"]
+            with pytest.raises(Undecided) as first:
+                client.create("k", b"one")
+            save = first.value.save
+        state["modes"] = [(400, body)]
+        with pytest.raises(Undecided if resuming else WriteRefused) as failure:
+            client.retry(save) if resuming else client.create("k", b"one")
+        assert "private" not in str(failure.value)
+        if resuming:
+            assert failure.value.save is save
+        assert isinstance(client.retry(failure.value.save), Written)
+        assert len({request[1] for request in state["put_requests"]}) == 1
+
+
+@pytest.mark.parametrize("operation", ["get", "list"])
+def test_read_expired_token_is_not_missing_or_retried(operation):
+    with server() as (client, state, _):
+        state["get_modes"] = [(400, b"<Error><Code>ExpiredToken</Code></Error>")]
+        with pytest.raises(StoreError):
+            getattr(client, operation)("k")
+        assert state["get_calls"] == 1
+
+
+@pytest.mark.parametrize("code,exception", [("ExpiredToken", AccessDenied), ("UnknownError", WriteRefused)])
+def test_probe_xml_refusal_preserves_save(code, exception):
+    with server() as (client, state, _):
+        state["modes"] = [(400, ('<Error><Code>' + code + '</Code></Error>').encode())]
+        with pytest.raises(exception) as failure:
+            client.probe()
+        assert failure.value.save.save_id == state["put_requests"][0][1]
         assert client._quoted is None

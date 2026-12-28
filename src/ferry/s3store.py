@@ -17,7 +17,9 @@ retries. The cost is maintaining our own signer; published AWS SigV4 fixtures
 check it. The caller supplies a credentials function returning (access, secret,
 session token or None), called for every request; no lookup, caching or refresh
 happens here. Write 401/403 raises AccessDenied carrying the save for retry with
-new credentials, never Written or Lost. Reads do not retry a 401/403.
+new credentials, never Written or Lost. Credential XML codes such as ExpiredToken
+also raise AccessDenied regardless of status. Other refused PUTs carry their save
+in WriteRefused, or Undecided on retry. Reads do not retry a 4xx.
 """
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -39,11 +41,19 @@ class _CredentialsError(StoreError):
     """Credentials could not be obtained; no request was sent."""
 
 
-class AccessDenied(StoreError):
+class WriteRefused(StoreError):
+    """PUT refused; retain the save rather than silently starting another."""
+
+    def __init__(self, save):
+        super().__init__("S3 write refused")
+        self.save = save
+
+
+class AccessDenied(WriteRefused):
     """Write authentication failed; retain save for retry with new credentials."""
 
     def __init__(self, save):
-        super().__init__("S3 access denied")
+        StoreError.__init__(self, "S3 access denied")
         self.save = save
 
 
@@ -222,7 +232,7 @@ class S3Store:
         headers = {save.condition[0]: save.condition[1], "x-amz-meta-ferry-save-id": save.save_id}
         status = None
         try:
-            status, response, _ = self._request("PUT", save.key, save.body, headers)
+            status, response, body = self._request("PUT", save.key, save.body, headers)
         except _CredentialsError:
             if resuming:
                 raise Undecided(save) from None
@@ -231,12 +241,27 @@ class S3Store:
             pass  # The request may still be in flight; only its own id confirms it.
         else:
             response = {k.lower(): v for k, v in response.items()}
-            if status in (401, 403):
+            code = None
+            if 400 <= status < 500:
+                try:
+                    root = ET.fromstring(body)
+                    code = next((node.text for node in root.iter()
+                                 if node.tag.rsplit("}", 1)[-1] == "Code"), None)
+                except (ET.ParseError, LookupError):
+                    pass
+            # AWS S3 Error documentation in botocore's service model; Ceph
+            # v19.2.3 rgw_common.cc maps access/signature/clock codes as well.
+            if status in (401, 403) or code in {
+                    "ExpiredToken", "TokenRefreshRequired", "InvalidToken",
+                    "InvalidAccessKeyId", "SignatureDoesNotMatch",
+                    "RequestTimeTooSkewed", "AccessDenied"}:
                 raise AccessDenied(save)
+            if code == "RequestTimeout":
+                raise Undecided(save) if resuming else WriteRefused(save)
             if status in (200, 201) and response.get("etag"):
                 return Written(response["etag"])
             if status not in (200, 201, 409, 412) and status < 500:
-                raise StoreError("S3 write refused")
+                raise Undecided(save) if resuming else WriteRefused(save)
         try:
             observed = self._get(save.key)
         except StoreError:
@@ -274,7 +299,7 @@ class S3Store:
                     return
                 raise StoreError("S3 probe: version changed during probe")
             raise StoreError("S3 probe: no supported If-Match form")
-        except AccessDenied:
+        except WriteRefused:
             self._quoted = None
             raise
         except StoreError:
