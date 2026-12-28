@@ -19,6 +19,7 @@ no host is out of scope. `everything` and `limit` stay static: apply re-checks t
 from __future__ import annotations
 
 import fnmatch
+import posixpath
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -140,15 +141,21 @@ class RepoGraph:
         self.roles_dir = roles_dir
         self.plays: list[Play] = []
         self.playbook_files: set[str] = set()
+        self.imports_resolved = True
         self._walk(PurePosixPath(playbook))
         self.role_deps = self._role_deps()
 
     def _walk(self, rel: PurePosixPath):
-        key = str(rel)
+        key = posixpath.normpath(str(rel))
+        path = self.repo / key
+        if ("{{" in key or "{%" in key or not path.is_file()
+                or not path.resolve().is_relative_to(self.repo.resolve())):
+            self.imports_resolved = False
         if key in self.playbook_files:
             return
         self.playbook_files.add(key)
-        data = _load_yaml(self.repo / rel)
+        rel = PurePosixPath(key)
+        data = _load_yaml(path)
         if not isinstance(data, list):
             return
         for play in data:
@@ -214,10 +221,16 @@ def compute(
     only change is display settings, #150); treated like ignored files."""
     repo = Path(repo)
     graph = RepoGraph(repo, playbook, roles_dir)
-    foreign = {}  # files of the other listed playbooks
+    foreign = {}  # files of the other listed playbooks, only with fully resolved imports
     for other in playbooks or []:
+        if not graph.imports_resolved:
+            break
         if other != playbook:
-            for name in RepoGraph(repo, other, roles_dir).playbook_files:
+            other_graph = RepoGraph(repo, other, roles_dir)
+            if not other_graph.imports_resolved:
+                foreign.clear()
+                break
+            for name in other_graph.playbook_files:
                 foreign.setdefault(name, other)
     scope = Scope()
     inv = inventory_path.rstrip("/")

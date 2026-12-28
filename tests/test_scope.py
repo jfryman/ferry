@@ -134,3 +134,31 @@ def test_one_playbook_list_is_identical_to_legacy_scope(playbook_projects, chang
     arguments = (playbook_projects, [changed], "inventory", "alpha.yml", [])
     # Without a foreign graph the new option cannot change any Scope field, including reasons.
     assert compute(*arguments, playbooks=["alpha.yml"]) == compute(*arguments)
+
+
+@pytest.mark.parametrize('listed', [False, True])
+def test_parent_directory_import_plans_its_own_hosts(tmp_path, listed):
+    (tmp_path / 'books').mkdir()
+    (tmp_path / 'books/edge.yml').write_text('- import_playbook: ../shared.yml\n')
+    (tmp_path / 'site.yml').write_text('- import_playbook: shared.yml\n')
+    (tmp_path / 'shared.yml').write_text('- hosts: edge\n')
+    projects = ['site.yml', 'books/edge.yml'] if listed else None
+    result = compute(tmp_path, ['shared.yml'], 'inventory', 'books/edge.yml', [], playbooks=projects)
+    assert not result.everything and result.patterns == {'edge'}
+
+
+@pytest.mark.parametrize('imported', ['{{ missing }}.yml', 'missing.yml', '../outside.yml', 'link.yml'])
+@pytest.mark.parametrize('current_unresolved', [False, True])
+def test_unresolved_import_disables_foreign_exclusion(tmp_path, imported, current_unresolved):
+    outside = tmp_path.parent / 'outside.yml'
+    outside.write_text('- hosts: outside\n')
+    if imported == 'link.yml':
+        (tmp_path / 'link.yml').symlink_to(outside)
+    (tmp_path / 'site.yml').write_text('- hosts: site\n')
+    (tmp_path / 'other.yml').write_text('- import_playbook: shared.yml\n')
+    (tmp_path / 'shared.yml').write_text('- hosts: shared\n')
+    uncertain = 'site.yml' if current_unresolved else 'other.yml'
+    (tmp_path / uncertain).write_text(f'- import_playbook: "{imported}"\n')
+    result = compute(tmp_path, ['other.yml' if not current_unresolved else 'shared.yml'],
+                     'inventory', 'site.yml', [], playbooks=['site.yml', 'other.yml'])
+    assert result.everything
