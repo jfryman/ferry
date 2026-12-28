@@ -137,8 +137,10 @@ class ExecutorRunner(AnsibleRunner):
             events = Path(tmp) / "events.jsonl"
             events.write_bytes(base64.b64decode(final.get("events") or ""))
             with tracing.span("ferry.results.parse"):
-                return parse_file(events, self.busy_marker, rc=int(final["rc"]), log_tail="".join(tail),
-                                  log="".join(full))
+                result = parse_file(events, self.busy_marker, rc=int(final["rc"]), log_tail="".join(tail),
+                                    log="".join(full))
+                result.timed_out = bool(final.get("timed_out"))
+                return result
 
 
 def install_collections(socket_path: str, checkout, timeout: float = galaxy_mod.DEFAULT_TIMEOUT,

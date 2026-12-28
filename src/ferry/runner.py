@@ -231,4 +231,6 @@ class AnsibleRunner:
                 full.append(tail[-1])
                 rc = rc if rc else -signal.SIGKILL
             with tracing.span("ferry.results.parse"):
-                return parse_file(events, self.busy_marker, rc=rc, log_tail="".join(tail), log="".join(full))
+                result = parse_file(events, self.busy_marker, rc=rc, log_tail="".join(tail), log="".join(full))
+                result.timed_out = timed_out.is_set()
+                return result
