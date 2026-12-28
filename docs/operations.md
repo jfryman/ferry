@@ -79,7 +79,7 @@ First find out who holds it. The refusal comment on the blocked change names the
 | Holder | What to do |
 |---|---|
 | An open change | Merge or close it, or comment `/ferry unlock` on **that** change (needs write access). Its plan stops counting. |
-| A closed or merged change | Nothing. The next plan takes the lock over. If the code host was unreachable when ferry checked, retry. |
+| A closed or merged change | Nothing. ferry frees the lock, also after a restart, and the next plan takes a stale one over. If the code host was unreachable when ferry checked, retry. |
 | An operator run (`run:<id>`) | It is released when the run finishes or its lease expires (`FERRY_RUN_LEASE_SECONDS`, 5 minutes by default, after the last renewal). `GET /jobs` shows who started it. |
 | A scheduled job (`drift`) | A drift run in progress. It is released when the run ends. See the next section if it is not. |
 

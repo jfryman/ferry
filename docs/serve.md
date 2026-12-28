@@ -221,6 +221,11 @@ run left queued ("nothing ran") or running ("may have stopped part-way"), and re
 `error`. Run the command again. The ack's comment id is stored with the job in the state file;
 `/jobs` never shows the ack comment id.
 
+The unlock after a close or merge is the exception: nobody comments on a closed change again, so ferry
+saves it and runs it after the restart, before other jobs. It first reads the change. A change that was
+reopened in the meantime keeps its locks. So does one that can't be read, until it can: ferry asks again
+every minute. Locks that another change holds by then are never touched.
+
 ## Credentials from OpenBao
 
 Set `FERRY_OPENBAO_ADDR` and `FERRY_OPENBAO_JWT_FILE` to give each job its own credentials:
@@ -595,7 +600,7 @@ On SIGTERM (`docker stop`, a rolling update, a drained node) ferry lets the job 
 and report, then exits. A second SIGTERM changes nothing. In the meantime:
 
 - **Queued jobs don't start.** Their acks say so at once, with the command to comment again. Nothing is
-  replayed after the restart.
+  replayed after the restart, except the unlock of a change that was closed or merged.
 - **Webhooks get 503.** A push or comment in that time is not acted on, and neither GitHub nor GitLab
   sends it again by itself. Comment again once ferry is back.
 - **Everything else keeps answering:** health, metrics, audit and live pages, and the lease renewals of

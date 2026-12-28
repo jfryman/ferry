@@ -4,6 +4,15 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Fixed
+
+- **A restart no longer loses the unlock of a closed or merged change** (#196). It was only in memory. If ferry
+  stopped first, the lock stayed until another change was planned on that inventory: scheduled drift skipped
+  it, and `ferry run` was refused. Now the next start frees the lock, unless the change was reopened. In
+  `/jobs` such an unlock has `"reason": "closed"`. Locks that an earlier version left behind stay: another
+  plan on that inventory takes them over.
+- **A short `FERRY_JOB_HISTORY` no longer drops jobs that still wait** (#196). Only finished jobs are cut.
+
 ## [0.18.2] - 2026-12-28
 
 One fix. No new setting, and plans made by 0.18.1 stay valid. This upgrade needs a full stop: drain, stop

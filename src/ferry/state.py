@@ -107,7 +107,8 @@ class MemoryState:
             row["id"] = self._next_job
             self._next_job += 1
             self._jobs.append(row)
-            del self._jobs[:-self.job_history]
+            self._jobs = [j for j in self._jobs[:-self.job_history] if j.get("result") in UNFINISHED
+                          ] + self._jobs[-self.job_history:]
             return row["id"]
 
     def open_job(self, job: dict) -> int:
@@ -122,10 +123,10 @@ class MemoryState:
                     row.update({k: v for k, v in fields.items() if k in JOB_FIELDS[1:] or k == "ack"})
 
     def unfinished_jobs(self) -> list[dict]:
-        """Opened jobs that never finished (the service stopped): id, action, pr, sha, inventory,
-        result and ack, oldest first."""
+        """Opened jobs that never finished (the service stopped): id, action, pr, sha, user, inventory,
+        reason, result and ack, oldest first."""
         with self._lock:
-            return [{k: j.get(k) for k in ("id", "action", "pr", "sha", "inventory", "result", "ack")}
+            return [{k: j.get(k) for k in ("id", "action", "pr", "sha", "user", "inventory", "reason", "result", "ack")}
                     for j in self._jobs if j.get("result") in UNFINISHED]
 
     def jobs(self, limit: int = 50) -> list[dict]:
@@ -309,7 +310,8 @@ class SQLiteState(MemoryState):
         with closing(self._connect()) as db:
             cur = db.execute(f"INSERT INTO jobs ({', '.join(chr(34) + c + chr(34) for c in cols)}) VALUES ({', '.join('?' * len(cols))})",
                              [json.dumps(job.get(c)) if c == "counts" and job.get(c) is not None else job.get(c) for c in cols])
-            db.execute("DELETE FROM jobs WHERE id <= ?", (cur.lastrowid - self.job_history,))
+            db.execute("DELETE FROM jobs WHERE id <= ? AND (result IS NULL OR result NOT IN (?, ?))",
+                       (cur.lastrowid - self.job_history, *UNFINISHED))  # a waiting job's row is needed yet
             return cur.lastrowid
 
     def update_job(self, job_id, fields):
@@ -322,7 +324,7 @@ class SQLiteState(MemoryState):
                        [*values, job_id])
 
     def unfinished_jobs(self):
-        keys = ("id", "action", "pr", "sha", "inventory", "result", "ack")
+        keys = ("id", "action", "pr", "sha", "user", "inventory", "reason", "result", "ack")
         with closing(self._connect()) as db:
             rows = db.execute(f"SELECT {', '.join(chr(34) + c + chr(34) for c in keys)} FROM jobs"
                               " WHERE result IN (?, ?) ORDER BY id", UNFINISHED).fetchall()

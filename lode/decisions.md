@@ -667,3 +667,16 @@ Keep the finished-history contract of #90: the local lab polls the newest result
 history is bounded, writes are best effort and scheduled work need not have an ack.
 Report only id, action, state and the state transition time. Return null rather than
 claiming idle on standby or blocking a history reader behind a forge request.
+
+## The unlock of a closed change is a saved job (#196)
+A close or merge is said once. So its unlock gets a row when it is queued (`reason: closed`, no new column),
+and a row that is still open at startup is run, not reported: `recover_unlocks` hands them to the worker,
+which takes them before its queue. A stop (`tell_waiting`) leaves the row open for the same reason.
+
+- **An old close event is not trusted like a fresh one.** `_unlock` releases when the change can't be read, so
+  that an unreachable code host can't leak a lock (#14). After a restart the change may have been reopened and
+  planned, so there only "closed" or a definite "not found" releases. Else the worker asks again in a minute.
+- **No lock of another change is at risk:** `release_all` deletes by holder.
+- **Twice is harmless:** if ferry dies between the release and closing the row, the next start checks again.
+- **Not covered:** a kill between saving the delivery and the row, a close event that arrives while ferry is
+  down or stopping, and locks that were left before this version. A later plan takes those over, as before.

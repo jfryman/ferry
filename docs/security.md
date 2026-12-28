@@ -208,6 +208,7 @@ When ferry cannot determine something, it refuses. This is a rule, and changes m
 | The switch directory | Counts as switched off |
 | The identity issuer's keys, with nothing cached within the hour | Run refused |
 | Whether an old drift run is gone after a restart, without an executor | The drift lock is kept |
+| Whether a change that was closed before a restart is still closed | Its locks are kept, and ferry asks again |
 
 ## Secrets handling
 
