@@ -1426,7 +1426,14 @@ class Service:
         if not cfg.playbooks:
             return
         sha = meta["sha"]
-        checkout = self.workspace.pull_request(job.pr, sha)
+        try:
+            checkout = self.workspace.pull_request(job.pr, sha)
+        except CheckoutError:
+            # A pushed-away ref cannot be recovered, but the interrupted job still needs
+            # its comment and closing row. Network failures at the same head remain retryable.
+            if self.vcs.get_change_request(job.pr).head_sha != sha:
+                return
+            raise
         try:
             engine = Engine(cfg, checkout, _NoRunner(), self.vcs, self.locks, clock=self.clock,
                             default_branch=self.settings.default_branch, marker_key=self.marker_key(),
@@ -2245,6 +2252,10 @@ class Service:
         gates = {inv: update_gate(pre, inv) for inv in invs}
         result = {inv: {"ok": all(outcomes.get((inv, name), {"ok": False})["ok"]
                                  for target_inv, name in all_pairs if target_inv == inv),
+                        "reasons": [f"{name}: {reason}"
+                                    for target_inv, name in all_pairs if target_inv == inv
+                                    for reason in outcomes.get((inv, name), {
+                                        "reasons": ["not run after earlier failure"]})["reasons"]],
                         **({"unsaved": True} if any(out.get("unsaved") for (target, _), out in outcomes.items()
                                                     if target == inv) else {}),
                         "playbooks": {name: outcomes.get((inv, name), {"ok": False, "reasons": ["not run after earlier failure"]})

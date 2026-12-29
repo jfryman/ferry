@@ -149,14 +149,16 @@ class RepoGraph:
         key = posixpath.normpath(str(rel))
         path = self.repo / key
         if ("{{" in key or "{%" in key or not path.is_file()
-                or not path.resolve().is_relative_to(self.repo.resolve())):
+                or not path.resolve().is_relative_to(self.repo.resolve())
+                or path.resolve() != self.repo.resolve() / key):
             self.imports_resolved = False
         if key in self.playbook_files:
             return
         self.playbook_files.add(key)
         rel = PurePosixPath(key)
         data = _load_yaml(path)
-        if not isinstance(data, list):
+        if not isinstance(data, list) or not data:
+            self.imports_resolved = False
             return
         for play in data:
             if not isinstance(play, dict):

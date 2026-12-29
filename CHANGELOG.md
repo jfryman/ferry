@@ -28,8 +28,13 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   longer widens the plan to every host. Re-plan affected open changes before applying them.
 - **Unresolved imports no longer hide changes from sibling projects** (#191): ferry disables
   foreign-playbook file exclusion if any configured import graph, including the current project's,
-  contains a templated, missing or outside-repository path. Such files can widen scope rather than
+  contains a templated, missing, symlinked or outside-repository path, or a playbook that cannot
+  be parsed to a nonempty play list. Such files can widen scope rather than
   being omitted as another project's files.
+- **Interrupted named-project jobs close after a push** (#191): if the old head can no longer be
+  checked out, recovery skips its statuses, reports the missing project results and closes the
+  job as an error. Checkout failures at the unchanged head remain retryable. Inventory results
+  include aggregate project reasons for job-page consumers.
 - **Named projects with deferred hosts keep the inventory merge gate closed** (#191): skipped
   or deferred hosts reported by apply keep that project/inventory incomplete across pushes and
   replans. Clear it with a full successful nondeferred apply, or a full nondeferred plan qualifying
