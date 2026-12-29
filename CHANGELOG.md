@@ -46,6 +46,9 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **A reporting outage no longer quarantines a finished apply** (#208): ferry saves Ansible's
+  ending before posting its result and retires running evidence only after that save succeeds.
+
 - **New applies are not mistaken for abandoned older jobs** (#208): their first running save
   includes dispatch tracking, and legacy recovery runs only at startup. No operator action needed.
 

@@ -322,6 +322,14 @@ class InventoryBlocks:
             if reason:
                 self.put({**row, "hosts": sorted(result.hosts) or hosts}, reason)
                 outcome["blocked"] = True
+            # Save the ending before audit, report rendering or code-host publication. If either
+            # write fails, leave running evidence for recovery rather than asserting completion.
+            self.svc.state.safety_put("result", row["run_id"],
+                {**row, "ok": result.clean, "killed_at_limit": result.timed_out,
+                 "ended": result.ended_by_itself, "deferred": result.deferred,
+                 "finished": self.svc.clock()})
+            self.svc.state.safety_drop("running", row["run_id"])
+            outcome["recorded"] = True
 
         outcome = {"run_id": row["run_id"], "record_result": record_result, "audit_id": audit_id}
         try:
@@ -336,16 +344,9 @@ class InventoryBlocks:
                     self.put(row, "ferry ended while it ran")
                 raise
             else:
-                result = outcome["result"]
-                reason = finished_block_reason(ended=result.ended_by_itself, timed_out=result.timed_out)
-                if reason and not outcome.get("blocked"):
-                    self.put({**row, "hosts": sorted(result.hosts) or hosts}, reason)
-                # Keep authoritative completion evidence before retiring running evidence. This is
-                # also the result source for catch-up, which need not have a code-host comment.
-                self.svc.state.safety_put("result", row["run_id"],
-                    {**row, "ok": result.clean, "killed_at_limit": result.timed_out, "ended": result.ended_by_itself,
-                     "deferred": result.deferred, "finished": self.svc.clock()})
-                self.svc.state.safety_drop("running", row["run_id"])
+                if not outcome.get("recorded"):
+                    # Compatibility with callers that populate the context's result directly.
+                    record_result(outcome["result"])
         finally:
             with self.mutex:
                 self.active.discard(row["run_id"])
