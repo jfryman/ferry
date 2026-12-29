@@ -401,3 +401,14 @@ finish `ended` block too; an older successful finish (`ok=true`) does not.
 Ansible ending by itself does **not** prove the hosts are quiet. A task may continue after its
 connection was lost mid-task, after its own `timeout:`, or with `async` that nobody waits for.
 These cases are not covered by this quarantine; the scope decision remains open.
+
+### Releasing a block in run-only mode
+
+`ferry run --release INVENTORY --reason "checked old execution and hosts"` authenticates with the
+same identity JWT and global/inventory `run_allowed` rules as an apply. It needs no local clean
+checkout, playbook or SSH key. The service records who, when, why and which cut-off run was released.
+The recorded job deadline must have passed; `--unverified` cannot bypass it. Without a recorded
+limit the executor must confirm idle, or explicitly add `--unverified` after checking the old
+execution and hosts yourself. Plans remain available while blocked. API 8 advertises `run.release`
+only in run-only mode. In webhook mode the open-change comment remains the only release route.
+The service sees the authenticated account, not whether a person or an agent uses it.

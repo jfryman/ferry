@@ -878,19 +878,8 @@ class Service:
         with self.inventory_blocks.mutex:
             self.inventory_blocks.recover()
             rows = [r for r in self.state.blocks() if r["inventory"] == inventory]
-            if why is None and not rows:
-                why = "inventory is not blocked"
-            if why is None and any(r.get("deadline") is None for r in rows):
-                if not unverified:
-                    from .executor import idle_barrier
-                    if not self.settings.executor_socket:
-                        why = ("the cut-off run has no job limit and no executor is configured to verify idle; "
-                               "use --unverified REASON only after checking the old execution and hosts")
-                    elif not idle_barrier(self.settings.executor_socket):
-                        why = ("the cut-off run has no job limit and the executor idle check did not confirm idle "
-                               "(busy or unreachable); use --unverified REASON only after checking it yourself")
-            if why is None and any(r.get("deadline") is not None and self.clock() < r["deadline"] for r in rows):
-                why = "the cut-off run's job limit has not passed yet"
+            if why is None:
+                why = self.inventory_blocks.release_refusal(rows, unverified=unverified)
             if why is None:
                 for row in rows:
                     released.append(self.inventory_blocks.release(row, user, reason, verified=not unverified))

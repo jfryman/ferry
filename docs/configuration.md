@@ -394,11 +394,23 @@ are withheld. Grant the workload role read access only to the required KV v2 dat
 
 The service records each apply's `FERRY_JOB_TIMEOUT_MINUTES` deadline before dispatch. A cut-off
 apply creates a durable block independent of `FERRY_JOB_HISTORY` and inventory locks. No new
-setting disables this gate. Without a recorded positive limit, comment release is refused;
-changing the setting later does not bound the earlier run. Operator applies use their recorded
-certificate expiry as the conservative release deadline after a missing finish report.
+setting disables this gate. Without a recorded positive limit, release requires an executor idle
+confirmation or explicit `--unverified` acknowledgement; changing the setting later does not bound
+the earlier run. Operator applies use the recorded job limit, not certificate expiry, as the
+release deadline after a missing finish report.
 
 `GET /jobs` adds `inventory_blocks` (inventory, run id, job, time). `GET /metrics` adds the
 unlabelled `ferry_inventory_blocks` gauge. `/ferry release INVENTORY REASON` requires an open
 change, a non-bot account with live apply access, and the trusted inventory's
 `apply.allowed_users`, when set. See [recovery](operations.md#inventory-blocked-after-a-cut-off-apply).
+
+### Releasing a block in run-only mode
+
+`ferry run --release INVENTORY --reason "checked old execution and hosts"` authenticates with the
+same identity JWT and global/inventory `run_allowed` rules as an apply. It needs no local clean
+checkout, playbook or SSH key. The service records who, when, why and which cut-off run was released.
+The recorded job deadline must have passed; `--unverified` cannot bypass it. Without a recorded
+limit the executor must confirm idle, or explicitly add `--unverified` after checking the old
+execution and hosts yourself. Plans remain available while blocked. API 8 advertises `run.release`
+only in run-only mode. In webhook mode the open-change comment remains the only release route.
+The service sees the authenticated account, not whether a person or an agent uses it.

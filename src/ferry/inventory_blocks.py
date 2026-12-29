@@ -50,6 +50,22 @@ class InventoryBlocks:
         self.svc.state.safety_put("plan_hosts", f"{inventory}:{change}",
                                   dict(inventory=inventory, sha=sha, pr=change, hosts=hosts))
 
+    def release_refusal(self, rows, *, unverified=False):
+        """Caller holds mutex and has authorized a person/account for this inventory."""
+        if not rows:
+            return "inventory is not blocked"
+        if any(r.get("deadline") is not None and self.svc.clock() < r["deadline"] for r in rows):
+            return "the cut-off run's job limit has not passed yet"
+        if any(r.get("deadline") is None for r in rows) and not unverified:
+            from .executor import idle_barrier
+            if not self.svc.settings.executor_socket:
+                return ("the cut-off run has no job limit and no executor is configured to verify idle; "
+                        "use --unverified REASON only after checking the old execution and hosts")
+            if not idle_barrier(self.svc.settings.executor_socket):
+                return ("the cut-off run has no job limit and the executor idle check did not confirm idle "
+                        "(busy or unreachable); use --unverified REASON only after checking it yourself")
+        return None
+
     def release(self, row, who, reason, *, verified=True):
         audit_id = row.get("audit_id")
         if not audit_id and getattr(self.svc, "audit", None) is not None:
@@ -291,9 +307,11 @@ class InventoryBlocks:
             hosts = ", ".join(render.inline(h) for h in row.get("hosts", [])) or "unknown"
             details.append(f"run {render.inline(row['run_id'])} (hosts: {hosts})")
         certificate = self.certificate_note(rows)
+        release = (f"runs `ferry run --release {inventory} --reason TEXT`"
+                   if getattr(self.svc.settings, "mode", "webhook") == "run-only" else
+                   f"comments `/ferry release {inventory} REASON` on an open change")
         return (f"inventory {render.inline(inventory)} is blocked after a cut-off apply: " + "; ".join(details)
-                + f". Check the hosts, then a person with apply access comments "
-                  f"`/ferry release {inventory} REASON` on an open change after the run's job limit."
+                + f". Check the hosts, then a person with apply access {release} after the run's job limit."
                 + (f" Note: {certificate}." if certificate else ""))
 
     @contextmanager

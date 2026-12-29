@@ -23,6 +23,12 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   together. See [the recovery runbook](docs/operations.md#inventory-blocked-after-a-cut-off-apply).
 ### Added
 
+- **Run-only services can release inventory blocks** (#208): use
+  `ferry run --release INVENTORY --reason TEXT` (optionally `--unverified`). The authenticated
+  operator needs the inventory's run access; deadlines, idle checks and release audit are shared
+  with comment releases. API 8 advertises `run.release` only in run-only mode. Upgrade service first;
+  webhook services still require `/ferry release` on an open change.
+
 - **One link per plan and apply, from the first comment on** (#198): with audit pages on, the "queued"
   comment already links a page that says how many jobs are ahead, then what ferry prepares, then shows
   the run, and then how the job ended: the run's record, or what that doesn't say. It moves on by itself,

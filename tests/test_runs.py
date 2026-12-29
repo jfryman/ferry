@@ -834,7 +834,9 @@ def test_expired_apply_blocks_inventory_before_next_credential(api):
     status, answer = api.request()
     assert status == 409
     assert run['run_id'] in answer['error']
-    assert '/ferry release homelab REASON' in answer['error']
+    release = ('ferry run --release homelab --reason TEXT' if api.svc.settings.mode == 'run-only'
+               else '/ferry release homelab REASON')
+    assert release in answer['error']
     assert api.bao.mock_calls == []
     assert api.locks.count() == 0
 

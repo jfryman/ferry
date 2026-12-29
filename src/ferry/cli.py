@@ -713,7 +713,9 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("policy")
     s = sub.add_parser("run", help="run locally with a service-owned lock and per-run credentials")
-    s.add_argument("playbook")
+    s.add_argument("playbook", nargs="?")
+    s.add_argument("--release", metavar="INVENTORY", help="run-only: release a cut-off apply block")
+    s.add_argument("--unverified", action="store_true", help="release without executor idle confirmation")
     s.add_argument("-i", "--inventory")
     s.add_argument("--limit")
     s.add_argument("--apply", action="store_true")

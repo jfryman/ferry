@@ -75,15 +75,24 @@ def run(args):
         raise OperatorError('invalid service URL')
     if parsed.scheme != 'https' and parsed.hostname not in ('localhost', '127.0.0.1', '::1') and not args.insecure_http:
         raise OperatorError('HTTPS required (local lab: --insecure-http)')
+    releasing = getattr(args, 'release', None)
+    if releasing:
+        if (getattr(args, 'playbook', None) or getattr(args, 'apply', False)
+                or getattr(args, 'inventory', None) or getattr(args, 'limit', None)
+                or tags is not None or skip_tags is not None):
+            raise OperatorError('--release cannot be combined with a playbook or run selection')
+        if not isinstance(args.reason, str) or not args.reason.strip():
+            raise OperatorError('--release requires --reason')
+    elif getattr(args, 'unverified', False):
+        raise OperatorError('--unverified requires --release')
     try:
-        contract = check_requirements('run', args)
-        key_type = ssh_key_type(contract)
+        if releasing:
+            contract = check_requirements('release', args)
+        else:
+            contract = check_requirements('run', args)
+            key_type = ssh_key_type(contract)
     except ContractError as error:
         raise OperatorError(str(error)) from None
-    sha = verified_sha(repo)
-    playbook = (repo / args.playbook).resolve()
-    if not playbook.is_relative_to(repo) or not playbook.is_file():
-        raise OperatorError('playbook must be inside the clean repository')
     command = shlex.split(args.token_command)
     if not command:
         raise OperatorError('empty token command')
@@ -113,6 +122,18 @@ def run(args):
             raise OperatorError(f'service refused request (HTTP {e.code})' + (f': {reason}' if reason else '')) from None
         except Exception:
             raise OperatorError('service request failed') from None
+
+    if releasing:
+        request('/api/runs/release', dict(inventory=releasing, reason=args.reason,
+                                        unverified=getattr(args, 'unverified', False)))
+        print('ferry run: inventory block released', flush=True)
+        return 0
+    if not getattr(args, 'playbook', None):
+        raise OperatorError('a playbook is required unless --release is used')
+    sha = verified_sha(repo)
+    playbook = (repo / args.playbook).resolve()
+    if not playbook.is_relative_to(repo) or not playbook.is_file():
+        raise OperatorError('playbook must be inside the clean repository')
 
     stop = threading.Event()
     lease_failed = threading.Event()
