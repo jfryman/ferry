@@ -55,7 +55,7 @@ def test_host_acknowledgements_follow_real_snapshot(repo, tmp_path, monkeypatch,
         # failures as well as raising so such a catch cannot make this assertion pass.
         try:
             with snapshot(store) as saved, sqlite3.connect(current.path) as local:
-                for table in ("deliveries", "jobs", "heads", "inventory_safety", "live_jobs"):
+                for table in ("deliveries", "jobs", "heads", "inventory_safety", "live_jobs", "live_runs"):
                     expected = local.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
                     assert saved.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall() == expected, (effect, table)
             checks.append(effect)
@@ -239,5 +239,36 @@ def test_compact_completion_recovers_without_full_audit(repo, tmp_path, mismatch
             assert not current.state.safety_rows("running")
             [host] = current.state.defer_rows("homelab")
             assert host["run_id"] == row["audit_id"]
+    finally:
+        current.release()
+
+
+@pytest.mark.parametrize("kind", ["github", "gitlab"])
+@pytest.mark.parametrize("effect", ["result", "status"])
+def test_individual_publication_saves_dirty_page(repo, tmp_path, monkeypatch, kind, effect):
+    world = (World if kind == "github" else GitLabWorld)(repo, tmp_path / "world")
+    store = AuditS3()
+    current = configure(world, store)
+    world.svc.settings.commit_status = True
+    job = Job("plan", 1, world.sha, inventory="homelab")
+    job.id = current.state.open_job(dict(action="plan", pr=1, sha=world.sha, started=1))
+    world.svc._open_page(job)
+    failures = []
+    observed = []
+    def publish(*args, **kwargs):
+        with snapshot(store) as saved:
+            if saved.execute("SELECT id FROM live_jobs WHERE id=?", (job.page.id,)).fetchone() is None:
+                failures.append("page link preceded its snapshot")
+        observed.append(True)
+        from ferry.vcs.base import Note
+        return Note(1, "ferry", "fixture")
+    try:
+        if effect == "status":
+            monkeypatch.setattr(world.svc.vcs, "set_status", publish)
+            world.svc._post_status(world.sha, "plan", "homelab", "pending", "fixture", job)
+        else:
+            monkeypatch.setattr(world.svc.vcs, "post_note", publish)
+            world.svc._post_result(job, 1, "fixture")
+        assert observed and not failures
     finally:
         current.release()

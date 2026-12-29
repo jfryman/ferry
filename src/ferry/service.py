@@ -1670,23 +1670,35 @@ class Service:
         ack = next((n for n in notes if n.id == job.ack), None)
         shows = render.ack_state(ack.body) if ack else None
         if job.action == "apply" and getattr(self.state, "persistence", None):
-            known = {m.get("run_id") for _, m in self._results_of(job, float(row["started"] or 0), notes)}
+            existing = [m for _, m in self._results_of(job, float(row["started"] or 0), notes)]
+            known = {m.get("run_id") for m in existing}
             completions = []
+            persistence = self.state.persistence
             for result in self.state.safety_rows("result"):
                 if result.get("job") != job.id or not str(result.get("sha", "")).startswith(job.sha):
                     continue
-                compact = self.inventory_blocks.compact_result(result)
-                if compact and compact["run_id"] not in known:
-                    completions.append(compact)
+                # Unreachable evidence is not missing evidence: let recover_acks retain
+                # this unfinished job for its bounded retry instead of finalizing unknown.
+                compact = self.inventory_blocks.compact_result(result, strict=True)
+                if compact:
+                    with self.inventory_blocks.mutex, persistence.mutation():
+                        self.inventory_blocks._merge_deferred(result, {
+                            **compact, "audit": {"id": result.get("audit_id")}})
+                    if compact["run_id"] not in known:
+                        completions.append(compact)
             expected = {job.inventory} if job.inventory else None
-            if expected is None and completions:
+            if expected is None and (completions or existing):
                 cfg = self._default_config()
                 expected = {inv.name for inv in cfg.inventories} if cfg else None
-            complete = expected is not None and expected == {m["inventory"] for m in completions}
+            aggregate = {m["inventory"]: m for m in [*existing, *completions]}
+            complete = expected is not None and expected == set(aggregate)
+            terminal = any(m.get("end") in RESULTS for m in existing)
+            if complete and not completions and not terminal:
+                completions = [dict(next(reversed(aggregate.values())))]
             for index, compact in enumerate(completions):
                 marker = {k: v for k, v in compact.items() if k != "marker"}
-                if complete and index == len(completions) - 1:
-                    marker["end"] = "ok" if all(m["ok"] for m in completions) else "failed"
+                if complete and not terminal and index == len(completions) - 1:
+                    marker["end"] = "ok" if all(m.get("ok") is True for m in aggregate.values()) else "failed"
                 text = (f"Recovered apply result from durable execution evidence for `{marker['inventory']}`: "
                         f"clean={marker['ok']}, Ansible ended by itself={marker['ended']}. "
                         "This is execution evidence, not a reconstructed full audit report.\n\n" +

@@ -89,12 +89,21 @@ def command(child, action, *, expect=202):
     headers = {'X-GitHub-Event': 'issue_comment', 'X-GitHub-Delivery': uuid.uuid4().hex,
                'X-Hub-Signature-256': sign(body)}
     query = urllib.request.Request(f'http://127.0.0.1:{child.port}/webhook', body, headers, method='POST')
-    try:
-        with urllib.request.urlopen(query, timeout=15) as response:
-            status = response.status
-    except urllib.error.HTTPError as error:
-        status = error.code
-    assert status == expect, (action, status, expect)
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            with urllib.request.urlopen(query, timeout=15) as response:
+                status = response.status
+        except urllib.error.HTTPError as error:
+            status = error.code
+        if status == expect:
+            return
+        # A short concurrent snapshot can legitimately refuse admission. Redeliver
+        # the exact same delivery; the service must have rolled its keys back.
+        if status != 503 or expect != 202 or time.monotonic() >= deadline:
+            raise AssertionError((action, status, expect))
+        time.sleep(0.25)
+
 
 
 def jobs_done(child, expected):

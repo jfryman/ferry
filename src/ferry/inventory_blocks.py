@@ -186,7 +186,7 @@ class InventoryBlocks:
             notes.append(f"the run's certificate is valid until {until}")
         return "; ".join(dict.fromkeys(notes))
 
-    def compact_result(self, row):
+    def compact_result(self, row, *, strict=False):
         """Read signed immutable execution evidence, never trust an unsigned outer body."""
         persistence = getattr(self.svc.state, "persistence", None)
         if not persistence:
@@ -196,7 +196,11 @@ class InventoryBlocks:
             remote = persistence.remote.read_run(row["run_id"])
             payload = json.loads(remote.body) if remote else {}
             kind, marker = render.trusted_marker(payload.get("marker", ""), self.svc.marker_key()) or (None, {})
-        except (Away, ValueError, TypeError, AttributeError):
+        except Away:
+            if strict:
+                raise
+            return None
+        except (ValueError, TypeError, AttributeError):
             return None
         if (kind != "apply" or not all(marker.get(k) == row.get(k)
                 for k in ("run_id", "job", "inventory", "sha"))
@@ -395,6 +399,9 @@ class InventoryBlocks:
                     {**row, "ok": result.clean, "killed_at_limit": result.timed_out,
                      "ended": result.ended_by_itself, "deferred": result.deferred,
                      "finished": self.svc.clock()})
+                if persistence:
+                    self._merge_deferred(row, {"ok": result.clean, "at": self.svc.clock(),
+                        "deferred": result.deferred, "audit": {"id": row.get("audit_id")}})
                 self.svc.state.safety_drop("running", row["run_id"])
             outcome["recorded"] = True
 
