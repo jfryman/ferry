@@ -4,6 +4,27 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-28
+
+Follow a plan or apply from its first comment to its end, and restarts that say what really happened. No new
+setting, and plans made by 0.18.x stay valid. From 0.18.2, upgrade as usual: wait until `/jobs` shows
+`"active": []`, then replace the service and its executor together. From 0.18.1 or earlier, follow
+[the upgrade steps](docs/serve.md#upgrade-from-0180-or-0181) first. What you will notice:
+
+- **Comments and commit statuses link a page**, if audit pages are on. Its address is below `/runs/job/`. If
+  your proxy lists single paths instead of `/runs/`, let `/runs/job/<id>`, `/runs/job/<id>/<run>` and what is
+  below them through, behind the same login. The pages stream, like the live view of a run.
+- **After a restart, a comment, its statuses and `/jobs` say the same.** A result that was already posted
+  stays. If a script waits for "may have stopped part-way", it now sees that only when the result is missing.
+- **`/ferry unlock` right after a restart can be refused.** It waits until the executor is idle; comment again
+  then.
+- **Without an executor, the lock of a change that was closed before the restart can stay.** ferry can't tell
+  whether its last run is still going. The log names the change and the inventory:
+  [release it by hand](docs/operations.md#release-a-stuck-lock).
+- **A plan or apply doesn't start if the state file can't be written**, on a full disk for example.
+
+The package also contains a client for S3 storage (#206). Nothing uses it yet, and there is nothing to set.
+
 ### Added
 
 - **One link per plan and apply, from the first comment on** (#198): with audit pages on, the "queued"
@@ -879,7 +900,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.18.2...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/jfryman/ferry/compare/v0.18.2...v0.19.0
 [0.18.2]: https://github.com/jfryman/ferry/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/jfryman/ferry/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/jfryman/ferry/compare/v0.17.5...v0.18.0
