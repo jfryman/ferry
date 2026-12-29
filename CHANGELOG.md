@@ -17,6 +17,12 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   Upgrade the service and executor
   together. See [the recovery runbook](docs/operations.md#inventory-blocked-after-a-cut-off-apply).
 
+### Added
+
+- **Webhook readiness probe**: `/readyz` on the webhook port matches admission, including
+  stopping, standby and unavailable S3 ownership. Use it for load-balancer routing;
+  `/healthz` remains liveness and still answers on a standby.
+
 ### Fixed
 
 - **A webhook that failed can be redelivered** (#195). If the code host's API failed while ferry checked who

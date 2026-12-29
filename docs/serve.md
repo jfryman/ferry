@@ -701,3 +701,12 @@ overlay or CSI volumes can hide the underlying storage.
 Health checks can pass while webhooks and new runs get HTTP 503. Look for `standby` in
 `ferry_webhook_rejected_total`. Check which instance owns the file and let its job finish.
 Comment again once the replacement has taken the lock and finished recovery.
+
+### Liveness and readiness
+
+Use `GET /healthz` for liveness: a standby is a healthy process and answers 200.
+Use unauthenticated `GET /readyz` for readiness and load-balancer routing on the webhook
+port. It answers 200 only while webhook admission is open; stopping, standby, or
+unavailable S3 ownership answers 503 with the same fixed words as webhook intake.
+Neither endpoint exposes storage errors. Route webhooks only to ready copies: GitHub
+and GitLab do not automatically deliver a refused webhook again.

@@ -492,16 +492,24 @@ class Service:
 
     # ---- webhook (fast path: decide and enqueue) ------------------------------------------------
 
+    def readiness(self) -> tuple[int, str]:
+        """One nonsecret admission decision for load balancers and webhook intake."""
+        if self.stopping.is_set():
+            return 503, STOPPING
+        persistence = getattr(self.state, "persistence", None)
+        if self.standby or (persistence and not persistence.ready()):
+            return 503, STANDBY
+        return 200, "ready"
+
     def receive(self, headers, body: bytes, respond=None) -> tuple[int, str]:
         """The HTTP entry point: handle the delivery, and count it if it was refused."""
         self._intake.respond = respond
         self._intake.t = tracing.now_ns()  # the job's trace starts here (#134)
         try:
             # Before the dedupe: a redelivery to the ferry that comes next must count.
-            persistence = getattr(self.state, "persistence", None)
-            unavailable = self.standby or (persistence and not persistence.ready())
-            status, text = ((503, STOPPING) if self.stopping.is_set() else
-                            (503, STANDBY) if unavailable else self.handle_request(headers, body))
+            status, text = self.readiness()
+            if status == 200:
+                status, text = self.handle_request(headers, body)
         finally:
             self._intake.respond = None
             self._intake.t = None
@@ -2635,6 +2643,8 @@ def make_handler(service: Service, max_body: int | None = None):
                 if query:
                     return self._send(400, json.dumps({"error": "unknown field: " + sorted(query)[0]}), "application/json")
                 self._send(200, json.dumps(advertised(service)), "application/json")
+            elif path == "/readyz":
+                self._send(*service.readiness())
             elif path == "/healthz":
                 # No error text here: it can name internal hosts and paths, and /healthz is unauthenticated.
                 last = {k: service.last_job[k] for k in ("job", "pr", "ok", "seconds") if k in service.last_job}
