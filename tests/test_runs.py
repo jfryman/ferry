@@ -21,6 +21,7 @@ from ferry import config
 from ferry.engine import Engine
 from ferry.locks import new_lock
 from ferry.run_identity import IdentityVerifier
+from ferry.runner import RunNotStarted
 from ferry.runs import Runs, duration_seconds
 from ferry.service import make_handler
 from ferry.state import SQLiteState
@@ -908,9 +909,12 @@ def test_s3_switch_is_fresh_before_signing_and_credential_return(api, when):
     def fresh():
         calls.append('read')
         return off if when == 'before-sign' or len(calls) == 2 else on
-    persistence = SimpleNamespace(ready=lambda: True, accepting=lambda: True, operator_connection=lambda: sqlite3.connect(
-        api.locks.path, timeout=30, isolation_level=None), receipt=object(), start=lambda *args: None,
-        switch_values=on, refresh_switches=fresh)
+    def start(request, execution, *, refusal, **bounds):  # the real one asks this first, in each round
+        if why := refusal():
+            raise RunNotStarted(why)
+    persistence = SimpleNamespace(accepting=lambda: True, operator_connection=lambda: sqlite3.connect(
+        api.locks.path, timeout=30, isolation_level=None), receipt=object(), require_ready=lambda **bounds: None,
+        start=start, switch_values=on, refresh_switches=fresh)
     api.svc.state.persistence = persistence
     status, reply = api.request()
     assert status == 503 and 'fixture freeze' in reply['error']
