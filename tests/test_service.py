@@ -1692,7 +1692,11 @@ def test_api_version_and_error_headers(http, world, mode):
     http = f'http://{http[0]}:{http[1]}'
     with urllib.request.urlopen(http + '/api/version') as response:
         assert response.headers['Ferry-API'] == str(API)
-        features = ['run.known_hosts', 'run.limit_checked', 'run.skip_tags', 'run.tags'] + (['serve.run_only'] if mode == 'run-only' else [])
+        features = {
+            'webhook': ['run.ended', 'run.known_hosts', 'run.limit_checked', 'run.skip_tags', 'run.tags'],
+            'run-only': ['run.ended', 'run.known_hosts', 'run.limit_checked', 'run.release',
+                         'run.release_code', 'run.skip_tags', 'run.tags', 'serve.run_only'],
+        }[mode]
         assert json.load(response) == dict(api=API, version=__version__, features=features)
     for path, status in [('/api/missing', 404), ('/api/version?unexpected=1', 400)]:
         with pytest.raises(urllib.error.HTTPError) as error:
@@ -1912,6 +1916,7 @@ def test_manual_plan_coverage_respects_options_and_order(world):
 def test_jobs_active_and_restart(world, http, monkeypatch, tmp_path):
     from ferry.state import SQLiteState
     svc = world.svc
+    monkeypatch.setattr(svc.inventory_blocks, "_new_code", lambda row: "b10c0001")
     path = tmp_path / "jobs.db"
     svc.state = SQLiteState(path)
     old = svc.state.open_job({"action": "apply", "pr": 1})
@@ -1942,7 +1947,8 @@ def test_jobs_active_and_restart(world, http, monkeypatch, tmp_path):
 
     def inspect(job):
         assert snapshot() == {"jobs": [past], "inventory_blocks": [
-            {"inventory": "homelab", "run_id": f"legacy-job-{old}-homelab", "job": old, "at": NOW}], "active": [
+            {"inventory": "homelab", "run_id": f"legacy-job-{old}-homelab", "job": old, "at": NOW,
+             "code": "b10c0001"}], "active": [
             {"id": first.id, "action": "plan", "state": "running", "since": 120},
             {"id": None, "action": "drift", "state": "queued", "since": 110},
         ]}
