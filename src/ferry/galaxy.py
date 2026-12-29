@@ -22,6 +22,7 @@ import signal
 import subprocess
 import tempfile
 import time
+from http import HTTPStatus
 from pathlib import Path
 
 import yaml
@@ -82,11 +83,13 @@ def _kill_group(proc: subprocess.Popen) -> None:
 
 
 def _reason(out: str | None) -> str:
-    """The end of ansible-galaxy's output, with the server's HTTP answer first when there is one: long warnings can
-    push it out of the end. Only the code and its few plain words are taken from there, never other text."""
+    """The end of ansible-galaxy's output, with the server's HTTP status first when there is one: long warnings can
+    push it out of the end. Only a known status code is taken from there; its words are Python's own."""
     text = (out or "").strip()
-    answer = re.search(r"\(HTTP Code: (\d{3}), Message: ([A-Za-z][A-Za-z ]{0,40})\)", text)
-    return (f"the server answered HTTP {answer[1]} {answer[2]}. End of its output: " if answer else "") + text[-500:]
+    code = re.search(r"\(HTTP Code: (\d{3}),", text)
+    status = next((s for s in HTTPStatus if code and s.value == int(code[1])), None)
+    first = f"the server answered HTTP {status.value} {status.phrase}. End of its output: " if status else ""
+    return first + text[-500:]
 
 
 

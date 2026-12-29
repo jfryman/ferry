@@ -344,10 +344,16 @@ def test_galaxy_says_the_reason_first():
 
 
 @pytest.mark.parametrize("line", ["[ERROR]: https://u:S3CR@e.com/x", "[ERROR]: u:S3CR@e.com:r.git", "[ERROR]: e.com/api?sig=S3CR",
-                                  "(HTTP Code: 401, Message: token=S3CR)", "(HTTP Code: 401, Message: S3CR/x)"])
+                                  "(HTTP Code: 999, Message: x)", "(HTTP Code: S3CR, Message: x)"])
 def test_galaxy_adds_no_other_text(line):
     out = line + "\n" + "z" * 1000
     assert _reason(out) == "z" * 500
+
+
+@pytest.mark.parametrize("words", ["Bearer S3CR", "token=S3CR", "S3CR"])
+def test_galaxy_takes_only_the_code_from_the_server(words):
+    out = f"(HTTP Code: 401, Message: {words})\n" + "z" * 1000
+    assert _reason(out) == "the server answered HTTP 401 Unauthorized. End of its output: " + "z" * 500
 
 
 def test_galaxy_without_an_answer():
