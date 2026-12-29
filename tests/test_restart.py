@@ -7,10 +7,10 @@ import sqlite3
 from contextlib import closing
 
 import pytest
-from fakes import ev_stats, stats
+from fakes import CommitStatuses, ev_stats, stats
 from test_catchup import applied, plan_with_deferred
-from test_gitlab_service import P as GL_P
-from test_service import NOW, R, clean_run, count_credentials, failed_run
+from test_gitlab_service import BOT as GL_BOT, P as GL_P
+from test_service import BOT, NOW, R, clean_run, count_credentials, failed_run
 from test_shared_plans import Side
 
 from ferry import render
@@ -22,6 +22,10 @@ from ferry.service import AUTO_PASS, Job
 from ferry.state import MemoryState, SQLiteState
 
 
+# What the status of a run that a restart cut off becomes (#202), by code host (GitLab: True).
+CUT = {gitlab: {"plan": (failed, "ferry restarted while this ran"),
+                "apply": (failed, "ferry restarted while this ran: it may have stopped part-way")}
+       for gitlab, failed in ((False, "error"), (True, "failed"))}
 UNSAVED_STATUS = "applied, but not all of it was saved: see the comment"
 
 
@@ -36,9 +40,8 @@ class Restartable(Side):
         self.svc.state = SQLiteState(self.db)
         self.svc.state.saw_head(1, self.w.sha, NOW - 120)
         self.posted = []
-        routes = self.w.gl.routes if self.gitlab else self.w.gh.routes
-        routes[("POST", f"{GL_P if self.gitlab else R}/statuses/{self.w.sha}")] = (
-            lambda q, d: (self.posted.append(d) or 201, d))
+        self.host = CommitStatuses(self.gitlab, GL_BOT if self.gitlab else BOT, self.posted)
+        self.host.route(self.w.gl.routes if self.gitlab else self.w.gh.routes, GL_P if self.gitlab else R, self.w.sha)
         self.svc.settings.commit_status = True
 
     def approve(self):
@@ -454,7 +457,9 @@ def test_a_marker_that_is_not_the_jobs_own_does_not_count(side, monkeypatch, lin
     side.said[-1]["body"] = "### ferry apply: `homelab` ✅ applied\n\n" + line(side, m)
     n = len(side.posted)
     side.restart()
-    assert side.rows == ["ok", "ok", "error"] and len(side.posted) == n
+    assert side.rows == ["ok", "ok", "error"]
+    [end] = side.posted[n:]  # nothing but the end of job 3's own status (#202)
+    assert (end["state"], end["description"]) == CUT[side.gitlab]["apply"]
     assert "may have stopped part-way" in side.bodies()[-1] and len(side.said) == 4
 
 
@@ -885,7 +890,7 @@ def test_a_command_that_arrives_while_recovery_writes_comes_after_it(stopped, mo
 
     def post(*a):
         seen.append(stopped.svc._enqueue_mutex.locked())
-        real(*a)
+        return real(*a)
     monkeypatch.setattr(stopped.svc, "_post_status", post)
     again(stopped)
     assert seen and all(seen) and "`prod` not run" in stopped.bodies()[-1]

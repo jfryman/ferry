@@ -751,8 +751,25 @@ and inventory must match too.
   doesn't pass such a plan.
 - **Results of 0.18.2 and earlier** name no job. They count only on the job's own ack, and end the job only
   if it named one inventory or `ferry.yaml` has one.
-- **Not covered:** a refusal and "nothing to apply" carry no marker, so their jobs are recorded as `error`;
-  statuses of inventories without a result stay as the kill left them.
+- **Statuses without a result (#202): ask the code host, don't keep a list.** The row doesn't name the statuses a
+  job set, and a list in it would be one more save that can fail before each post. The host knows which still say
+  "running" or "queued", also for rows of older versions, and gives the full commit (the row has 12 characters).
+  With one worker, such a status belongs to the job that was cut off, unless a job of this process, a later
+  unfinished row or a later finished job covers the inventory; no job is queued between the look at the queue and
+  the write (`_enqueue_mutex`), and none finishes, because recovery runs in the worker's thread. A link isn't
+  needed to tell, so it works without audit pages. "planned; not applied yet" is a plan's word and stays. A run
+  becomes `error`, not `canceled`: hosts may have been touched. Written after the comment and before the row
+  closes: no answer from the host delays the comment, and an open row brings the next try.
+- **A post that failed is not a post.** `_status` and what stands on it say whether the host took the status or
+  gave a definite answer (`worth_retrying`). Otherwise the row stays open, after a restart and after a stop. The row
+  is the only memory, so another restart loses nothing. `_restated` only keeps a try from posting again what an
+  earlier one already did.
+- **A finished job that couldn't post its status (`_finished_after`).** The status still says "running", and an older
+  job that was cut off must not take it for its own. Leaving it would hold a GitLab pipeline for good, so it ends as
+  the finished job did: by its signed result, or without one by its row, and then never green. Only a job that ran to
+  its end counts (its row has `seconds`). Not covered: such a status with no older job left to recover. While ferry
+  runs, statuses stay best effort (#29).
+- **Not covered:** a refusal and "nothing to apply" carry no marker, so their jobs are recorded as `error`.
 
 ## No run without its row (#197)
 "Nothing ran" after a restart is only as true as the last write. So `_start_ack` saves `running` first, and

@@ -4,6 +4,29 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Changed
+
+- **ferry logs when GitLab keeps a commit status as it was** (#212). An apply that waits shows the status and link
+  of its plan until it starts, as before: GitLab changes neither while a status is pending
+  ([details](docs/serve.md#commit-statuses)). The apply's comment has the right link the whole time.
+
+### Fixed
+
+- **A comment that says why nothing ran links the job's page** (#211), like the "queued" comment before it: a plan
+  or apply that was refused, found the lock held or the change moved or closed, or ended in an error, and a plan
+  with nothing to do. Only with audit pages on.
+- **A restart ends the commit statuses of the job it cut off** (#202). They stayed "running", and on GitLab they
+  held the change's pipeline. Now an inventory without a result fails with "ferry restarted while this ran", and a
+  job that was still waiting says "ferry stopped before this ran". An apply that was cut off never turns green.
+  Run the command again to set them anew. A status that an earlier version left "running" stays until the next plan
+  or apply of that commit.
+- **A status that can't be posted during a restart isn't lost** (#202). ferry tries every minute until the code host
+  takes it or refuses it, also for a result that was posted before the restart, for inventories that didn't run, and
+  for jobs that a stop told on their comment. The comment isn't posted again. If a newer job finished in between and
+  couldn't post its own status, the status ends as that job did, never as the older one.
+- **GitHub's rate limit no longer switches commit statuses off until the next restart.** GitHub can answer it with
+  403, which ferry took for a missing permission.
+
 ## [0.19.0] - 2026-12-28
 
 Follow a plan or apply from its first comment to its end, and restarts that say what really happened. No new

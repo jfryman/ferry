@@ -234,6 +234,22 @@ job the last run didn't finish, and says what it knows:
 An inventory that had a job of its own since keeps the commit status of that job, also while the job
 waits or runs, and isn't called "not run" any more.
 
+[Commit statuses](#commit-statuses) that still say `running` or `queued` end with the job:
+
+| The job | Its status becomes |
+|---|---|
+| A plan that ran | Failure: "ferry restarted while this ran" |
+| An apply that ran | Failure: "ferry restarted while this ran: it may have stopped part-way". Never success, also if the hosts were changed. |
+| Was still waiting | Failure (`canceled` on GitLab): "ferry stopped before this ran" |
+
+ferry asks the code host which ones do. If it can't be reached, the comment is written all the same, and
+ferry tries the statuses again every minute, until the code host takes them or refuses them (a 4xx other than 408,
+429 or a rate limit). That goes for the status of a result that was already posted too, and for inventories that
+didn't run. If ferry restarts again in between, it goes on from there.
+
+A newer job of the same commit always counts more. If it finished, but couldn't post its status, the status ends as
+that job did and links it.
+
 ferry saves that a job runs before it starts it. If the state file can't be written (a full disk, for
 example), a plan or apply doesn't start, gets no credentials, and says so on the change. Comment again
 once the file can be written.
@@ -442,6 +458,18 @@ inventory:
 
 With [audit pages](audit.md#from-the-first-comment-on-the-jobs-page) on, every status links its job's page, and a
 finished one the record of its inventory. "Applied, but not all of it was saved" links the job's page.
+
+**An apply that waits on GitLab** keeps the status that its plan left: `pending`, "planned; not applied yet", with
+the plan's link. Follow the apply by the link in its comment. When it starts, the status says `running` and links
+it too. GitLab doesn't change a pending status in place. It answers `pending` on `pending` with 400, "Cannot
+transition status via :enqueue from :pending", and drops the new text and link. Each other state is worse:
+
+| Instead | Why not |
+|---|---|
+| `success`, `skipped`, `failed` or `canceled` first, then `pending` | It passes or fails the pipeline in between, or for good if ferry stops right there. |
+| `running` while it waits | GitLab doesn't take `running` on `running` either, so the text would say "queued" all through the apply. If ferry stops, the status says that something runs. |
+
+ferry logs "GitLab kept the commit status" each time. GitHub takes the new text and link at once.
 
 An apply that ends without applying never leaves its status pending or running. A refused apply
 fails its status with the same reason as the comment, and inventories a bare apply didn't reach

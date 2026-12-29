@@ -191,7 +191,8 @@ class GitLabBackend:
 
     def set_status(self, sha: str, name: str, state: str, description: str, url: str | None = None) -> None:
         """An external commit status (Developer can post). GitLab refuses a "transition" to the state a
-        status is already in (400); that is not an error here."""
+        status is already in (400), and then changes neither its text nor its link (#212). Any way round it
+        passes or fails a gate, or says that something runs (docs/serve.md). So the old one stays, logged."""
         data = {"state": {"failure": "failed", "error": "failed"}.get(state, state), "name": name,
                 "description": description[:140]}
         if url:
@@ -200,8 +201,16 @@ class GitLabBackend:
             self.client.request("POST", f"{self._p}/statuses/{sha}", data=data)
         except GitLabError as e:
             if e.status == 400 and "Cannot transition" in str(e):
+                log.info("GitLab kept the commit status %s of %s, with its text and link: it can't go to %r now",
+                         name, sha[:8], data["state"])
                 return
             raise
+
+    def unfinished_statuses(self, sha: str) -> list[dict]:
+        bot = self.bot_username()  # ferry can't end a status that someone else posted: it would add one
+        return [{"sha": st["sha"], "name": st["name"], "state": st["status"], "description": st.get("description") or ""}
+                for st in self.client.paged(f"{self._p}/repository/commits/{sha}/statuses")
+                if st["status"] in ("pending", "running") and (st.get("author") or {}).get("username") == bot]
 
     def merge_rule_blockers(self, cr: ChangeRequest) -> list[str]:
         return []  # GitLab's detailed_merge_status already reports its rules in blocked_reasons

@@ -281,6 +281,17 @@ class GitHubBackend:
             data["target_url"] = url
         self.client.request("POST", f"{self._r}/statuses/{sha}", data=data)
 
+    def unfinished_statuses(self, sha: str) -> list[dict]:
+        out = []
+        for page in range(1, 51):  # the newest status of each context, in an object: paged() reads lists
+            got = self.client.request("GET", f"{self._r}/commits/{sha}/status", {"per_page": 100, "page": page}) or {}
+            batch = got.get("statuses") or []
+            out += [{"sha": got["sha"], "name": st["context"], "state": st["state"],
+                     "description": st.get("description") or ""} for st in batch if st["state"] == "pending"]
+            if len(batch) < 100:
+                break
+        return out
+
     # GitHub caps a check run's output.summary and output.text at 65,535 characters each.
     CHECK_OUTPUT_CHARS = 65000
 
