@@ -191,7 +191,7 @@ def test_ci_cli_plan_selection(monkeypatch, via_env):
     from ferry.engine import Outcome
     class Engine:
         def plan(self, *args, **kwargs):
-            assert kwargs == {"limit": None, "tags": "dns", "skip_tags": "telemetry"}
+            assert kwargs == {"limit": None, "tags": "dns", "skip_tags": "telemetry", "playbook": None}
             return Outcome(True, "plan")
     monkeypatch.setattr(cli, "build_engine", lambda args: Engine())
     monkeypatch.setattr(cli, "_mr_args", lambda args: (1, SHA, "operator"))

@@ -231,6 +231,17 @@ When ferry cannot determine something, it refuses. This is a rule, and changes m
 
 ## Partial task plans
 
+`-p`/`--playbook NAME` on plan or apply selects only a named project in `playbooks`, which
+`ferry serve` reads from the default branch. It cannot choose an arbitrary path or inventory.
+The playbook's content comes from the change, like the default playbook's, so the same review and apply
+gates cover it. Each project has an independently computed scope and signed plan identity.
+Bare apply selects every affected automatic project, but selects affected `autoplan: false`
+projects only with a trusted current-head plan. Omitted manual projects are listed with explicit
+plan commands; inventory apply status stays closed until every affected project is complete.
+Selection is not validation: batch apply prechecks configuration, scope, plan age, applicability
+and all other gates for every selected project before executing the first. Projects share inventory
+locks; an empty sibling cannot release a lock used by another project.
+
 Explicit plan commands may select `--tags` and `--skip-tags`, validated before credentials using
 `ferry run`'s bounded list rules. The trusted (HMAC-signed under serve) plan record binds the
 exact selections; apply accepts no override. The service compares the plan again after its
@@ -241,6 +252,8 @@ semantics apply, and a writer can skip guard tasks. See [task selection](concept
 
 ## Known limits
 
+- A play that reads another role’s files by path is not planned when only those files change.
+  See [scope rules](concepts.md#scope).
 - **Check mode is not a sandbox.** See above.
 - **The playbook can read its own job's credentials.** The SSH key, certificate and vault password
   are needed by the run. Keep certificate TTLs short and principals narrow.

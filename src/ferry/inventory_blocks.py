@@ -55,10 +55,12 @@ class InventoryBlocks:
         log.warning("inventory blocked: inventory=%s run=%s job=%s reason=%s hosts=%s",
                     row["inventory"], row["run_id"], row.get("job"), reason, row.get("hosts"))
 
-    def planned(self, inventory, sha, change, hosts):
+    def planned(self, inventory, sha, change, hosts, playbook=None):
         # Host evidence belongs in private state, not an unbounded signed comment marker.
-        self.svc.state.safety_put("plan_hosts", f"{inventory}:{change}",
-                                  dict(inventory=inventory, sha=sha, pr=change, hosts=hosts))
+        # A named project has its own row: another project's plan reaches other hosts.
+        self.svc.state.safety_put("plan_hosts", f"{inventory}:{change}" + (f":{playbook}" if playbook else ""),
+                                  dict(inventory=inventory, sha=sha, pr=change, hosts=hosts,
+                                       **({"playbook": playbook} if playbook else {})))
 
     def select_release(self, inventory, code):
         """Select exactly one current block; possession of a code is not authorization."""
@@ -315,8 +317,10 @@ class InventoryBlocks:
         """Only an exact signed result from ferry's account may remove a quarantine."""
         with self.mutex:
             for row in self.svc.state.blocks():
+                named = {"playbook": row["playbook"]} if row.get("playbook") else {}
                 compact = self.compact_result(row)
                 if compact and compact["ok"] is True and compact["ended"] is True:
+                    compact = {**compact, **named}
                     self._merge_deferred(row, {**compact, "audit": {"id": row.get("audit_id")}})
                     self.svc.queue_late_status(row, compact)
                     self.release(row, "ferry", "clean trusted late dispatch result", evidence="clean trusted late result")
@@ -328,6 +332,7 @@ class InventoryBlocks:
                 result = (record or {}).get("result") or {}
                 if (record and all(evidence.get(k) == row.get(k) for k in ("run_id", "job", "inventory", "sha"))
                         and result.get("clean") is True and result.get("ended") is True):
+                    evidence = {**evidence, **named}
                     self._merge_deferred(row, {**evidence, "ok": True, "at": record.get("at"),
                                               "deferred": record.get("deferred") or {},
                                               "audit": {"id": record["id"]}})
@@ -353,13 +358,15 @@ class InventoryBlocks:
                         if (marker.get("audit") or {}).get("id") and not row.get("audit_id"):
                             row = {**row, "audit_id": marker["audit"]["id"]}
                             self.svc.state.block_put(row)
-                        self.svc.queue_late_status(row, marker)
+                        self.svc.queue_late_status(row, {**marker, **named})
                         self.release(row, "ferry", "clean trusted late result", evidence="clean trusted late result")
                         log.info("inventory block cleared by clean result: inventory=%s run=%s",
                                  row["inventory"], row["run_id"])
                         break
 
     def _merge_deferred(self, row, marker):
+        if marker.get("playbook"):
+            return  # catch-up runs one playbook per inventory; named projects have none (#191)
         inventory = row["inventory"]
         at = marker.get("at") or row.get("started") or self.svc.clock()
         deferred = marker.get("deferred") or {}
@@ -426,7 +433,7 @@ class InventoryBlocks:
                 + (f" Note: {certificate}." if certificate else ""))
 
     @contextmanager
-    def execution(self, inventory, sha, change, hosts, *, job=None, audit_id=None, certificate_expires_at=None):
+    def execution(self, inventory, sha, change, hosts, *, job=None, audit_id=None, certificate_expires_at=None, playbook=None):
         with self.mutex:
             why = self.refusal(inventory)
             if why:
@@ -435,13 +442,15 @@ class InventoryBlocks:
             limit = self.svc.settings.job_timeout_minutes * 60
             if not hosts:
                 for plan in self.svc.state.safety_rows("plan_hosts"):
-                    if plan["inventory"] == inventory and plan["sha"] == sha and plan["pr"] == change:
+                    if (plan["inventory"] == inventory and plan["sha"] == sha and plan["pr"] == change
+                            and plan.get("playbook") == playbook):
                         hosts = plan["hosts"]
                         break
             row = dict(run_id=uuid.uuid4().hex, inventory=inventory, sha=sha, pr=change,
                        job=job.id if job else None, hosts=hosts, started=now,
                        deadline=now + limit if limit > 0 else None, audit_id=audit_id,
-                       certificate_expires_at=certificate_expires_at)
+                       certificate_expires_at=certificate_expires_at,
+                       **({"playbook": playbook} if playbook else {}))
             # This save must succeed before the runner can dispatch even one task.
             self.svc.state.safety_put("running", row["run_id"], row)
             self.active.add(row["run_id"])
