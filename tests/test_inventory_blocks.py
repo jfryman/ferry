@@ -445,3 +445,65 @@ def test_later_plan_can_follow_a_scheduled_cutoff_without_job_id(world):
     manager.put({**row, 'job': None, 'started': NOW}, 'ferry ended while it ran')
     assert manager.plan_refusal(1, 'homelab', {'job': 50, 'at': NOW-1})
     assert manager.plan_refusal(1, 'homelab', {'job': 51, 'at': NOW+1}) is None
+
+
+@pytest.mark.parametrize("deadline,evidence", [(NOW - 1, "job limit passed"), (None, "executor idle")])
+def test_release_comment_states_evidence_not_host_quiescence(world, monkeypatch, deadline, evidence):
+    cutoff(world, deadline=deadline)
+    world.svc.settings.executor_socket = "/example/executor.sock"
+    world.svc.vcs.is_human = Mock(return_value=True)
+    monkeypatch.setattr("ferry.executor.idle_barrier", lambda _: True)
+    world.command("/ferry release homelab b10c0001 inspected execution and hosts")
+    world.drain()
+    bodies = world.comments if isinstance(world, GitHubWorld) else world.notes
+    body = bodies[-1]["body"]
+    assert evidence in body
+    assert "ferry does not know whether tasks are still running on hosts" in body
+    assert "(verified)" not in body
+    assert world.svc.state.block_audit()[0]["evidence"] == evidence
+
+
+def test_unauthorized_release_exposes_no_block_details(world):
+    cutoff(world, certificate_expires_at=NOW + 999)
+    world.svc.vcs.can_apply = Mock(return_value=False)
+    world.command("/ferry release homelab b10c0001 inspected hosts")
+    world.drain()
+    bodies = world.comments if isinstance(world, GitHubWorld) else world.notes
+    body = bodies[-1]["body"]
+    assert "access" in body
+    assert "refused" in body or "doesn't have it" in body
+    for private in ("example-host", "cut-off-run", "b10c0001", "certificate"):
+        assert private not in body
+    assert world.svc.state.blocks()
+
+
+def test_unknown_ansible_ending_reason_does_not_invent_a_kill(world):
+    from ferry.results import RunResult
+    with world.svc.inventory_blocks.execution("homelab", world.sha, 1, []) as execution:
+        execution["result"] = RunResult(2, ended=False)
+    assert world.svc.state.blocks()[0]["reason"] == "no proof that Ansible ended by itself"
+
+
+def test_timeout_status_names_limit_block_and_possible_host_tasks(world, monkeypatch):
+    from ferry.engine import Outcome
+    from ferry.results import RunResult
+    cutoff(world)
+    published = []
+    monkeypatch.setattr(world.svc, "_status", lambda *args: published.append(args))
+    world.svc._apply_status(world.sha, "homelab",
+                            Outcome(False, "apply", run=RunResult(-9, timed_out=True), extra={}), "operator")
+    [status] = published
+    assert status[3] == "failure"
+    assert "job limit" in status[4]
+    assert "blocked" in status[4]
+    assert "tasks may still run on hosts" in status[4]
+
+
+def test_unverified_release_comment_states_ferry_did_not_check(world):
+    cutoff(world, deadline=None)
+    world.svc.vcs.is_human = Mock(return_value=True)
+    world.command("/ferry release homelab b10c0001 --unverified inspected execution and hosts")
+    world.drain()
+    bodies = world.comments if isinstance(world, GitHubWorld) else world.notes
+    assert "not checked by ferry" in bodies[-1]["body"]
+    assert "ferry does not know whether tasks are still running on hosts" in bodies[-1]["body"]

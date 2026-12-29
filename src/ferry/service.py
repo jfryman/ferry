@@ -755,7 +755,10 @@ class Service:
         elif out.run is not None and out.extra.get("ok") and out.extra.get("unsaved") is not None:
             self._status(sha, "apply", inv, "failure", "applied, but not all of it was saved: see the comment")
         elif out.run is not None:
-            self._status(sha, "apply", inv, "failure", "apply had failures")
+            blocked = self.inventory_blocks.refusal(inv)
+            description = ("job limit reached; inventory blocked; tasks may still run on hosts" if out.run.timed_out else
+                           "no proof Ansible ended; inventory blocked; tasks may still run on hosts") if blocked else "apply had failures"
+            self._status(sha, "apply", inv, "failure", description)
         else:
             self._refused_status(sha, inv, out.reasons)
 
@@ -1037,6 +1040,9 @@ class Service:
 
     def _release_inventory(self, number, user, match):
         from .runs import clean_text
+        if not self.vcs.can_apply(user):
+            self._say_refused(number, "`/ferry release` refused: apply access is required.")
+            return 202, "release refused"
         inventory = match.group(1)
         words = (match.group(2) or "").split(None, 1)
         code = words[0] if words else None
@@ -1052,8 +1058,6 @@ class Service:
             why = "the change must be open"
         elif not reason:
             why = "a reason is required"
-        elif not self.vcs.can_apply(user):
-            why = "apply access is required"
         elif not getattr(self.vcs, "is_human", lambda _: False)(user):
             why = "only a human account may release a block; bots are refused"
         elif cfg is None:
@@ -1081,7 +1085,7 @@ class Service:
             if current and current not in why:
                 why += ". " + current
         text = (f"Inventory {render.inline(inventory)} block released "
-                f"({'unverified' if unverified else 'verified'}); reason: {render.inline(reason)}. Make a new plan before applying." if why is None else
+                f"({self.inventory_blocks.release_evidence(released[0])}); reason: {render.inline(reason)}. Make a new plan before applying." if why is None else
                 f"`/ferry release` refused: {why}.")
         if certificate:
             text += f" Note: {certificate}."
@@ -1779,7 +1783,9 @@ class Service:
                     marker["end"] = "ok" if all(m.get("ok") is True for m in aggregate.values()) else "failed"
                 text = (f"Recovered apply result from durable execution evidence for `{marker['inventory']}`: "
                         f"clean={marker['ok']}, Ansible ended by itself={marker['ended']}. "
-                        "This is execution evidence, not a reconstructed full audit report.\n\n" +
+                        + ((self.inventory_blocks.refusal(marker['inventory']) or "") + " "
+                           if not marker['ended'] else "")
+                        + "This is execution evidence, not a reconstructed full audit report.\n\n" +
                         render.marker("apply", marker, self.marker_key()))
                 self._confirm_pages()
                 note = self.vcs.post_note(job.pr, text)

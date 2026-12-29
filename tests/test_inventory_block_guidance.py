@@ -19,6 +19,7 @@ def test_returned_cutoff_names_block_in_comment_and_page(watched, monkeypatch):
     code = w.svc.state.blocks()[0]["code"]
     command = f"ferry release homelab {code} REASON"
     assert command in w.bodies()[-1]
+    assert "Tasks may still be running on hosts" in w.bodies()[-1]
     assert command in w.text(page)
     assert w.svc.live.job(page).state["invs"][0]["state"] == "blocked"
 
@@ -34,5 +35,6 @@ def test_restart_cutoff_does_not_suggest_immediate_apply(watched):
     code = w.svc.state.blocks()[0]["code"]
     command = f"ferry release homelab {code} REASON"
     assert command in w.bodies()[-1]
+    assert "Tasks may still be running on hosts" in w.bodies()[-1]
     assert command in w.text(page)
     assert "run `/ferry apply` again" not in w.bodies()[-1]

@@ -23,7 +23,7 @@ def finished_block_reason(*, ended, timed_out=False):
     """
     if ended:
         return None
-    return "killed at the job limit" if timed_out else "Ansible was stopped or killed"
+    return "killed at the job limit" if timed_out else "no proof that Ansible ended by itself"
 
 
 class InventoryBlocks:
@@ -89,6 +89,9 @@ class InventoryBlocks:
         if any(r.get("deadline") is not None and self.svc.clock() < r["deadline"] for r in rows):
             return "the cut-off run's job limit has not passed yet"
         if any(r.get("deadline") is None for r in rows) and not unverified:
+            if any(r.get("pr") is None for r in rows):
+                return ("the operator run has no job limit; its executor ran elsewhere and cannot be checked by ferry; "
+                        "use --unverified REASON only after checking the old execution and hosts")
             from .executor import idle_barrier
             if not self.svc.settings.executor_socket:
                 return ("the cut-off run has no job limit and no executor is configured to verify idle; "
@@ -98,16 +101,24 @@ class InventoryBlocks:
                         "(busy or unreachable); use --unverified REASON only after checking it yourself")
         return None
 
-    def release(self, row, who, reason, *, verified=True):
+    @staticmethod
+    def release_evidence(row):
+        """Describe the persisted release gate without claiming that remote hosts are quiet."""
+        evidence = row.get("evidence", "not checked by ferry")
+        return f"{evidence}; ferry does not know whether tasks are still running on hosts"
+
+    def release(self, row, who, reason, *, verified=True, evidence=None):
         audit_id = row.get("audit_id")
         if not audit_id and getattr(self.svc, "audit", None) is not None:
             from .audit import new_run_id
             audit_id = new_run_id(self.svc.clock())
         entry = {**row, "release_id": uuid.uuid4().hex, "who": who, "at": self.svc.clock(), "reason": reason,
-                 "verified": verified, "audit_id": audit_id}
+                 "verified": verified, "audit_id": audit_id,
+                 "evidence": evidence or ("not checked by ferry" if not verified else
+                              "job limit passed" if row.get("deadline") is not None else "executor idle")}
         self.svc.state.block_release(row, entry)
-        log.warning("inventory block released: inventory=%s run=%s who=%s verified=%s reason=%s",
-                    row["inventory"], row["run_id"], who, verified, reason)
+        log.warning("inventory block released: inventory=%s run=%s who=%s evidence=%s reason=%s",
+                    row["inventory"], row["run_id"], who, self.release_evidence(entry), reason)
         # The state transaction is authoritative. Audit outages never undo an accepted release.
         try:
             self.maintain()
@@ -143,7 +154,7 @@ class InventoryBlocks:
                                 outcome="inventory_released", who=row["who"], reason=row.get("reason", ""),
                                 verified=verified, cutoff_run=row["run_id"], code=row.get("code"), hosts=[], note=(
                                 f"Inventory {row['inventory']}, cut-off run {row['run_id']}. Released by {row['who']}; "
-                                f"{'verified' if verified else 'unverified'}; reason: {row.get('reason', '')}")))
+                                f"{self.release_evidence(row)}; reason: {row.get('reason', '')}")))
                             if getattr(receipt, "stored", True) is False:
                                 continue
                         self.svc.state.safety_put("release", row.get("release_id", row["run_id"]), {**row, "audit_saved": True})
@@ -308,7 +319,7 @@ class InventoryBlocks:
                 if compact and compact["ok"] is True and compact["ended"] is True:
                     self._merge_deferred(row, {**compact, "audit": {"id": row.get("audit_id")}})
                     self.svc.queue_late_status(row, compact)
-                    self.release(row, "ferry", "clean trusted late dispatch result")
+                    self.release(row, "ferry", "clean trusted late dispatch result", evidence="clean trusted late result")
                     continue
                 audit = getattr(self.svc, "audit", None)
                 late = getattr(audit.store, "late_result", None) if audit else None
@@ -323,7 +334,7 @@ class InventoryBlocks:
                     self.svc.queue_late_status(row, {**evidence, "ok": True, "ended": True,
                         "at": record.get("at") or row.get("started") or self.svc.clock(),
                         "user": record.get("user") or "ferry"})
-                    self.release(row, "ferry", "clean trusted late audit result")
+                    self.release(row, "ferry", "clean trusted late audit result", evidence="clean trusted late result")
                     continue
                 if not row.get("pr") or not row.get("job"):
                     continue
@@ -343,7 +354,7 @@ class InventoryBlocks:
                             row = {**row, "audit_id": marker["audit"]["id"]}
                             self.svc.state.block_put(row)
                         self.svc.queue_late_status(row, marker)
-                        self.release(row, "ferry", "clean trusted late result")
+                        self.release(row, "ferry", "clean trusted late result", evidence="clean trusted late result")
                         log.info("inventory block cleared by clean result: inventory=%s run=%s",
                                  row["inventory"], row["run_id"])
                         break
@@ -410,7 +421,7 @@ class InventoryBlocks:
                     f"/ferry release {inventory} {row.get('code', 'CODE')} REASON" for row in rows]
         release = "uses " + " or ".join(f"`{command}`" for command in commands)
         return (f"inventory {render.inline(inventory)} is blocked after a cut-off apply: " + "; ".join(details)
-                + f". Check the hosts, then a person with apply access {release} after the run's job limit."
+                + f". Tasks may still be running on hosts. Check the hosts, then a person with apply access {release} after the run's job limit."
                 + (f" {extra} more blocks are listed in /jobs." if extra else "")
                 + (f" Note: {certificate}." if certificate else ""))
 

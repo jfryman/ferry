@@ -308,9 +308,9 @@ class Runs:
                 why = svc.inventory_blocks.release_refusal(rows, unverified=unverified)
             if why:
                 raise RunError(409, why)
-            for row in rows:
-                svc.inventory_blocks.release(row, claims['sub'], reason, verified=not unverified)
-        return 200, {'ok': True}
+            released = [svc.inventory_blocks.release(row, claims['sub'], reason, verified=not unverified)
+                        for row in rows]
+        return 200, {'ok': True, 'evidence': svc.inventory_blocks.release_evidence(released[0])}
 
     def start(self, claims, data):
         svc, now = self.svc, self.svc.clock()

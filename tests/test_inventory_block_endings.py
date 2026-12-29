@@ -47,6 +47,8 @@ def test_finish_completion_not_success_decides_block(api, finish, blocked):
     assert status == 201
     assert api.request(f"/api/runs/{run['run_id']}/finish", finish)[0] == 200
     assert bool(api.svc.state.blocks()) is blocked
+    if blocked:
+        assert api.svc.state.blocks()[0]["reason"] == "no proof that Ansible ended by itself"
 
 
 @pytest.mark.parametrize("handle_term", [False, True])

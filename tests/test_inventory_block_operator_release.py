@@ -25,6 +25,8 @@ def test_run_only_release_authorized_and_audited(api):
         assert len(api.svc.state.blocks()) == 1
     else:
         assert status == 200
+        assert "job limit passed" in answer["evidence"]
+        assert "tasks are still running on hosts" in answer["evidence"]
         assert api.svc.state.blocks() == []
         [entry] = api.svc.state.block_audit()
         assert entry["who"] == SUBJECT
@@ -54,7 +56,9 @@ def test_run_only_unverified_release_is_explicit_and_audited(api):
     if api.svc.settings.mode != "run-only":
         pytest.skip("run-only API")
     block(api, deadline=None)
-    assert release(api, unverified=True)[0] == 200
+    status, answer = release(api, unverified=True)
+    assert status == 200
+    assert "not checked by ferry" in answer["evidence"]
     [entry] = api.svc.state.block_audit()
     assert entry["verified"] is False
 
@@ -67,7 +71,7 @@ def test_run_only_unverified_cannot_skip_deadline(api):
     assert len(api.svc.state.blocks()) == 1
 
 
-def test_run_only_group_authorization_and_idle_confirmation(api, monkeypatch):
+def test_run_only_group_authorization_cannot_trust_local_idle_for_remote_run(api, monkeypatch):
     if api.svc.settings.mode != "run-only":
         pytest.skip("run-only API")
     block(api, deadline=None)
@@ -76,10 +80,10 @@ def test_run_only_group_authorization_and_idle_confirmation(api, monkeypatch):
     monkeypatch.setattr("ferry.executor.idle_barrier", lambda socket: calls.append(socket) or True)
     status, _ = api.request("/api/runs/release", dict(inventory="homelab", code="b10c0001", reason="checked"),
                             token=api.token({"sub": OTHER, "groups": ["operators-example"]}))
-    assert status == 200
-    assert calls == ["/example/executor.sock"]
-    [entry] = api.svc.state.block_audit()
-    assert entry["who"] == OTHER and entry["verified"] is True
+    assert status == 409
+    assert calls == []
+    assert api.svc.state.blocks()
+    assert not api.svc.state.block_audit()
 
 
 def test_release_cli_does_not_need_checkout_or_key(monkeypatch, capsys):
@@ -105,7 +109,9 @@ def test_release_cli_does_not_need_checkout_or_key(monkeypatch, capsys):
                      "--service", "http://localhost", "--token-command", "printf identity"]) == 0
     assert calls == [("http://localhost/api/runs/release",
                       dict(inventory="homelab", code="b10c0001", reason="checked", unverified=True))]
-    assert "released" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "released" in output
+    assert "not checked by ferry" in output
 
 
 @pytest.mark.parametrize("identity", ["invalid", "not-allowed"])

@@ -191,3 +191,18 @@ def test_overlapping_status_publishers_keep_newest_generation(side, monkeypatch)
     [claim] = original("status_claim")
     assert claim["job"] == newer
     assert side.statuses("ferry/plan: homelab")[-1][1] == "new queued"
+
+
+def test_first_successor_cutoff_comment_names_block_command_and_host_risk(side, monkeypatch):
+    side.planned()
+    side.say("/ferry apply homelab")
+    side.killed_at(monkeypatch, side.w.runner, "run")
+    before = side.bodies()
+    side.restart(recover=False)
+    monkeypatch.setattr(side.svc, "_edit_ack", lambda *args: False)
+    side.svc.recover_acks()
+    [block] = side.svc.state.blocks()
+    first = side.bodies()[len(before)]
+    assert f"block {render.inline(block['code'])}" in first
+    assert f"/ferry release homelab {block['code']} REASON" in first
+    assert "Tasks may still be running on hosts" in first
