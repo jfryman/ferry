@@ -304,8 +304,8 @@ class InventoryBlocks:
     def compact_result(self, row, *, strict=False):
         """Read signed immutable execution evidence, never trust an unsigned outer body."""
         persistence = getattr(self.svc.state, "persistence", None)
-        if not persistence:
-            return None
+        if not persistence or not re.fullmatch("[A-Za-z0-9_-]+", row["run_id"]):
+            return None  # an id with an inventory's name in it (a dot, a slash) names no object: nothing was dispatched
         from .s3state import Away
         try:
             remote = persistence.remote.read_run(row["run_id"])

@@ -490,6 +490,75 @@ def test_a_plan_a_former_owner_left_running_blocks_applies(kind, repo, tmp_path_
         current.release()
 
 
+@pytest.mark.parametrize("name", ["site.one", "eu/site"])
+def test_an_inventorys_name_in_a_blocks_id_stops_nothing(kind, repo, tmp_path_factory, name):  # noqa: F811
+    side, store, current = world(kind, repo, tmp_path_factory.mktemp("world"))
+    svc, blocks = side.svc, side.svc.inventory_blocks
+    try:
+        svc.locks.release_all(1)
+        assert svc.locks.try_acquire(Lock(name, 1, side.w.sha, "someone", svc.clock())) is None
+        plan = svc.state.open_job(dict(action="plan", pr=1, sha=side.w.sha, inventory=name, started=svc.clock()))
+        svc.state.update_job(plan, {"result": "running"})
+        blocks.recover(startup=True)
+        assert name in blocks.refusal(name) and blocks.refusal("homelab") is None
+        svc.recover_acks()
+        assert svc.state.unfinished_jobs() == []
+        assert any("is blocked after a cut-off plan" in body for body in side.bodies())
+    finally:
+        current.release()
+
+
+WAITING = """
+import os, signal, sys, threading, time
+from pathlib import Path
+from ferry.service import serve
+from test_service import World
+from test_s3serve import initialized, owner
+from test_s3state import FakeS3
+root, when = Path(sys.argv[2]), sys.argv[3]
+world, store = World(Path(sys.argv[1]), root / "world"), FakeS3()
+initialized(store)
+other = owner(store)
+assert other.claim()
+current, svc = owner(store), world.svc
+svc.state, svc.locks = current.state, current.locks
+svc.scan_changes = lambda: True
+def look():
+    try:
+        if when == "waiting":  # it has seen the other's lease for a while
+            time.sleep(2)
+        store.away = True
+        ready.set()
+        time.sleep(4)
+        store.away = False
+        (root / "seen").write_text(f"{svc.stopping.is_set()} {svc.standby}")
+        time.sleep(2)
+        other.release()
+        end = time.monotonic() + 30
+        while (svc.standby or not current.ready()) and time.monotonic() < end:
+            time.sleep(.05)
+        (root / "seen").write_text((root / "seen").read_text() + f" {svc.standby}")
+    finally:
+        os.kill(os.getpid(), signal.SIGTERM)
+ready = threading.Event()
+threading.Thread(target=look, daemon=True).start()
+if when == "start":
+    ready.wait()
+serve(svc, "127.0.0.1", 0)
+"""
+
+
+@pytest.mark.parametrize("when", ["start", "waiting"])
+def test_a_waiting_copy_outlives_an_outage(repo, tmp_path, when):
+    """If it ended, only the platform would decide whether a copy waits once the store is back."""
+    root = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": str(root / "src") + os.pathsep + str(root / "tests")}
+    run = subprocess.run([sys.executable, "-c", WAITING, str(repo), str(tmp_path), when], cwd=root, env=env, timeout=90,
+                         capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr[-3000:]
+    assert (tmp_path / "seen").read_text() == "False True False", run.stderr[-3000:]
+
+
 def test_a_plan_that_had_no_lock_yet_leaves_no_block(kind, repo, tmp_path_factory):  # noqa: F811
     side, store, current = world(kind, repo, tmp_path_factory.mktemp("world"))
     svc = side.svc

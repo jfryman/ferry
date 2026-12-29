@@ -376,9 +376,11 @@ class S3State:
         try:
             self.store.probe()
             self._probed = True
-        except StoreError:
+        except StoreError as error:
             self._deadline = 0
-            raise Away("probe") from None
+            # An outage ends by itself; a store that doesn't keep the conditions won't.
+            outage = isinstance(error, (Unreachable, Undecided)) or (error.status or 0) >= 500
+            raise Away("unavailable" if outage else "probe") from None
 
     def permanence(self):
         return self.run_store.object_lock()

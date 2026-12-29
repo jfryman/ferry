@@ -4057,14 +4057,25 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
         still be finishing its job (#175). Until then refuse new work before deduplication."""
         if not mine:
             log.warning("another ferry still works on this state file: jobs wait until it has stopped")
+            from .s3state import Away
+            away = False
             while not stop.is_set():
                 try:
-                    if service.state.claim():
+                    claimed = service.state.claim()
+                    if away:
+                        log.info("S3 answers again")
+                        away = False
+                    if claimed:
                         break
                 except OSError:
                     log.exception("cannot claim the state file; still refusing work")
                 except Exception as error:
-                    return give_up("cannot claim S3 ownership", error)
+                    if not isinstance(error, Away) or error.reason == "probe":
+                        return give_up("cannot claim S3 ownership", error)
+                    # Ending here would leave it to the platform whether a copy waits when the store is back.
+                    if not away:
+                        log.warning("S3 doesn't answer (%s): this copy goes on waiting for the lease", error)
+                    away = True
                 if stop.wait(1):
                     return
             if stop.is_set():

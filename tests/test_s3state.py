@@ -28,7 +28,7 @@ import uuid
 
 import pytest
 
-from ferry.s3store import LOST, Object, Save, StoreError, Undecided, Unreachable, Version, Written
+from ferry.s3store import ConditionsNotEnforced, LOST, Object, Save, StoreError, Undecided, Unreachable, Version, Written
 from ferry.s3state import Away, Fenced, InvalidState, S3State
 
 
@@ -559,3 +559,19 @@ def test_followups_use_independent_ids_and_read_oldest_versions():
     store.list = unavailable
     with pytest.raises(Away):
         second.read_followups("run")
+
+
+@pytest.mark.parametrize("error,reason", [
+    (Unreachable("no answer"), "unavailable"), (StoreError("busy", status=503), "unavailable"),
+    (StoreError("refused", status=403), "probe"), (ConditionsNotEnforced("ignores them"), "probe")])
+def test_the_first_check_tells_an_outage_from_a_store_that_is_no_use(error, reason):
+    """A waiting copy asks again after an outage, and ends if the store will never do."""
+    store = FakeS3()
+
+    def probe():
+        raise error
+
+    store.probe = probe
+    with pytest.raises(Away) as told:
+        S3State(store).probe()
+    assert told.value.reason == reason
