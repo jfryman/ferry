@@ -98,6 +98,7 @@ Rebase or merge the base branch into the change, then plan again. Apply will ref
 | "`X` is not in apply.allowed_users" | Someone listed must apply |
 | "`X` may not apply here" | The user needs write access (Developer or higher on GitLab) |
 | "MR is a draft", "has merge conflicts", "unresolved blocking discussions" | Resolve it on the code host |
+| "... nothing started", with S3 or the lease named before it | S3 mode only. See [when a start is refused](s3.md#when-a-start-is-refused). |
 | "MR is not mergeable (unknown)" or "(unchecked)", "(checking)", "(preparing)" | The code host has not computed mergeability yet. Try again shortly. |
 | "MR is not mergeable (ci_still_running)" or "(ci_must_pass)" | The pipeline must pass first |
 | "this MR is N commit(s) behind `X`" | Rebase or merge the base, then plan again |

@@ -29,11 +29,18 @@ def test_fifty_ms_store_has_no_readiness_503_during_plan_and_continuous_webhooks
     store = FakeS3()
     current = attach(world, store)
     original_replace = store.replace
+    renewing_on_wire = threading.Event()
     def delayed(key, body, etag):
-        if key in ('state', 'lease'):
-            time.sleep(.05)
-        return original_replace(key, body, etag)
-    monkeypatch.setattr(store, 'replace', delayed)
+        if key == 'lease':
+            renewing_on_wire.set()
+        try:
+            if key in ('state', 'lease'):
+                time.sleep(.05)
+            return original_replace(key, body, etag)
+        finally:
+            if key == 'lease':
+                renewing_on_wire.clear()
+    monkeypatch.setattr(store, "replace", delayed)
     status, _ = world.deliver('pull_request', world.pr_event())
     assert status == 202
     job = world.svc.jobs.get_nowait()
@@ -58,7 +65,7 @@ def test_fifty_ms_store_has_no_readiness_503_during_plan_and_continuous_webhooks
                 statuses.append(error.code)
             if not current.remote.may_start():
                 strict_pauses.append(True)
-            if current.remote._lease_pending:
+            if renewing_on_wire.is_set():  # observe the transport, not a refusal flag
                 lease_pauses.append(True)
             stop.wait(.01)
     polling = threading.Thread(target=poll)
@@ -83,7 +90,7 @@ def test_fifty_ms_store_has_no_readiness_503_during_plan_and_continuous_webhooks
         running.join(6)
         assert not running.is_alive() and result[0]['result'] == 'ok'
         assert len(statuses) >= 20 and set(statuses) == {200}, statuses
-        assert strict_pauses, 'proof never observed a save-in-flight strict pause'
+        assert not strict_pauses, 'a save or a renewal under way closed the start'
         assert lease_pauses, 'proof never overlapped a lease renewal'
     finally:
         release.set()

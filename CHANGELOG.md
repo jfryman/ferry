@@ -90,6 +90,11 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **Jobs start on S3 while a save or a lease renewal is under way**: before, a plan or an apply that met one was
+  refused ("S3 ownership unavailable"), now and then on a fast store and each time on a slow one. A save or renewal that
+  failed still refuses. The dispatch guard reports the reason it diagnosed. On ordinary restart,
+  queued jobs do not start, but all remaining parts of the active job can finish. See [when a start is refused](docs/s3.md#when-a-start-is-refused).
+
 - **An error no longer ends the worker**: it's logged and the next job runs. Before, ferry went on taking
   comments without running anything.
 - **Post-enqueue publication failures keep deduplication intact**: redelivering the same

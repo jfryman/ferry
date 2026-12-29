@@ -623,6 +623,12 @@ class Service:
                 auto, why['autoplan'] = False, 'S3 operator switches unreadable'
         return {"apply": on["apply"], "autoplan": auto, "plan": on["plan"], "why": why}
 
+    def halted(self) -> str | None:
+        """Why nothing new starts here whatever S3 says, asked again after a request to it that may have hung."""
+        if self.stopping.is_set():
+            return "ferry is stopping"
+        return "this copy of ferry is a standby" if self.standby else None
+
     def _disabled(self, action: str, *, fresh=False) -> str | None:
         """Why `action` won't run on this ferry now, as the note says it; None if it may."""
         sw = self.switches(fresh=fresh)
