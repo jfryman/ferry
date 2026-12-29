@@ -78,6 +78,7 @@ class Engine:
         plan_guard=None,
         plan_observer=None,
         start_guard=None,
+        finish_guard=None,
     ):
         self.cfg = cfg
         self.repo = Path(repo_dir)
@@ -114,6 +115,7 @@ class Engine:
         self.plan_guard = plan_guard
         self.plan_observer = plan_observer
         self.start_guard = start_guard
+        self.finish_guard = finish_guard
 
     # ---- helpers -------------------------------------------------------------------------------
 
@@ -176,6 +178,8 @@ class Engine:
         if live is not None and live.events_in == 0:
             for ev in run.events or []:  # a runner that doesn't stream (an older executor): all at once
                 live.feed(ev)
+        if self.finish_guard is not None:
+            self.finish_guard(req, run, execution)
         return run
 
     @staticmethod

@@ -175,7 +175,25 @@ class GitLabService(Service):
         pid = self.settings.project_id
         return bool(pid) and str(project.get("id")) == str(pid)
 
+    def _scan_event(self, row, *, closed):
+        from datetime import datetime, timezone
+        attrs = dict(row, action="close" if closed else "update", oldrev="unknown",
+                     last_commit={"id": row.get("sha", "")},
+                     updated_at=datetime.fromtimestamp(self.clock(), timezone.utc).isoformat())
+        self._intake.deadline = time.monotonic() + self.access_timeout
+        return self._on_merge_request(dict(object_attributes=attrs, _scan=True), "recovery-scan")
+
     def _on_merge_request(self, p: dict, delivery: str) -> tuple[int, str]:
+        result = self._merge_request(p, delivery)
+        if getattr(self.state, "persistence", None):
+            mr = p["object_attributes"]
+            sha = (mr.get("last_commit") or {}).get("id", "")
+            self.state.saw_head(int(mr["iid"]), sha, self.clock())
+            self._saw_change(int(mr["iid"]), sha, mr.get("action") not in MR_CLOSE_ACTIONS or result[0] >= 500,
+                             pending=result[0] >= 500)
+        return result
+
+    def _merge_request(self, p: dict, delivery: str) -> tuple[int, str]:
         mr = p.get("object_attributes") or {}
         action, iid = mr.get("action"), int(mr["iid"])
         # Every action, close included: a replayed close would release an open MR's locks.
@@ -202,6 +220,9 @@ class GitLabService(Service):
         if not self._check(self.vcs.can_apply, author):
             self._answer("waiting for /ferry plan")
             self._say_waiting(iid, sha, author)
+            return 202, "waiting for /ferry plan"
+        if p.get("_scan") and not self._scan_access(iid):
+            self._say_waiting(iid, sha, author, who="contributors without access")
             return 202, "waiting for /ferry plan"
         pusher = (p.get("user") or {}).get("username") or author
         if new_commits and pusher != author and not self._check(self.vcs.can_apply, pusher):

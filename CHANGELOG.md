@@ -30,6 +30,12 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **S3 recovery keeps completed work ahead of publication**: immutable dispatch evidence
+  precedes completion state and result comments; outages retry without killing Ansible.
+  Fenced copies archive their late result without updating state and exit nonzero.
+  Startup, takeover and storage recovery scan current open heads and known closures;
+  missed command comments must be repeated.
+
 - **A webhook that failed can be redelivered** (#195). If the code host's API failed while ferry checked who
   may plan, for example, ferry still counted the delivery as seen: a redelivery got "duplicate delivery", and
   nothing ran. Now it runs, on GitHub and GitLab. A delivery whose job was queued still runs only once. A

@@ -97,6 +97,17 @@ class GitLabClient:
             raise GitLabError(status, method, path, raw.decode(errors="replace"))
         return json.loads(raw) if raw else None
 
+    def open_changes(self, project: str) -> list[dict]:
+        """Complete, read-only MR listing; fail rather than mistake a partial list for closure."""
+        rows = []
+        for page in range(1, 51):
+            batch = self.request("GET", f"/projects/{project}/merge_requests",
+                                 {"state": "opened", "per_page": 100, "page": page})
+            rows.extend(batch)
+            if len(batch) < 100:
+                return rows
+        raise ValueError("open-change scan exceeds pagination limit")
+
     def upload(self, path: str, filename: str, content: bytes, content_type: str = "text/plain"):
         """multipart/form-data POST of one file (field `file`), e.g. the project uploads API."""
         boundary = "ferry-" + uuid.uuid4().hex
@@ -138,6 +149,9 @@ class GitLabBackend:
         self.pipeline_blocks = pipeline_blocks
         self.own_status_prefix = own_status_prefix
         self._bot: str | None = None
+
+    def open_change_events(self):
+        return self.client.open_changes(self.project)
 
     @property
     def _p(self) -> str:

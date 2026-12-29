@@ -730,3 +730,39 @@ A dispatch fenced before Ansible starts leaves its previously saved running evid
 untouched: the new owner conservatively blocks that inventory during recovery.
 When storage alone disappears before dispatch, refusal removes the local running row;
 a confirmed save by the same owner retires it without creating a cut-off block.
+
+### S3 outages and takeover recovery
+
+Losing S3 refuses new work but does not kill Ansible already running. Completed
+results wait in memory and retry their immutable `runs/<dispatch-id>` evidence
+before any completion state or normal result comment. After a minute, one notice
+says Ansible finished but its result cannot be saved yet. `ferry_s3_unavailable`
+and one warning identify the outage. Lease renewal and failed-snapshot recovery
+use separate threads, so a hanging save cannot queue ahead of renewal.
+
+After fencing, the old copy finishes its current Ansible process, saves only its
+immutable dispatch result, and appends a separate late-result comment. It never
+updates state, old acknowledgements, or statuses, and exits nonzero. The new
+owner recovers running applies into inventory blocks before accepting work; an
+exact signed clean late result may clear a block. Already established SSH
+sessions are not revoked by fencing.
+
+At every start/takeover and after each storage recovery, ferry scans the code
+host's paginated open changes. A missed head is handled by the same push handler
+and access/autoplan rules; known closed or merged changes get the close handler.
+The scan retries if a listing fails or exceeds its pagination bound. It is
+independent of `catchup_interval_minutes`: existing catch-up only examines saved
+deferred-host rows and can have automatic retries switched off. A scan is a
+reconciliation of current heads, not an event replay. Intermediate pushes and
+who pushed them may no longer be observable; known contributors must pass the
+access check. GitHub does not expose a historical pusher in its pull listing.
+
+**A person must repeat any `/ferry` comment written while no copy was active.**
+Commands are never inferred or replayed from a scan; no per-comment reminder is
+posted. A refused webhook can be redelivered harmlessly, but GitHub and GitLab do
+not do that automatically. Current heads and closures are what the scan recovers.
+
+Compact signed dispatch completion evidence uses an id separate from the full
+audit record id. It contains identity, counts and completion status, not raw
+Ansible output. Full permanent reports and audit-page indexing require the S3
+audit adapter; compact evidence is not a substitute for that adapter.

@@ -7,6 +7,8 @@ Renewal uses a separate thread and never takes the mutation/snapshot mutex.
 from contextlib import contextmanager
 from functools import wraps
 import logging
+import json
+import time
 import sqlite3
 from pathlib import Path
 import tempfile
@@ -144,6 +146,12 @@ class Persistence:
         self.local = threading.local()
         self.stop = threading.Event()
         self.renewal = None
+        self.recovery = None
+        self.dirty = False
+        self.unavailable = False
+        self.scan_pending = True
+        self.completing = threading.Event()
+        self.pause = lambda: time.sleep(1)
         self.claimed = False
         self.receipt = None
         self.failure = None
@@ -162,7 +170,10 @@ class Persistence:
                 yield
                 if depth == 0:
                     try:
-                        self.persist()
+                        if getattr(self.local, "finished", False):
+                            self.retry(self.persist, waiting=getattr(self.local, "waiting", None))
+                        else:
+                            self.persist()
                     except Away:
                         if not getattr(self.local, "refused_start", False):
                             raise
@@ -171,7 +182,18 @@ class Persistence:
 
     def persist(self):
         with self.mutex:
-            self.receipt = self.remote.save(self.path)
+            if self.failure:
+                raise self.failure
+            self.dirty = True
+            try:
+                self.receipt = self.remote.save(self.path)
+            except Away:
+                self.away()
+                raise
+            except Fenced as error:
+                self.failure = error
+                raise
+            self.dirty = False
             return self.receipt
 
     def operator_connection(self):
@@ -207,6 +229,8 @@ class Persistence:
         if self.renewal is None:
             self.renewal = threading.Thread(target=self._renew, name='ferry-s3-renew', daemon=True)
             self.renewal.start()
+            self.recovery = threading.Thread(target=self._recover, name="ferry-s3-recover", daemon=True)
+            self.recovery.start()
         try:
             acquired = self.remote.acquire(self.path)
         except InvalidState:
@@ -223,10 +247,78 @@ class Persistence:
                 if self.remote.renew_due():
                     self.remote.renew()
             except Away:
+                self.away()
                 continue
             except (Fenced, InvalidState) as error:
                 self.failure = error
                 return
+
+    def away(self):
+        if not self.unavailable:
+            log.warning("S3 unavailable: new work refused; completed results wait for storage")
+        self.unavailable = True
+
+    def _recover(self):
+        """Repair dirty snapshots off the renewal thread: a hanging PUT cannot delay renewal."""
+        while not self.stop.wait(1):
+            if self.failure:
+                return
+            if not self.claimed:
+                continue
+            try:
+                if self.dirty:
+                    self.persist()
+                if self.unavailable and not self.completing.is_set() and self.remote.may_start():
+                    self.unavailable = False
+                    self.scan_pending = True
+                    log.info("S3 available: durable state recovered; open-change scan pending")
+            except Away:
+                continue
+            except (Fenced, InvalidState) as error:
+                self.failure = error
+                return
+
+    def retry(self, operation, *, waiting=None):
+        """Keep exact unresolved operations; only callers holding a completed result may wait."""
+        started = self.remote.clock()
+        notified = False
+        while True:
+            try:
+                return operation()
+            except Away:
+                self.away()
+                if waiting and not notified and self.remote.clock() - started >= 60:
+                    notified = True
+                    waiting()
+                self.pause()
+            except Fenced as error:
+                self.failure = error
+                raise
+
+    def finish(self, row, result, *, waiting=None):
+        """Archive immutable dispatch evidence before changing state or publishing a result.
+
+        Dispatch ids are independent of W2's audit ids. The compact evidence contains no
+        output/events/secrets; full reports remain the audit adapter's responsibility.
+        """
+        self.completing.set()
+        self.local.finished = True
+        self.local.waiting = waiting
+        try:
+            body = json.dumps(row, sort_keys=True, separators=(",", ":")).encode()
+            self.retry(lambda: self.remote.write_run(row["run_id"], body), waiting=waiting)
+            if self.failure:
+                raise self.failure
+            self.retry(lambda: self.state.safety_put("result", row["run_id"], row), waiting=waiting)
+        finally:
+            self.completing.clear()
+
+    def forget_local(self, keys):
+        # Even an undecided seen-key PUT may arrive later. Resolve it before saving the
+        # key removal; the second delivery is harmless and the scan recovers lost pushes.
+        with self.mutex:
+            SQLiteState.forget(self.state, keys)
+            self.dirty = True
 
     def recovered(self, service):
         """Remember old jobs before recovery; a different node's executor proves nothing."""
@@ -261,17 +353,19 @@ class Persistence:
         raise RunNotStarted("apply start receipt unavailable; nothing started")
 
     def ready(self):
-        return self.claimed and self.remote.may_start()
+        return self.claimed and not self.failure and not self.unavailable and self.remote.may_start()
 
     def release(self):
         try:
-            if self.claimed:
+            if self.claimed and not self.failure:
                 self.persist()
                 self.remote.release()
         finally:
             self.stop.set()
             if self.renewal:
                 self.renewal.join(timeout=15)
+            if self.recovery:
+                self.recovery.join(timeout=15)
             self.state._claim = None
             self.directory.cleanup()
 

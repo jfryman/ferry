@@ -133,6 +133,10 @@ class MemoryState:
             return cur[1] if cur and cur[0] == sha else None
 
 
+    def known_heads(self) -> dict[int, str]:
+        with self._lock:
+            return {number: row[0] for number, row in self._heads.items()}
+
     def saw_pusher(self, pr: int, user: str, at: float) -> None:
         """A webhook said `user` pushed to PR `pr`. Their approvals of it won't count."""
         if user:
@@ -382,6 +386,10 @@ class SQLiteState(MemoryState):
         with closing(self._connect()) as db:
             row = db.execute("SELECT at FROM heads WHERE pr = ? AND sha = ?", (pr, sha)).fetchone()
         return row[0] if row else None
+
+    def known_heads(self):
+        with closing(self._connect()) as db:
+            return dict(db.execute("SELECT pr, sha FROM heads"))
 
     def saw_pusher(self, pr, user, at):
         if not user:
