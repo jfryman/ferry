@@ -862,7 +862,12 @@ which takes them before its queue. A stop (`tell_waiting`) leaves the row open f
 
 ### Comment command prefix (#218)
 
-Comment intake normalizes the bare prefix to the legacy grammar; dispatch and permission checks
-are unchanged. Without the slash, ordinary sentences are silent; malformed known verbs and
-single-word, one-edit typos get help, never execution. CI retains its plan/apply-only contract.
-An explicit inventory is never treated as a request for the default inventory.
+Both prefixes share one command grammar, including leading blank lines and a no-break
+space or tab after the prefix. Quoted and indented code stays silent. Dispatch and
+permission checks are unchanged; CI retains its plan/apply-only contract.
+
+A malformed slash command always gets help. Without the slash, ordinary prose stays silent:
+a known verb (including one with trailing punctuation) gets help if it doesn't parse; a
+one-edit typo gets help if it stands alone or replacing it with the right verb makes the
+line parse. Punctuation stripping and typo correction never execute a command. An explicit
+inventory is never treated as a request for the default inventory.

@@ -38,7 +38,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Added
 
-- **Comment commands no longer need a leading slash** (#218): both forms work; no script changes are needed.
+- **Comment commands no longer need a leading slash** (#218): both forms accept leading blank
+  lines and tabs or no-break spaces after the prefix. A malformed bare verb (including one with trailing
+  punctuation) gets help; a one-edit typo gets help alone or if its corrected form would parse.
+  Mistyped commands never run; existing slash commands still work.
 
 - **Run-only services can release inventory blocks** (#208): use
   `ferry run --release INVENTORY --code CODE --reason TEXT` (optionally `--unverified`). The authenticated

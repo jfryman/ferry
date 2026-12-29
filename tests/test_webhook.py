@@ -67,6 +67,7 @@ def test_classify_command():
 
 CASES = [
     ("plan", "run"), ("apply", "run"), ("plan -i dev", "run"),
+    ("plan homelab -p base", "run"),
     ("apply --inventory=prod --sha deadbee", "run"),
     ("plan --inventory dev --skip-tags=slow --tags 'a,b' --limit 'web:!db' --sha deadbee", "run"),
     ("unlock", "unlock"), ("unlock -i dev", "unlock"), ("unlock --inventory=dev", "unlock"),
@@ -77,7 +78,7 @@ CASES = [
 ]
 SILENT = [
     "plan", "apply", "see ferry plan", "> ferry apply", "```\nferry apply\n```",
-    "~~~\nferry apply\n~~~", "    ferry apply", "\tferry apply", "\nferry apply",
+    "~~~\nferry apply\n~~~", "    ferry apply", "\tferry apply",
     "ferry-dev apply", "ferry: apply", "ferryapply", "ferry is down again",
 ]
 
