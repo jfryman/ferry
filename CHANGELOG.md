@@ -10,36 +10,43 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   example `approval_missing`, `inventory_locked`, `collections_failed` or `playbook_failed`. They tell apart whether to act
   on the change, wait, look at the hosts, look at ferry, or look at the run. The text of the reason stays on the change and
   in the service log, because `/jobs` has no login. `reason` is unchanged. The state file gets one column, which
-  0.21.0 ignores if you go back. See
+  0.21.0 and 0.22.0 ignore if you go back. See
   [why a job was refused or failed](docs/operations.md#why-a-job-was-refused-or-failed).
+
+### Changed
+
+- **GitHub: a refusal over a missing App permission names the second step.** Granting the permission to the App isn't
+  enough: its installation has to accept it too.
+
+### Documentation
+
+- How to install collections [from Git when Ansible Galaxy is down](docs/serve.md#without-ansible-galaxy).
+- Put `FERRY_EXECUTOR_COLLECTIONS` on [storage that outlives a restart](docs/serve.md#keep-the-cache-across-restarts):
+  the default is under `$TMPDIR`, so every restart needs the collections' source again.
+- GitHub: [a new App permission also has to be accepted](docs/backends.md#create-the-app) by the installation.
+
+## [0.22.0] - 2026-12-29
 
 ### Changed
 
 - **A change without a diff now says what would happen.** Many modules (downloads, mounts, services, package
   repositories) report "changed" and no diff. The comment, the full report and the audit page then name what the task
   was asked to do, from a fixed list of arguments per module. Commands show an ordinary program's name only. See
-  [secrets handling](docs/security.md#secrets-handling).
-
-- **GitHub: a refusal over a missing App permission names the second step.** Granting the permission to the App isn't
-  enough: its installation has to accept it too.
+  [secrets handling](docs/security.md#secrets-handling). (#243)
 
 ### Fixed
 
 - **A failed collection install shows its reason.** When the server answered with an HTTP error, the
-  message now starts with it. Long warnings used to push it out.
+  message now starts with it. Long warnings used to push it out. (#243)
 - **GitHub: a branch protected only by rulesets no longer needs "Administration: read".** GitHub calls such a
   branch protected too, so ferry asked for its classic protection, got a 403 and refused every apply. It now
   asks only when GitHub doesn't say that classic protection is off. With classic protection, or when GitHub's answer
-  leaves it open, ferry still refuses until it can read the rules.
+  leaves it open, ferry still refuses until it can read the rules. (#244)
 
 ### Documentation
 
 - GitHub can move an approval to a new head by itself when the pull request's diff is unchanged, and ferry counts
-  it. See [approvals](docs/security.md#an-unreviewed-commit-gets-applied).
-- How to install collections [from Git when Ansible Galaxy is down](docs/serve.md#without-ansible-galaxy).
-- Put `FERRY_EXECUTOR_COLLECTIONS` on [storage that outlives a restart](docs/serve.md#keep-the-cache-across-restarts):
-  the default is under `$TMPDIR`, so every restart needs the collections' source again.
-- GitHub: [a new App permission also has to be accepted](docs/backends.md#create-the-app) by the installation.
+  it. See [approvals](docs/security.md#an-unreviewed-commit-gets-applied). (#244)
 
 ## [0.21.0] - 2026-12-29
 
@@ -1220,7 +1227,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/jfryman/ferry/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/jfryman/ferry/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/jfryman/ferry/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/jfryman/ferry/compare/v0.18.2...v0.19.0

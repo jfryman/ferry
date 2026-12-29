@@ -259,7 +259,7 @@ is a bounded `jobs` table in the state file (`FERRY_JOB_HISTORY`, default 200), 
 `/jobs` without error text or reasons, for the same reason `/healthz` has none.
 
 2026-12-29: a watcher outside saw `refused` and no why. `cause` is a value from the fixed set in
-`why.py`, in a new column that 0.21.0 ignores. It is named where the text is written (`Why`, a string that knows
+`why.py`, in a new column that older versions ignore. It is named where the text is written (`Why`, a string that knows
 its value; `cause` on an exception, or `because()`), never guessed from the text. Each value has a kind: act on the
 change, wait, look at the hosts, ferry's side, the run. ferry's side and the run must not be mixed up, so a run without a
 failed host is `other`: a missing module can be either's fault. Turned down: the comment's
