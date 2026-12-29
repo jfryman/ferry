@@ -471,10 +471,8 @@ class S3State:
     def write_run(self, run_id, body):
         self._record("runs/" + self._id(run_id), body)
 
-    def write_followup(self, run_id, number, body):
-        if type(number) is not int or number < 0:
-            raise InvalidState()
-        self._record(f"followups/{self._id(run_id)}/{number}", body)
+    def write_followup(self, run_id, followup_id, body):
+        self._record(f"followups/{self._id(run_id)}/{self._id(followup_id)}", body)
 
     def flush_results(self):
         for key, body in list(self._records.items()):
@@ -491,6 +489,26 @@ class S3State:
         records = [item for item in versions if not item.delete_marker]
         return RunRecord(records[0].body, len(records), any(
             item.delete_marker for item in versions)) if records else None
+
+    def read_followups(self, run_id):
+        """Oldest surviving versions, ordered by independently unique object id."""
+        prefix = "followups/" + self._id(run_id) + "/"
+        try:
+            keys = self.run_store.list(prefix)
+        except StoreError:
+            raise Away() from None
+        result = []
+        for key in sorted(set(keys)):
+            identifier = key.removeprefix(prefix)
+            if not key.startswith(prefix) or "/" in identifier:
+                raise InvalidState()
+            self._id(identifier)
+            versions = self._versions(key)
+            records = [item for item in versions if not item.delete_marker]
+            if records:
+                result.append((identifier, records[0].body, len(records),
+                               any(item.delete_marker for item in versions)))
+        return result
 
     def save_result(self, run_id, body, database):
         self.write_run(run_id, body)
