@@ -17,6 +17,7 @@ from datetime import datetime
 from typing import Callable
 
 from .vcs.github import API, GitHubError, Transport, urllib_transport
+from .vcs.retry import unpack
 
 REFRESH_MARGIN = 300  # seconds before expiry to fetch a new installation token
 
@@ -56,9 +57,9 @@ class GitHubApp:
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "ferry",
         }
-        status, raw = self._transport(method, f"{self.api_url}{path}", headers, None)
+        status, raw, response_headers = unpack(self._transport(method, f"{self.api_url}{path}", headers, None))
         if status >= 400:
-            raise GitHubError(status, method, path, raw.decode(errors="replace"))
+            raise GitHubError(status, method, path, raw.decode(errors="replace"), response_headers)
         return json.loads(raw) if raw else {}
 
     def bot_login(self) -> str:

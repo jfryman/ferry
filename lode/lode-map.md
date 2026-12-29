@@ -10,6 +10,10 @@ Deferred hosts + catch-up (#154): contract parsing `results.parse_defer`, plan/a
 catch-up job/scheduler `Service._catchup*` + `state.defer_*`, audit follow-ups `AuditStore.add_followup`;
 docs/concepts.md "Deferred hosts"; tests/test_defer.py, tests/test_catchup.py.
 
+Webhook intake (#93, #137, #87): `Service._take`/`_screen*` (before the answer), `src/ferry/intake.py` (`Inbox`: the saved
+events and their thread), `Service._act` and what it calls (after it), `state.intake_*`; tests/test_intake.py,
+tests/test_stale_approvals.py; docs/serve.md "Webhook intake".
+
 Audit pages (#152): `src/ferry/audit.py` (store, record, renderer, auth), served by `service.py`
 (`_audit_get`, `make_audit_handler`), recorded by `Engine._audit`; docs/audit.md.
 

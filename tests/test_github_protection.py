@@ -356,3 +356,36 @@ def test_engine_refuses_when_github_rules_unmet_even_with_ferry_approval(gh, rep
 
     reviews[0]["commit_id"] = sha
     assert eng.apply(1, sha, "pip").ok
+
+
+@pytest.mark.parametrize("status,body,headers,expected_delay", [
+    (403, {"message": "API rate limit exceeded"}, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "800"}, 100),
+    (403, {"message": "You have exceeded a secondary rate limit"}, {"Retry-After": "90"}, 90),
+    (200, {"errors": [{"type": "RATE_LIMITED", "message": "limit"}]},
+     {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "800"}, 100),
+    (200, {"errors": [{"message": "You have exceeded a secondary rate limit"}]}, {"Retry-After": "90"}, 90),
+    (200, {"errors": [{"type": "RATE_LIMITED", "message": "limit"}]}, {}, 60),
+])
+def test_forge_rate_limit_is_not_an_app_permission(gh, status, body, headers, expected_delay):
+    import json
+    from ferry.vcs.github import GitHubError, GraphQLError
+    from ferry.vcs.retry import passing, retry_delay
+
+    fake, be = gh
+    merge_rules(fake)
+    real = be.client._transport
+
+    def transport(method, url, request_headers, data):
+        if method == "POST" and url.endswith("/graphql"):
+            return status, json.dumps(body).encode(), headers
+        return real(method, url, request_headers, data)
+
+    be.client._transport = transport
+    with pytest.raises((GitHubError, GraphQLError)) as got:
+        be.client.graphql("query {}", {})
+    assert passing(got.value)
+    assert retry_delay(got.value, 700, 0) == expected_delay
+    if expected_delay == 60:
+        assert retry_delay(got.value, 700, 1) == 120
+    [reason] = be.merge_rule_blockers(cr())
+    assert "the App needs" not in reason

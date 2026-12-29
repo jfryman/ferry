@@ -121,7 +121,7 @@ deadlock the apply. Unreadable rules (missing App permission) refuse, naming the
 ## Permission check before a job exists
 Found reviewing the service (2026-11-23): `/ferry apply` from anyone was queued, and the worker did
 the checkout, the OpenBao login and the SSH signing before the engine refused it. Now both commands
-check `can_apply(commenter)` in the webhook handler, so a refused request costs one API call and no
+check `can_apply(commenter)` in the webhook intake, so a refused request costs one API call and no
 credential (the engine still re-checks every gate). The queue is bounded (`max_queued_jobs`, 503 when
 full), so commenters on a public repo can't pile up unlimited jobs, and `/healthz` (unauthenticated)
 no longer returns error text, which can name internal hosts and paths.
@@ -187,7 +187,7 @@ SSH access. `synchronize` (GitHub, `sender`) and MR updates with new commits (Gi
 check the pusher too; a non-writer's push waits for `/ferry plan` like a non-writer's PR.
 
 ## GitLab intake gets the same pre-queue checks as GitHub
-Both `/ferry plan` and `/ferry apply` check Developer+ in the webhook handler, before a job exists,
+Both `/ferry plan` and `/ferry apply` check Developer+ in the webhook intake, before a job exists,
 and every GitLab job goes through the bounded `_enqueue` (a full queue answers 503 instead of
 blocking the HTTP thread).
 
@@ -691,16 +691,38 @@ be fully stopped before upgrade because they can open databases without owning t
 0.17.5 additionally needs the legacy drain procedure. No digest or configuration change.
 See [serve](../docs/serve.md#stopping-the-service) and [operations](../docs/operations.md#metrics).
 
-## GitLab webhook receipt (#137)
+## Webhooks are answered first, and saved (#93, #137)
+The handler (`Service._take`, `_screen*`) never calls the code host. It verifies, dedupes, and saves what is left to do
+in the state file (`intake` table), in one transaction with the delivery's keys. Then it answers. One thread
+(`intake.Inbox`) takes the saved events in order: access, the pinned head, the ack, the queue (`Service._act`).
+- **One thread, first in first out**, not a pool: acks on a change must be in queue order (#89), and closes and commands
+  must not pass each other. The price is that one slow event delays the next ones' acks, never an answer.
+- **The row and the job's first row change places in one step** (`state.record_job(job, intake)`). A kill leaves exactly one
+  of them, so an event is neither lost nor run twice. A job without a row while it waits (an automatic plan into a branch
+  ferry doesn't know yet) keeps its event until it starts or ends.
+- **A refusal is saved before it is posted** (`say` in the row). After a kill the reply is posted if it isn't on the change
+  yet, and nothing is decided again: someone may have got access since (#195).
+- **Only the needed fields are saved**, not the payload: descriptions and comments can hold anything.
+- **Older than `max_event_age_minutes` at intake**: report that it did not run, including when an outage outlasts the
+  age limit. Keep the saved reply until delivered or the forge rejects it definitively. A close is never too old;
+  `recover_unlocks()` turns it into the saved unlock of #196, which reads the change before it frees a lock.
+- **A forge rate limit is not a permission denial.** Pause intake until the server deadline or back off from a
+  minute when it provides none. The row carries the retry deadline across restarts; a stop interrupts the wait.
+- **GitLab's four-second access deadline is gone.** It existed because GitLab waited for the check. A slow "yes" now counts.
+- With no other job around, the `queued` status isn't posted: the worker posts `running` at once. Where it is posted, that
+  is before the worker can have the job, so it can't land after `running`.
+- **A plan that reaches no host** reads the change and its files once and doesn't ask how far behind the change is. It takes no
+  lock and nothing is applied from it. Its change's comments are read again only if the change holds the lock. A plan that reaches hosts reads the change again, as before.
+  Rejected: one comment for several such inventories. Each record is the last line of its own comment (invariant 8), and one
+  comment for all would change what an apply trusts to save one call per inventory. Also rejected: posting statuses from
+  several threads, since order matters per status and the calls that were cut cost more.
 
-Keep authorization before enqueue and send a length-delimited HTTP response before the
-remaining work on the same bounded handler. This avoids a second job queue. Only read-only
-identity and permission calls can outlive the four-second wait, with at most one outstanding
-lookup per connection slot in aggregate. The handler alone decides whether to proceed.
-A receipt is not durable: a service killed before the ack loses it (as it did before the early
-answer, but then GitLab's log showed a failed delivery). GitLab does not retry a failed delivery,
-so a refusal after the answer has to be said on the MR and counted. Keep separate signed
-inventory results; no change to which marker an apply can trust.
+## Approvals of older commits are named after a push (#87)
+Only words. `approvers()` stays the gate and is asked at apply time. The check is a saved event of its own behind the
+plan's, so it costs the plan nothing, and a marker with the head in ferry's comment keeps it to one per head. After most
+pushes it costs one call. The default branch's `ferry.yaml` is fetched only when there is an older approval, into a checkout
+of its own (`Workspace.main(branch, into)`): the worker may be reading the other one. Not built: ferry resetting approvals
+by itself, and a "needs re-approval" status, because `ferry/apply` is pending anyway once the head is planned.
 
 ## Separate active work from job history
 Keep the finished-history contract of #90: the local lab polls the newest result with
@@ -765,14 +787,12 @@ or changing named-project configuration changes the digest and requires fresh pl
 and [configuration](../docs/configuration.md#named-projects).
 
 ## A failed delivery is unseen again (#195)
-A delivery's keys are saved before it is handled, so that two copies at the same time are one job. If
-handling fails, they are forgotten: on an exception, on a 5xx, and on GitLab also when the failure comes after
-the early answer or an access check gave none in time (`_intake.failed`). The one test for "handled" is
-whether the job went into the queue (`_intake.queued`): then the keys stay, whatever fails after it.
-A refusal is handled too, whether or not its reply gets out (`_say_refused`): the answer to a post can be lost
-while the reply is there, and the same event sent again after someone got access would run what was refused.
-Not covered: a kill between saving the keys and queuing. For that, the keys and the job's row would have to
-be saved together; the queue is in memory, so the job is lost then anyway, and a new comment is the way on.
+A delivery's keys are saved before it is handled, so that two copies at the same time are one job. If handling fails, they
+are forgotten with its row (`intake_drop`), and the change hears that nothing was queued. The one test for "handled" is
+whether the job went into the queue (`Item.queued`): then the keys stay, whatever fails after it. While the code host can't
+be reached at all, not even for that comment, the event is tried again instead.
+A refusal is handled too, whether or not its reply gets out (`_say_refused`): the answer to a post can be lost while the
+reply is there, and the same event sent again after someone got access would run what was refused.
 
 ## A restart believes the change, not the job row (#194)
 The row is written after the comment, so an unfinished row can't tell "died in the run" from "died after

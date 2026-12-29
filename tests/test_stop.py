@@ -55,6 +55,14 @@ if (tmp / "executor").exists():  # "busy" until the file says "idle"
     ferry.executor.idle_barrier = lambda path: (tmp / "executor").read_text() == "idle"
 w.svc.state.saw_head(1, w.sha, w.svc.clock() - 120)
 (tmp / (me + ".sha")).write_text(w.sha)
+api = w.svc.vcs.client._transport
+
+def held(*a):  # the code host's API hangs while the file is there
+    while (tmp / "hang").exists():
+        time.sleep(.01)
+    return api(*a)
+
+w.svc.vcs.client._transport = held
 run, n = w.runner.run, [0]
 
 def slow(req):
@@ -153,9 +161,10 @@ def start(tmp_path):
 
 def busy(f):
     """One plan on the hosts, one other job in the queue."""
-    assert f.say("/ferry plan") == (202, "plan queued"), f.logs()
+    assert f.say("/ferry plan") == (202, "received"), f.logs()
     assert until(f.running), f.logs()
-    assert f.say("/ferry apply") == (202, "apply queued")
+    assert f.say("/ferry apply") == (202, "received")
+    assert until(lambda: len(f.said) == 2), f.logs()  # its ack: it is in the queue
 
 
 # ---- the people waiting ---------------------------------------------------------------------------
@@ -228,6 +237,30 @@ def test_a_second_sigterm_changes_nothing(start):
     assert f.proc.wait(10) == 0 and "plan is clean" in f.said[0]
 
 
+@pytest.mark.parametrize("sig", [signal.SIGKILL, signal.SIGTERM])
+def test_an_answered_webhook_outlives_the_process(start, monkeypatch, sig):
+    """#93: answered while the code host's API hangs, and then ferry ends. The next one does what was asked, once."""
+    for who in ("AUTHOR", "COMMITTER"):  # both ferries see the same head
+        monkeypatch.setenv(f"GIT_{who}_DATE", "2027-01-15T07:00:00Z")
+    for name, value in (("COUNT", "1"), ("KEY_0", "commit.gpgsign"), ("VALUE_0", "false")):  # a signature has a time
+        monkeypatch.setenv(f"GIT_CONFIG_{name}", value)
+    f = start()
+    (f.tmp / "hang").touch()
+    began = time.monotonic()
+    assert f.say("/ferry plan", key=77) == (202, "received") and time.monotonic() - began < 1
+    f.proc.send_signal(sig)
+    if sig == signal.SIGTERM:
+        time.sleep(0.5)
+        assert f.proc.poll() is None  # the call that hangs is waited for, as any other
+    (f.tmp / "hang").unlink()
+    f.proc.wait(10)
+    assert f.said == []
+    f.release()
+    new = start("new")
+    assert until(lambda: any("plan is clean" in b for b in new.said)), (new.said, new.logs())
+    assert len(new.said) == 1 and new.say("/ferry plan", key=77)[0] == 200  # a duplicate
+
+
 def test_a_job_that_hangs_is_killed_with_ferry_and_the_next_one_says_so(start):
     f = start()
     busy(f)
@@ -252,7 +285,7 @@ def test_the_unlock_of_a_closed_change_outlives_the_process(start, sig):
                        "pull_request": {"number": 1, "user": {"login": "pip"}, "updated_at": "2027-01-15T08:00:00Z",
                                         "head": {"sha": sha}}}).encode()
     assert f.post("/webhook", body, **{"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "closed",
-                                       "X-Hub-Signature-256": sign(body)}) == (202, "unlock queued")
+                                       "X-Hub-Signature-256": sign(body)}) == (202, "received")
     f.proc.send_signal(sig)
     f.release()
     f.proc.wait(10)
@@ -289,7 +322,7 @@ def test_a_new_ferry_waits_for_the_old_ones_job(start):
     old.term()
     old.release()
     assert old.proc.wait(10) == 0
-    assert until(lambda: new.say(command, key=77) == (202, "plan queued"))
+    assert until(lambda: new.say(command, key=77) == (202, "received"))
     assert until(new.running), new.logs()
 
 

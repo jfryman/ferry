@@ -72,3 +72,19 @@ def test_installation_token_is_cached_then_refreshed_before_expiry(key):
     now["t"] = expiry - 200  # inside the 5-minute margin: refresh
     assert tokens() == "ghs_2"
     assert sum(1 for c in api.calls if c[0] == "POST") == 2
+
+
+def test_installation_token_rate_limit_preserves_headers(key):
+    from ferry.vcs.github import GitHubError
+    from ferry.vcs.retry import passing, retry_delay
+
+    _, pem = key
+
+    def limited(*args):
+        return 403, b'{}', {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "800"}
+
+    app = GitHubApp(1, pem, transport=limited)
+    with pytest.raises(GitHubError) as got:
+        app.new_installation_token(42)
+    assert passing(got.value)
+    assert retry_delay(got.value, 700, 0) == 100

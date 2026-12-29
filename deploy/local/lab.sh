@@ -215,11 +215,11 @@ case "${1:-help}" in
               grep -qF -- "$s" "$LAB/leak.txt" && found=$((found + 1))
             done
             echo "service secrets found in what the playbook shipped out: $found of 3" ;;
-  closed-plan) # #21: /ferry plan on a closed PR is refused at the webhook; no job, no certificate
+  closed-plan) # #21: /ferry plan on a closed PR is refused before the queue; no job, no certificate
             curl -s -X POST localhost:18999/_pr_state -d '{"state":"closed"}' >/dev/null
-            out=$(comment james "/ferry plan")
-            expect closed-plan "refused: PR is closed" "$out"
-            expect closed-plan-note "is closed" "$(last_comment)"
+            comment james "/ferry plan" >/dev/null
+            until_ok says "didn't run: this PR is closed"
+            expect closed-plan "is closed" "$(last_comment)"
             curl -s -X POST localhost:18999/_pr_state -d '{"state":"open"}' >/dev/null ;;
   base-branch) # #22: a PR into a branch other than main is neither planned nor applied
             curl -s -X POST localhost:18999/_pr -d '{"base":"feature-x"}' >/dev/null
@@ -263,7 +263,8 @@ case "${1:-help}" in
   ack)      # #89: the comment is acked at once (and gets 👀), and that ack becomes the result
             n=$(curl -s localhost:18999/_state | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["comments"]))')
             comment james "/ferry plan" > "$LAB/ack-reply"  # not in a subshell: wait_idle needs BEFORE_JOB
-            expect ack-queued "^plan queued$" "$(cat "$LAB/ack-reply")"
+            expect ack-received "^received$" "$(cat "$LAB/ack-reply")"
+            until_ok says "\(job [0-9]+\)"
             expect ack-posted "(queued|running) \(job [0-9]+\)" "$(last_comment)"  # an idle worker starts at once
             wait_idle >/dev/null
             m=$(curl -s localhost:18999/_state | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["comments"]))')
@@ -336,7 +337,9 @@ case "${1:-help}" in
             expect limit-shown "limited to .all:!nosuch." "$(last_comment)"
             expect limit-clean "plan is clean" "$(last_comment)"
             expect limit-marker '"run_limit": "target"' "$(last_comment | tail -1)"
-            expect limit-apply-refused "takes no .--limit." "$(comment james "/ferry apply --limit 'all'" >/dev/null; last_comment)" ;;
+            comment james "/ferry apply --limit 'all'" >/dev/null
+            until_ok says "takes no .--limit."
+            expect limit-apply-refused "takes no .--limit." "$(last_comment)" ;;
   security) # every security scenario, in an order that leaves the PR usable
             for s in closed-plan base-branch diverged replay-comment pusher-approval commit-status; do "$0" "$s"; done ;;
   comments) curl -s localhost:18999/_state | python3 -c "$(printf '%s\n' 'import json, sys' \

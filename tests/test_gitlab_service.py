@@ -553,7 +553,7 @@ def test_metrics_count_gitlab_rejects_and_jobs(world, monkeypatch):
         assert "received" in post(SECRET.decode(), ev, "k2")
         assert "duplicate" in post(SECRET.decode(), ev, "k3")
         assert "stale" in post(SECRET.decode(), world.note_event("/ferry plan", at="2027-01-15 07:00:00 UTC"), "k4")
-        assert "no Developer access" in post(SECRET.decode(), world.note_event("/ferry plan", user="mallory"), "k5")
+        assert "received" in post(SECRET.decode(), world.note_event("/ferry plan", user="mallory"), "k5")
         assert refused.wait(3)
         with world.svc.jobs.not_empty:
             assert world.svc.jobs.not_empty.wait_for(lambda: bool(world.svc.jobs.queue), 3)
@@ -711,13 +711,11 @@ def test_a_replayed_apply_note_after_a_refusal_posts_nothing_new(world):
 
 
 def test_a_note_that_failed_mid_check_can_be_redelivered(world):
-    from ferry.vcs.gitlab import GitLabError
     ev = world.note_event("/ferry plan", nid=4040)
     body = json.dumps(ev).encode()
     route = world.gl.routes[("GET", MR)]
     world.gl.routes[("GET", MR)] = lambda u, d: (502, {"message": "bad gateway"})
-    with pytest.raises(GitLabError):
-        world.svc.handle("Note Hook", "r-1", SECRET.decode(), body)
+    assert world.svc.handle("Note Hook", "r-1", SECRET.decode(), body) == (202, "intake failed")
     world.gl.routes[("GET", MR)] = route
     assert world.svc.handle("Note Hook", "r-2", SECRET.decode(), json.dumps(ev, indent=1).encode()) == \
         (202, "plan queued")
@@ -1079,54 +1077,6 @@ def test_manual_plan_coverage_respects_options_and_order(world):
     assert request("plan --tags dns --skip-tags telemetry") == "plan already queued or running"
     assert request("unlock") == "unlock queued"
     assert request("plan") == "plan queued"
-
-@pytest.mark.parametrize("stall", ["lookup", "ack", "status", "access", "denied", "author"])
-def test_gitlab_http_access_deadline_and_early_answer(world, monkeypatch, stall):
-    from concurrent.futures import ThreadPoolExecutor
-
-    svc = world.svc
-    svc.settings.commit_status = True
-    svc._inventories = ("homelab",)
-    entered, release = threading.Event(), threading.Event()
-    name = {"lookup": "get_change_request", "status": "set_status", "ack": "post_note",
-            "access": "can_apply", "denied": "post_note", "author": "plan_identity"}[stall]
-    original = getattr(svc.vcs, name)
-
-    def blocked(*args, **kwargs):
-        entered.set()
-        assert release.wait(5)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(svc.vcs, name, blocked)
-    monkeypatch.setattr(svc, "access_timeout", 0.2, raising=False)
-    user = "mallory" if stall == "denied" else "alice"
-    event = "Merge Request Hook" if stall == "author" else "Note Hook"
-    body = json.dumps(world.mr_event() if stall == "author" else world.note_event("/ferry plan", user=user)).encode()
-    with ThreadingHTTPServer(("127.0.0.1", 0), make_handler(svc)) as server, ThreadPoolExecutor(2) as pool:
-        server.daemon_threads = False
-        pool.submit(server.handle_request)
-        req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/webhook", data=body,
-                                     headers={"X-Gitlab-Event": event, "X-Gitlab-Token": SECRET.decode()})
-
-        def send():
-            with urllib.request.urlopen(req, timeout=6) as response:
-                return response.status, response.read()
-
-        future = pool.submit(send)
-        try:
-            assert entered.wait(2)
-            status, answer = future.result(timeout=2)
-            assert status == 202
-            if stall in ("access", "author"):
-                assert b"timed out" in answer
-            elif stall == "denied":
-                assert b"no Developer access" in answer
-        finally:
-            release.set()
-    assert svc.jobs.qsize() == (0 if stall in ("access", "denied", "author") else 1)
-    if stall in ("access", "denied", "author"):
-        assert world.notes and not world.runner.requests
-
 
 def test_gitlab_policy_refusal_preserves_locks_and_skips_credentials(repo, tmp_path, monkeypatch):
     from test_catchup import _three_inventories

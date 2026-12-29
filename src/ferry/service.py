@@ -1,6 +1,8 @@
 """ferry as a service: a GitHub App webhook receiver driving the engine (Atlantis-style).
 
-  GitHub ──webhook──▶ Service.handle()  verify signature, dedupe, decide, enqueue (fast)
+  GitHub ──webhook──▶ Service.receive()  verify signature, dedupe, save, answer (no call to the code host)
+                              │
+                         one intake thread, in order: access, head, ack, enqueue (intake.Inbox)
                               │
                          one worker thread (jobs run one at a time)
                               │
@@ -57,6 +59,8 @@ from typing import Callable
 from . import config as config_mod
 from . import limits as limits_mod, render, tracing
 from .credentials import OpenBao, job_credentials
+from .intake import Inbox
+from .vcs.retry import AccessUnavailable, passing
 from .inventory_blocks import InventoryBlocks
 from .ssh import known_hosts, host_key_env
 from .engine import Engine, Outcome, matched_no_hosts, nothing_to_apply, unchanged
@@ -77,6 +81,7 @@ log = logging.getLogger("ferry.service")
 
 PLAN_ACTIONS = {"opened", "reopened", "synchronize", "ready_for_review"}
 WAITING_MARKER = "<!-- ferry:waiting"
+STALE_MARKER = "<!-- ferry:stale-approval"
 CLOSED = "closed"  # the `reason` in the row of an unlock that a close or merge asked for (#196)
 
 
@@ -204,6 +209,7 @@ class Job:
     # For the job's trace (#134), in epoch ns: when its webhook arrived and when it was queued.
     received_ns: int = 0
     queued_ns: int = 0
+    intake: int = 0  # the saved webhook it came from, until the job has a row of its own (#93)
     # #156: (inventory, url, LiveRun) of each run this job started, and the first host that failed.
     live: list = field(default_factory=list)
     live_failed: str = ""
@@ -332,6 +338,8 @@ class Settings:
     commit_status: bool = False
     allow_commands: tuple = ("plan", "apply")
     disable_autoplan: bool = False
+    # #87: after a push, tell whoever approved an older commit that it doesn't count any more.
+    stale_approval_note: bool = True
     switch_dir: str | None = None
     run_oidc_issuer: str | None = None
     run_oidc_audience: str | None = None
@@ -399,7 +407,8 @@ class Service:
         # before it: `_fence[pr]` is the last such seq, and those jobs post new comments too. That
         # keeps "the newest plan or unlock comment" the one that ran last.
         self._enqueue_mutex = threading.Lock()
-        self._intake = threading.local()  # when the delivery being handled arrived (tracing, #134)
+        self._intake = threading.local()  # the event this thread deals with (intake.Item), and when it arrived (#134)
+        self.inbox = Inbox(self)
         self._pending: dict[int, Job] = {}  # queued or running, protected by _enqueue_mutex
         self.standby = getattr(self.state, "deferred", False)
         self.stopping = threading.Event()  # SIGTERM (#175): the running job ends, nothing else starts
@@ -493,17 +502,18 @@ class Service:
 
     # ---- webhook (fast path: decide and enqueue) ------------------------------------------------
 
-    def receive(self, headers, body: bytes, respond=None) -> tuple[int, str]:
-        """The HTTP entry point: handle the delivery, and count it if it was refused."""
-        self._intake.respond = respond
+    def receive(self, headers, body: bytes, background: bool = False) -> tuple[int, str]:
+        """The HTTP entry point: handle the delivery, and count it if it was refused. In the background: the
+        answer says only that it was received, and the intake thread does the rest."""
         self._intake.t = tracing.now_ns()  # the job's trace starts here (#134)
+        self._intake.background = background
         try:
             # Before the dedupe: a redelivery to the ferry that comes next must count.
             status, text = ((503, STOPPING) if self.stopping.is_set() else
                             (503, STANDBY) if self.standby else self.handle_request(headers, body))
         finally:
-            self._intake.respond = None
             self._intake.t = None
+            self._intake.background = False
         self.count_reject(status, text)
         return status, text
 
@@ -566,6 +576,10 @@ class Service:
         return None
 
     # ---- commit statuses (#29) ----------------------------------------------------------------
+
+    def queued(self) -> int:
+        """Jobs that wait, and answered webhooks that may become one."""
+        return self.jobs.qsize() + self.inbox.waiting()
 
     def _status(self, sha: str, kind: str, inv: str, state: str, description: str) -> None:
         """Best effort: a status that can't be posted never fails the job."""
@@ -707,7 +721,7 @@ class Service:
         except Exception:  # never fail the endpoint
             log.exception("couldn't read the switches")
         count = getattr(self.locks, "count", None)
-        live = {"ferry_queue_depth": self.jobs.qsize}
+        live = {"ferry_queue_depth": self.queued}
         if count is not None:
             live["ferry_locks_held"] = count
         live["ferry_deferred_hosts_pending"] = lambda: float(len(self.state.defer_rows()))
@@ -726,34 +740,21 @@ class Service:
     def handle(self, event: str, delivery: str, signature: str | None, body: bytes) -> tuple[int, str]:
         if not verify_signature(self.secret, body, signature):
             return 401, "bad signature"
-        return self._deduped(delivery, body, lambda: self._dispatch(event, delivery, body))
+        return self._take(event, delivery, body)
 
-    def _deduped(self, delivery: str, body: bytes, dispatch) -> tuple[int, str]:
-        """Run dispatch() once per delivery (by id and by body digest), persisted across restarts."""
-        self._intake.failed = self._intake.queued = False
-        return self._sighted(delivery_keys(delivery, body), "duplicate delivery", dispatch)
-
-    def _sighted(self, keys: list[str], duplicate: str, dispatch) -> tuple[int, str]:
-        """dispatch(), unless one of these keys was seen before. If it wasn't acted on (the queue is full, or
-        something failed on the way, #195), the keys are forgotten and the same event may come again."""
+    def _take(self, event: str, delivery: str, body: bytes) -> tuple[int, str]:
+        """An authenticated delivery, once (by id and by body digest, persisted across restarts): what is left
+        to do goes to the inbox. If that fails, its keys are forgotten and the same event may come again (#195).
+        Nothing here, and nothing in _screen(), may ask the code host: it waits for this answer (#137)."""
+        status, text, todos = self._screen(event, body)
+        keys = delivery_keys(delivery, body)
+        if todos:
+            todos = [{**todo, "delivery": delivery} for todo in todos]
+            done = self.inbox.put(keys, todos, getattr(self._intake, "background", False))
+            return (status, text) if done[0] == 202 and todos[0]["do"] == "approvals" else done
         if not self.state.first_sight(keys, self.clock()):
-            return 200, duplicate
-        try:
-            status, text = dispatch()
-        except BaseException:
-            self._forget(keys)
-            raise
-        if status >= 500 or self._intake.failed:
-            self._forget(keys)
+            return 200, "duplicate delivery"
         return status, text
-
-    def _forget(self, keys: list[str]) -> None:
-        if self._intake.queued:  # its job is in the queue, whatever failed after that
-            return
-        try:
-            self.state.forget(keys)
-        except Exception:
-            log.exception("couldn't forget a delivery that failed: sending it again will be a duplicate")
 
     def _stale(self, *stamps) -> str | None:
         """Why an event's own timestamps make it unacceptable (too old, in the future, missing)."""
@@ -768,112 +769,241 @@ class Service:
             return "event timestamp is in the future"
         return None
 
-    def _dispatch(self, event: str, delivery: str, body: bytes) -> tuple[int, str]:
+    def _screen(self, event: str, body: bytes) -> tuple[int, str, list[dict]]:
+        """What the event itself says: (status, answer, what is left to do). A todo holds only what the intake
+        needs, not the payload: it is saved in the state file."""
         try:
             payload = json.loads(body)
         except ValueError:
-            return 400, "bad json"
+            return 400, "bad json", []
         if not isinstance(payload, dict) or \
                 (payload.get("repository") or {}).get("full_name", "").lower() != self.settings.repo.lower():
-            return 202, "not this service's repo"
+            return 202, "not this service's repo", []
         if event == "ping":
-            return 200, "pong"
+            return 200, "pong", []
         if event == "pull_request":
-            return self._on_pull_request(payload, delivery)
+            return self._screen_pull_request(payload)
         if event == "issue_comment":
-            return self._on_comment(payload, delivery)
-        return 202, f"ignored event {event}"
+            return self._screen_comment(payload)
+        return 202, f"ignored event {event}", []
 
-    def _on_pull_request(self, p: dict, delivery: str) -> tuple[int, str]:
+    def _screen_pull_request(self, p: dict) -> tuple[int, str, list[dict]]:
         pr, action = p["pull_request"], p.get("action")
         number, sha, author = pr["number"], pr["head"]["sha"], pr["user"]["login"]
         # Every action, close included: a replayed `closed` would release an open PR's locks.
         stale = self._stale(pr.get("updated_at"))
         if stale:
-            return 202, stale
+            return 202, stale, []
         # When this head arrived, for pinning comments to the head their author saw (#12).
         self.state.saw_head(number, sha, parse_time(pr["updated_at"]))
+        pusher = ""
         if action == "synchronize":  # whoever pushed: their approval of this PR won't count (#25)
-            self.state.saw_pusher(number, (p.get("sender") or {}).get("login") or "", self.clock())
+            pusher = (p.get("sender") or {}).get("login") or ""
+            self.state.saw_pusher(number, pusher, self.clock())
         if action == "closed":
-            return self._enqueue(Job("unlock", number, sha, author, delivery=delivery))
+            return 202, "", [{"do": "close", "pr": number, "sha": sha, "user": author}]
+        after = self._approvals_todo(number, sha, p.get("before")) if action == "synchronize" else []
         if action not in PLAN_ACTIONS:
-            return 202, f"ignored pull_request.{action}"
+            return 202, f"ignored pull_request.{action}", after
         if not self.switches()["autoplan"]:
-            return 202, "autoplan disabled"
+            return 202, "autoplan disabled", after
         if pr.get("draft"):
-            return 202, "draft: not planned"
+            return 202, "draft: not planned", after
         # A deleted fork has head.repo null: a fork all the same.
         if str((pr["head"].get("repo") or {}).get("full_name") or "").lower() != self.settings.repo.lower():
-            return 202, "fork PRs are not planned"
-        if not self.vcs.can_apply(author):
-            self._say_waiting(number, sha, author)
-            return 202, "waiting for /ferry plan"
-        # A push into a writer's PR by someone else (a bot or App with contents write, a user who lost
-        # access) is that pusher's code: the plan rule applies to them too.
-        pusher = (p.get("sender") or {}).get("login") or author
-        if action == "synchronize" and pusher != author and not self.vcs.can_apply(pusher):
-            self._say_waiting(number, sha, pusher, who="pushes from users")
-            return 202, "waiting for /ferry plan"
-        return self._enqueue(Job("plan", number, sha, author, delivery=delivery,
-                                 base=str((pr.get("base") or {}).get("ref") or "")))
+            return 202, "fork PRs are not planned", after
+        return 202, "", [{"do": "plan", "pr": number, "sha": sha, "author": author, "pusher": pusher,
+                          "base": str((pr.get("base") or {}).get("ref") or ""),
+                          "event_at": parse_time(pr["updated_at"])}, *after]
 
-    def _on_comment(self, p: dict, delivery: str) -> tuple[int, str]:
+    def _screen_comment(self, p: dict) -> tuple[int, str, list[dict]]:
         if p.get("action") != "created" or "pull_request" not in p.get("issue", {}):
-            return 202, "not a new PR comment"
-        user = p["comment"]["user"]["login"]
-        if user == self.vcs.bot_username():
-            return 202, "own comment"
-        body = p["comment"].get("body") or ""
-        parsed = classify_command(body)
-        if parsed is None:  # only comments starting with /ferry are ferry's business
-            return 202, "not a ferry command"
-        kind, m = parsed
-        stale = self._stale(p["comment"].get("created_at"), p["comment"].get("updated_at"))
+            return 202, "not a new PR comment", []
+        c = p["comment"]
+        return self._screen_command(p["issue"]["number"], c["user"]["login"], c.get("body"), c.get("id"),
+                                    (c.get("created_at"), c.get("updated_at")),
+                                    self._comment_key("comment", self.settings.repo.lower(), c.get("id")))
+
+    def _screen_command(self, number: int, user: str, text: str | None, cid, stamps: tuple, key: str,
+                        head: str | None = None) -> tuple[int, str, list[dict]]:
+        text = text or ""
+        if classify_command(text) is None:  # only comments starting with /ferry are ferry's business
+            return 202, "not a ferry command", []
+        stale = self._stale(*stamps)
         if stale:
-            return 202, stale
-        cid = p["comment"].get("id")
+            return 202, stale, []
         if not _valid_id(cid):
-            return 400, "comment id missing or malformed"
-        if kind == "run":
-            dispatch = lambda: self._on_command(p, m, delivery)  # noqa: E731
+            return 400, f"{'note' if self.vcs_kind == 'gitlab' else 'comment'} id missing or malformed", []
+        # A comment triggers at most one job, whatever delivery id or bytes it arrives with (#37): a replay
+        # re-encoded under a fresh delivery id gets past the delivery dedupe, not past `key`.
+        return 202, "", [{"do": "comment", "pr": number, "user": user, "line": next(line for line in text.splitlines() if line.strip()), "comment": cid,
+                          "said_at": parse_time(stamps[0]), "event_at": min(parse_time(s) for s in stamps),
+                          "head": head, "key": key}]
+
+    # ---- intake (its own thread: here the code host is asked) -------------------------------------
+
+    def _act(self, do: dict) -> tuple[int, str]:
+        """Deal with one saved event: (status, what became of it). 5xx: not now, its row stays."""
+        item = self._intake.item
+        if item.again and do.get("check_failure_reply"):
+            # A failed POST may have reached the forge. Decide the event again only if it didn't.
+            if self._is_on(do["pr"], do["say"], do["at"]):
+                return 202, "failure already reported"
+            clean = {k: v for k, v in do.items() if k not in ("say", "check_failure_reply")}
+            self.state.intake_set(item.id, clean)
+            do.pop("say")
+            do.pop("check_failure_reply")
+        if item.again and do.get("say"):  # decided before the restart: only the reply may be missing
+            self._reply(do["pr"], do["say"])
+            return 202, "reply repeated"
+        if do["do"] == "close":
+            if item.restored:
+                # It waited behind an older event on the same change. Still treat it as a
+                # recovered close: the worker must recheck the change and old executor runs.
+                with self._enqueue_mutex:
+                    if self.stopping.is_set():
+                        return 503, STOPPING
+                    try:
+                        job_id = self._save_close(item.id, do)
+                        self._restore_unlock(job_id, do["pr"], do["sha"][:12], do["user"])
+                    except Exception:
+                        log.exception("couldn't restore the unlock of closed #%s", do["pr"])
+                        return 503, "unlock not restored"
+                return 202, "unlock restored"
+            return self._enqueue(Job("unlock", do["pr"], do["sha"], do["user"], delivery=do["delivery"]))
+        if do["do"] == "approvals":
+            return self._say_stale_approvals(do["pr"], do["sha"], do.get("before"))
+        if self._expire_intake(item):
+            return 202, "too late to run"
+        return self._on_change(do) if do["do"] == "plan" else self._on_command(do)
+
+    def _expire_intake(self, item) -> bool:
+        do = item.row
+        if do["do"] not in ("plan", "comment"):
+            return False
+        minutes = (self.clock() - do.get("event_at", do["at"])) / 60
+        if minutes <= self.settings.max_event_age_minutes:
+            return False
+        do["expired"] = True
+        what, how = (("The command above didn't run", "Comment it again") if do["do"] == "comment" else
+                     (f"The automatic plan of `{do['sha'][:12]}` didn't run", "Comment `/ferry plan`"))
+        self._reply(do["pr"], f"{what}: the event was {minutes:.0f} minutes old. {how} to run it.\n\n"
+                    f"<!-- ferry-intake:{item.id}:{do['at']} -->")
+        return True
+
+    @staticmethod
+    def _sure(lookup, *args):
+        """An access check. Whatever goes wrong with it, nobody has access."""
+        try:
+            return lookup(*args)
+        except Exception as e:
+            raise AccessUnavailable from e
+
+    def _who(self, do: dict) -> tuple[str, str, str]:
+        """(author, head, base branch) of the change to plan automatically."""
+        return do["author"], do["sha"], do["base"]
+
+    def _on_change(self, do: dict) -> tuple[int, str]:
+        number = do["pr"]
+        author, sha, base = self._sure(self._who, do)
+        # A push into a writer's change by someone else (a bot or App with contents write, a user who lost
+        # access) is that pusher's code: the plan rule applies to them too.
+        for user, who in ((author, "authors"), (do["pusher"], "pushes from users")):
+            if user and (user != author or who == "authors") and not self._sure(self.vcs.can_apply, user):
+                self._say_waiting(number, sha, user, who=who)
+                return 202, "waiting for /ferry plan"
+        return self._enqueue(Job("plan", number, sha, author, delivery=do["delivery"], base=base))
+
+    def _on_command(self, do: dict) -> tuple[int, str]:
+        number, user = do["pr"], do["user"]
+        kind, m = classify_command(do["line"])
+        if user == self._sure(self.vcs.bot_username):
+            return 202, "own comment"
+        if kind in ("help", "bad"):
+            return self._help(number, do["line"] if kind == "bad" else None)
+        # Before a job exists: a refused request never costs a checkout or a credential (the engine checks
+        # again, along with every other apply gate). An unlock frees a lock other changes wait on.
+        action = command_groups(m)[0] if kind == "run" else kind
+        if not self._sure(self.vcs.can_apply, user):
+            self._say_refused(number, f"`/ferry {action}` needs {self.access} to this {self.place}; "
+                                      f"@{user} doesn't have it.")
+            return 202, f"{action} refused: no {self.access}"
+        if kind == "release":
+            return self._release_inventory(number, user, m)
+        if kind == "unlock":
+            return self._queue_unlock(number, user, m, do["delivery"], do["comment"])
+        return self._run_command(do, m)
+
+    place = "repo"
+
+    def _reply(self, number: int, text: str) -> None:
+        """Answer the event at hand, once: what was decided is saved before it is said."""
+        if not self.inbox.said(text):
+            self.vcs.post_note(number, text)
+
+    def _is_on(self, number: int, text: str, since: float) -> bool:
+        """Whether ferry has said this on the change since then."""
+        bot = self.vcs.bot_username()
+        return any(n.author == bot and n.body.strip() == text.strip()
+                   and (parse_time(n.created_at) or since) >= since - 60 for n in self.vcs.list_notes(number))
+
+    def _say_failed(self, do: dict, access: bool) -> Exception | None:
+        """After the answer a comment is all that's left. The error if it can't be posted."""
+        host = "GitLab" if self.vcs_kind == "gitlab" else "GitHub"
+        if do["do"] in ("approvals", "close"):
+            return None
+        if do["do"] == "plan":  # nobody commented: say what is missing, and how to get it
+            why = f"{host} didn't confirm who may run it" if access else f"{host} couldn't be asked about the change"
+            text = (f"ferry didn't start the automatic plan{' of `' + do['sha'][:12] + '`' if do['sha'] else ''}: {why}. "
+                    "Comment `/ferry plan` to plan it.")
+        elif access:
+            text = "ferry refused: access check timed out or unavailable. Nothing queued; comment again later."
         else:
-            dispatch = lambda: self._on_other_command(  # noqa: E731
-                p["issue"]["number"], user, kind, m, body.strip().splitlines()[0], delivery, comment_id=cid)
-        return self._once(self._comment_key("comment", self.settings.repo.lower(), cid), dispatch)
+            text = "ferry could not confirm the request. Check job history before retrying."
+        item = self._intake.item
+        do["check_failure_reply"] = True
+        text += f"\n\n<!-- ferry-intake:{item.id}:{do['at']} -->"
+        try:
+            self._reply(do["pr"], text)
+        except Exception as e:
+            log.warning("couldn't tell #%s that its request didn't run (%s)", do["pr"], type(e).__name__)
+            if passing(e):
+                return e  # look for the saved reply on the next try, before doing anything else
+            do.pop("check_failure_reply", None)
+            do.pop("say", None)
+            try:
+                self.state.intake_set(self._intake.item.id, do)
+            except Exception:
+                log.exception("couldn't take back an unsaid reply to #%s", do["pr"])
+            return e
+        return None
 
     def _say_refused(self, number: int, text: str) -> None:
         """Why ferry doesn't do what a comment asks. That is decided, whether or not the reply gets out (#195):
         if the same event came in again it could be decided otherwise, and an old apply would run."""
         try:
-            self.vcs.post_note(number, text)
+            self._reply(number, text)
         except Exception as e:
+            item = getattr(self._intake, "item", None)
+            if item and item.background and passing(e):
+                raise  # the saved refusal still needs to be delivered
             log.warning("couldn't tell #%s why its comment isn't acted on (%s): %s", number, type(e).__name__, text)
 
     # ---- /ferry unlock, /ferry help, and commands that don't parse (#30) -------------------------
 
     HELP_INTERVAL = 600  # at most one help reply per PR per 10 minutes: it can't make ferry spam
 
-    def _on_other_command(self, number: int, user: str, kind: str, m, first_line: str,
-                          delivery: str, comment_id: int = 0) -> tuple[int, str]:
-        if kind == "release":
-            return self._release_inventory(number, user, m)
-        if kind in ("help", "bad"):
-            now = self.clock()
-            key = f"help:{self.settings.repo.lower()}:{number}:{int(now // self.HELP_INTERVAL)}"
-            if not self.state.first_sight([key], now):
-                return 202, "help already posted recently"
-            try:
-                self.vcs.post_note(number, render.help_comment(first_line if kind == "bad" else None))
-            except BaseException:
-                self._forget([key])
-                raise
-            return 202, "help posted" if kind == "help" else "not understood: help posted"
-        # unlock: frees a lock other changes wait on, so it needs write access like plan and apply.
-        if not self.vcs.can_apply(user):
-            self._say_refused(number, f"`/ferry unlock` needs {self.access}; @{user} doesn't have it.")
-            return 202, f"unlock refused: no {self.access}"
-        return self._queue_unlock(number, user, m, delivery, comment_id)
+    def _help(self, number: int, bad_line: str | None) -> tuple[int, str]:
+        now = self.clock()
+        key = f"help:{self.settings.repo.lower()}:{number}:{int(now // self.HELP_INTERVAL)}"
+        if not self.state.first_sight([key], now) and not self._intake.item.again:
+            return 202, "help already posted recently"
+        try:
+            self._reply(number, render.help_comment(bad_line))
+        except BaseException:
+            self.state.forget([key])
+            raise
+        return 202, "help posted" if bad_line is None else "not understood: help posted"
 
     def _release_inventory(self, number, user, match):
         from .runs import clean_text
@@ -885,9 +1015,12 @@ class Service:
         if unverified:
             reason = reason[len("--unverified"):].strip()
         why = None
-        released = []
+        item = self._intake.item  # a try that was cut off after the release: the audit has it, say so
+        released = [r for r in self.state.block_audit() if item.again and r["at"] >= item.row["at"]
+                    and (r["inventory"], r["who"], r["reason"]) == (inventory, user, reason)]
+        done = bool(released)
         cr = self.vcs.get_change_request(number)
-        cfg = self._default_config()
+        cfg = self._default_config("intake")
         if not cr.open:
             why = "the change must be open"
         elif not reason:
@@ -907,12 +1040,14 @@ class Service:
                 why = "unknown inventory"
         with self.inventory_blocks.mutex:
             self.inventory_blocks.recover()
-            rows = [r for r in self.state.blocks() if r["inventory"] == inventory]
-            if why is None:
+            rows = released if done else [r for r in self.state.blocks() if r["inventory"] == inventory]
+            if done:
+                why = None
+            elif why is None:
                 rows, why = self.inventory_blocks.select_release(inventory, code)
-            if why is None:
+            if why is None and not done:
                 why = self.inventory_blocks.release_refusal(rows, unverified=unverified)
-            if why is None:
+            if why is None and not done:
                 for row in rows:
                     released.append(self.inventory_blocks.release(row, user, reason, verified=not unverified))
         certificate = self.inventory_blocks.certificate_note(rows)
@@ -927,7 +1062,7 @@ class Service:
             text += f" Note: {certificate}."
         if self.audit is not None and released:
             text += " Audit: " + ", ".join(f"[run]({self.audit.url(r['audit_id'])})" for r in released) + "."
-        self.vcs.post_note(number, Redactor(values=list(self.startup_secret_values)).text(text))
+        self._reply(number, Redactor(values=list(self.startup_secret_values)).text(text))
         return 202, "inventory block released" if why is None else "release refused"
 
     def _queue_unlock(self, number, user, m, delivery, comment_id):
@@ -937,8 +1072,9 @@ class Service:
         return self._enqueue(Job("unlock", number, cr.head_sha, user, m.group(1), delivery, pinned=True,
                                  comment_id=comment_id))
 
-    def _on_command(self, p: dict, m, delivery: str) -> tuple[int, str]:
-        number = p["issue"]["number"]
+    def _run_command(self, do: dict, m) -> tuple[int, str]:
+        """`/ferry plan` or `/ferry apply` from someone who may."""
+        number = do["pr"]
         action, inventory, named, limit = command_groups(m)
         opts = command_options(m)
         tags, skip_tags = opts.get("tags"), opts.get("skip-tags")
@@ -949,18 +1085,12 @@ class Service:
         playbook = opts.get("playbook")
         bad_playbook = self._playbook_refusal(action, playbook)
         if bad_playbook:
-            self.vcs.post_note(number, bad_playbook)
+            self._say_refused(number, bad_playbook)
             return 202, f"{action} refused: bad --playbook"
-        user = p["comment"]["user"]["login"]
         bad_limit = self._limit_refusal(action, limit)
-        if bad_limit:  # before anything else: costs nothing, and says why
+        if bad_limit:
             self._say_refused(number, bad_limit)
             return 202, f"{action} refused: bad --limit"
-        # Both commands need write access, checked here: a refused request never costs a checkout or
-        # a credential (the engine checks again, along with every other apply gate).
-        if not self.vcs.can_apply(user):
-            self._say_refused(number, f"`/ferry {action}` needs write access to this repo; @{user} doesn't have it.")
-            return 202, f"{action} refused: no write access"
         off = self._disabled(action)
         if off:
             self._say_refused(number, f"`/ferry {action}` didn't run: {off}.")
@@ -968,12 +1098,11 @@ class Service:
         cr = self.vcs.get_change_request(number)
         if not self._open_or_say(cr, action):
             return 202, f"{action} refused: {self.noun} is {cr.state}"
-        sha = self._pin_head(cr, action, parse_time(p["comment"]["created_at"]), named)
+        sha = self._pin_head(cr, action, do["said_at"], named, do["head"])
         if sha is None:
             return 202, f"{action} refused: the head isn't the one commented on"
-        return self._enqueue(Job(action, number, sha, user, inventory, delivery, pinned=True,
-                                 comment_id=p["comment"]["id"], limit=limit, tags=tags, skip_tags=skip_tags,
-                                 playbook=playbook),
+        return self._enqueue(Job(action, number, sha, do["user"], inventory, do["delivery"], pinned=True,
+                                 comment_id=do["comment"], limit=limit, tags=tags, skip_tags=skip_tags, playbook=playbook),
                              change_url=cr.web_url)
 
     def _tags_refusal(self, action, tags, skip_tags):
@@ -1018,11 +1147,6 @@ class Service:
     @staticmethod
     def _comment_key(kind: str, where, cid: int) -> str:
         return f"{kind}:{where}:{cid}"
-
-    def _once(self, key: str, dispatch) -> tuple[int, str]:
-        """A comment triggers at most one job, whatever delivery id or bytes it arrives with (#37): a
-        replay re-encoded under a fresh delivery id gets past the delivery dedupe, not this one."""
-        return self._sighted([key], "duplicate comment", dispatch)
 
     def _open_or_say(self, cr, action: str) -> bool:
         """Commands run on open PRs only (as Atlantis): a closed one never sends another close event,
@@ -1114,6 +1238,9 @@ class Service:
         with self._enqueue_mutex:  # the only producer section: a job and its ack go in in the same order
             if self.stopping.is_set():
                 return 503, STOPPING
+            item = getattr(self._intake, "item", None)
+            if item and self._expire_intake(item):
+                return 202, "too late to run"  # access/metadata checks may have used the remaining time
             covering = self._covering(job)
             if covering and self._share(job, covering, change_url):
                 return 202, "plan already queued or running"
@@ -1123,18 +1250,21 @@ class Service:
             self._seq += 1
             job.seq = self._seq
             job.received_ns = getattr(self._intake, "t", None) or 0
+            job.intake = item.id if item else 0
+            busy = bool(self._pending)
             job.queued_ns = tracing.now_ns()
             if self._acked(job):
                 self._open_ack(job)
             elif job.action == "unlock":
                 self._open_unlock(job)
+            if job.ack and busy:  # before the worker can say "running"; with nothing ahead that comes at once
+                self._queued_statuses(job)
             job.queued_at = self.clock()
             self._pending[job.seq] = job
+            if item:
+                item.queued = True
             self.jobs.put_nowait(job)  # not full, and only this section puts
-            self._intake.queued = True
         self.metrics.inc("ferry_jobs_queued_total", action=job.action)
-        if job.ack:
-            self._queued_statuses(job)
         if job.comment_id:
             try:
                 self.vcs.react(job.pr, job.comment_id, "eyes")
@@ -1191,7 +1321,8 @@ class Service:
         """A row in the job history and the ack comment. Neither may stop the job: without an ack,
         its results are new comments, as before #89."""
         try:
-            job.id = self.state.open_job(self._open_row(job))
+            job.id = self.state.open_job(self._open_row(job), job.intake)
+            job.intake = 0
         except Exception:
             log.exception("couldn't record queued job %s for #%s", job.action, job.pr)
         self._open_page(job)
@@ -1218,7 +1349,8 @@ class Service:
         try:
             job.id = self.state.open_job({"action": "unlock", "pr": job.pr, "sha": job.sha[:12] or None,
                                           "user": job.user or None, "reason": CLOSED, "started": self.clock(),
-                                          "trigger": "webhook"})
+                                          "trigger": "webhook"}, job.intake)
+            job.intake = 0
         except Exception:
             log.exception("couldn't save the unlock of closed #%s: a stop before it runs keeps its locks", job.pr)
 
@@ -1226,19 +1358,34 @@ class Service:
         """At startup: the unlocks after a close or merge that the last run of the service didn't get to."""
         self._left_unread = False
         try:
-            with self._enqueue_mutex:
+            with self._enqueue_mutex, self.inbox.lock:
+                seen = set()
+                for row_id, do in self.state.intake_rows():
+                    if "drop_forget" in do:
+                        continue
+                    number = do.get("pr")
+                    if number not in seen and do.get("do") == "close" and not self.inbox.took(row_id):
+                        self._save_close(row_id, do)
+                    seen.add(number)
                 mine = {j.id for j in [*self._pending.values(), *self._left]} | set(self._unclosed)
                 for row in self.state.unfinished_jobs():
-                    if row["reason"] != CLOSED or row["id"] in mine:
-                        continue
-                    self._seq += 1
-                    job = Job("unlock", int(row["pr"]), str(row["sha"] or ""), row["user"] or "", id=row["id"],
-                              seq=self._seq, queued_at=self.clock(), restored=True)
-                    self._pending[job.seq] = job
-                    self._left.append(job)
+                    if row["reason"] == CLOSED and row["id"] not in mine:
+                        self._restore_unlock(row["id"], row["pr"], row["sha"], row["user"])
         except Exception:
             log.exception("couldn't read the unlocks left by the last run: trying again later")
             self._left_unread, self._left_at = True, self.clock() + self.LEFT_SECONDS
+
+    def _save_close(self, row_id: int, do: dict) -> int:
+        return self.state.open_job({"action": "unlock", "pr": do["pr"], "sha": do["sha"][:12] or None,
+                                    "user": do["user"] or None, "reason": CLOSED, "started": do["at"],
+                                    "trigger": "webhook"}, row_id)
+
+    def _restore_unlock(self, job_id, pr, sha, user) -> None:
+        self._seq += 1
+        job = Job("unlock", int(pr), str(sha or ""), user or "", id=job_id,
+                  seq=self._seq, queued_at=self.clock(), restored=True)
+        self._pending[job.seq] = job
+        self._left.append(job)
 
     LEFT_SECONDS = 60.0
 
@@ -1257,7 +1404,9 @@ class Service:
                          "restart may still be going", len(self._left))
             self._left_waits = bool(self._left)
             return
-        left, self._left = self._left, []
+        with self._enqueue_mutex:
+            left, self._left = self._left, []
+        retry = []
         while left and not self.stopping.is_set():
             job = left.pop(0)
             try:
@@ -1268,14 +1417,15 @@ class Service:
                 else:
                     log.warning("#%s was closed before the restart, but can't be read now (%s): its locks stay, "
                                 "trying again later", job.pr, type(e).__name__)
-                    self._left.append(job)
+                    retry.append(job)
                     if getattr(e, "status", None) is None:
                         break  # no answer at all: don't wait for each of the others too
                     continue
             with self._enqueue_mutex:
                 self._active = job
             self.run_job(job)
-        self._left += left
+        with self._enqueue_mutex:
+            self._left[:0] = retry + left
         self._left_at = self.clock() + self.LEFT_SECONDS
 
     def _queued_statuses(self, job: Job) -> None:
@@ -1463,7 +1613,8 @@ class Service:
         over a run, so a plan or an apply doesn't start (#197). An unlock does: it runs nothing against hosts."""
         try:
             if not job.id:  # its row couldn't be written when it was queued
-                job.id = self.state.open_job(self._open_row(job))
+                job.id = self.state.open_job(self._open_row(job), job.intake)
+                job.intake = 0
             self.state.update_job(job.id, {"result": "running", "ack": job.ack or None,
                                            "apply_tracked": job.action == "apply"})
             job.saved = True
@@ -1759,10 +1910,11 @@ class Service:
                 return "ok" if m.get("clean" if job.action == "plan" else "ok", job.action == "unlock") else "failed"
         return None
 
-    def _default_config(self):
-        """The default branch's ferry.yaml, or None if it can't be had now."""
+    def _default_config(self, into: str = "main"):
+        """The default branch's ferry.yaml, or None if it can't be had now. The worker's checkout is `main`:
+        any other thread names its own."""
         try:
-            main_dir, _ = self.workspace.main(self.settings.default_branch)
+            main_dir, _ = self.workspace.main(self.settings.default_branch, **({} if into == "main" else {"into": into}))
             return config_mod.load(main_dir / "ferry.yaml")
         except Exception as e:
             log.warning("couldn't load ferry.yaml to close the jobs of the last run (%s)", type(e).__name__)
@@ -1868,7 +2020,7 @@ class Service:
             self._say_once(job.pr, body, notes)
         except Exception as e:
             log.warning("couldn't tell #%s that job %s stopped (%s)", job.pr, job.id, type(e).__name__)
-            if not 400 <= (getattr(e, "status", None) or 0) < 500 or e.status in (408, 429):
+            if passing(e) or not 400 <= (getattr(e, "status", None) or 0) < 500:
                 raise  # not an answer to this comment: the row stays open, and it is said later
         self._page(job, "restarted", note)
 
@@ -1906,6 +2058,8 @@ class Service:
                     self._post_status(job.sha, job.action, inv, "canceled", "ferry stopped before this ran", job)
             with self._enqueue_mutex:
                 self._pending.pop(job.seq, None)
+            if told and job.intake:  # it has no row, and was told to comment again
+                self.inbox.spend(job)
             if job.id and told:
                 try:
                     self.state.update_job(job.id, {"result": "error"})
@@ -1920,6 +2074,56 @@ class Service:
             f"ferry doesn't plan automatically for {who} without {self.access} (@{author}): a plan runs "
             f"this {self.noun}'s playbooks against the hosts. Someone with {self.access} can comment "
             f"`/ferry plan` after reading it (`/ferry plan --sha {sha[:12]}` pins this commit).\n\n{marker}"))
+
+    # ---- approvals a push left behind (#87) --------------------------------------------------------
+
+    def _approvals_todo(self, number: int, sha: str, before: str | None = None) -> list[dict]:
+        if not self.settings.stale_approval_note or "apply" not in self.settings.allow_commands or not sha:
+            return []
+        return [{"do": "approvals", "pr": number, "sha": sha, **({"before": before} if before else {})}]
+
+    def _say_stale_approvals(self, number: int, sha: str, before: str | None = None) -> tuple[int, str]:
+        """After a push to `sha`: tell whoever approved an older commit, by name and once per head. Only words:
+        what counts is decided at apply time, as ever. Best effort: nothing waits for it."""
+        try:
+            return 202, self._tell_approvers(number, sha, before)
+        except Exception as e:
+            log.warning("couldn't tell #%s about approvals of older commits (%s)", number, type(e).__name__)
+            return 202, "approvals unreadable"
+
+    def _tell_approvers(self, number: int, sha: str, before: str | None = None) -> str:
+        stale = self.vcs.stale_approvers(number, sha)
+        if not stale:  # as after most pushes: that was one call
+            return "no older approval"
+        cr = self.vcs.get_change_request(number)
+        # The API might be ahead, not behind. Only the head this GitHub push replaced
+        # is evidence that a different API head is still catching up.
+        newest = cr.head_sha == sha or (self.vcs_kind == "github" and before and cr.head_sha == before)
+        if not cr.open or not newest:  # the next push has its own event
+            return "head moved on"
+        cfg = self._default_config("intake")
+        if cfg is not None:
+            rules = [cfg.apply_for(i.name) for i in cfg.inventories]
+            if cr.target_branch not in (self.settings.default_branch, *cfg.base_branches) or \
+                    not any(r.min_approvals for r in rules):
+                return "no approval needed"
+            if rules and all(r.keep_approval_on_same_diff for r in rules):
+                stale = self.vcs.stale_approvers(number, sha, same_diff=True)
+        own = {self.vcs.bot_username().lower()}
+        if cfg is None or not any(r.allow_author_approval for r in rules):  # theirs wouldn't count again either
+            own |= {cr.author.lower(), *(p.lower() for p in self.state.pushers(number))}
+        names = [u for u in stale if u.lower() not in own and self.vcs.can_apply(u)]
+        marker = f"{STALE_MARKER} {sha} -->"
+        if not names:
+            return "no older approval"
+        if any(marker in n.body for n in self.vcs.list_notes(number) if n.author == self.vcs.bot_username()):
+            return "already told"
+        who = ", ".join(f"@{render.inline(u)}" for u in names)
+        self.vcs.post_note(number, (
+            f"{who}: your approval is for an older commit. A push made `{sha[:12]}` the head of this {self.noun}, and "
+            f"ferry counts only approvals of the head. Read the new commits, then approve again to allow "
+            f"`/ferry apply`.\n\n{marker}"))
+        return "told"
 
     # ---- worker (slow path: one job at a time) --------------------------------------------------
 
@@ -2064,9 +2268,12 @@ class Service:
                 self._unclosed[job.id] = {**row, "ack": job.ack or None}
                 self._close_rows()
             else:
-                self.state.record_job(row)
+                self.state.record_job(row, job.intake)
+                job.intake = 0
         except Exception:  # bookkeeping never fails a job
             log.exception("couldn't record job %s for #%s", job.action, job.pr)
+        if job.intake and result.get("result"):  # it ended, and must not come again after a restart
+            self.inbox.spend(job)
         return result
 
     def _close_rows(self) -> None:
@@ -2231,6 +2438,8 @@ class Service:
             invs = [job.inventory] if job.inventory else [i.name for i in cfg.inventories]
             outcomes: dict = {}
             resolved: dict = {}
+            files: list | None = None  # the change's, read once per plan
+            unreached: set = set()  # inventories this plan reaches no host in
             selections: dict = {}
             planned: dict = {}
             fresh_locks: set = set()
@@ -2334,6 +2543,7 @@ class Service:
                         reaches, resolved[inv] = pre.reaches_hosts(job.pr, inv, files, job.playbook)
                         reach_span.set_attribute("ferry.reach.hosts", bool(reaches))
                     if not reaches:
+                        unreached.add(inv)
                         continue
                     prior = self.locks.get(inv)
                     if prior is None or prior.holder != job.pr:
@@ -2354,7 +2564,8 @@ class Service:
                         if job.action == "plan":
                             out = eng.plan(job.pr, job.sha, job.user, inv, limit=job.limit,
                                            tags=job.tags, skip_tags=job.skip_tags, resolved=resolved.get(inv),
-                                           playbook=job.playbook)
+                                           playbook=job.playbook, files=files,
+                                           unreached=cr if inv in unreached else None)
                             if out.run is None and not out.ok and not out.extra and inv in fresh_locks:
                                 # Refused before it ran (policy, limit, ...): there is no plan to apply,
                                 # so the lock this plan took must not hold the inventory (#154 spike).
@@ -2532,7 +2743,7 @@ class Service:
                     if job.action == "plan":
                         out = eng.plan(job.pr, job.sha, job.user, inv, limit=job.limit,
                                        tags=job.tags, skip_tags=job.skip_tags,
-                                       resolved=resolved.get((inv, name)), playbook=name)
+                                       resolved=resolved.get((inv, name)), playbook=name, files=files)
                         self._status(job.sha, "plan", f"{inv}/{name}", "success" if out.ok else "failure",
                                      "plan is clean" if out.ok else "plan failed or refused")
                     else:
@@ -3290,7 +3501,7 @@ def make_handler(service: Service, max_body: int | None = None):
                 last = {k: service.last_job[k] for k in ("job", "pr", "ok", "seconds") if k in service.last_job}
                 sw = service.switches()
                 self._send(200, json.dumps({"ok": True, "standby": service.standby,
-                                            "queued": None if service.standby else service.jobs.qsize(), "last_job": last,
+                                            "queued": None if service.standby else service.queued(), "last_job": last,
                                             "switches": {k: sw[k] for k in ("plan", "apply", "autoplan")}}))
             elif path == "/metrics":
                 self._send(200, service.render_metrics().rstrip("\n"), "text/plain; version=0.0.4; charset=utf-8")
@@ -3337,19 +3548,11 @@ def make_handler(service: Service, max_body: int | None = None):
             if is_run:
                 status, data = service.runs.request(self.path, self.headers, body)
                 return self._send(status, json.dumps(data), "application/json")
-            answered = False
-
-            def respond(status, text):
-                nonlocal answered
-                answered = True
-                try:
-                    self._send(status, text)
-                except OSError:
-                    log.info("webhook client disconnected")
-
-            result = service.receive(self.headers, body, respond)
-            if not answered:
-                respond(*result)
+            status, text = service.receive(self.headers, body, background=True)
+            try:
+                self._send(status, text)
+            except OSError:
+                log.info("webhook client disconnected")
 
         def log_message(self, fmt, *args):
             log.info("%s %s", self.address_string(), fmt % args)
@@ -3477,6 +3680,7 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
         if webhook:
             service.recover_unlocks()  # before the worker: closed changes whose locks it left (#196)
             service.recover_acks()  # and jobs the last run left queued or running (#89)
+            service.inbox.recover()  # and webhooks it answered, but didn't get to (#93)
         if service.live is not None:
             service.live.recover()  # live pages the last run left open (#156)
 
@@ -3594,6 +3798,7 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
             thread.join()
         for server in servers:
             server.finish_requests(STOP_REQUEST_SECONDS)
+        service.inbox.join()  # what it didn't get to is saved for the next start
         if service.audit is not None:
             service.audit.store.close()
         service.state.release_claim()

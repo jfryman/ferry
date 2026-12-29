@@ -110,6 +110,7 @@ If the service is restarted during a drift run, the `drift` holder stays in the 
 
 - the locks,
 - seen webhook deliveries (7 days),
+- webhooks that ferry answered and has not handled yet (the fields it needs, and a command's first line),
 - when each change head arrived,
 - the job history,
 - operator run leases.
@@ -152,7 +153,7 @@ gauges are omitted: this instance cannot read the owner's database or claim it i
 | `ferry_webhook_rejected_total` | counter | `reason` |
 | `ferry_last_job_timestamp_seconds` | gauge | `action` |
 | `ferry_standby` | gauge | 1 while waiting for ownership/recovery; otherwise 0 |
-| `ferry_queue_depth` | gauge | |
+| `ferry_queue_depth` | gauge | (waiting jobs, and answered webhooks that may become one) |
 | `ferry_locks_held` | gauge | |
 | `ferry_deferred_hosts_pending` | gauge | (hosts an apply skipped because a guard deferred them, not caught up yet) |
 | `ferry_deferred_hosts_overdue` | gauge | (of those, pending longer than `FERRY_CATCHUP_OVERDUE_HOURS`; alert on `> 0`) |
@@ -171,8 +172,8 @@ Job results:
 | `error` | ferry could not finish. The service log says why. For a CLI run: the lease expired. |
 
 Webhook reject reasons: `bad_auth`, `duplicate`, `stale`, `future`, `undated`, `bad_json`,
-`foreign_repo`, `no_access`, `access_unavailable` (GitLab: the access check timed out or
-failed), `intake_failed` (GitLab: ferry answered, then couldn't queue the job), `head_moved`,
+`foreign_repo`, `no_access`, `access_unavailable` (the access check failed after ferry
+had answered), `intake_failed` (something else failed after the answer, and no job was queued), `head_moved`,
 `disabled`, `stopping`, `standby`, `queue_full`, `too_large`, `bad_request`.
 
 Every label value comes from a fixed set. Usernames, commits, branches, error text, URLs and
@@ -208,7 +209,7 @@ action, repository, change number, head commit, inventory, trigger and result. U
 
 | Span | What it times |
 |---|---|
-| `ferry.intake` | Webhook arrival to queued: signature, dedupe, decision, the ack comment |
+| `ferry.intake` | Webhook arrival to queued: signature, dedupe, answer, the wait for earlier events, decision, the ack comment |
 | `ferry.queue_wait` | Queued to picked up by the worker |
 | `ferry.ack` | Editing the queued comment to "running", and replacing it with the result |
 | `ferry.change_lookup` | Reading the change from the code host (open? head moved?) |

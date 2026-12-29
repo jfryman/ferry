@@ -16,6 +16,7 @@ from typing import Callable
 
 from . import github_protection as protection
 from .base import ChangeRequest, Note
+from .retry import rate_limited, unpack
 
 API = "https://api.github.com"
 
@@ -37,21 +38,37 @@ PERMISSION_FOR = {
 # Collaborator roles that may trigger applies (GitLab's Developer+).
 APPLY_ROLES = {"admin", "maintain", "write"}
 
-Transport = Callable[[str, str, dict, bytes | None], tuple[int, bytes]]
+Transport = Callable[[str, str, dict, bytes | None], tuple[int, bytes] | tuple[int, bytes, dict]]
 Token = str | Callable[[], str]
 
 
 class GitHubError(RuntimeError):
-    def __init__(self, status: int, method: str, path: str, body: str):
+    def __init__(self, status: int, method: str, path: str, body: str, headers: dict | None = None):
         super().__init__(f"GitHub {method} {path} -> {status}: {body[:300]}")
         self.status = status
+        self.headers = headers or {}
         self.body = body
+        self.rate_limited = status == 403 and (
+            self.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in self.headers
+            or rate_limit_message(body))
+
+
+
+def rate_limit_message(message: str) -> bool:
+    message = message.lower()
+    return any(sign in message for sign in ("rate limit exceeded", "exceeded a secondary rate limit",
+                                            "exceeded your rate limit", "rate limit was exceeded",
+                                            "submitted too quickly"))
 
 
 class GraphQLError(RuntimeError):
-    def __init__(self, errors: list[dict]):
+    def __init__(self, errors: list[dict], headers: dict | None = None):
         super().__init__("GitHub GraphQL: " + "; ".join(str(e.get("message", e))[:200] for e in errors[:3]))
         self.errors = errors
+        self.headers = headers or {}
+        self.rate_limited = self.headers.get("x-ratelimit-remaining") == "0" or any(
+            (e.get("type") or (e.get("extensions") or {}).get("type")) == "RATE_LIMITED"
+            or rate_limit_message(str(e.get("message", ""))) for e in errors)
 
     @property
     def forbidden(self) -> bool:
@@ -63,13 +80,13 @@ class GraphQLError(RuntimeError):
         return [str(p) for e in self.errors for p in (e.get("path") or [])]
 
 
-def urllib_transport(method: str, url: str, headers: dict, body: bytes | None) -> tuple[int, bytes]:
+def urllib_transport(method: str, url: str, headers: dict, body: bytes | None) -> tuple[int, bytes, dict]:
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return resp.status, resp.read()
+            return resp.status, resp.read(), dict(resp.headers)
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        return e.code, e.read(), dict(e.headers)
 
 
 class GitHubClient:
@@ -96,10 +113,13 @@ class GitHubClient:
         if data is not None:
             body = json.dumps(data).encode()
             headers["Content-Type"] = "application/json"
-        status, raw = self._transport(method, url, headers, body)
+        status, raw, response_headers = unpack(self._transport(method, url, headers, body))
         if status >= 400:
-            raise GitHubError(status, method, path, raw.decode(errors="replace"))
-        return json.loads(raw) if raw else None
+            raise GitHubError(status, method, path, raw.decode(errors="replace"), response_headers)
+        out = json.loads(raw) if raw else None
+        if path == "/graphql" and out and out.get("errors"):
+            raise GraphQLError(out["errors"], response_headers)
+        return out
 
     def graphql_url(self) -> str:
         # GitHub Enterprise Server: REST at /api/v3, GraphQL at /api/graphql.
@@ -230,7 +250,7 @@ class GitHubBackend:
                                        {"owner": self._owner, "name": self._name, "number": cr.id})
         except GraphQLError as e:
             what = "checks" if any(p in ("statusCheckRollup", "contexts", "checkSuite") for p in e.paths) else "graphql"
-            if e.forbidden:
+            if e.forbidden and not rate_limited(e):
                 return [f"ferry can't read the PR's review/check state on GitHub: the App needs "
                         f"**{PERMISSION_FOR[what]}**"]
             return [f"ferry can't read the PR's review/check state on GitHub ({e}); refusing rather than guessing"]
@@ -245,7 +265,7 @@ class GitHubBackend:
 
     @staticmethod
     def _unreadable(what: str, e: GitHubError) -> str:
-        if e.status in (401, 403) or (e.status == 404 and what == "protection"):
+        if not rate_limited(e) and (e.status in (401, 403) or (e.status == 404 and what == "protection")):
             return (f"ferry can't read the target branch's {'rulesets' if what == 'rules' else 'protection rules'} "
                     f"(HTTP {e.status}): the App needs **{PERMISSION_FOR[what]}**; refusing until it can")
         return f"ferry can't read GitHub's merge rules (HTTP {e.status}); refusing rather than guessing"
@@ -317,15 +337,24 @@ class GitHubBackend:
         commit doesn't count: the change it approved isn't the one being applied.
         """
         head = self._pr(cr_id)["head"]["sha"]
+        return sorted(u for u, commit in self._approvals(cr_id).items() if commit == head)
+
+    def _approvals(self, cr_id: int) -> dict[str, str | None]:
+        """{user: the commit they approved} of everyone whose latest decisive review approves."""
         latest: dict[str, dict] = {}
         for rv in self.client.paged(f"{self._r}/pulls/{cr_id}/reviews"):
             if rv.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED") and rv.get("user"):
                 latest[rv["user"]["login"]] = rv  # reviews come oldest first
-        return sorted(u for u, rv in latest.items() if rv["state"] == "APPROVED" and rv.get("commit_id") == head)
+        return {u: rv.get("commit_id") for u, rv in latest.items() if rv["state"] == "APPROVED"}
+
+    def stale_approvers(self, cr_id: int, sha: str, same_diff: bool = False) -> list[str]:
+        """Who approved another commit than `sha` (#87). One dismissed by GitHub on the push isn't shown as an
+        approval any more, so it isn't one here."""
+        return sorted(u for u, commit in self._approvals(cr_id).items() if commit != sha)
 
     def list_notes(self, cr_id: int) -> list[Note]:
         comments = self.client.paged(f"{self._r}/issues/{cr_id}/comments")
-        return [Note(c["id"], c["user"]["login"], c.get("body") or "", c.get("created_at", "")) for c in comments]
+        return [Note(c["id"], (c.get("user") or {}).get("login") or "", c.get("body") or "", c.get("created_at", "")) for c in comments]
 
     def post_note(self, cr_id: int, body: str) -> Note:
         c = self.client.request("POST", f"{self._r}/issues/{cr_id}/comments", data={"body": body})

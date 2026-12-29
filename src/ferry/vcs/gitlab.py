@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from typing import Callable
 
 from .base import ChangeRequest, Note
+from .retry import unpack
 
 log = logging.getLogger("ferry.gitlab")
 
@@ -57,23 +58,24 @@ BLOCKING_MERGE_STATUS = {
 # these block, as GitHub's required checks do (mergeable_state "blocked").
 PIPELINE_MERGE_STATUS = {"ci_must_pass", "ci_still_running"}
 
-Transport = Callable[[str, str, dict, bytes | None], tuple[int, bytes]]
+Transport = Callable[[str, str, dict, bytes | None], tuple[int, bytes] | tuple[int, bytes, dict]]
 Token = str | Callable[[], str]
 
 
 class GitLabError(RuntimeError):
-    def __init__(self, status: int, method: str, path: str, body: str):
+    def __init__(self, status: int, method: str, path: str, body: str, headers: dict | None = None):
         super().__init__(f"GitLab {method} {path} -> {status}: {body[:300]}")
         self.status = status
+        self.headers = headers or {}
 
 
-def urllib_transport(method: str, url: str, headers: dict, body: bytes | None) -> tuple[int, bytes]:
+def urllib_transport(method: str, url: str, headers: dict, body: bytes | None) -> tuple[int, bytes, dict]:
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return resp.status, resp.read()
+            return resp.status, resp.read(), dict(resp.headers)
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        return e.code, e.read(), dict(e.headers)
 
 
 class GitLabClient:
@@ -92,9 +94,9 @@ class GitLabClient:
         if data is not None:
             body = json.dumps(data).encode()
             headers["Content-Type"] = "application/json"
-        status, raw = self._transport(method, url, headers, body)
+        status, raw, response_headers = unpack(self._transport(method, url, headers, body))
         if status >= 400:
-            raise GitLabError(status, method, path, raw.decode(errors="replace"))
+            raise GitLabError(status, method, path, raw.decode(errors="replace"), response_headers)
         return json.loads(raw) if raw else None
 
     def upload(self, path: str, filename: str, content: bytes, content_type: str = "text/plain"):
@@ -106,9 +108,9 @@ class GitLabClient:
         token = self._token() if callable(self._token) else self._token
         headers = {"PRIVATE-TOKEN": token, "Accept": "application/json",
                    "Content-Type": f"multipart/form-data; boundary={boundary}"}
-        status, raw = self._transport("POST", f"{self.api_url}{path}", headers, body)
+        status, raw, response_headers = unpack(self._transport("POST", f"{self.api_url}{path}", headers, body))
         if status >= 400:
-            raise GitLabError(status, "POST", path, raw.decode(errors="replace"))
+            raise GitLabError(status, "POST", path, raw.decode(errors="replace"), response_headers)
         return json.loads(raw) if raw else None
 
     def paged(self, path: str, params: dict | None = None, max_pages: int = 50) -> list:
@@ -262,32 +264,46 @@ class GitLabBackend:
         if not approved:
             return []
         if all(a.get("approved_at") for a in approved):
-            versions = self._versions(cr_id)
-            current = self._newest(v for v in versions if v.get("head_commit_sha") == sha)
-            if current is None:
-                log.warning("!%s: no diff version for head %s; not counting approvals", cr_id, sha[:8])
-                return []
-            since = _ts(current["created_at"])
-            out = {a["user"]["username"] for a in approved if _ts(a["approved_at"]) >= since}
-            if same_diff:
-                cache: dict = {}
-                for a in approved:
-                    name = a["user"]["username"]
-                    if name in out:
-                        continue
-                    at = _ts(a["approved_at"])
-                    then = self._newest(v for v in versions if _ts(v["created_at"]) <= at)
-                    if then is not None and self.same_diff_versions(cr_id, then, current, cache):
-                        log.info("!%s: %s's approval of %s counts for %s: same diff", cr_id, name,
-                                 str(then.get("head_commit_sha"))[:8], sha[:8])
-                        out.add(name)
-            return sorted(out)
+            return self._approved_since(cr_id, sha, approved, same_diff)
         if self._resets_approvals_on_push():
             return sorted(a["user"]["username"] for a in approved)
         log.warning("!%s: GitLab doesn't say when approvals were given and the project keeps approvals "
                     "on push, so ferry can't tell an approval of the head from an older one; counting none. "
                     "Enable 'Remove all approvals when commits are added' to fix this.", cr_id)
         return []
+
+    def stale_approvers(self, cr_id: int, sha: str, same_diff: bool = False) -> list[str]:
+        """Who approved the MR before `sha` was its head (#87). [] where GitLab doesn't say when approvals were
+        given: approving again wouldn't help there. A push that GitLab has no diff version of yet is newer than
+        every approval."""
+        data = self.client.request("GET", f"{self._p}/merge_requests/{cr_id}/approvals") or {}
+        approved = [a for a in data.get("approved_by") or [] if a.get("user")]
+        if not approved or not all(a.get("approved_at") for a in approved):
+            return []
+        return sorted({a["user"]["username"] for a in approved}
+                      - set(self._approved_since(cr_id, sha, approved, same_diff)))
+
+    def _approved_since(self, cr_id: int, sha: str, approved: list[dict], same_diff: bool) -> list[str]:
+        versions = self._versions(cr_id)
+        current = self._newest(v for v in versions if v.get("head_commit_sha") == sha)
+        if current is None:
+            log.warning("!%s: no diff version for head %s; not counting approvals", cr_id, sha[:8])
+            return []
+        since = _ts(current["created_at"])
+        out = {a["user"]["username"] for a in approved if _ts(a["approved_at"]) >= since}
+        if same_diff:
+            cache: dict = {}
+            for a in approved:
+                name = a["user"]["username"]
+                if name in out:
+                    continue
+                at = _ts(a["approved_at"])
+                then = self._newest(v for v in versions if _ts(v["created_at"]) <= at)
+                if then is not None and self.same_diff_versions(cr_id, then, current, cache):
+                    log.info("!%s: %s's approval of %s counts for %s: same diff", cr_id, name,
+                             str(then.get("head_commit_sha"))[:8], sha[:8])
+                    out.add(name)
+        return sorted(out)
 
     def head_arrived_at(self, cr_id: int, sha: str) -> float | None:
         """When `sha` last became the MR's head, as epoch seconds (GitLab's own diff versions)."""
@@ -401,7 +417,7 @@ class GitLabBackend:
             f"{self._p}/merge_requests/{cr_id}/notes", {"sort": "asc", "order_by": "created_at"}
         )
         return [
-            Note(n["id"], n["author"]["username"], n.get("body", ""), n.get("created_at", ""))
+            Note(n["id"], (n.get("author") or {}).get("username") or "", n.get("body", ""), n.get("created_at", ""))
             for n in notes
             if not n.get("system")
         ]
