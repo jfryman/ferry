@@ -1,8 +1,9 @@
 """Webhooks between the answer and their job (#93, #137).
 
 The handler checks a delivery without asking the code host anything, saves what it needs of it and answers. One
-thread takes ready events in arrival order, skipping changes with a retry pending: who may do that, is the head still the one meant, the ack, the
-queue. So the code host never waits for its own API, and comments on a change stay in queue order.
+thread takes ready events in turn: first tries in arrival order, then the least recently tried. It checks who
+may do that and whether the head is still the one meant, sends the ack, and queues the job. The code host never
+waits for its own API, and comments on a change stay in queue order.
 
 The row goes in one step with the job's first row (state.record_job) or when the event is dealt with, so a killed
 ferry finds each answered event in exactly one of the two. What an event was told is saved before it is posted
@@ -33,6 +34,7 @@ class Item:
     background: bool = False
     queued: bool = False  # its job is in the queue
     restored: bool = False  # an unanswered close needs the restart unlock checks
+    tried_at: float = 0  # monotonic end of its last try; 0: not tried yet, so its turn comes first
     ready_at: float = 0  # monotonic delay for retries other than persisted rate limits
 
 
@@ -153,18 +155,19 @@ class Inbox:
                 pause, status, text = 0, 202, "intake failed"
             if pause:
                 item.again = True
+                item.tried_at = time.monotonic()
                 if "retry_at" not in item.row:
-                    item.ready_at = time.monotonic() + pause
+                    item.ready_at = item.tried_at + pause
                 continue
             self.svc.count_reject(status, text)
             with self._wake:
                 self._items.remove(item)
 
     def _ready(self) -> tuple[Item | None, float | None]:
-        """Under _wake: choose only among lane heads; no change number is its own FIFO lane."""
+        """Under _wake: Choose a ready lane head; events without a change number share one FIFO lane."""
         seen = set()
         wall, mono = self.svc.clock(), time.monotonic()
-        earliest = None
+        earliest = best = None
         for item in self._items:
             change = item.row.get("pr") or None
             if change in seen:
@@ -172,9 +175,11 @@ class Inbox:
             seen.add(change)
             delay = (item.row["retry_at"] - wall if "retry_at" in item.row else item.ready_at - mono)
             if delay <= 0:
-                return item, None
+                if best is None or item.tried_at < best.tried_at:
+                    best = item
+                continue
             earliest = delay if earliest is None else min(earliest, delay)
-        return None, earliest
+        return best, None if best else earliest
 
     def _deal(self, item: Item, background: bool) -> tuple[float, tuple[int, str]]:
         """(seconds until it has to be tried again, or 0 if it is over; what became of it)."""

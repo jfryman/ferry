@@ -1034,3 +1034,80 @@ def test_changeless_events_share_a_fifo_lane(side):
         assert inbox._ready() == (items[1], None)
         inbox._items.remove(items[1])
         assert inbox._ready() == (items[2], None)
+
+
+def hanging_comments(side, monkeypatch, *, limit, hold=None):
+    """Advance only the worker's clock as a hung comment times out; record every intake try."""
+    from types import SimpleNamespace
+
+    from ferry import intake
+
+    svc = side.svc
+    now = 100.0
+    tries = []
+    entered, release = threading.Event(), threading.Event()
+    post_note, list_notes = svc.vcs.post_note, svc.vcs.list_notes
+    deal = svc.inbox._deal
+
+    def post(number, text):
+        nonlocal now
+        if number == 1:
+            return post_note(number, text)
+        if len(tries) == hold:
+            entered.set()
+            release.wait(10)
+        now += 2 * svc.inbox.RETRY_SECONDS
+        raise TimeoutError("read timed out")
+
+    def record(item, background):
+        tries.append((item.row["pr"], item.row["do"]))
+        try:
+            return deal(item, background)
+        finally:
+            if len(tries) >= limit:
+                svc.stopping.set()
+
+    monkeypatch.setattr(intake, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(svc.inbox, "_deal", record)
+    monkeypatch.setattr(svc.vcs, "post_note", post)
+    monkeypatch.setattr(svc.vcs, "list_notes", lambda n: [] if n != 1 else list_notes(n))
+    return tries, entered, release
+
+
+@pytest.mark.parametrize("stuck", [2, 20])
+@pytest.mark.parametrize("what,action,todo", [("/ferry plan", "plan", "comment"), ("closed", "unlock", "close")])
+@pytest.mark.parametrize("arrival", ["during_first", "during_last"])
+def test_fresh_webhook_takes_its_turn_ahead_of_hanging_retries(side, monkeypatch, stuck, what, action, todo, arrival):
+    tries, entered, release = hanging_comments(
+        side, monkeypatch, limit=stuck + 1, hold=1 if arrival == "during_first" else stuck,
+    )
+    for number in range(2, stuck + 2):
+        side.accept(on_change(side.event("/ferry plan", "mallory"), number))
+    svc = side.svc
+    with serving(svc) as httpd:
+        svc.inbox.start()
+        try:
+            assert entered.wait(5), tries
+            assert side.post(httpd, side.event(what)) == (202, "received")
+        finally:
+            release.set()
+        assert svc.stopping.wait(5), tries
+        svc.inbox.join()
+    assert tries == [(n, "comment") for n in range(2, stuck + 2)] + [(1, todo)]
+    assert [(job.action, job.pr) for job in svc.jobs.queue] == [(action, 1)]
+
+
+def test_hanging_retries_take_turns_without_reordering_one_change(side, monkeypatch):
+    tries, _, _ = hanging_comments(side, monkeypatch, limit=6)
+    for number in (2, 3, 4):
+        side.accept(on_change(side.event("/ferry plan", "mallory"), number))
+    side.accept(on_change(side.event("closed"), 2))
+    svc = side.svc
+    svc.inbox.start()
+    assert svc.stopping.wait(5), tries
+    svc.inbox.join()
+
+    assert tries == [(n, "comment") for n in (2, 3, 4, 2, 3, 4)]
+    assert [(row["pr"], row["do"]) for _, row in svc.state.intake_rows()] == [
+        (2, "comment"), (3, "comment"), (4, "comment"), (2, "close"),
+    ]
