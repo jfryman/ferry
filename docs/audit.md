@@ -10,21 +10,54 @@ nothing to plan (no host in scope) run nothing and get no record; their comment 
 Off by default. Turn it on with `FERRY_AUDIT_DB` and `FERRY_AUDIT_URL`
 ([configuration](configuration.md#audit-pages)).
 
+Without them there is no live view either; ferry says so once in its log when it starts.
+
+## From the first comment on: the job's page
+
+Every plan and apply has **one link that works from its first comment on** (#198), and every
+[commit status](serve.md#commit-statuses) of the job carries it:
+
+```
+⏳ ferry apply: `lab` @ `89a8601a` queued (job 12)
+
+1 job(s) ahead of it.
+
+Live: https://ferry.example/runs/job/01KCRB6T0M… (this job from here to its audit record)
+```
+
+What is behind it, in this order. The page moves on by itself, without a reload, and the address stays the
+same: whoever opened it, at any time, also sees how the *job* ends, not only its run:
+
+| While the job | The link shows |
+|---|---|
+| waits | How many jobs are ahead of it, and how many of those run. Never whose they are. |
+| prepares | The step it is at: checkouts, collections, apply gates, hosts and lock, credentials |
+| runs | The [live view](#while-the-run-happens-the-live-view) of the run. When Ansible is done it stays in view, under "Finishing", until the job is over |
+| has ended | The run's record, if that says it all; else what happened, with a link to the record |
+
+- **Several inventories** get an overview instead of the last two: one line for each, with its state and
+  a link to its run, then to its record. A run opened from there (`/runs/job/<id>/<run>`) gives way to the
+  overview when it is over.
+- **A job that ends without a run** (refused, an error while preparing, nothing to plan, skipped, stopped)
+  ends on this page with the reason that the change's comment gives, and no more than that.
+- **After a restart** the link still answers, and says what the change's comment says: the result that was
+  already out, or that the job may have stopped part-way. While ferry can't read the comments or can't write
+  one, or can't read its state file, the page shows "Checking": the comment may be out of date then. ferry tries
+  again every minute.
+- **An apply of which [not everything could be saved](serve.md#commit-statuses)** ends on this page, with the
+  comment's text and a link to the record. The record alone says only how Ansible ended.
+- A job's id is as random as a run's (80 bits), and its page sits behind the same login and groups.
+
+The comment is edited as often as without the link: when the job starts, when a run starts, on the first
+failure (`❌ 1 host failed so far: daq-02`), and with the result, which links the record as `🔒 Audit:`. In a
+job over several inventories each later run posts its own "running" comment, with the same link, and its
+result replaces it. A finished status links the record of its inventory; without one, or if not everything was
+saved, the job.
+
 ## While the run happens: the live view
 
-The same URL shows the run **while it happens** (#156). ferry gives a run its id before ansible
-starts, and edits the change's "running" comment to link it:
-
-```
-⚙️ ferry apply: `lab` @ `89a8601a` running (job 12)
-
-Live: https://ferry.example/runs/01KCRB6V1E… (running since 21:53 UTC · usually 11–12 min; it becomes the audit record when the run ends)
-```
-
-In a job over several inventories the line names the inventory; each later inventory's run posts
-its own "running" comment with its link, which that inventory's result then replaces. It edits the
-comment once more on the first failure (`❌ 1 host failed so far: daq-02`), and the
-result comment then replaces it, linking the same URL as `🔒 Audit:`.
+`/runs/<id>` shows a run **while it happens** (#156), and is its record afterwards. ferry gives a run its id
+just before ansible starts.
 
 The page fills in as ansible writes its events:
 
@@ -60,7 +93,8 @@ reconnect with `Last-Event-ID` resumes with nothing lost, and a page loaded mid-
 the sequence it was rendered at. A comment line goes out every 15 s while the run is quiet.
 
 Limits: `FERRY_LIVE_MAX_PER_RUN` (100) viewers per run and `FERRY_LIVE_MAX_VIEWERS` (400) in all; past
-either, the stream answers 503 and the page stays a snapshot. Streams don't count against
+either, the stream answers 503, and the page asks again after 5 to 60 seconds. A job's page counts like a
+run. Streams don't count against
 `FERRY_MAX_CONNECTIONS`, so viewers can't crowd out webhooks.
 
 One process only: the broker is in memory. If ferry ever runs several replicas, `ferry.live.LiveHub`
@@ -73,7 +107,8 @@ keeps its page, which says "No record was sealed" and why.
 a long response. ferry sends `Cache-Control: no-transform` and `X-Accel-Buffering: no`; on Envoy
 (Gateway) give the `/runs` route no request timeout (or a long one) and leave compression off for
 `text/event-stream`. Browsers reconnect by themselves if a proxy cuts the stream, and resume from
-the last event.
+the last event. If the proxy answers with an error, while ferry restarts for example, the page asks again
+after 5 to 60 seconds.
 
 ## What a page holds
 
@@ -129,6 +164,7 @@ their hash still verifies. Keep the old secret if you need to re-check old seals
 - SQLite triggers abort every `UPDATE` and `DELETE` on the table.
 - No route changes or removes a record; the audit listener answers only `GET`.
 - Ids are ULIDs: time-ordered, 80 random bits, never reused.
+- A job's page (`/runs/job/<id>`) is not a record: ferry rewrites it as the job goes, and no hash covers it.
 
 A person with write access to the file can still drop the triggers. The hash, the seal and the
 signed comment marker are what make such a change visible.
