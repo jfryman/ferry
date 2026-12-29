@@ -4,6 +4,20 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.21.1] - 2026-12-29
+
+### Fixed
+
+- **GitHub: a branch protected only by rulesets no longer needs "Administration: read".** GitHub calls such a
+  branch protected too, so ferry asked for its classic protection, got a 403 and refused every apply. It now
+  asks only when GitHub doesn't say that classic protection is off. With classic protection, or when GitHub's answer
+  leaves it open, ferry still refuses until it can read the rules.
+
+### Documentation
+
+- GitHub can move an approval to a new head by itself when the pull request's diff is unchanged, and ferry counts
+  it. See [approvals](docs/security.md#an-unreviewed-commit-gets-applied).
+
 ## [0.21.0] - 2026-12-29
 
 ### Upgrade notes
@@ -1183,7 +1197,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.21.1...HEAD
+[0.21.1]: https://github.com/jfryman/ferry/compare/v0.21.0...v0.21.1
 [0.21.0]: https://github.com/jfryman/ferry/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/jfryman/ferry/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/jfryman/ferry/compare/v0.18.2...v0.19.0

@@ -115,7 +115,11 @@ name the unmet rule and find required checks that never reported. GitHub's verdi
 re-implementing the rules; the rules are still checked independently because `mergeStateStatus` is
 computed for the viewer (an App with bypass sees CLEAN). Checks posted by ferry's own App, or named in
 `FERRY_GITHUB_OWN_CHECKS` (service env, never the repo), are ignored so a required ferry check can't
-deadlock the apply. Unreadable rules (missing App permission) refuse, naming the permission. REST
+deadlock the apply. Unreadable rules (missing App permission) refuse, naming the permission. 2026-12-29:
+`GET /branches/{b}` says `protected: true` for rulesets alone; its `protection.enabled` is about classic
+protection only. Tried on five throwaway branches as owner and with an Actions App token without Administration:
+true for classic (reviews only, no rules at all, together with a ruleset), false for a ruleset alone. Only a
+plain `false` skips the classic request. REST
 `mergeable_state` `blocked` no longer refuses by itself: the new check explains it.
 
 ## Permission check before a job exists
