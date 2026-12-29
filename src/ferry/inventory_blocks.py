@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import logging
+import json
 import re
 import threading
 import uuid
@@ -87,8 +88,9 @@ class InventoryBlocks:
         """Retry audit follow-ups and retire only evidence no safety decision still needs."""
         with self.mutex:
             needed = {r["run_id"] for kind in ("running", "block") for r in self.svc.state.safety_rows(kind)}
+            unfinished = {r["id"] for r in self.svc.state.unfinished_jobs()}
             for row in self.svc.state.safety_rows("result"):
-                if row["run_id"] not in needed:
+                if row["run_id"] not in needed and row.get("job") not in unfinished:
                     # Dispatch was retired and no quarantine needs this completion evidence.
                     self.svc.state.safety_drop("result", row["run_id"])
             audit = getattr(self.svc, "audit", None)
@@ -184,6 +186,24 @@ class InventoryBlocks:
             notes.append(f"the run's certificate is valid until {until}")
         return "; ".join(dict.fromkeys(notes))
 
+    def compact_result(self, row):
+        """Read signed immutable execution evidence, never trust an unsigned outer body."""
+        persistence = getattr(self.svc.state, "persistence", None)
+        if not persistence:
+            return None
+        from .s3state import Away
+        try:
+            remote = persistence.remote.read_run(row["run_id"])
+            payload = json.loads(remote.body) if remote else {}
+            kind, marker = render.trusted_marker(payload.get("marker", ""), self.svc.marker_key()) or (None, {})
+        except (Away, ValueError, TypeError, AttributeError):
+            return None
+        if (kind != "apply" or not all(marker.get(k) == row.get(k)
+                for k in ("run_id", "job", "inventory", "sha"))
+                or not isinstance(marker.get("ok"), bool) or not isinstance(marker.get("ended"), bool)):
+            return None
+        return {**marker, "marker": payload["marker"]}
+
     def recover(self, *, startup=False):
         """Recover dispatch evidence at admission; scan pre-tracking jobs only at startup."""
         with self.mutex:
@@ -191,6 +211,11 @@ class InventoryBlocks:
             for row in self.svc.state.safety_rows("running"):
                 if row["run_id"] not in self.active:
                     result = results.get(row["run_id"], {})
+                    compact = self.compact_result(row)
+                    if compact:
+                        result = {**row, **compact}
+                        self.svc.state.safety_put("result", row["run_id"], result)
+                        self._merge_deferred(row, {**compact, "audit": {"id": row.get("audit_id")}})
                     if (all(result.get(k) == row.get(k) for k in ("run_id", "inventory", "sha", "job"))
                             and isinstance(result.get("ok"), bool) and result.get("ended", not result.get("killed_at_limit", True)) is True):
                         self.svc.state.safety_drop("running", row["run_id"])
@@ -235,7 +260,10 @@ class InventoryBlocks:
         """Only an exact signed result from ferry's account may remove a quarantine."""
         with self.mutex:
             for row in self.svc.state.blocks():
-                if not row.get("pr") or not row.get("job"):
+                compact = self.compact_result(row)
+                if compact and compact["ok"] is True and compact["ended"] is True:
+                    self._merge_deferred(row, {**compact, "audit": {"id": row.get("audit_id")}})
+                    self.release(row, "ferry", "clean trusted late dispatch result")
                     continue
                 audit = getattr(self.svc, "audit", None)
                 late = getattr(audit.store, "late_result", None) if audit else None
@@ -245,8 +273,11 @@ class InventoryBlocks:
                 if (record and all(evidence.get(k) == row.get(k) for k in ("run_id", "job", "inventory", "sha"))
                         and result.get("clean") is True and result.get("ended") is True):
                     self._merge_deferred(row, {**evidence, "ok": True, "at": record.get("at"),
-                                              "deferred": record.get("deferred") or {}})
+                                              "deferred": record.get("deferred") or {},
+                                              "audit": {"id": record["id"]}})
                     self.release(row, "ferry", "clean trusted late audit result")
+                    continue
+                if not row.get("pr") or not row.get("job"):
                     continue
                 notes = self.svc._own_notes(row["pr"])
                 for note in notes or []:
@@ -354,7 +385,8 @@ class InventoryBlocks:
             persistence = getattr(self.svc.state, "persistence", None)
             # One S3 snapshot contains the block, ending and running-row retirement.
             transaction = persistence.mutation() if persistence else nullcontext()
-            with transaction:
+            # Recovery, release and completion all acquire inventory before persistence.
+            with self.mutex, transaction:
                 reason = finished_block_reason(ended=result.ended_by_itself, timed_out=result.timed_out)
                 if reason:
                     self.put({**row, "hosts": sorted(result.hosts) or hosts}, reason)

@@ -2,6 +2,8 @@
 import base64
 import json
 import sqlite3
+import threading
+from contextlib import contextmanager
 import zlib
 
 import pytest
@@ -109,13 +111,14 @@ def test_new_process_private_output_is_not_restored(repo, tmp_path):
         second.release()
 
 
+@pytest.mark.parametrize("job", [23, None])
 @pytest.mark.parametrize("mismatch", [None, "run_id", "job", "inventory", "sha", "clean", "ended"])
-def test_only_exact_clean_audit_result_lifts_block(repo, tmp_path, mismatch):
+def test_only_exact_clean_audit_result_lifts_block(repo, tmp_path, mismatch, job):
     world = World(repo, tmp_path / "world")
     store = AuditS3()
     current = configure(world, store)
     rid = new_run_id()
-    row = dict(run_id="dispatch-late", audit_id=rid, job=23, inventory="homelab", sha=world.sha,
+    row = dict(run_id="dispatch-late", audit_id=rid, job=job, inventory="homelab", sha=world.sha,
                pr=1, hosts=[], started=world.svc.clock() - 100, deadline=world.svc.clock() - 1,
                reason="ferry ended while it ran", at=world.svc.clock())
     current.state.block_put(row)
@@ -172,5 +175,69 @@ def test_unavailable_audit_is_explicit_in_original_comment(repo, tmp_path, monke
         current.audit_store.flush()
         assert [note["body"] for note in world.comments] == historical
         assert all(row["stored"] for row in current.audit_store.list())
+    finally:
+        current.release()
+
+
+def test_cutoff_completion_uses_inventory_before_persistence(repo, tmp_path, monkeypatch):
+    world = World(repo, tmp_path / "world")
+    current = configure(world, AuditS3())
+    manager = world.svc.inventory_blocks
+    started = threading.Event()
+    holding_persistence = threading.Event()
+    errors = []
+    original = current.mutation
+    @contextmanager
+    def mutation():
+        with original():
+            holding_persistence.set()
+            yield
+    with manager.execution("homelab", world.sha, 1, []) as execution:
+        result = clean_result()
+        result.timed_out = True
+        monkeypatch.setattr(current, "mutation", mutation)
+        def complete():
+            started.set()
+            try:
+                execution["record_result"](result)
+            except BaseException as error:
+                errors.append(error)
+        with manager.mutex:
+            thread = threading.Thread(target=complete)
+            thread.start()
+            assert started.wait(2)
+            # A reverse-order callback reaches persistence while admission holds
+            # inventory. The fixed callback cannot hold persistence here.
+            holding_persistence.wait(0.5)
+            acquired = current.mutex.acquire(timeout=0.5)
+            if acquired:
+                current.mutex.release()
+        thread.join(5)
+        assert acquired and not thread.is_alive() and not errors
+    current.release()
+
+
+@pytest.mark.parametrize("mismatch", [None, "signature", "job", "ended"])
+def test_compact_completion_recovers_without_full_audit(repo, tmp_path, mismatch):
+    from ferry import render
+    world = World(repo, tmp_path / "world")
+    current = configure(world, AuditS3())
+    row = dict(run_id="compact-dispatch", job=23, inventory="homelab", sha=world.sha,
+               pr=1, hosts=[], started=1, deadline=2, audit_id=new_run_id())
+    try:
+        current.state.safety_put("running", row["run_id"], row)
+        value = {**row, "ok": True, "ended": mismatch != "ended", "at": 3,
+                 "deferred": {"example-host": {"reasons": ["busy"]}}}
+        if mismatch == "job":
+            value["job"] = 99
+        value["marker"] = render.marker("apply", value, b"wrong" if mismatch == "signature" else world.svc.marker_key())
+        current.remote.write_run(row["run_id"], json.dumps(value).encode())
+        world.svc.inventory_blocks.recover(startup=True)
+        world.svc.inventory_blocks.reconcile()
+        assert bool(current.state.blocks()) is (mismatch is not None)
+        if mismatch is None:
+            assert not current.state.safety_rows("running")
+            [host] = current.state.defer_rows("homelab")
+            assert host["run_id"] == row["audit_id"]
     finally:
         current.release()

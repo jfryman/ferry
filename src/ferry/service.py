@@ -1669,6 +1669,31 @@ class Service:
         self._current = job  # its statuses link its page and its records (#198)
         ack = next((n for n in notes if n.id == job.ack), None)
         shows = render.ack_state(ack.body) if ack else None
+        if job.action == "apply" and getattr(self.state, "persistence", None):
+            known = {m.get("run_id") for _, m in self._results_of(job, float(row["started"] or 0), notes)}
+            completions = []
+            for result in self.state.safety_rows("result"):
+                if result.get("job") != job.id or not str(result.get("sha", "")).startswith(job.sha):
+                    continue
+                compact = self.inventory_blocks.compact_result(result)
+                if compact and compact["run_id"] not in known:
+                    completions.append(compact)
+            expected = {job.inventory} if job.inventory else None
+            if expected is None and completions:
+                cfg = self._default_config()
+                expected = {inv.name for inv in cfg.inventories} if cfg else None
+            complete = expected is not None and expected == {m["inventory"] for m in completions}
+            for index, compact in enumerate(completions):
+                marker = {k: v for k, v in compact.items() if k != "marker"}
+                if complete and index == len(completions) - 1:
+                    marker["end"] = "ok" if all(m["ok"] for m in completions) else "failed"
+                text = (f"Recovered apply result from durable execution evidence for `{marker['inventory']}`: "
+                        f"clean={marker['ok']}, Ansible ended by itself={marker['ended']}. "
+                        "This is execution evidence, not a reconstructed full audit report.\n\n" +
+                        render.marker("apply", marker, self.marker_key()))
+                self._confirm_pages()
+                note = self.vcs.post_note(job.pr, text)
+                notes = [*notes, note]
         done = self._results_of(job, float(row["started"] or 0), notes)
         for note, m in done:
             self._settle(job, m["inventory"], bool(m.get("clean" if job.action == "plan" else "ok")), [],
