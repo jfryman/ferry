@@ -142,3 +142,12 @@ objects to make setup pass; if the installation might ever have been owned, use
 the trusted-state recovery procedure above instead. Snapshot input paths must
 already exist; WAL databases are copied into a private rollback-journal snapshot
 without changing the live database or its journal mode.
+
+## Bounding unsaved audit memory
+
+The caller owns its audit retry limit. When dropping an unsaved run or follow-up,
+call `forget_record("runs/<id>")` or `forget_record("followups/<id>/<number>")`
+to release the module's retained body and transport retry too. This never deletes
+remote data; an already-sent unresolved create-only write may still land, without
+replacing the oldest immutable result. Per-record locks are released after their
+last current user or waiter, including successful writes.

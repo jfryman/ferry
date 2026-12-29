@@ -20,6 +20,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Added
 
+- **S3 callers can bound unsaved audit memory** (#210): `forget_record(key)`
+  discards a run or follow-up's local retained write without deleting remote
+  records. Already-sent unresolved writes may still land; they remain create-only.
+
 - **One link per plan and apply, from the first comment on** (#198): with audit pages on, the "queued"
   comment already links a page that says how many jobs are ahead, then what ferry prepares, then shows
   the run, and then how the job ended: the run's record, or what that doesn't say. It moves on by itself,

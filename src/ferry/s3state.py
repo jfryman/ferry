@@ -26,7 +26,7 @@ Permanence inspection is advisory: callers log/measure warnings, never gate.
 """
 import base64
 import ctypes
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 import json
 import logging
@@ -191,6 +191,7 @@ class S3State:
         self._state_pending = self._lease_pending = False
         self._observed = None
         self._ops, self._records, self._locks, self._lost = {}, {}, {}, {}
+        self._lock_users = {}
         self._fenced_reason = "takeover"
         self._condition = threading.Condition(threading.RLock())
         self._saving = False
@@ -281,9 +282,25 @@ class S3State:
         if previous != status:
             LOG.error("S3 state bucket versioning changed: %s", status)
 
+    @contextmanager
     def _lock(self, key):
         with self._condition:
-            return self._locks.setdefault(key, threading.RLock())
+            lock = self._locks.setdefault(key, threading.RLock())
+            self._lock_users[key] = self._lock_users.get(key, 0) + 1
+        try:
+            with lock:
+                yield
+        finally:
+            with self._condition:
+                users = self._lock_users[key] - 1
+                if users:
+                    self._lock_users[key] = users
+                else:
+                    del self._lock_users[key]
+                    # Count waiters as users too: never replace a lock while
+                    # another writer or forgetter can still be using it.
+                    if key not in ("lease", "state"):
+                        del self._locks[key]
 
     @property
     def versioning_blocked(self):
@@ -649,6 +666,28 @@ class S3State:
         if type(number) is not int or number < 0:
             raise InvalidState()
         self._record(f"followups/{self._id(run_id)}/{number}", body)
+
+    def forget_record(self, key):
+        """Forget one run/follow-up's unsaved local write by its object key.
+
+        Accepts runs/<id> or followups/<id>/<nonnegative integer>. Idempotent;
+        never deletes remote data or discards ownership writes. An unresolved
+        write that is forgotten may still land: writes are create-only, so this
+        cannot replace an existing immutable result. The caller owns retention
+        and must also forget its own copy to bound total unsaved-record memory.
+        """
+        parts = key.split("/") if isinstance(key, str) else []
+        if len(parts) == 2 and parts[0] == "runs":
+            self._id(parts[1])
+        elif (len(parts) == 3 and parts[0] == "followups"
+              and parts[2].isascii() and parts[2].isdecimal()
+              and (parts[2] == "0" or not parts[2].startswith("0"))):
+            self._id(parts[1])
+        else:
+            raise InvalidState()
+        with self._lock(key):
+            self._records.pop(key, None)
+            self._ops.pop(key, None)
 
     def flush_results(self):
         failed = None
