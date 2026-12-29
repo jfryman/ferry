@@ -496,10 +496,14 @@ class Service:
 
     def readiness(self) -> tuple[int, str]:
         """One nonsecret admission decision for load balancers and webhook intake."""
-        if self.stopping.is_set():
-            return 503, STOPPING
         persistence = getattr(self.state, "persistence", None)
+        if self.stopping.is_set():
+            if persistence:
+                persistence.request_scan()
+            return 503, STOPPING
         if self.standby or (persistence and not persistence.ready()):
+            if persistence:
+                persistence.request_scan()
             return 503, STANDBY
         return 200, "ready"
 
@@ -518,6 +522,10 @@ class Service:
         finally:
             self._intake.respond = None
             self._intake.t = None
+        if status == 503:
+            persistence = getattr(self.state, "persistence", None)
+            if persistence:
+                persistence.request_scan()
         self.count_reject(status, text)
         return status, text
 
@@ -2614,9 +2622,10 @@ class Service:
                 if persistence.scan_pending and self.clock() >= getattr(self, "_scan_at", 0):
                     delay = getattr(self, "_scan_delay", 1)
                     try:
+                        ticket = persistence.scan_ticket()
                         complete = self.scan_changes()
                         if complete:
-                            persistence.scan_pending = False
+                            persistence.scanned(ticket)
                             self._scan_delay = 1
                         else:
                             self._scan_delay = min(60, delay * 2)

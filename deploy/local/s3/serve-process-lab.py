@@ -61,6 +61,7 @@ def worker(args):
     world.reviews.append(dict(state='APPROVED', commit_id=world.sha, user={'login': 'reviewer-example'}))
     world.gh.routes[('GET', f'{R}/pulls')] = lambda query, data: (200,
         [world.pr_event()['pull_request']] if (root / 'open-change').exists() else [])
+    world.gh.routes[('GET', f'{R}/collaborators/reviewer-example/permission')] = lambda query, data: (200, {'role_name': 'write'})
     original_post = world._post
     original_edit = world._edit
     def post(query, data):
