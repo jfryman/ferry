@@ -395,6 +395,7 @@ class Service:
         # #194: rows of the last run that aren't closed yet (None: any of them), and when to try again.
         self._unread: set[int] | None = set()
         self._reread_at = 0.0
+        self._retire_at = 0.0
         self._unclosed: dict[int, dict] = {}  # rows of this run's own jobs that ended, but couldn't be saved
         self._reclose_at = 0.0
         self._left: list[Job] = []  # unlocks the last run didn't get to (#196), and when to try them (again)
@@ -1297,6 +1298,7 @@ class Service:
     # So read the change first, and overwrite only what still is an ack ("queued", "running").
 
     REREAD_SECONDS = 60.0
+    RETIRE_SECONDS = 3600.0
 
     def recover_acks(self, only: set[int] | None = None) -> None:
         """At startup: close the jobs the last run of the service queued or started but never finished,
@@ -1305,7 +1307,11 @@ class Service:
         try:
             self.inventory_blocks.recover()
             self.inventory_blocks.reconcile()
-            self.inventory_blocks.maintain(closed=True)
+            # Asking whether changes are closed costs a request per change with a plan: once an hour is enough.
+            retire = self.clock() >= self._retire_at
+            self.inventory_blocks.maintain(closed=retire)
+            if retire:
+                self._retire_at = self.clock() + self.RETIRE_SECONDS
             with self._enqueue_mutex:  # this ferry's own jobs, taken while it waited for the last one, are fine
                 mine = {j.id for j in self._pending.values()} | set(self._unclosed)
                 rows = [r for r in self.state.unfinished_jobs() if r["id"] not in mine and r["reason"] != CLOSED

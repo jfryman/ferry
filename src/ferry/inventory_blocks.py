@@ -112,7 +112,8 @@ class InventoryBlocks:
                    for f in audit.store.followups(row["audit_id"]))
 
     def _retire_closed(self):
-        rows = self.svc.state.safety_rows("plan_hosts") + self.svc.state.safety_rows("invalidated")
+        invalidated = self.svc.state.safety_rows("invalidated")
+        rows = self.svc.state.safety_rows("plan_hosts") + invalidated
         protected = {r.get("pr") for kind in ("block", "running") for r in self.svc.state.safety_rows(kind)}
         protected.update(r.get("pr") for r in self.svc.state.unfinished_jobs()
                          if r.get("action") in ("plan", "apply"))
@@ -120,10 +121,13 @@ class InventoryBlocks:
             try:
                 if self.svc.vcs.get_change_request(change).open:
                     continue
-                notes = self.svc._own_notes(change)
+                cut_off = sorted({r["inventory"] for r in invalidated if r.get("pr") == change})
+                # Only a change with a cut-off apply needs the comment below: it replaces the rows that keep
+                # its old plans invalid. The hosts of a plan are only named in a refusal, so they just go.
+                notes = self.svc._own_notes(change) if cut_off else []
                 if notes is None:
                     continue
-                for inventory in sorted({r["inventory"] for r in rows if r.get("pr") == change}):
+                for inventory in cut_off:
                     markers = [render.trusted_marker(n.body, self.svc.marker_key()) for n in notes]
                     latest = next((m for m in reversed(markers) if m and m[0] in ("plan", "unlock")
                                    and m[1].get("inventory") == inventory), None)

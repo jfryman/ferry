@@ -252,12 +252,42 @@ def test_result_is_retained_while_running_or_blocked(world):
 def test_failed_close_marker_never_discards_plan_evidence(world):
     manager = world.svc.inventory_blocks
     manager.planned("homelab", world.sha, 1, ["example-host"])
+    world.svc.state.safety_put("invalidated", "homelab:1:cut-off-run", dict(inventory="homelab", pr=1, job=23, started=NOW))
     cr = world.svc.vcs.get_change_request(1)
     cr.state = "closed"
     world.svc.vcs.get_change_request = Mock(return_value=cr)
     world.svc.vcs.post_note = Mock(side_effect=OSError("unavailable"))
     manager.maintain(closed=True)
     assert world.svc.state.safety_rows("plan_hosts")
+    assert world.svc.state.safety_rows("invalidated")
+
+
+def test_an_ordinary_closed_change_gets_no_comment(world):
+    manager = world.svc.inventory_blocks
+    manager.planned("homelab", world.sha, 1, ["example-host"])
+    cr = world.svc.vcs.get_change_request(1)
+    cr.state = "closed"
+    world.svc.vcs.get_change_request = Mock(return_value=cr)
+    world.svc.vcs.post_note = Mock()
+    manager.maintain(closed=True)
+    assert world.svc.state.safety_rows("plan_hosts") == []
+    world.svc.vcs.post_note.assert_not_called()
+
+
+def test_the_code_host_is_asked_about_closed_changes_once_an_hour(world, monkeypatch):
+    world.svc.inventory_blocks.planned("homelab", world.sha, 1, ["example-host"])
+    now = [NOW]
+    monkeypatch.setattr(world.svc, "clock", lambda: now[0])
+    world.svc._retire_at = 0.0
+    asked = Mock(wraps=world.svc.vcs.get_change_request)
+    monkeypatch.setattr(world.svc.vcs, "get_change_request", asked)
+    for minute in range(59):
+        now[0] = NOW + 60 * minute
+        world.svc.recover_acks()
+    assert asked.call_count == 1
+    now[0] = NOW + 3600
+    world.svc.recover_acks()
+    assert asked.call_count == 2
 
 
 def test_followup_retry_does_not_duplicate_an_already_written_entry(world, tmp_path, monkeypatch):
