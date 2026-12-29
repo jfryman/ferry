@@ -2,9 +2,9 @@
 
 [Operator runs](run.md) · [Configuration](configuration.md)
 
-`GET /api/version` is unauthenticated and returns `{"api": 8, "version": "0.13.0",
+`GET /api/version` is unauthenticated and returns `{"api": 9, "version": "0.13.0",
 "features": ["run.known_hosts", "run.limit_checked", "run.skip_tags", "run.ssh_key_types", "run.tags"],
-"ssh_key_types": ["ecdsa-p384", "ed25519"]}`. Every `/api/` response, including errors, carries `Ferry-API: 8`.
+"ssh_key_types": ["ecdsa-p384", "ed25519"]}`. Every `/api/` response, including errors, carries `Ferry-API: 9`.
 `ssh_key_types` is present only with `run.ssh_key_types` (a service with OpenBao configured): the
 SSH key types its CA signs, preferred first (`FERRY_OPENBAO_SSH_KEY_TYPES`). `ferry run` generates
 the first one it knows; without the feature it generates ed25519, the only type older services accept.
@@ -21,6 +21,7 @@ The package version (a PEP 440 string, e.g. `0.6.0`, `0.6.0rc1`, `0.6.0.dev3`) a
 | 6 | 0.13.0+ | API 5 features plus `run.ssh_key_types` (and the `ssh_key_types` field) | Any API 5 CLI; a CLI from 0.13.0 generates the advertised key type, older ones ed25519 |
 | 7 | unreleased | API 6 features plus `run.ended` | Older clients accepted; failed finishes without `ended` quarantine the inventory |
 | 8 | unreleased | API 7 plus `run.release` in run-only mode | Release CLI requires `run.release`; existing run clients remain accepted |
+| 9 | unreleased | API 8 plus `run.release_code`; release requires `code` | New release CLI requires `run.release_code`; normal run clients remain accepted |
 
 `run.ended` adds optional boolean `ended` to finish: true asserts Ansible was not stopped or killed
 and its output was read to the end; after a task starts the callback final `stats` must be read.
@@ -94,6 +95,6 @@ before negotiation. Missing/malformed confirmation never launches Ansible. This 
 contract change (not merely a config addition), so it bumps the API integer. Older CLIs may
 ignore the field and do not enforce repository pins; upgrade both service and CLI to use it.
 
-`POST /api/runs/release` accepts `inventory`, `reason` and optional boolean `unverified`.
+`POST /api/runs/release` accepts `inventory`, `code`, `reason` and optional boolean `unverified`.
 It is authenticated with the same global and inventory identity rules as an operator apply,
 returns `{"ok": true}`, and is unavailable in webhook mode. It never mints execution credentials.

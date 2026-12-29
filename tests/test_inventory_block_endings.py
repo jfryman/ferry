@@ -204,3 +204,82 @@ def test_older_executor_missing_or_cut_events_are_ambiguous(tmp_path, payload):
     with one_executor(tmp_path, reply=reply) as path:
         runner = ExecutorRunner(path, tmp_path, "BUSY")
         assert runner.run(RunRequest("site.yml", "inventory")).ended is False
+
+
+@pytest.mark.parametrize("where", ["temporary-directory", "event-file", "job-environment"])
+def test_local_os_failure_proven_before_popen_never_blocks(world, tmp_path, monkeypatch, where):
+    from unittest.mock import Mock
+    from ferry import runner as runner_module
+    from ferry.runner import RunNotStarted
+    runner = AnsibleRunner(tmp_path, "BUSY")
+    failure = Mock(side_effect=OSError("local preparation unavailable"))
+    if where == "temporary-directory":
+        monkeypatch.setattr(runner_module.tempfile, "TemporaryDirectory", failure)
+    elif where == "event-file":
+        monkeypatch.setattr(runner_module, "CompletionEvidence", failure)
+    else:
+        monkeypatch.setattr(runner, "job_env", failure)
+    with pytest.raises(RunNotStarted):
+        with world.svc.inventory_blocks.execution("homelab", world.sha, 1, []):
+            runner.run(RunRequest("site.yml", "inventory", check=False))
+    assert world.svc.state.blocks() == []
+    assert world.svc.state.safety_rows("running") == []
+
+
+@pytest.mark.parametrize("where,ended,ok", [
+    ("no such program", True, False),
+    ("client configuration", True, False),
+    ("interrupted inside Popen", False, False),
+    ("closed output pipe", True, True),
+])
+def test_operator_reports_what_ansible_did_not_how_the_client_ended(tmp_path, monkeypatch, where, ended, ok):
+    """Only an ending nobody can vouch for may block: not a run that never started, and not `| head`."""
+    import ferry.operator as operator
+    from test_operator import run_operator
+    monkeypatch.setattr(operator, "check_requirements", lambda *args: SimpleNamespace(info={"features": ["run.ended"]}))
+    finishes = []
+
+    class Reply:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def read(self, *args):
+            return json.dumps(dict(run_id="a" * 32, certificate="cert-test-only", vault_password="",
+                                   lease_expires_at=time.time() + 300, inventory_path="inventory", known_hosts=None)).encode()
+
+    reached = []
+
+    class Opener:
+        def open(self, request, **kwargs):
+            if request.full_url.endswith("/finish"):
+                finishes.append(json.loads(request.data))
+            return Reply()
+
+    launch = operator.subprocess.Popen
+    if where in ("no such program", "interrupted inside Popen"):
+        error = FileNotFoundError("ansible-playbook") if where == "no such program" else KeyboardInterrupt()
+
+        def fail(command, *args, **kwargs):
+            if command[0] == "ansible-playbook":
+                reached.append(where)
+                raise error
+            return launch(command, *args, **kwargs)
+        monkeypatch.setattr(operator.subprocess, "Popen", fail)
+    elif where == "client configuration":
+        def unreadable(path):
+            reached.append(where)
+            raise ValueError("ferry.yaml")
+        monkeypatch.setattr(operator.config, "load", unreadable)
+    else:
+        class Closed:
+            def write(self, text):
+                if "PLAY RECAP" in text:
+                    reached.append(where)
+                    raise BrokenPipeError()
+            def flush(self): pass
+        monkeypatch.setattr(operator.sys, "stdout", Closed())
+    try:
+        run_operator(tmp_path, monkeypatch, "print('PLAY RECAP')\n", opener=Opener(), apply=True, reason="test")
+    except Exception:
+        pass  # how the client itself ends isn't the subject; what it told the service is
+    assert reached == [where]
+    assert [(f["ended"], f["ok"]) for f in finishes] == [(ended, ok)]

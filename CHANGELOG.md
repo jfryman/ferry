@@ -10,6 +10,11 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   configured certificates must cover the job limit, and operator issuance checks ownership
   again before signing and returning credentials. Upgrade the executor with the service
   to enforce the suspend-aware latest-start deadline; older executors ignore it.
+- **Releases name the exact current block** (#208): each block gets a fresh public eight-hex code.
+  Copy `/ferry release INVENTORY CODE REASON`, or `ferry run --release INVENTORY --code CODE --reason TEXT`.
+  Old comments and old codes cannot release a replacement block; existing authorization and recovery
+  checks still apply. `/jobs` includes the code; metrics do not. API 9 advertises `run.release_code`.
+
 - **Stopped operator applies and interrupted Ansible block their inventory** (#208): finish now
   reports whether Ansible ended by itself, independently of task success (API 7, `run.ended`).
   After a task starts, the callback's final stats must have been read. Failed older-client finishes
@@ -18,13 +23,14 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 - **Cut-off applies quarantine their inventory**: service applies killed at the job limit or found
   unfinished after restart now block further comment, catch-up and operator applies before credentials.
   The block survives unlocks, change closure and history pruning. A human with inventory apply access
-  must check the hosts and use `/ferry release INVENTORY REASON` after the recorded limit; an exact
+  must check the hosts and use `/ferry release INVENTORY CODE REASON` after the recorded limit; an exact
   signed clean late result may also clear it. Expired operator apply leases block too. Older unfinished
   applies without a recorded limit require executor idle confirmation or an explicit human
   `--unverified REASON` release. Failures proven to occur before Ansible starts do not block.
   Releases are retried into the run's audit follow-ups, and retired safety evidence is bounded.
   Upgrade the service and executor
   together. See [the recovery runbook](docs/operations.md#inventory-blocked-after-a-cut-off-apply).
+
 ### Added
 
 - **S3 audit storage is connected to service recovery**: sealed reports, a shared
@@ -32,10 +38,56 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   Pending audit records are named explicitly in comments and retried.
 
 - **Run-only services can release inventory blocks** (#208): use
-  `ferry run --release INVENTORY --reason TEXT` (optionally `--unverified`). The authenticated
+  `ferry run --release INVENTORY --code CODE --reason TEXT` (optionally `--unverified`). The authenticated
   operator needs the inventory's run access; deadlines, idle checks and release audit are shared
-  with comment releases. API 8 advertises `run.release` only in run-only mode. Upgrade service first;
+  with comment releases. API 9 advertises `run.release_code` only in run-only mode. Upgrade service first;
   webhook services still require `/ferry release` on an open change.
+
+### Fixed
+
+- **Local preparation failures do not quarantine an inventory** (#208): temporary-directory,
+  callback-file and job-environment OS errors carry explicit pre-dispatch proof before `Popen`.
+
+- **Recovery limits are explicit** (#208): the runbook covers the missing watchdog after a local
+  service kill, downgrades, 0.18.2 catch-up execution records, and the still-open remote-task scope.
+
+- **A cut-off apply names its block and recovery command** (#208): result comments, restart notices
+  and job pages say how to release the inventory instead of suggesting an immediate apply retry.
+
+- **A blocked catch-up waits before retrying** (#208): pending hosts get the same retry delay as
+  a locked inventory, rather than producing a failed history row on every scheduler tick.
+
+- **Releasing the same run twice keeps both explanations** (#208): a repeated block can be released
+  again, and each release has its own retryable audit record, including during an audit-store outage.
+
+- **A reporting outage no longer quarantines a finished apply** (#208): ferry saves Ansible's
+  ending before posting its result and retires running evidence only after that save succeeds.
+
+- **New applies are not mistaken for abandoned older jobs** (#208): their first running save
+  includes dispatch tracking, and legacy recovery runs only at startup. No operator action needed.
+
+## [0.19.0] - 2026-12-28
+
+Follow a plan or apply from its first comment to its end, and restarts that say what really happened. No new
+setting, and plans made by 0.18.x stay valid. From 0.18.2, upgrade as usual: wait until `/jobs` shows
+`"active": []`, then replace the service and its executor together. From 0.18.1 or earlier, follow
+[the upgrade steps](docs/serve.md#upgrade-from-0180-or-0181) first. What you will notice:
+
+- **Comments and commit statuses link a page**, if audit pages are on. Its address is below `/runs/job/`. If
+  your proxy lists single paths instead of `/runs/`, let `/runs/job/<id>`, `/runs/job/<id>/<run>` and what is
+  below them through, behind the same login. The pages stream, like the live view of a run.
+- **After a restart, a comment, its statuses and `/jobs` say the same.** A result that was already posted
+  stays. If a script waits for "may have stopped part-way", it now sees that only when the result is missing.
+- **`/ferry unlock` right after a restart can be refused.** It waits until the executor is idle; comment again
+  then.
+- **Without an executor, the lock of a change that was closed before the restart can stay.** ferry can't tell
+  whether its last run is still going. The log names the change and the inventory:
+  [release it by hand](docs/operations.md#release-a-stuck-lock).
+- **A plan or apply doesn't start if the state file can't be written**, on a full disk for example.
+
+The package also contains a client for S3 storage (#206). Nothing uses it yet, and there is nothing to set.
+
+### Added
 
 - **One link per plan and apply, from the first comment on** (#198): with audit pages on, the "queued"
   comment already links a page that says how many jobs are ahead, then what ferry prepares, then shows
@@ -930,7 +982,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.18.2...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/jfryman/ferry/compare/v0.18.2...v0.19.0
 [0.18.2]: https://github.com/jfryman/ferry/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/jfryman/ferry/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/jfryman/ferry/compare/v0.17.5...v0.18.0

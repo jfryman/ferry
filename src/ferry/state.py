@@ -84,7 +84,7 @@ class MemoryState:
             key = ("block", row["run_id"])
             if self._safety.get(key) != row:
                 raise LookupError("block changed")
-            self._safety[("release", row["run_id"])] = dict(audit)
+            self._safety[("release", audit.get("release_id", row["run_id"]))] = dict(audit)
             del self._safety[key]
             self._safety.pop(("running", row["run_id"]), None)
 
@@ -333,8 +333,8 @@ class SQLiteState(MemoryState):
                                  (row["run_id"],)).fetchone()
                 if old is None or json.loads(old[0]) != row:
                     raise LookupError("block changed")
-                db.execute("INSERT INTO inventory_safety VALUES ('release', ?, ?)",
-                           (row["run_id"], json.dumps(audit, sort_keys=True)))
+                db.execute("INSERT OR REPLACE INTO inventory_safety VALUES ('release', ?, ?)",
+                           (audit.get("release_id", row["run_id"]), json.dumps(audit, sort_keys=True)))
                 db.execute("DELETE FROM inventory_safety WHERE kind IN ('block', 'running') AND key = ?",
                            (row["run_id"],))
                 db.execute("COMMIT")

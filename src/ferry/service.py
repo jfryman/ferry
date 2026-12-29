@@ -987,7 +987,9 @@ class Service:
     def _release_inventory(self, number, user, match):
         from .runs import clean_text
         inventory = match.group(1)
-        reason = clean_text(match.group(2), 1024, spaces=True)
+        words = (match.group(2) or "").split(None, 1)
+        code = words[0] if words else None
+        reason = clean_text(words[1] if len(words) == 2 else "", 1024, spaces=True)
         unverified = reason == "--unverified" or reason.startswith("--unverified ")
         if unverified:
             reason = reason[len("--unverified"):].strip()
@@ -1016,11 +1018,17 @@ class Service:
             self.inventory_blocks.recover()
             rows = [r for r in self.state.blocks() if r["inventory"] == inventory]
             if why is None:
+                rows, why = self.inventory_blocks.select_release(inventory, code)
+            if why is None:
                 why = self.inventory_blocks.release_refusal(rows, unverified=unverified)
             if why is None:
                 for row in rows:
                     released.append(self.inventory_blocks.release(row, user, reason, verified=not unverified))
         certificate = self.inventory_blocks.certificate_note(rows)
+        if why is not None:
+            current = self.inventory_blocks.refusal(inventory)
+            if current and current not in why:
+                why += ". " + current
         text = (f"Inventory {render.inline(inventory)} block released "
                 f"({'unverified' if unverified else 'verified'}); reason: {render.inline(reason)}." if why is None else
                 f"`/ferry release` refused: {why}.")
@@ -1437,6 +1445,9 @@ class Service:
             extra = out.extra or {}
             rid = (extra.get("audit") or {}).get("id")
             missing = [] if rid else ["It ran, but its record couldn't be stored. The result is in the change's comment."]
+            blocked = self.inventory_blocks.refusal(inv) if job.action == "apply" else None
+            if blocked:
+                return self._page(job, "settle", inv, "blocked", [blocked, *missing], run=rid)
             if extra.get("unsaved") is not None:  # the record says how Ansible ended, not this (#194)
                 return self._page(job, "settle", inv, "unsaved", [render.unsaved_text(inv, extra["unsaved"], red), *missing],
                                   run=rid, verdict=render.UNSAVED_WORD if extra.get("ok") else None)
@@ -1716,6 +1727,12 @@ class Service:
         end = self._ended(job, [m for _, m in done])
         fields: dict = {"result": end or "error"}
         again = f"Check the service log, then run `/ferry {job.action}` again."
+        if job.action == "apply":
+            blocked = {r["inventory"] for r in self.state.blocks()
+                       if r.get("job") == job.id or r["inventory"] == job.inventory}
+            instructions = [self.inventory_blocks.refusal(inv) for inv in sorted(blocked)]
+            if any(instructions):
+                again = " ".join(text for text in instructions if text)
         if end:
             self._say_not_run(job, done, notes)
             if shows in ("queued", "running"):  # as _close_ack does
@@ -2735,9 +2752,18 @@ class Service:
             with self._catchup_mutex:
                 self._catchup_queued.discard(inv)
 
+    def _postpone_blocked_catchup(self, inv):
+        now = self.clock()
+        retry = now + max(60.0, self.settings.catchup_interval_minutes * 60)
+        for row in self.state.defer_rows(inv):
+            if row.get("state") == "pending" and float(row.get("next_check") or 0) <= now:
+                row["next_check"] = retry
+                self.state.defer_put(row)
+
     def _catchup_run(self, inv: str) -> dict:
         blocked = self.inventory_blocks.refusal(inv)
         if blocked:
+            self._postpone_blocked_catchup(inv)
             return {"ok": False, "skipped": "inventory blocked", "reasons": [blocked]}
         now = self.clock()
         rows = [r for r in self.state.defer_rows(inv)
@@ -2789,6 +2815,7 @@ class Service:
         try:
             blocked = self.inventory_blocks.refusal(inv)
             if blocked:
+                self._postpone_blocked_catchup(inv)
                 return {"ok": False, "skipped": "inventory blocked", "reasons": [blocked]}
             host_env = host_key_env(known_hosts(cfg, main_dir)[0])
             env = {**self._collections(main_dir), **host_env}
@@ -3219,7 +3246,7 @@ def make_handler(service: Service, max_body: int | None = None):
                     return self._send(400, "bad limit")
                 self._send(200, json.dumps({"jobs": service.state.jobs(limit),
                                             "active": service.active_jobs(),
-                                            "inventory_blocks": [{k: r.get(k) for k in ("inventory", "run_id", "job", "at")}
+                                            "inventory_blocks": [{k: r.get(k) for k in ("inventory", "code", "run_id", "job", "at")}
                                                                  for r in service.state.blocks()]}), "application/json")
             elif (path == "/runs" or path.startswith("/runs/")) and (service.audit or service.settings.audit_db or service.settings.audit_url) and not service.settings.audit_port:
                 _audit_get(self, service, path, query)

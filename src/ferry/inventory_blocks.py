@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import logging
 import json
 import re
+import secrets
 import threading
 import uuid
 
@@ -35,8 +36,16 @@ class InventoryBlocks:
         with self.mutex:
             self._put(row, reason)
 
+    def _new_code(self, row):
+        used = {r.get("code") for r in [*self.svc.state.blocks(), *self.svc.state.block_audit(), row]}
+        for _ in range(32):
+            code = secrets.token_hex(4)
+            if code not in used:
+                return code
+        raise RuntimeError("could not allocate a new block code")
+
     def _put(self, row, reason):
-        row = {**row, "reason": reason, "at": self.svc.clock()}
+        row = {**row, "code": self._new_code(row), "reason": reason, "at": self.svc.clock()}
         if row.get("pr"):
             # Recovery order need not be chronological. Keep every cut-off's evidence so an
             # older run cannot overwrite a newer run's invalidation of the same change's plan.
@@ -50,6 +59,28 @@ class InventoryBlocks:
         # Host evidence belongs in private state, not an unbounded signed comment marker.
         self.svc.state.safety_put("plan_hosts", f"{inventory}:{change}",
                                   dict(inventory=inventory, sha=sha, pr=change, hosts=hosts))
+
+    def select_release(self, inventory, code):
+        """Select exactly one current block; possession of a code is not authorization."""
+        rows = [row for row in self.svc.state.blocks() if row["inventory"] == inventory]
+        if not rows:
+            return [], "the inventory is not blocked"
+        valid = isinstance(code, str) and re.fullmatch("[0-9a-fA-F]{8}", code)
+        code = code.lower() if valid else None
+        matching = [row for row in rows if row.get("code") == code] if code else []
+        if len(matching) == 1:
+            return matching, None
+        old = code and any(row.get("code") == code and row["inventory"] == inventory
+                           for row in self.svc.state.block_audit())
+        if old:
+            why = f"block {code} is gone and another block now stands"
+        elif code:
+            why = (f"the first eight-hex word {code} is interpreted as the block code, not part of the reason; "
+                   "it does not name a current block")
+        else:
+            why = "a current eight-hex block code is required before the reason"
+        current = self.refusal(inventory)
+        return [], why + (". " + current if current else ". The block is no longer current")
 
     def release_refusal(self, rows, *, unverified=False):
         """Caller holds mutex and has authorized a person/account for this inventory."""
@@ -72,7 +103,7 @@ class InventoryBlocks:
         if not audit_id and getattr(self.svc, "audit", None) is not None:
             from .audit import new_run_id
             audit_id = new_run_id(self.svc.clock())
-        entry = {**row, "who": who, "at": self.svc.clock(), "reason": reason,
+        entry = {**row, "release_id": uuid.uuid4().hex, "who": who, "at": self.svc.clock(), "reason": reason,
                  "verified": verified, "audit_id": audit_id}
         self.svc.state.block_release(row, entry)
         log.warning("inventory block released: inventory=%s run=%s who=%s verified=%s reason=%s",
@@ -104,18 +135,18 @@ class InventoryBlocks:
                             from .audit import new_run_id
                             audit_id = new_run_id(self.svc.clock())
                             row = {**row, "audit_id": audit_id}
-                            self.svc.state.safety_put("release", row["run_id"], row)
-                        event_id = "inventory-release:" + row["run_id"]
+                            self.svc.state.safety_put("release", row.get("release_id", row["run_id"]), row)
+                        event_id = "inventory-release:" + row.get("release_id", row["run_id"])
                         if not self._followup_saved(audit, row):
                             verified = row.get("verified", False)
                             receipt = audit.store.add_followup(audit_id, dict(event_id=event_id, at=row["at"],
                                 outcome="inventory_released", who=row["who"], reason=row.get("reason", ""),
-                                verified=verified, cutoff_run=row["run_id"], hosts=[], note=(
+                                verified=verified, cutoff_run=row["run_id"], code=row.get("code"), hosts=[], note=(
                                 f"Inventory {row['inventory']}, cut-off run {row['run_id']}. Released by {row['who']}; "
                                 f"{'verified' if verified else 'unverified'}; reason: {row.get('reason', '')}")))
                             if getattr(receipt, "stored", True) is False:
                                 continue
-                        self.svc.state.safety_put("release", row["run_id"], {**row, "audit_saved": True})
+                        self.svc.state.safety_put("release", row.get("release_id", row["run_id"]), {**row, "audit_saved": True})
                     except Exception:
                         log.warning("release follow-up for %s not stored; retrying", row["run_id"], exc_info=True)
                 archived = sorted((r for r in self.svc.state.block_audit() if r.get("audit_saved")),
@@ -124,10 +155,10 @@ class InventoryBlocks:
                     # The immutable audit store has the explanation; retain the newest 200 locally.
                     try:
                         if self._followup_saved(audit, row):
-                            self.svc.state.safety_drop("release", row["run_id"])
+                            self.svc.state.safety_drop("release", row.get("release_id", row["run_id"]))
                         else:
                             # A restored/replaced audit store may not have this old acknowledgement.
-                            self.svc.state.safety_put("release", row["run_id"], {**row, "audit_saved": False})
+                            self.svc.state.safety_put("release", row.get("release_id", row["run_id"]), {**row, "audit_saved": False})
                     except Exception:
                         log.warning("release %s retained: audit archive could not be checked", row["run_id"], exc_info=True)
             if closed:
@@ -136,7 +167,7 @@ class InventoryBlocks:
     @staticmethod
     def _followup_saved(audit, row):
         return any(f.get("intact") is True and f.get("storage_status", "stored") == "stored"
-                   and f.get("event_id") == "inventory-release:" + row["run_id"]
+                   and f.get("event_id") == "inventory-release:" + row.get("release_id", row["run_id"])
                    and all(f.get(k) == row.get(k, False if k == "verified" else None)
                            for k in ("who", "at", "reason", "verified"))
                    for f in audit.store.followups(row["audit_id"]))
@@ -211,6 +242,10 @@ class InventoryBlocks:
     def recover(self, *, startup=False):
         """Recover dispatch evidence at admission; scan pre-tracking jobs only at startup."""
         with self.mutex:
+            if startup:
+                for row in self.svc.state.blocks():
+                    if not isinstance(row.get("code"), str) or not re.fullmatch("[0-9a-f]{8}", row["code"]):
+                        self.svc.state.block_put({**row, "code": self._new_code(row)})
             results = {r["run_id"]: r for r in self.svc.state.safety_rows("result")}
             for row in self.svc.state.safety_rows("running"):
                 if row["run_id"] not in self.active:
@@ -350,16 +385,23 @@ class InventoryBlocks:
         rows = [r for r in self.svc.state.blocks() if r["inventory"] == inventory]
         if not rows:
             return None
+        extra = max(len(rows) - 8, 0)
+        rows = rows[:8]
         details = []
         for row in rows:
-            hosts = ", ".join(render.inline(h) for h in row.get("hosts", [])) or "unknown"
-            details.append(f"run {render.inline(row['run_id'])} (hosts: {hosts})")
+            names = row.get("hosts", [])
+            hosts = ", ".join(render.inline(h[:64]) for h in names[:6]) or "unknown"
+            if len(names) > 6:
+                hosts += f" (+{len(names) - 6} more)"
+            details.append(f"block {render.inline(row.get('code', 'CODE'))}, run {render.inline(row['run_id'])} (hosts: {hosts})")
         certificate = self.certificate_note(rows)
-        release = (f"runs `ferry run --release {inventory} --reason TEXT`"
-                   if getattr(self.svc.settings, "mode", "webhook") == "run-only" else
-                   f"comments `/ferry release {inventory} REASON` on an open change")
+        commands = [f"ferry run --release {inventory} --code {row.get('code', 'CODE')} --reason TEXT"
+                    if getattr(self.svc.settings, "mode", "webhook") == "run-only" else
+                    f"/ferry release {inventory} {row.get('code', 'CODE')} REASON" for row in rows]
+        release = "uses " + " or ".join(f"`{command}`" for command in commands)
         return (f"inventory {render.inline(inventory)} is blocked after a cut-off apply: " + "; ".join(details)
                 + f". Check the hosts, then a person with apply access {release} after the run's job limit."
+                + (f" {extra} more blocks are listed in /jobs." if extra else "")
                 + (f" Note: {certificate}." if certificate else ""))
 
     @contextmanager

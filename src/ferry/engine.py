@@ -766,6 +766,7 @@ class Engine:
         extra = (self._report("apply", cr, inv.name, sha, sc, run, user, meta, cr_id, live=live)
                  if cr is not None or self.audit is not None else {})
         rep = extra.get("rep")
+        inventory_block = self.apply_guard(inv.name) if not run.ended_by_itself and self.apply_guard else None
         out = Outcome(run.clean, "apply", run=run, extra=meta,
                       expect=report_mod.expect_dict(rep.expect) if rep is not None else None)
         unsaved = ran(out) if ran is not None else None
@@ -774,7 +775,8 @@ class Engine:
         self._stamp(meta, out.ok)
         out.note_body = render.apply_comment(
             inv.name, sha, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
-            marker_key=self.marker_key, trace_id=tracing.trace_id(), scope=sc, **extra)
+            marker_key=self.marker_key, trace_id=tracing.trace_id(), scope=sc,
+            inventory_block=inventory_block, **extra)
         self._post(cr_id, out.note_body)
         return out
 

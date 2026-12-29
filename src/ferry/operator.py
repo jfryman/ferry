@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import subprocess
@@ -33,13 +34,19 @@ def refusal_reason(err):
     try:
         if 'application/json' not in (err.headers.get('Content-Type') or ''):
             return None
-        text = json.loads(err.read(4096)).get('error')
+        text = json.loads(err.read(65536)).get('error')
     except Exception:
         return None
     if not isinstance(text, str):
         return None
-    text = ' '.join(''.join(c if c.isprintable() else ' ' for c in text).split())[:300]
-    return text or None
+    text = ' '.join(''.join(c if c.isprintable() else ' ' for c in text).split())
+    commands = re.findall(r'`(ferry run --release [A-Za-z0-9_.-]{1,100} --code [0-9a-f]{8} --reason TEXT)`', text)
+    short = text[:300]
+    # Keep bounded context without cutting the command that makes recovery possible.
+    for command in dict.fromkeys(commands[:8]):
+        if command not in short:
+            short += ' Recovery: ' + command
+    return short or None
 
 
 def git(repo, *args):
@@ -83,8 +90,8 @@ def run(args):
             raise OperatorError('--release cannot be combined with a playbook or run selection')
         if not isinstance(args.reason, str) or not args.reason.strip():
             raise OperatorError('--release requires --reason')
-    elif getattr(args, 'unverified', False):
-        raise OperatorError('--unverified requires --release')
+    elif getattr(args, 'unverified', False) or getattr(args, 'code', None):
+        raise OperatorError('--unverified and --code require --release')
     try:
         if releasing:
             contract = check_requirements('release', args)
@@ -124,7 +131,7 @@ def run(args):
             raise OperatorError('service request failed') from None
 
     if releasing:
-        request('/api/runs/release', dict(inventory=releasing, reason=args.reason,
+        request('/api/runs/release', dict(inventory=releasing, code=getattr(args, 'code', None), reason=args.reason,
                                         unverified=getattr(args, 'unverified', False)))
         print('ferry run: inventory block released', flush=True)
         return 0
@@ -142,6 +149,7 @@ def run(args):
     renewer = None
     ok = False
     ended = False
+    launched = False  # from right before Popen on: an interrupt inside Popen can leave a process nobody holds
     killed = threading.Event()
     counts, changed = {}, []
     old_handlers = {}
@@ -295,8 +303,13 @@ def run(args):
                 output = bytearray()
                 truncated = threading.Event()
                 output_ended = threading.Event()
-                proc = subprocess.Popen(cmd, cwd=repo, env=env, start_new_session=True,
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                launched = True
+                try:
+                    proc = subprocess.Popen(cmd, cwd=repo, env=env, start_new_session=True,
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                except OSError:
+                    launched = False  # no such program, not executable: nothing ran
+                    raise
                 evidence.start()
                 def drain():
                     while True:
@@ -328,13 +341,7 @@ def run(args):
                         pass
                 rc = proc.wait()
                 reader.join(timeout=3)
-                if reader.is_alive():
-                    print('ferry run: output truncated (descendant kept pipe open)', flush=True)
-                elif truncated.is_set():
-                    print('ferry run: output truncated (1 MiB limit; captured output withheld)', flush=True)
-                else:
-                    sys.stdout.write(red.text(output.decode('utf-8', errors='replace')))
-                    sys.stdout.flush()
+                # Before anything is printed: a closed pipe (`| head`) ends this function, not Ansible's result.
                 evidence.stop()
                 ended = (rc >= 0 and not killed.is_set() and output_ended.is_set()
                          and not reader.is_alive() and not lease_failed.is_set() and evidence.ended())
@@ -343,6 +350,13 @@ def run(args):
                     summary = parse_file(events, 'FERRY_HOST_BUSY', rc)
                     counts = summary.counts()
                     changed = [name for name, h in summary.hosts.items() if h.state == 'changed']
+                if reader.is_alive():
+                    print('ferry run: output truncated (descendant kept pipe open)', flush=True)
+                elif truncated.is_set():
+                    print('ferry run: output truncated (1 MiB limit; captured output withheld)', flush=True)
+                else:
+                    sys.stdout.write(red.text(output.decode('utf-8', errors='replace')))
+                    sys.stdout.flush()
                 return rc if rc > 0 else (0 if ok else 1)
             finally:
                 terminate()
@@ -359,7 +373,7 @@ def run(args):
                     try:
                         finish = dict(ok=ok, counts=counts, changed_hosts=changed)
                         if 'run.ended' in contract.info['features']:
-                            finish['ended'] = ended
+                            finish['ended'] = ended or not launched
                         request(f'/api/runs/{run_id}/finish', finish)
                     except Exception:
                         print('ferry run: finish unavailable; service lease will expire', flush=True)

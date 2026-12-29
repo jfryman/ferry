@@ -30,7 +30,7 @@ OUTCOME = {"ok": "✅ Done", "refused": "⛔ Refused", "failed": "❌ Failed", "
            "skipped": "⏭️ Not run", "stopped": "⚠️ Stopped", "interrupted": "⚠️ Interrupted"}
 INV_WORD = {"waiting": "◌ waiting", "record": "recorded", "unrecorded": "⚠️ not recorded",
             "unsaved": "⚠️ not all of it was saved", "nothing": "☑️ nothing to do", "refused": "⛔ refused", "notrun": "⏭️ not run",
-            "cut": "⚠️ no record", "lost": "◌ not known"}
+            "blocked": "⛔ inventory blocked", "cut": "⚠️ no record", "lost": "◌ not known"}
 OPEN = ("waiting", "running")  # an inventory in one of these isn't settled
 
 
@@ -334,7 +334,7 @@ def _inv_row(page: JobPage, i: dict) -> str:
         return f"<td>{_inline_md(i['verdict'])}</td><td>{_run_link(page, i, 'record')}</td>"
     why = "".join(f"<li>{_md(r)}</li>" for r in i["reasons"])
     what = _inline_md(i["verdict"]) if i["verdict"] else _e(INV_WORD.get(i["state"], i["state"]))
-    link = _run_link(page, i, "record") if i["state"] == "unsaved" and i["run"] else ""
+    link = _run_link(page, i, "record") if i["state"] in ("unsaved", "blocked") and i["run"] else ""
     return f"<td>{what}{f'<ul>{why}</ul>' if why else ''}</td><td>{link}</td>"
 
 
@@ -347,7 +347,7 @@ def render_body(page: JobPage) -> str:
         [i] = s["invs"]
         if i["reasons"]:
             parts.append("<div class=card><ul>" + "".join(f"<li>{_md(r)}</li>" for r in i["reasons"]) + "</ul></div>")
-        if i["run"] and i["state"] in ("record", "unsaved"):
+        if i["run"] and i["state"] in ("record", "unsaved", "blocked"):
             parts.append(f"<p>{_run_link(page, i, 'The record of its run')}</p>")
     elif s["invs"]:
         parts.append("<h2 id=inventories>Inventories</h2><table><tr><th>inventory</th><th>state</th><th>run</th></tr>"
