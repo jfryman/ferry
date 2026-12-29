@@ -29,6 +29,7 @@ class InventoryBlocks:
     def __init__(self, service):
         self.svc = service
         self.active = set()
+        self._release_policy_reported = False
         self.mutex = threading.RLock()
 
     def put(self, row, reason):
@@ -53,6 +54,30 @@ class InventoryBlocks:
         self.svc.state.block_put(row)
         log.warning("inventory blocked: inventory=%s run=%s job=%s reason=%s hosts=%s",
                     row["inventory"], row["run_id"], row.get("job"), reason, row.get("hosts"))
+
+        if not self._release_policy_reported:
+            self._report_release_policy()
+
+    def _report_release_policy(self):
+        # Persist the block first. A warning must neither undo a quarantine nor use
+        # an untrusted change checkout. Use a private path to avoid racing admissions.
+        from . import config
+        from .workspace import Workspace
+
+        svc = self.svc
+        try:
+            ws = Workspace(svc.workspace.root / "block-config", svc.workspace.remote,
+                           svc.workspace._token, git_user=svc.workspace.git_user,
+                           git_timeout=svc.workspace.git_timeout)
+            main, _ = ws.main(svc.settings.default_branch)
+            cfg = config.load(main / "ferry.yaml")
+        except Exception:
+            log.warning("could not read default-branch release policy for the inventory block")
+            return
+        if cfg.apply.release_allowed is None:
+            log.warning("apply.release_allowed is not set: every user account with apply access "
+                        "can release a block subject to existing checks; restrict releases in ferry.yaml")
+        self._release_policy_reported = True
 
     def planned(self, inventory, sha, change, hosts, playbook=None):
         # Host evidence belongs in private state, not an unbounded signed comment marker.

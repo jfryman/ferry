@@ -150,6 +150,7 @@ Each entry in `inventories`:
 | `max_plan_age_hours` | `24` | A plan older than this must be re-run |
 | `require_up_to_date` | `true` | Refuse to apply a change that is behind its base branch |
 | `require_inventory` | `false` | With several inventories, refuse a bare apply. Each inventory must be named. Not needed for an inventory whose plan matched no hosts: a bare apply skips it. |
+| `release_allowed` | omitted | Top-level only. Default-branch roster for manual inventory-block release. Bare code-host usernames (case-insensitive) allow comments; `sub:` and `group:` match exact OIDC claims for run-only releases. Existing permissions still apply. Omitted preserves legacy access; `[]` refuses every manual release. |
 | `run_allowed` | `[]` | Subjects or groups that may use [`ferry run`](run.md#authorization) on an inventory. Empty refuses all. |
 | `auto_pass_unchanged` | `false` | A qualifying clean unchanged plan counts its project as nothing to apply ("no changes, nothing to apply (auto)"), and bare apply skips it. The inventory status succeeds only when every affected project is complete. Only a whole-project plan (no `--limit`, `--tags` or `--skip-tags`) that reached at least one host, with 0 changed and 0 failed tasks and no deferred hosts, of a head that is still the head and not behind its base. See [Fewer round trips](concepts.md#fewer-round-trips). |
 | `auto_rebase` | `false` | GitLab: a change behind its base is rebased with GitLab's rebase API instead of being refused or planned stale. This rewrites the branch's commits; ferry does not run a local force-push. The new head is planned again by its push event. A conflicting rebase falls back to the usual refusal. Top level only. |
@@ -439,7 +440,8 @@ change, a non-bot account with live apply access, and the trusted inventory's
 ### Releasing a block in run-only mode
 
 `ferry run --release INVENTORY --code CODE --reason "checked old execution and hosts"` authenticates with the
-same identity JWT and global/inventory `run_allowed` rules as an apply. It needs no local clean
+same identity JWT and global/inventory `run_allowed` rules as an apply, plus the default-branch
+release roster if configured. It needs no local clean
 checkout, playbook or SSH key. The service records who, when, why and which cut-off run was released.
 The recorded job deadline must have passed; `--unverified` cannot bypass it. Without a recorded
 limit the executor must confirm idle, or explicitly add `--unverified` after checking the old

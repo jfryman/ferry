@@ -876,6 +876,7 @@ class Service:
         return self._queue_unlock(number, user, m, delivery, comment_id)
 
     def _release_inventory(self, number, user, match):
+        from . import release_policy
         from .runs import clean_text
         inventory = match.group(1)
         words = (match.group(2) or "").split(None, 1)
@@ -901,7 +902,8 @@ class Service:
         else:
             try:
                 allowed = cfg.apply_for(cfg.inventory(inventory).name).allowed_users
-                if allowed and user not in allowed:
+                why = release_policy.refusal(cfg.apply.release_allowed, login=user)
+                if why is None and allowed and user not in allowed:
                     why = "not in apply.allowed_users for this inventory"
             except KeyError:
                 why = "unknown inventory"

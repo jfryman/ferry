@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 
 import yaml
 
+from . import release_policy
 from .sshkeys import sensitive_globs
 
 
@@ -82,6 +84,8 @@ class RedactConfig:
 class ApplyConfig:
     # CLI requires an explicit matching subject or group for each inventory (both modes).
     run_allowed: list[str] = field(default_factory=list)
+    # Omitted preserves legacy manual release authorization; [] disables manual release.
+    release_allowed: list[str] | None = None
     min_approvals: int = 1
     # If false, the MR author's own approval doesn't count.
     allow_author_approval: bool = False
@@ -226,6 +230,7 @@ class Config:
         """Stable hash: a plan made under one config is not valid for an apply under another."""
         # `report` only changes how results are shown (#146): a plan stays valid across it.
         values = {k: v for k, v in asdict(self).items() if k != "report"}
+        values["apply"].pop("release_allowed")  # manual recovery does not change a plan
         if not self.playbooks:
             values.pop("playbooks")  # preserve digests of legacy single-playbook plans
         blob = json.dumps(values, sort_keys=True).encode()
@@ -327,6 +332,10 @@ def load(path: str | Path) -> Config:
     if not isinstance(cfg.apply.run_allowed, list) or not all(
             isinstance(x, str) and x for x in cfg.apply.run_allowed):
         raise ValueError("ferry.yaml: apply.run_allowed must be a list of subjects/groups")
+    if "release_allowed" in (raw.get("apply") or {}):
+        release_policy.validate(cfg.apply.release_allowed)
+        if not cfg.apply.release_allowed:
+            logging.getLogger(__name__).warning("apply.release_allowed is empty: nobody may manually release an inventory block")
     for key in ("auto_pass_unchanged", "auto_rebase", "keep_approval_on_same_diff"):
         if not isinstance(getattr(cfg.apply, key), bool):
             raise ValueError(f"ferry.yaml: apply.{key} must be true or false")

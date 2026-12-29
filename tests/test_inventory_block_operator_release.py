@@ -118,3 +118,56 @@ def test_release_requires_global_operator_identity(api, identity):
     assert status == (401 if identity == "invalid" else 403)
     assert len(api.svc.state.blocks()) == 1
     assert api.bao.mock_calls == []
+
+
+@pytest.mark.parametrize("roster, claims, expected, hint", [
+    (["sub:operator-example"], {}, 200, None),
+    (["group:operators-example"], {"groups": ["operators-example"]}, 200, None),
+    (["sub:operator-example"], {"sub": OTHER, "groups": ["operator-example"]}, 403, "sub:operator-example"),
+    (["group:operator-example"], {}, 403, "group:operator-example"),
+    (["sub:Operator-Example"], {}, 403, "sub:Operator-Example"),
+    (["operator-example"], {}, 403, "nobody"),
+    ([], {}, 403, "nobody"),
+])
+def test_run_only_manual_release_roster(api, roster, claims, expected, hint):
+    if api.svc.settings.mode != "run-only":
+        pytest.skip("run-only API")
+    main, _ = api.main.return_value
+    path = main / "ferry.yaml"
+    path.write_text(path.read_text() + f"apply:\n  release_allowed: {roster}\n")
+    block(api)
+    status, answer = api.request("/api/runs/release", {
+        "inventory": "homelab", "code": "b10c0001", "reason": "inspected hosts",
+    }, token=api.token(claims))
+    assert status == expected, answer
+    assert bool(api.svc.state.blocks()) == (expected == 403)
+    if hint:
+        assert hint in answer["error"]
+    api.main.assert_called_once_with(api.svc.settings.default_branch)
+    assert api.bao.mock_calls == []
+
+
+def test_empty_release_roster_logs_when_config_is_read(tmp_path, caplog):
+    from ferry.config import load
+
+    path = tmp_path / "ferry.yaml"
+    path.write_text("inventories: [{name: staging, path: inventories/staging}]\n")
+    old = load(path)
+    assert old.apply.release_allowed is None
+    assert "nobody" not in caplog.text
+    path.write_text(path.read_text() + "apply: {release_allowed: []}\n")
+    new = load(path)
+    assert new.apply.release_allowed == []
+    assert "nobody may manually release" in caplog.text
+    assert old.digest() == new.digest()
+
+
+@pytest.mark.parametrize("value", ["null", "false", "not-a-list", "['sub:']", "['group: ']", "['unknown:ops']"])
+def test_invalid_release_roster_cannot_fall_back_to_legacy(tmp_path, value):
+    from ferry.config import load
+
+    path = tmp_path / "ferry.yaml"
+    path.write_text(f"inventories: [{{name: staging, path: inventories/staging}}]\n"
+                    f"apply: {{release_allowed: {value}}}\n")
+    with pytest.raises(ValueError):
+        load(path)

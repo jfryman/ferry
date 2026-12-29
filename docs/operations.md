@@ -347,7 +347,23 @@ tasks ended. Then a human account with apply access for that inventory comments 
 ```
 
 The reason is required and recorded with the account, time, and cut-off run. Inventory
-`apply.allowed_users` applies. Bot accounts are refused. ferry sees the account, not whether a
+`apply.allowed_users` applies. Bot accounts are refused. To limit manual releases further, set
+`apply.release_allowed` in the default branch's `ferry.yaml`:
+
+```yaml
+apply:
+  release_allowed: [example-maintainer, "sub:operator-example"]
+```
+
+Use current code-host usernames for comment releases (case-insensitive), and exact `sub:`
+or `group:` claims for run-only releases. These two identity namespaces never overlap. The
+roster is an additional check, not a grant of apply permissions. A proposed change to it
+does not count until it lands on the default branch. Update the roster after an account
+rename, and remove old usernames before they can be reassigned. Use `[]` to turn off manual
+releases; ferry logs this when it reads the config. Leaving the key out preserves legacy
+authorization; on its first block, ferry warns if the roster is omitted.
+
+Ferry sees the account, not whether a
 person or an agent is using it: an agent using a person's login is indistinguishable. Agents must
 not use this command. A verified clean late result for exactly the run, job, inventory and full
 commit clears the block automatically; failed or killed-at-limit results never do.
@@ -362,7 +378,7 @@ and remote hosts yourself, a person can explicitly accept an **unverified** rele
 ```
 
 The flag does not bypass a recorded job limit that has not passed, apply access, inventory
-permissions, the human-account check, or the required reason. It is recorded as unverified.
+permissions, the release roster, the human-account check, or the required reason. It is recorded as unverified.
 Setting a new timeout does not bound an old run. Never delete the state file or edit the database
 to release a block.
 
@@ -410,7 +426,8 @@ Ansible ending by itself does not prove the hosts are quiet: a remote task may c
 ### Releasing a block in run-only mode
 
 `ferry run --release INVENTORY --code CODE --reason "checked old execution and hosts"` authenticates with the
-same identity JWT and global/inventory `run_allowed` rules as an apply. It needs no local clean
+same identity JWT and global/inventory `run_allowed` rules as an apply, plus the default-branch
+release roster if configured. It needs no local clean
 checkout, playbook or SSH key. The service records who, when, why and which cut-off run was released.
 The recorded job deadline must have passed; `--unverified` cannot bypass it. Without a recorded
 limit the executor must confirm idle, or explicitly add `--unverified` after checking the old
