@@ -336,6 +336,62 @@ def test_a_catch_up_cut_off_while_applying_is_one_block(kind, repo, tmp_path_fac
         current.release()
 
 
+@pytest.mark.parametrize("holder", ["drift", "catchup"])
+def test_an_older_cut_off_apply_does_not_hide_a_scheduled_run(kind, repo, tmp_path_factory, holder):  # noqa: F811
+    """Drift goes on beside a block, and the block's running row stays with it: each run is released for itself."""
+    side, store, current = world(kind, repo, tmp_path_factory.mktemp("world"))
+    svc, blocks, now = side.svc, side.svc.inventory_blocks, side.svc.clock()
+    person(side)
+    try:
+        svc.locks.release_all(1)
+        svc.state.safety_put("running", "older", dict(run_id="older", inventory="homelab", sha=side.w.sha, pr=1, job=1,
+                                                      hosts=["ntp-1"], started=now - 99, deadline=now - 1))
+        blocks.recover(startup=True)  # the second owner
+        [older] = svc.state.blocks()
+        assert svc.locks.try_acquire(Lock("homelab", holder, side.w.sha, "schedule", now - 50)) is None
+        blocks.recover(startup=True)  # the third
+        [scheduled] = [row for row in svc.state.blocks() if row.get("scheduled")]
+        assert scheduled["scheduled"] == holder and len(svc.state.blocks()) == 2 and svc.locks.held(holder) == []
+        why = blocks.refusal("homelab")
+        assert older["code"] in why and scheduled["code"] in why and "cut-off apply" in why
+        side.say(f"/ferry release homelab {older['code']} looked at the first machine")
+        assert svc.state.blocks() == [scheduled]
+        plans = len(side.runner.requests)
+        side.say("/ferry plan homelab")
+        side.say("/ferry apply homelab")
+        side.w.drain()
+        assert [request.check for request in side.runner.requests[plans:]] == [True]  # no apply yet
+        side.say(f"/ferry release homelab {scheduled['code']} --unverified looked at the second machine")
+        assert svc.state.blocks() == [] and blocks.refusal("homelab") is None
+    finally:
+        current.release()
+
+
+@pytest.mark.parametrize("change", [{}, {"job": 7}, {"sha": "0" * 40}, {"started": -60}, {"inventory": "other"},
+                                    {"holder": "drift"}, {"blocked": True}])
+def test_only_the_apply_under_the_catch_ups_own_lock_stands_for_it(kind, repo, tmp_path_factory, change):  # noqa: F811
+    side, store, current = world(kind, repo, tmp_path_factory.mktemp("world"))
+    svc, now = side.svc, side.svc.clock()
+    change, blocked = dict(change), change.get("blocked")
+    holder = change.pop("holder", "catchup")
+    alone = not change and holder == "catchup"
+    change.pop("blocked", None)
+    try:
+        svc.locks.release_all(1)
+        assert svc.locks.try_acquire(Lock("homelab", holder, side.w.sha, "schedule", now)) is None
+        row = dict(run_id="cutoff", inventory="homelab", sha=side.w.sha, pr=1, job=None, hosts=["ntp-1"], deadline=None)
+        row.update(change, started=now + change.get("started", 1))
+        svc.state.safety_put("running", "cutoff", row)
+        if blocked:  # an owner in between has seen it already: then it's not of this lock
+            svc.inventory_blocks.recover()
+        svc.inventory_blocks.recover(startup=True)
+        scheduled = [r for r in svc.state.blocks() if r.get("scheduled")]
+        assert len(scheduled) == (0 if alone else 1)
+        assert [r["run_id"] for r in svc.state.blocks() if not r.get("scheduled")] == ["cutoff"]
+    finally:
+        current.release()
+
+
 @pytest.mark.parametrize("executor", [False, True])
 def test_a_passed_job_limit_is_no_claim_that_ansible_ended(kind, repo, tmp_path_factory, executor):  # noqa: F811
     """Without an executor nobody enforces the limit of a ferry that was killed. The answer has to say so."""

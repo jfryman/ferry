@@ -93,13 +93,18 @@ class InventoryBlocks:
         is gone), so the lock becomes a block: a person looks, then releases it. Both in one save.
         """
         with self.mutex, self.svc.state.persistence.mutation():
-            applying = {row["inventory"] for row in self.svc.state.safety_rows("running")}
+            blocked = {row["run_id"] for row in self.svc.state.blocks()}
+            running = [row for row in self.svc.state.safety_rows("running") if row["run_id"] not in blocked]
             for holder in SCHEDULED_RUNS:
                 for inventory in self.svc.locks.held(holder):
-                    # A catch-up that was applying has its own row: recover() makes that one block, or finds
-                    # its result. Nothing ran beside it.
-                    if inventory not in applying:
-                        lock = self.svc.locks.get(inventory)
+                    lock = self.svc.locks.get(inventory)
+                    # Only a catch-up applies under such a lock, and then nothing else runs under it: recover()
+                    # makes that row the one block, or finds its result. Any other row is of an earlier run. It
+                    # stays until its block is released, and that says nothing about this one.
+                    applying = holder == "catchup" and any(
+                        row["inventory"] == inventory and row.get("job") is None and row.get("sha") == lock.sha
+                        and (row.get("started") or 0) >= lock.since for row in running)
+                    if not applying:
                         self._put(dict(run_id=f"{holder}-{uuid.uuid4().hex}", inventory=inventory, sha=lock.sha, pr=None,
                                        job=None, hosts=[], started=lock.since, deadline=None, scheduled=holder),
                                   "ferry ended while it ran")
