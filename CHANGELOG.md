@@ -15,6 +15,15 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 - **A failed collection install shows its reason.** When the server answered with an HTTP error, the
   message now starts with it. Long warnings used to push it out.
+- **GitHub: a branch protected only by rulesets no longer needs "Administration: read".** GitHub calls such a
+  branch protected too, so ferry asked for its classic protection, got a 403 and refused every apply. It now
+  asks only when GitHub doesn't say that classic protection is off. With classic protection, or when GitHub's answer
+  leaves it open, ferry still refuses until it can read the rules.
+
+### Documentation
+
+- GitHub can move an approval to a new head by itself when the pull request's diff is unchanged, and ferry counts
+  it. See [approvals](docs/security.md#an-unreviewed-commit-gets-applied).
 
 ## [0.21.0] - 2026-12-29
 
