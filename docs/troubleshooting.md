@@ -112,6 +112,10 @@ cleanly, and ferry stops at the first one. Fix it and apply again, or name the i
 **A new approval is needed after every push.** That is intended. Approvals count only for the
 current head.
 
+**Comments and statuses have no link to follow.** There is no page without audit storage: set
+`FERRY_AUDIT_DB` and `FERRY_AUDIT_URL` ([audit pages](audit.md)). With both set, the log has
+"couldn't open the page of job" when the audit file can't be written.
+
 **The required `ferry/apply` status never turns green.** Check that `FERRY_COMMIT_STATUS=1` is
 set and that the App has "Commit statuses: write". Without the permission, ferry logs it once and
 stops posting statuses until restarted.

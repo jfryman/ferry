@@ -199,6 +199,9 @@ As soon as ferry queues a plan, an apply or a `/ferry unlock`, it posts one comm
    moved). The hidden plan record is on its last line, as in a new comment, so the apply gates
    read it the same way.
 
+With [audit pages](audit.md#from-the-first-comment-on-the-jobs-page) on, 1 and 2 link one page to follow the job
+on, the same for the whole job. The result links the record.
+
 The comment that asked for the job also gets an 👀 reaction (GitHub) or award emoji (GitLab). With
 [commit statuses](#commit-statuses) on, `ferry/plan: <inventory>` and `ferry/apply: <inventory>`
 say `queued` and then `running` at the same moments.
@@ -446,6 +449,9 @@ inventory:
 | `ferry/plan: <inventory>` | Queued or running | The plan is clean, no host is affected, or no host matched | Not clean, refused, or not run |
 | `ferry/apply: <inventory>` | Planned and not applied yet, queued, or running | Applied, or nothing to apply | The apply had failures, was refused (`refused: <reason>`), or didn't run (`not run: ...`, `canceled` on GitLab) |
 
+With [audit pages](audit.md#from-the-first-comment-on-the-jobs-page) on, every status links its job's page, and a
+finished one the record of its inventory. "Applied, but not all of it was saved" links the job's page.
+
 An apply that ends without applying never leaves its status pending or running. A refused apply
 fails its status with the same reason as the comment, and inventories a bare apply didn't reach
 are `not run`. Apply again once the reason is fixed: the next apply sets the status again.
@@ -490,6 +496,7 @@ The service has one listener, plus an optional second one for [audit pages](audi
 | `/metrics` | GET | None | Prometheus metrics |
 | `/jobs` | GET | None | Active service jobs and history, `?limit=N` for history (default 50, at most 200) |
 | `/runs/{id}` | GET | Forward-auth proxy header | An [audit page](audit.md) (with `FERRY_AUDIT_DB`); `/runs/{id}/record.json`, `events.jsonl`, `output.txt` |
+| `/runs/job/{id}` | GET | Forward-auth proxy header | [One plan or apply](audit.md#from-the-first-comment-on-the-jobs-page) from the queue to its end, with its run; `/runs/job/{id}/{run}`: one run of several, while it goes on |
 | `/runs?repo=&pr=` | GET | Forward-auth proxy header | Every recorded run of a change |
 
 **`/healthz`, `/metrics` and `/jobs` are unauthenticated.** They contain no secrets and no error
