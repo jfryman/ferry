@@ -2581,8 +2581,10 @@ class Service:
                 persistence.failure = error
                 raise
             except RunNotStarted:
-                # Cleanup is local if the store is away; the next confirmed save retires it.
-                persistence.local.refused_start = True
+                # An apply's running row is taken back even if the store is away; the next confirmed save says so.
+                # A plan or a drift run has none, and nothing would end the leniency after it.
+                if execution:
+                    persistence.local.refused_start = True
                 raise
 
     def _finish_guard(self, request, run, execution=None, *, job=None):

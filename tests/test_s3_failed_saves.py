@@ -323,6 +323,41 @@ def test_drift_starts_nothing_on_hosts_without_the_lease(kind, repo, tmp_path_fa
         current.release()
 
 
+@pytest.mark.parametrize("action", ["plan", "drift"])
+def test_after_a_refused_plan_a_failed_save_still_counts(kind, repo, tmp_path_factory, action):  # noqa: F811
+    side, store, current = world(kind, repo, tmp_path_factory.mktemp("world"))
+    svc, owns = side.svc, current.remote.may_start
+    try:
+        if action == "drift":
+            svc.locks.release_all(1)
+        before, refused = len(side.runner.requests), []
+
+        def lost():
+            refused.append(1)
+            return False
+
+        svc.jobs.put(Job(action, 1, side.w.sha, side.first, inventory="homelab") if action == "plan" else Job("drift"))
+        guard = svc._start_guard
+
+        def start(*args, **kwargs):  # only right before Ansible, so that the job gets there
+            current.remote.may_start = lost
+            try:
+                return guard(*args, **kwargs)
+            finally:
+                current.remote.may_start = owns
+
+        svc._start_guard = start
+        [result] = side.w.drain()
+        assert refused and not result["ok"] and len(side.runner.requests) == before
+        store.saves, store.first, store.times = 0, 1, 9
+        with pytest.raises(Away):
+            svc.state.safety_put("plan_hosts", "homelab:1", {"inventory": "homelab"})
+    finally:
+        store.first = None
+        current.remote.may_start = owns
+        current.release()
+
+
 def test_a_catch_up_cut_off_while_applying_is_one_block(kind, repo, tmp_path_factory):  # noqa: F811
     side, store, current = world(kind, repo, tmp_path_factory.mktemp("world"))
     svc = side.svc
