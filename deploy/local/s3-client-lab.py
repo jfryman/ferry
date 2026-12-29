@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise conditional S3 saves and show that eight safety mutations fail tests.
+"""Exercise conditional S3 saves and show that nine safety mutations fail tests.
 
 Why: leases need a winner that knows it won, even when the PUT reply disappears.
 Who: maintainers, with Docker and this repository's test environment.
@@ -31,8 +31,11 @@ def run_mutations():
     """Patch only the child interpreter's module; the worktree stays untouched."""
     mutations = {
         "400 retry loses save": (
-            'if status not in (200, 201, 409, 412) and status < 500:\n                raise Undecided(save) if resuming else WriteRefused(save)',
-            'if status not in (200, 201, 409, 412) and status < 500:\n                raise StoreError("S3 write refused")'),
+            '        observed, read_failed = None, False\n        try:\n            observed = self._get(save.key)\n        except StoreError:\n            read_failed = True\n        if read_failed:\n            raise Undecided(save, status=status, code=code)',
+            '        if resuming and status == 400:\n            raise StoreError("S3 write refused")\n        observed, read_failed = None, False\n        try:\n            observed = self._get(save.key)\n        except StoreError:\n            read_failed = True\n        if read_failed:\n            raise Undecided(save, status=status, code=code)'),
+        "408 first send refused": (
+            '            if status in (200, 201) and response.get("etag"):',
+            '            if status == 408:\n                raise WriteRefused(save, status, code)\n            if status in (200, 201) and response.get("etag"):'),
         "Lost without etag comparison": (
             'and observed[0].etag.strip(\'"\') == save.condition[1].strip(\'"\'))',
             "and False)"),
@@ -40,8 +43,8 @@ def run_mutations():
             'headers = {save.condition[0]: save.condition[1], "x-amz-meta-ferry-save-id": save.save_id}',
             'headers = {"x-amz-meta-ferry-save-id": save.save_id} if save.condition[0] == "if-match" else {save.condition[0]: save.condition[1], "x-amz-meta-ferry-save-id": save.save_id}'),
         "412 final without readback": (
-            '        try:\n            observed = self._get(save.key)\n        except StoreError:\n            raise Undecided(save) from None\n        if observed and observed[1] == save.save_id:\n            return Written(observed[0].etag)\n        unchanged =',
-            '        if status == 412:\n            return LOST\n        try:\n            observed = self._get(save.key)\n        except StoreError:\n            raise Undecided(save) from None\n        if observed and observed[1] == save.save_id:\n            return Written(observed[0].etag)\n        unchanged ='),
+            '        observed, read_failed = None, False\n        try:\n            observed = self._get(save.key)\n        except StoreError:\n            read_failed = True\n        if read_failed:\n            raise Undecided(save, status=status, code=code)\n        if observed and observed[1] == save.save_id:\n            return Written(observed[0].etag)\n        unchanged =',
+            '        if status == 412:\n            return LOST\n        observed, read_failed = None, False\n        try:\n            observed = self._get(save.key)\n        except StoreError:\n            read_failed = True\n        if read_failed:\n            raise Undecided(save, status=status, code=code)\n        if observed and observed[1] == save.save_id:\n            return Written(observed[0].etag)\n        unchanged ='),
         "writer instead of save id": (
             'Save(key, body, condition, uuid.uuid4().hex)', 'Save(key, body, condition, "writer")'),
         "skip wrong-etag probe": (

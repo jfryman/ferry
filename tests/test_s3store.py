@@ -120,6 +120,7 @@ def server():
     thread.start()
     client = S3Store(f"http://127.0.0.1:{httpd.server_port}", "test", lambda: ("access", "secret", None),
                      read_timeout=0.05)
+    client._quoted = False  # Transport fixtures bypass the separately tested public probe gate.
     try:
         yield client, state, httpd
     finally:
@@ -131,6 +132,7 @@ def server():
 def test_create_get_replace_and_stale_refusal():
     with server() as (client, state, _):
         assert client.get("missing") is None
+        client._quoted = None
         with pytest.raises(StoreError, match="probe required"):
             client.replace("k", b"x", "x")
         client.probe()
@@ -263,7 +265,7 @@ def test_no_redirects_or_sensitive_error_text():
         client._request = lambda *a, **kw: (307, {"Location": "https://example.com"}, b"secret-body")
         with pytest.raises(StoreError) as failure:
             client.create("secret-key", b"secret-body")
-        assert str(failure.value) == "S3 write refused"
+        assert str(failure.value) == "S3 write outcome undecided"
         client._request = original
 
 
@@ -527,7 +529,7 @@ def test_credentials_failure_before_first_send_is_sanitized_store_error():
         with pytest.raises(StoreError, match="S3 credentials unavailable") as failure:
             client.create("k", b"one")
         assert not isinstance(failure.value, (Undecided, AccessDenied))
-        assert failure.value.__suppress_context__
+        assert failure.value.__context__ is None
         assert "private" not in str(failure.value)
         assert state["put_requests"] == [] and state["get_calls"] == 0
 
@@ -620,7 +622,7 @@ def test_other_4xx_keeps_save_without_guessing(body, resuming):
                 client.create("k", b"one")
             save = first.value.save
         state["modes"] = [(400, body)]
-        with pytest.raises(Undecided if resuming else WriteRefused) as failure:
+        with pytest.raises(Undecided) as failure:
             client.retry(save) if resuming else client.create("k", b"one")
         assert "private" not in str(failure.value)
         if resuming:
@@ -638,11 +640,194 @@ def test_read_expired_token_is_not_missing_or_retried(operation):
         assert state["get_calls"] == 1
 
 
-@pytest.mark.parametrize("code,exception", [("ExpiredToken", AccessDenied), ("UnknownError", WriteRefused)])
+@pytest.mark.parametrize("code,exception", [("ExpiredToken", AccessDenied), ("NoSuchBucket", WriteRefused)])
 def test_probe_xml_refusal_preserves_save(code, exception):
     with server() as (client, state, _):
-        state["modes"] = [(400, ('<Error><Code>' + code + '</Code></Error>').encode())]
+        state["modes"] = [(404 if code == "NoSuchBucket" else 400,
+                           ('<Error><Code>' + code + '</Code></Error>').encode())]
         with pytest.raises(exception) as failure:
             client.probe()
         assert failure.value.save.save_id == state["put_requests"][0][1]
         assert client._quoted is None
+
+
+@pytest.mark.parametrize("status", [204, 307, 400, 404, 408, 429])
+def test_an_answer_without_proof_keeps_the_save(status):
+    with server() as (client, state, _):
+        state["modes"] = [status]
+        with pytest.raises(StoreError) as error:
+            client.create("k", b"one")
+        assert hasattr(error.value, "save")
+        assert isinstance(error.value, Undecided)
+        assert error.value.status == status
+
+
+def test_probe_wants_the_save_id_back(monkeypatch):
+    with server() as (client, state, _):
+        get = client._get
+        def without_id(key):
+            found = get(key)
+            return found and (found[0], None)
+        monkeypatch.setattr(client, "_get", without_id)
+        with pytest.raises(StoreError, match="probe failed"):
+            client.probe()
+        assert client._quoted is None
+
+
+PUT_ANSWERS = [(200, None), (200, "NoEtag"), (204, None), (301, "PermanentRedirect"),
+               (307, "TemporaryRedirect"), (400, "ExpiredToken"), (400, "InvalidToken"),
+               (400, "TokenRefreshRequired"), (400, "RequestTimeout"), (400, "IncompleteBody"),
+               (400, "EntityTooLarge"), (400, "AuthorizationHeaderMalformed"), (400, "KMS.Unknown"),
+               (401, None), (403, "AccessDenied"), (403, "InvalidAccessKeyId"),
+               (403, "SignatureDoesNotMatch"), (403, "RequestTimeTooSkewed"),
+               (404, "NoSuchKey"), (404, "NoSuchBucket"), (405, None), (411, None),
+               (408, "RequestTimeout"), (409, "ConditionalRequestConflict"),
+               (409, "ConcurrentModification"), (412, "PreconditionFailed"), (429, None),
+               (500, None), (501, None), (503, None), (507, None)]
+
+
+@pytest.mark.parametrize("status,code", PUT_ANSWERS)
+@pytest.mark.parametrize("resuming", [False, True])
+def test_every_documented_put_answer(status, code, resuming, monkeypatch):
+    with server() as (client, state, _):
+        first = client.create("k", b"old")
+        client._quoted = False
+        if resuming:
+            state["modes"] = ["before"]
+            with pytest.raises(Undecided) as initial:
+                client.replace("k", b"new", first.etag)
+            save = initial.value.save
+        request = client._request
+        def reply(method, key, body=b"", headers=None, query=None):
+            if method == "PUT":
+                xml = ('<Error><Code>' + code + '</Code></Error>').encode() if code else b""
+                return status, ({"etag": '"new-etag"'} if status == 200 and code is None else {}), xml
+            return request(method, key, body, headers, query)
+        monkeypatch.setattr(client, "_request", reply)
+        operation = (lambda: client.retry(save)) if resuming else (
+            lambda: client.replace("k", b"new", first.etag))
+        if status == 200 and code is None:
+            assert isinstance(operation(), Written)
+            return
+        exception = AccessDenied if status in (401, 403) or code in CREDENTIAL_CODES else (
+            WriteRefused if not resuming and (status in (405, 411) or code in {
+                "PermanentRedirect", "EntityTooLarge", "AuthorizationHeaderMalformed", "NoSuchBucket"})
+            else Undecided)
+        with pytest.raises(exception) as failure:
+            operation()
+        assert failure.value.status == status
+        assert failure.value.code == (code if status >= 300 else None)
+        if resuming:
+            assert failure.value.save is save
+
+
+def test_create_and_replace_need_successful_probe():
+    with server() as (client, state, _):
+        client._quoted = None
+        for operation in (lambda: client.create("k", b"one"), lambda: client.replace("k", b"two", "etag")):
+            with pytest.raises(StoreError, match="probe required"):
+                operation()
+        assert not state["put_requests"]
+        client.probe()
+        assert isinstance(client.create("k", b"one"), Written)
+
+
+def test_missing_bucket_is_not_missing_key():
+    with server() as (client, state, _):
+        state["get_modes"] = [(404, b"<Error><Code>NoSuchBucket</Code></Error>")]
+        with pytest.raises(StoreError, match="bucket missing") as failure:
+            client.get("k")
+        assert (failure.value.status, failure.value.code) == (404, "NoSuchBucket")
+
+
+@pytest.mark.parametrize("failure_at", ["credentials", "sign", "request", "readback"])
+def test_secret_is_not_in_exception_context_chain(failure_at, monkeypatch):
+    with server() as (client, state, _):
+        def secret(*args, **kwargs):
+            raise StoreError("private-secret") if failure_at == "readback" else ValueError("private-secret")
+        if failure_at == "credentials":
+            client.credentials = secret
+        elif failure_at == "sign":
+            monkeypatch.setattr("ferry.s3store.sign", secret)
+        elif failure_at == "request":
+            monkeypatch.setattr("http.client.HTTPConnection.connect", secret)
+        else:
+            state["modes"] = [408]
+            monkeypatch.setattr(client, "_get", secret)
+        with pytest.raises(Exception) as failure:
+            client.create("k", b"one")
+        error = failure.value
+        while error:
+            assert "private-secret" not in repr(error)
+            error = error.__context__
+
+
+def test_invalid_body_is_not_credentials_unavailable():
+    with server() as (client, state, _):
+        with pytest.raises(StoreError, match="signing failed"):
+            client.create("k", "not bytes")
+
+
+def test_error_diagnostics_are_bounded_and_safe():
+    assert StoreError("safe", 100000, "private\nvalue").status is None
+    assert StoreError("safe", 400, "x" * 65).code is None
+    assert StoreError("safe", 400, "bad<script>").code is None
+    assert StoreError("safe", 400, "KMS.Invalid-Key_1").code == "KMS.Invalid-Key_1"
+
+
+@pytest.mark.parametrize("status,code", [(204, None), (307, "TemporaryRedirect"),
+    (400, "RequestTimeout"), (400, "IncompleteBody"), (404, "NoSuchKey"),
+    (408, "RequestTimeout"), (429, None)])
+@pytest.mark.parametrize("resuming", [False, True])
+def test_uncertain_answer_after_storage_recovers_written(status, code, resuming, monkeypatch):
+    with server() as (client, state, _):
+        client.probe()
+        original = client.create("k", b"old")
+        if resuming:
+            state["modes"] = ["before"]
+            with pytest.raises(Undecided) as first:
+                client.replace("k", b"new", original.etag)
+            save = first.value.save
+        request = client._request
+        def store_then_reply(method, key, body=b"", headers=None, query=None):
+            answer = request(method, key, body, headers, query)
+            if method == "PUT":
+                assert answer[0] == 200
+                return status, {}, ('<Error><Code>' + code + '</Code></Error>').encode() if code else b""
+            return answer
+        monkeypatch.setattr(client, "_request", store_then_reply)
+        answer = client.retry(save) if resuming else client.replace("k", b"new", original.etag)
+        assert isinstance(answer, Written)
+        assert client.get("k").body == b"new"
+        assert answer.etag == client.get("k").etag
+
+
+def test_missing_bucket_list_and_exhausted_read_diagnostics():
+    with server() as (client, state, _):
+        state["get_modes"] = [(404, b"<Error><Code>NoSuchBucket</Code></Error>")]
+        with pytest.raises(StoreError, match="bucket missing") as missing:
+            client.list("k")
+        assert (missing.value.status, missing.value.code) == (404, "NoSuchBucket")
+        state["get_modes"] = [(503, b"<Error><Code>SlowDown</Code></Error>")] * 3
+        with pytest.raises(StoreError, match="read retries exhausted") as unavailable:
+            client.get("k")
+        assert (unavailable.value.status, unavailable.value.code) == (503, "SlowDown")
+
+
+def test_successful_xml_object_is_not_an_error():
+    with server() as (client, state, _):
+        body = b"<document><Code>NoSuchBucket</Code></document>"
+        assert isinstance(client.create("k", body), Written)
+        assert client.get("k").body == body
+
+
+def test_probe_normalizes_bare_response_etags(monkeypatch):
+    with server() as (client, state, _):
+        state["quoted"] = True
+        request = client._request
+        def bare_etag(*args, **kwargs):
+            status, headers, body = request(*args, **kwargs)
+            return status, {k: v.strip('"') if k.lower() == "etag" else v for k, v in headers.items()}, body
+        monkeypatch.setattr(client, "_request", bare_etag)
+        client.probe()
+        assert client._quoted is True

@@ -1,6 +1,6 @@
 """Small S3 transport; conditional PUTs only, deliberately no DELETE operation.
 
-Call probe() before replace(). Each save carries a fresh metadata id, independent
+Call probe() before create() or replace(). Each save carries a fresh metadata id, independent
 of its body or writer. Keep Undecided.save and pass it to retry() to resume that
 same save. An unresolved request must never be treated as a refusal. Every body
 must be unique (include a counter and writer): a repeated body can repeat an etag
@@ -8,6 +8,7 @@ and make an old If-Match valid again; the transport cannot prevent that ABA case
 Resolve an Undecided save before starting another save of the same key, or your
 own earlier write may look like another writer's. Lost means not the current
 version: a save may have been written and replaced before it was confirmed.
+After Lost read again; never assume your change is missing.
 Timeouts apply per connect and per read, not to the whole call; callers with a
 deadline must check their own clock.
 
@@ -32,36 +33,49 @@ from urllib.parse import quote, urlsplit
 import uuid
 import xml.etree.ElementTree as ET
 
-
 class StoreError(RuntimeError):
-    """Sanitized transport or protocol failure."""
+    """Sanitized transport or protocol failure; bounded public diagnostics only."""
 
+    def __init__(self, message, status=None, code=None):
+        self.status = status if isinstance(status, int) and 100 <= status <= 599 else None
+        self.code = code if isinstance(code, str) and 0 < len(code) <= 64 and all(
+            c in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" for c in code) else None
+        super().__init__(message)
+
+
+def error_code(body):
+    """Extract only the protocol code, never message or body text."""
+    try:
+        root = ET.fromstring(body)
+        return next((node.text for node in root.iter() if node.tag.rsplit("}", 1)[-1] == "Code"), None)
+    except (ET.ParseError, LookupError):
+        return None
 
 class _CredentialsError(StoreError):
     """Credentials could not be obtained; no request was sent."""
 
+class _SigningError(StoreError):
+    """Signing failed before any request was sent."""
 
 class WriteRefused(StoreError):
     """PUT refused; retain the save rather than silently starting another."""
 
-    def __init__(self, save):
-        super().__init__("S3 write refused")
+    def __init__(self, save, status=None, code=None):
+        super().__init__("S3 write refused", status, code)
         self.save = save
-
 
 class AccessDenied(WriteRefused):
     """Write authentication failed; retain save for retry with new credentials."""
 
-    def __init__(self, save):
-        StoreError.__init__(self, "S3 access denied")
+    def __init__(self, save, status=None, code=None):
+        StoreError.__init__(self, "S3 access denied", status, code)
         self.save = save
-
 
 class Undecided(StoreError):
     """A write may have happened; retain save and resume with store.retry(save)."""
 
-    def __init__(self, save, *, rejected_match=False):
-        super().__init__("S3 write outcome undecided")
+    def __init__(self, save, *, rejected_match=False, status=None, code=None):
+        super().__init__("S3 write outcome undecided", status, code)
         self.save = save
         self._rejected_match = rejected_match
 
@@ -132,10 +146,13 @@ class S3Store:
         self.port = parsed.port
         self.base = "/" if virtual_hosted else "/" + bucket + "/"
         self.tls = parsed.scheme == "https"
+        invalid_ca = False
         try:
             self.context = ssl.create_default_context(cafile=ca_file) if self.tls else None
         except (OSError, ValueError):
-            raise StoreError("S3 CA configuration failed") from None
+            invalid_ca = True
+        if invalid_ca:
+            raise StoreError("S3 CA configuration failed")
         self.credentials, self.region = credentials, region
         self.connect_timeout, self.read_timeout = connect_timeout, read_timeout
         self._quoted = None
@@ -147,15 +164,24 @@ class S3Store:
         host = f"[{self.host}]" if ":" in self.host else self.host
         if self.port is not None:
             host += f":{self.port}"
+        unavailable = False
         try:
             access, secret, token = self.credentials()
-            headers = {"host": host, **(headers or {})}
-            if token is not None:
-                headers["x-amz-security-token"] = token
+        except Exception:
+            unavailable = True
+        if unavailable:
+            raise _CredentialsError("S3 credentials unavailable")
+        headers = {"host": host, **(headers or {})}
+        if token is not None:
+            headers["x-amz-security-token"] = token
+        invalid = False
+        try:
             headers = sign(method, path, query, headers, body, access, secret, self.region,
                            datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
         except Exception:
-            raise _CredentialsError("S3 credentials unavailable") from None
+            invalid = True
+        if invalid:
+            raise _SigningError("S3 signing failed")
         connection = None
         try:
             if self.tls:
@@ -171,13 +197,15 @@ class S3Store:
             data = response.read()  # IncompleteRead is an uncertainty, not a successful GET.
             return response.status, dict(response.getheaders()), data
         except (OSError, http.client.HTTPException, ValueError):
-            raise StoreError("S3 request failed") from None
+            pass
         finally:
             if connection is not None:
                 connection.close()
+        raise StoreError("S3 request failed")
 
     def _read(self, key, query=None):
         # Only reads are safe to repeat silently. A 4xx is always final.
+        response = None
         for attempt in range(3):
             try:
                 response = self._request("GET", key, query=query)
@@ -189,15 +217,19 @@ class S3Store:
                 pass
             if attempt < 2:
                 time.sleep(0.05)
-        raise StoreError("S3 read retries exhausted")
+        raise StoreError("S3 read retries exhausted", response[0] if response else None,
+                         error_code(response[2]) if response else None)
 
     def _get(self, key):
         status, headers, body = self._read(key)
         headers = {k.lower(): v for k, v in headers.items()}
-        if status == 404:
+        code = error_code(body) if status >= 300 else None
+        if code == "NoSuchBucket":
+            raise StoreError("S3 bucket missing", status, code)
+        if status == 404 and code in (None, "NoSuchKey", "NotFound"):
             return None
         if status != 200 or not headers.get("etag"):
-            raise StoreError("S3 read failed")
+            raise StoreError("S3 read failed", status, code)
         return Object(body, headers["etag"]), headers.get("x-amz-meta-ferry-save-id")
 
     def get(self, key):
@@ -205,6 +237,8 @@ class S3Store:
         return result[0] if result else None
 
     def create(self, key, body):
+        if self._quoted is None:
+            raise StoreError("S3 conditional-write probe required")
         return self._save(key, body, ("if-none-match", "*"))
 
     def replace(self, key, body, etag):
@@ -220,52 +254,56 @@ class S3Store:
 
     def retry(self, save):
         """Resume exactly one undecided save, reading before repeating its PUT."""
+        observed, read_failed = None, False
         try:
             observed = self._get(save.key)
         except StoreError:
-            raise Undecided(save) from None
+            read_failed = True
+        if read_failed:
+            raise Undecided(save)
         if observed and observed[1] == save.save_id:
             return Written(observed[0].etag)
         return self._send(save, resuming=True)
 
     def _send(self, save, resuming=False):
         headers = {save.condition[0]: save.condition[1], "x-amz-meta-ferry-save-id": save.save_id}
-        status = None
+        status, code = None, None
+        credential_failure = signing_failure = False
         try:
             status, response, body = self._request("PUT", save.key, save.body, headers)
         except _CredentialsError:
-            if resuming:
-                raise Undecided(save) from None
-            raise
+            credential_failure = True
+        except _SigningError:
+            signing_failure = True
         except StoreError:
             pass  # The request may still be in flight; only its own id confirms it.
         else:
             response = {k.lower(): v for k, v in response.items()}
-            code = None
-            if 400 <= status < 500:
-                try:
-                    root = ET.fromstring(body)
-                    code = next((node.text for node in root.iter()
-                                 if node.tag.rsplit("}", 1)[-1] == "Code"), None)
-                except (ET.ParseError, LookupError):
-                    pass
+            code = error_code(body) if status >= 300 else None
             # AWS S3 Error documentation in botocore's service model; Ceph
             # v19.2.3 rgw_common.cc maps access/signature/clock codes as well.
             if status in (401, 403) or code in {
                     "ExpiredToken", "TokenRefreshRequired", "InvalidToken",
                     "InvalidAccessKeyId", "SignatureDoesNotMatch",
                     "RequestTimeTooSkewed", "AccessDenied"}:
-                raise AccessDenied(save)
-            if code == "RequestTimeout":
-                raise Undecided(save) if resuming else WriteRefused(save)
+                raise AccessDenied(save, status, code)
             if status in (200, 201) and response.get("etag"):
                 return Written(response["etag"])
-            if status not in (200, 201, 409, 412) and status < 500:
-                raise Undecided(save) if resuming else WriteRefused(save)
+            if not resuming and (status in (405, 411) or (status, code) in {
+                    (400, "EntityTooLarge"), (404, "NoSuchBucket"),
+                    (301, "PermanentRedirect"), (400, "AuthorizationHeaderMalformed")}):
+                raise WriteRefused(save, status, code)
+        if credential_failure or signing_failure:
+            if resuming:
+                raise Undecided(save)
+            raise _CredentialsError("S3 credentials unavailable") if credential_failure else _SigningError("S3 signing failed")
+        observed, read_failed = None, False
         try:
             observed = self._get(save.key)
         except StoreError:
-            raise Undecided(save) from None
+            read_failed = True
+        if read_failed:
+            raise Undecided(save, status=status, code=code)
         if observed and observed[1] == save.save_id:
             return Written(observed[0].etag)
         unchanged = (observed is not None and save.condition[0] == "if-match"
@@ -274,25 +312,31 @@ class S3Store:
             return LOST
         # Absence or an unchanged version does not prove another writer won.
         # Only an explicit 412 with unchanged content permits probe fallback.
-        raise Undecided(save, rejected_match=status == 412 and unchanged)
+        raise Undecided(save, rejected_match=status == 412 and unchanged, status=status, code=code)
 
     def probe(self, prefix=".ferry-probe/"):
         """Prove both conditions on throwaway keys; leave them for lifecycle expiry."""
         self._quoted = None
         key = prefix + uuid.uuid4().hex
         try:
-            first = self.create(key, b"probe-1")
-            if not isinstance(first, Written) or self.create(key, b"probe-2") != LOST:
+            first = self._save(key, b"probe-1", ("if-none-match", "*"))
+            if not isinstance(first, Written) or self._save(key, b"probe-2", ("if-none-match", "*")) != LOST:
                 raise StoreError("S3 probe: create condition not enforced")
             for quoted in (True, False):
                 self._quoted = quoted
                 try:
-                    trial = self.replace(key, b"probe-3", first.etag)
+                    bare = first.etag.strip('"')
+                    match = f'"{bare}"' if quoted else bare
+                    trial_save = Save(key, b"probe-3", ("if-match", match), uuid.uuid4().hex)
+                    trial = self._send(trial_save)
                 except Undecided as error:
                     if error._rejected_match:
                         continue
                     raise
                 if isinstance(trial, Written):
+                    observed = self._get(key)
+                    if not observed or observed[1] != trial_save.save_id:
+                        raise StoreError("S3 probe: save metadata missing")
                     wrong = self.replace(key, b"probe-4", "0" * 32)
                     if wrong != LOST:
                         raise StoreError("S3 probe: wrong etag not refused")
@@ -304,7 +348,7 @@ class S3Store:
             raise
         except StoreError:
             self._quoted = None
-            raise StoreError("S3 conditional-write probe failed") from None
+        raise StoreError("S3 conditional-write probe failed")
 
     def list(self, prefix):
         """Return keys from every ListObjectsV2 page; malformed pages fail closed."""
@@ -315,7 +359,8 @@ class S3Store:
                 query["continuation-token"] = token
             status, _, body = self._read("", query=query)
             if status != 200:
-                raise StoreError("S3 list failed")
+                code = error_code(body) if status >= 300 else None
+                raise StoreError("S3 bucket missing" if code == "NoSuchBucket" else "S3 list failed", status, code)
             try:
                 root = ET.fromstring(body)
                 ns = "{http://s3.amazonaws.com/doc/2006-03-01/}"
@@ -329,5 +374,7 @@ class S3Store:
                 if truncated != "true" or not token or token in seen:
                     raise ValueError
                 seen.add(token)
-            except (ET.ParseError, ValueError):
-                raise StoreError("S3 list response invalid") from None
+                continue
+            except (ET.ParseError, LookupError, ValueError):
+                pass
+            raise StoreError("S3 list response invalid", status)
