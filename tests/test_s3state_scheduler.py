@@ -213,6 +213,7 @@ def scheduled(seed, steps=50, copies=3, order=None, seen=None):
             starters = [node.owner for i, node in enumerate(nodes)
                         if i in receipts and node.may_start_apply(receipts[i])]
             assert len(set(starters)) <= 1, ("two guards", seed, trace)
+            # A write that is merely under way closes nothing: the last confirmed renewal counts.
             ready = {node.owner for node in nodes if node.may_start()}
             assert len(ready) <= 1, ("two owners start", seed, trace)
             for node in nodes:

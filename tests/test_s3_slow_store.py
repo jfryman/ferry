@@ -304,7 +304,7 @@ def aside(what):
 
 def under_way(current, store, key):
     store.hold(key)
-    save = (lambda: current.state.saw_pusher(1, "james", 1.0)) if key == "state" else current.remote.renew
+    save = (lambda: current.state.saw_pusher(1, "unrelated-user", 1.0)) if key == "state" else current.remote.renew
     thread, ended = aside(save)
     assert store.inside.wait(5)
     return thread
@@ -330,7 +330,7 @@ def test_a_failed_one_refuses_until_it_is_mended(held, key, fault):
     store.fault = fault
     if key == "state":
         with pytest.raises(Away):
-            current.state.saw_pusher(1, "james", 1.0)
+            current.state.saw_pusher(1, "unrelated-user", 1.0)
     else:
         current.remote._renew_at = 0  # its thread is next
         Served.until(lambda: current.unavailable, 5)
@@ -376,7 +376,7 @@ def test_a_store_that_refuses_the_key_is_named(held, whose):
     store.denied = True
     if whose == "save":
         with pytest.raises(Away):
-            current.state.saw_pusher(1, "james", 1.0)
+            current.state.saw_pusher(1, "unrelated-user", 1.0)
     else:
         current.remote._renew_at = 0
         Served.until(lambda: current.unavailable, 5)
@@ -406,20 +406,20 @@ def test_the_last_check_looks_at_the_switches_in_each_round(held):
 
 
 @pytest.mark.parametrize("key", ["state", "lease"])
-def test_a_stop_counts_after_a_renewal_or_save_that_hung(held, key):
+def test_an_active_apply_can_start_after_a_renewal_or_save_that_hung(held, key, repo, tmp_path):
     current, store = held
-    stopping = []
+    svc = World(repo, tmp_path / "world").svc
+    svc.state, svc.locks, svc.standby = current.state, current.locks, False
     store.hold(key)
-    checking, ended = aside(lambda: current.start(APPLY(), stale(current), refusal=lambda: None,
-                                                  halted=lambda: stopping and stopping[0]))
+    checking, ended = aside(lambda: svc._start_guard(APPLY(), stale(current)))
     assert store.inside.wait(5)
-    stopping.append("ferry is stopping")
+    svc.stopping.set()
     store.gate.set()
     checking.join(5)
-    assert [str(error) for error in ended] == ["ferry is stopping; nothing started"]
+    assert not checking.is_alive() and ended == [None]
 
 
-def test_a_plan_that_a_stop_has_overtaken_does_not_start(held, repo, tmp_path):
+def test_an_active_plan_can_start_during_shutdown(held, repo, tmp_path):
     current, store = held
     svc = World(repo, tmp_path / "world").svc
     svc.state, svc.locks, svc.standby = current.state, current.locks, False
@@ -427,8 +427,7 @@ def test_a_plan_that_a_stop_has_overtaken_does_not_start(held, repo, tmp_path):
     current.switch_values = {**current.switch_values, "apply": {"on": False, "reason": "frozen", "time": 0}}
     svc._start_guard(plan)  # the apply switch is not a plan's
     svc.stopping.set()
-    with pytest.raises(RunNotStarted, match="ferry is stopping; nothing started"):
-        svc._start_guard(plan)
+    svc._start_guard(plan)
 
 
 @pytest.mark.parametrize("fault", ["renewal", "save"])
@@ -503,3 +502,63 @@ def test_an_operators_run_asks_once_more_after_its_slow_look(repo, tmp_path, mon
         if current.failure:
             current.claimed = False
         current.release()
+
+
+@pytest.mark.parametrize("during_save", [False, True])
+@pytest.mark.parametrize("action", ["plan", "apply", "catchup", "drift"])
+def test_shutdown_finishes_the_running_job_but_not_the_queue(kind, repo, tmp_path, monkeypatch, action, during_save):
+    from test_plan_playbook import affected_both
+
+    if action in ("plan", "apply"):
+        (repo / "users.yml").write_text("- name: Users\n  hosts: printers\n  roles: [unused]\n")
+        cfg = repo / "ferry.yaml"
+        cfg.write_text("playbooks:\n  - {name: site, path: site.yml}\n  - {name: users, path: users.yml}\n"
+                       + cfg.read_text())
+    world = Served(kind, repo, tmp_path, monkeypatch)
+    svc, store = world.svc, world.store
+    try:
+        if action in ("plan", "apply"):
+            affected_both(world)
+        if action == "apply":
+            assert world.do("/ferry plan")[0] == 2
+            world.approve()
+        if action == "catchup":
+            svc.state.applied_put("homelab", {"history": [dict(
+                sha=svc.workspace.main("main")[1], pr=1, at=svc.clock() - 9, tree=None)]})
+            svc.state.defer_put(dict(inventory="homelab", host="ntp-1", pr=1, sha=world.w.sha, run_id=None,
+                                     reasons=[], until=None, since=svc.clock(), state="pending", next_check=0, checks=0))
+            world.runner.queue[:] = [applied("ntp-1"), applied("ntp-1")]
+        if action == "drift":
+            svc.settings.drift_write_report = True
+        original = world.runner.run
+        requests = []
+        queued = Job("drift")
+        def run(request):
+            requests.append(request)
+            if len(requests) == 1:
+                svc.jobs.put_nowait(queued)
+                hanging = under_way(world.current, store, "state") if during_save else None
+                try:
+                    svc.stopping.set()
+                finally:
+                    store.held = None
+                    store.gate.set()
+                    if hanging:
+                        hanging.join(5)
+                        assert not hanging.is_alive()
+            return original(request)
+        world.runner.run = run
+        if action in ("plan", "apply"):
+            ran, told = world.do("/ferry " + action)
+            assert ran == 2, told
+            assert [r.playbook for r in requests] == ["site.yml", "users.yml"]
+        else:
+            svc.jobs.put(Job(action, inventory="homelab") if action == "catchup" else Job(action))
+            world.until(lambda: svc.stopping.is_set() and svc._active is None, seconds=10)
+        assert len(requests) == 2
+        assert [r.check for r in requests] == {
+            "plan": [True, True], "apply": [False, False], "catchup": [True, False], "drift": [True, False],
+        }[action]
+        assert svc.jobs.get_nowait() is queued
+    finally:
+        world.close()

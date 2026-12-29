@@ -93,7 +93,7 @@ class Runs:
         try:
             if returning:  # reads the switches in each of its rounds
                 persistence.start(RunRequest("", "", check=False), {"receipt": persistence.receipt},
-                                  refusal=lambda: self.svc._disabled('apply', fresh=True), halted=self.svc.halted)
+                                  refusal=lambda: (self.svc._disabled('apply', fresh=True) or self.svc.halted()))
             else:
                 off = self.svc._disabled('apply', fresh=True)
                 if off:

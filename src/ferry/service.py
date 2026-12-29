@@ -2582,8 +2582,7 @@ class Service:
         if persistence:
             from .s3state import Fenced
             try:
-                persistence.start(request, execution, refusal=lambda: self._disabled('apply', fresh=True),
-                                  halted=self.halted)
+                persistence.start(request, execution, refusal=lambda: self._disabled('apply', fresh=True))
             except Fenced as error:
                 persistence.failure = error
                 raise

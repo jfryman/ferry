@@ -689,17 +689,13 @@ class Persistence:
         if found:
             self._refuse(found)
 
-    def start(self, request, execution=None, *, refusal, halted=None):
+    def start(self, request, execution=None, *, refusal):
         """Guard the exact running snapshot immediately before dispatch, at most three saves.
 
-        `refusal()` reads the operator's switches anew and answers why applies are off, or None; `halted()`
-        answers whether ferry is stopping. Both are asked in every round and before the receipt is judged: a slow
-        read or save then costs the receipt, never the check.
+        `refusal()` reads the operator's switches anew in every round before the receipt is judged.
+        Shutdown drains the queue at the job boundary, not between starts within a job.
         """
         if request.check:
-            off = halted() if halted else None
-            if off:
-                self._refuse("halted", off)
             self.require_ready()
             return
         if not execution or "receipt" not in execution:
@@ -711,9 +707,6 @@ class Persistence:
             off = refusal()
             if off:
                 raise RunNotStarted(off)
-            off = halted() if halted else None
-            if off:
-                self._refuse("halted", off)
             if self.hindrance() in FOR_GOOD:  # no round can help; that read may have taken long
                 break
             if self.remote.may_start_apply(receipt):
