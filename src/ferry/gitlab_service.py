@@ -184,8 +184,12 @@ class GitLabService(Service):
         return self._on_merge_request(dict(object_attributes=attrs, _scan=True), "recovery-scan")
 
     def _on_merge_request(self, p: dict, delivery: str) -> tuple[int, str]:
+        mr = p["object_attributes"]
+        track = getattr(self.state, "persistence", None) and not self._stale(mr.get("updated_at"))
+        if track:
+            self._saw_change(int(mr["iid"]), (mr.get("last_commit") or {}).get("id", ""), True, pending=True)
         result = self._merge_request(p, delivery)
-        if getattr(self.state, "persistence", None):
+        if track:
             mr = p["object_attributes"]
             sha = (mr.get("last_commit") or {}).get("id", "")
             self.state.saw_head(int(mr["iid"]), sha, self.clock())

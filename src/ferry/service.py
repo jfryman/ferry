@@ -793,8 +793,14 @@ class Service:
         return 202, f"ignored event {event}"
 
     def _on_pull_request(self, p: dict, delivery: str) -> tuple[int, str]:
+        persistence = getattr(self.state, "persistence", None)
+        pr = p["pull_request"]
+        track = persistence and not self._stale(pr.get("updated_at"))
+        if track:
+            # Observation is not completion: exceptions after saw_head must leave retry intent.
+            self._saw_change(pr["number"], pr["head"]["sha"], True, pending=True)
         result = self._pull_request(p, delivery)
-        if getattr(self.state, "persistence", None):
+        if track:
             pr = p["pull_request"]
             self._saw_change(pr["number"], pr["head"]["sha"],
                              p.get("action") != "closed" or result[0] >= 500, pending=result[0] >= 500)
@@ -803,6 +809,11 @@ class Service:
     def _saw_change(self, number, sha, opened, *, pending=False):
         self.state.safety_put("change", str(number), dict(number=number, sha=sha, open=opened,
                                                        pending=pending, seen_at=self.clock()))
+        if not opened:
+            closed = sorted((r for r in self.state.safety_rows("change") if not r["open"]),
+                            key=lambda row: row["seen_at"], reverse=True)
+            for row in closed[500:]:
+                self.state.safety_drop("change", str(row["number"]))
 
     def scan_changes(self):
         """Reconcile missed pushes and closes; never replay commands or infer closure from a partial list."""
@@ -811,24 +822,38 @@ class Service:
         known = {number: dict(number=number, sha=sha, open=True)
                  for number, sha in self.state.known_heads().items()}
         known.update({row["number"]: row for row in self.state.safety_rows("change")})
+        complete = True
         for row in rows:
-            number, sha = ((row["number"], row["head"]["sha"]) if self.vcs_kind == "github" else
-                           (row["iid"], row["sha"]))
-            present.add(number)
-            if self.state.head_since(number, sha) is None or known.get(number, {}).get("pending"):
-                self._saw_change(number, sha, True, pending=True)
-                code, _ = self._scan_event(row, closed=False)
-                if code >= 500:
-                    raise Away()
-            self._saw_change(number, sha, True)
+            try:
+                number, sha = ((row["number"], row["head"]["sha"]) if self.vcs_kind == "github" else
+                               (row["iid"], row["sha"]))
+                present.add(number)
+                if self.state.head_since(number, sha) is None or known.get(number, {}).get("pending"):
+                    self._saw_change(number, sha, True, pending=True)
+                    code, _ = self._scan_event(row, closed=False)
+                    if code >= 500:
+                        return False  # Leave its checkpoint pending; drain a queued job before resuming.
+                self._saw_change(number, sha, True)
+            except (Away, Fenced):
+                raise
+            except Exception:
+                complete = False
+                log.warning("open-change recovery: one change could not be handled; retrying later")
         for number, row in known.items():
             if row["open"] and number not in present:
-                current = self.vcs.get_change_request(number)
-                if not current.open:
-                    code, _ = self._scan_event(dict(number=number, iid=number, head={"sha": current.head_sha},
-                                                   sha=current.head_sha, user={"login": current.author}), closed=True)
-                    if code >= 500:
-                        raise Away()
+                try:
+                    current = self.vcs.get_change_request(number)
+                    if not current.open:
+                        code, _ = self._scan_event(dict(number=number, iid=number, head={"sha": current.head_sha},
+                                                       sha=current.head_sha, user={"login": current.author}), closed=True)
+                        if code >= 500:
+                            return False
+                except (Away, Fenced):
+                    raise
+                except Exception:
+                    complete = False
+                    log.warning("closed-change recovery: one change could not be read; retrying later")
+        return complete
 
     def _scan_event(self, row, *, closed):
         row = dict(row)
@@ -1937,6 +1962,11 @@ class Service:
         persistence = getattr(self.state, "persistence", None)
         if not persistence:
             return
+        if request.check:
+            # Plans/drift can be repeated; no permanent apply evidence or result row is needed.
+            persistence.local.finished = True
+            persistence.retry(persistence.persist)
+            return
         import uuid
         row = next((r for r in self.state.safety_rows("running")
                     if execution and r["run_id"] == execution["run_id"]), None)
@@ -1958,8 +1988,14 @@ class Service:
                                        "The result will follow after storage is available.")
                 except Exception:
                     log.warning("couldn't post the pending-storage notice")
+        def quarantine():
+            if execution and run.timed_out:
+                # The immutable result is already saved. Quarantine must precede the
+                # result row: recovery is allowed to retire running from that row.
+                execution.get("record_result", lambda result: None)(run)
+                execution["record_result"] = lambda result: None
         try:
-            persistence.finish(row, run, waiting=waiting)
+            persistence.finish(row, run, waiting=waiting, before_state=quarantine)
         except Fenced:
             # Append only: a successor may now own every old ack and status.
             if row.get("pr"):
@@ -2575,16 +2611,23 @@ class Service:
                 if not persistence.ready():
                     stop.wait(1)
                     continue
-                if persistence.scan_pending:
+                if persistence.scan_pending and self.clock() >= getattr(self, "_scan_at", 0):
+                    delay = getattr(self, "_scan_delay", 1)
                     try:
-                        self.scan_changes()
-                        persistence.scan_pending = False
-                    except (Away, Fenced):
-                        continue
+                        complete = self.scan_changes()
+                        if complete:
+                            persistence.scan_pending = False
+                            self._scan_delay = 1
+                        else:
+                            self._scan_delay = min(60, delay * 2)
+                        self._scan_at = self.clock() + delay
+                    except Fenced:
+                        return
                     except Exception:
-                        log.warning("open-change recovery scan unavailable; retrying")
-                        stop.wait(1)
-                        continue
+                        self._scan_at = self.clock() + delay
+                        self._scan_delay = min(60, delay * 2)
+                        log.warning("open-change recovery scan unavailable; retry in %ss", delay)
+                    # A full queue or an unreadable listing never prevents queued work.
             if self._left or self._left_unread:
                 self._run_left()
             # Here, so never beside a running job.

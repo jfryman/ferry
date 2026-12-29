@@ -762,7 +762,24 @@ Commands are never inferred or replayed from a scan; no per-comment reminder is
 posted. A refused webhook can be redelivered harmlessly, but GitHub and GitLab do
 not do that automatically. Current heads and closures are what the scan recovers.
 
-Compact signed dispatch completion evidence uses an id separate from the full
+Compact signed apply dispatch completion evidence uses an id separate from the full
 audit record id. It contains identity, counts and completion status, not raw
 Ansible output. Full permanent reports and audit-page indexing require the S3
 audit adapter; compact evidence is not a substitute for that adapter.
+
+
+Recovery scans yield when the queue is full and resume from durable per-change
+checkpoints after queued jobs have run. One unreadable change does not stop the
+others. Listing failures retry with exponential backoff up to 60 seconds and do
+not stop already queued work (an apply checks its head again before running).
+The GitHub App needs **Pull requests: Read** for its repository listing; a GitLab
+token needs **read_api** and access to the project for the opened-MR listing.
+
+Plans and drift do not create immutable dispatch evidence or `result` rows: they
+may be planned again. Their normal state saves still retry before reporting.
+Compact `result` rows are pruned by inventory-safety maintenance once no running
+row or block needs them; timeout quarantine is saved before a result can retire
+running evidence. Immutable S3 run objects remain subject to bucket retention.
+Change checkpoints retain all open changes and the newest 500 closed changes.
+A push already queued durably before a crash is not automatically queued twice:
+acknowledgement recovery tells its change to comment again if it never ran.

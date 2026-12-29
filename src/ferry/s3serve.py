@@ -295,7 +295,7 @@ class Persistence:
                 self.failure = error
                 raise
 
-    def finish(self, row, result, *, waiting=None):
+    def finish(self, row, result, *, waiting=None, before_state=None):
         """Archive immutable dispatch evidence before changing state or publishing a result.
 
         Dispatch ids are independent of W2's audit ids. The compact evidence contains no
@@ -309,6 +309,8 @@ class Persistence:
             self.retry(lambda: self.remote.write_run(row["run_id"], body), waiting=waiting)
             if self.failure:
                 raise self.failure
+            if before_state:
+                before_state()
             self.retry(lambda: self.state.safety_put("result", row["run_id"], row), waiting=waiting)
         finally:
             self.completing.clear()

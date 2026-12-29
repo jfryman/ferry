@@ -220,11 +220,143 @@ def test_scan_retries_a_head_whose_queue_was_full(repo, tmp_path):
     world.gh.routes[('GET', '/repos/acme/ansible/pulls')] = [world.pr_event()['pull_request']]
     world.svc.jobs = __import__('queue').Queue(1)
     world.svc.jobs.put(Job('plan'))
-    with pytest.raises(Away):
-        world.svc.scan_changes()
+    assert world.svc.scan_changes() is False
     assert current.state.safety_rows('change')[0]['pending'] is True
     world.svc.jobs.get_nowait()
     world.svc.scan_changes()
     assert world.svc.jobs.get_nowait().sha == world.sha
     assert current.state.safety_rows('change')[0]['pending'] is False
+    current.release()
+
+
+def test_timeout_is_blocked_before_completed_result_can_retire_running_evidence(repo, tmp_path):
+    from ferry.service import Job
+    world = World(repo, tmp_path / 'world')
+    store = FakeS3()
+    current = attach(world, store)
+    result = clean_result()
+    result.timed_out = True
+    job_id = current.state.open_job(dict(action='apply', pr=1, sha=world.sha, started=world.svc.clock()))
+    current.state.update_job(job_id, {'result': 'running', 'apply_tracked': True})
+    with world.svc._execution('homelab', world.sha, 1, [], env={}, job=Job('apply', id=job_id)) as execution:
+        world.svc._finish_guard(RunRequest('', '', check=False), result, execution)
+        # A process can disappear at this point, before Engine.record_result().
+        assert current.state.blocks(), 'timeout result saved without durable quarantine'
+        execution['result'] = result
+    current.local.finished = False
+    current.release()
+    successor = owner(store)
+    assert successor.claim()
+    world.svc.state = successor.state
+    world.svc.locks = successor.locks
+    world.svc.inventory_blocks.recover()
+    assert successor.state.blocks()
+    successor.release()
+
+
+def test_scan_recovers_head_saved_before_webhook_handler_exception(repo, tmp_path, monkeypatch):
+    world = World(repo, tmp_path / 'world')
+    current = attach(world, FakeS3())
+    payload = world.pr_event(action='synchronize')
+    world.gh.routes[('GET', '/repos/acme/ansible/pulls')] = [payload['pull_request']]
+    original = current.state.saw_pusher
+    monkeypatch.setattr(current.state, 'saw_pusher', Mock(side_effect=Away()))
+    body = json.dumps(payload).encode()
+    headers = {'X-GitHub-Event': 'pull_request', 'X-GitHub-Delivery': 'missed-push',
+               'X-Hub-Signature-256': sign(body)}
+    assert world.svc.receive(headers, body)[0] == 503
+    assert current.state.head_since(1, world.sha) is not None
+    monkeypatch.setattr(current.state, 'saw_pusher', original)
+    world.svc.scan_changes()
+    assert world.svc.jobs.qsize() == 1
+    assert world.svc.jobs.get_nowait().sha == world.sha
+    world.svc.scan_changes()
+    assert world.svc.jobs.empty()
+    current.release()
+
+
+def test_scan_backpressure_drains_queue_and_plans_five_heads_once(repo, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import queue
+    from test_stop import until
+    world = World(repo, tmp_path / 'world')
+    current = attach(world, FakeS3())
+    world.svc.jobs = queue.Queue(2)
+    rows = []
+    for number in range(1, 6):
+        row = world.pr_event()['pull_request']
+        rows.append({**row, 'number': number})
+    monkeypatch.setattr(world.svc.vcs, 'open_change_events', lambda: rows)
+    monkeypatch.setattr(world.svc.vcs, 'post_note', lambda *args: SimpleNamespace(id=100))
+    monkeypatch.setattr(world.svc, '_scan_access', lambda number: True)
+    completed = []
+    stop = threading.Event()
+    # A real moving clock lets scan backoff elapse while the bounded queue drains.
+    import time
+    world.svc.clock = time.time
+    def run(job):
+        completed.append(job.pr)
+        world.svc._pending.pop(job.seq, None)
+        if len(completed) == 5:
+            stop.set()
+    monkeypatch.setattr(world.svc, 'run_job', run)
+    thread = threading.Thread(target=world.svc.worker, args=(stop,))
+    thread.start()
+    try:
+        assert until(lambda: len(completed) == 5, seconds=15)
+        assert sorted(completed) == [1, 2, 3, 4, 5]
+    finally:
+        stop.set()
+        thread.join(3)
+        current.release()
+    assert not thread.is_alive()
+
+
+def test_failed_listing_does_not_hold_back_an_existing_job(repo, tmp_path, monkeypatch):
+    world = World(repo, tmp_path / 'world')
+    current = attach(world, FakeS3())
+    world.svc.jobs.put(Job('plan', pr=1))
+    stop = threading.Event()
+    listing = Mock(side_effect=ValueError('listing permission missing'))
+    monkeypatch.setattr(world.svc.vcs, 'open_change_events', listing)
+    completed = []
+    def run(job):
+        completed.append(job.pr)
+        stop.set()
+    monkeypatch.setattr(world.svc, 'run_job', run)
+    thread = threading.Thread(target=world.svc.worker, args=(stop,))
+    thread.start()
+    thread.join(5)
+    assert completed == [1] and listing.call_count == 1
+    assert world.svc._scan_at > world.svc.clock()
+    current.release()
+
+
+def test_plans_have_no_immutable_dispatch_or_result_row(repo, tmp_path, monkeypatch):
+    world = World(repo, tmp_path / 'world')
+    current = attach(world, FakeS3())
+    write = Mock()
+    monkeypatch.setattr(current.remote, 'write_run', write)
+    world.svc._finish_guard(RunRequest('', '', check=True), clean_result(), job=Job('plan'))
+    write.assert_not_called()
+    assert current.state.safety_rows('result') == []
+    current.local.finished = False
+    current.release()
+
+
+def test_change_checkpoints_keep_open_and_only_newest_five_hundred_closed(repo, tmp_path):
+    from ferry.state import SQLiteState
+    world = World(repo, tmp_path / 'world')
+    current = attach(world, FakeS3())
+    with current.mutation():
+        for number in range(502):
+            SQLiteState.safety_put(current.state, 'change', str(number),
+                dict(number=number, sha='old', open=False, seen_at=number))
+        SQLiteState.safety_put(current.state, 'change', 'open',
+            dict(number=9999, sha='open', open=True, seen_at=0))
+    world.svc._saw_change(999, 'new', False)
+    rows = current.state.safety_rows('change')
+    assert sum(not row['open'] for row in rows) == 500
+    assert any(row['number'] == 9999 for row in rows)
+    assert not any(row['number'] in (0, 1, 2) for row in rows)
     current.release()
