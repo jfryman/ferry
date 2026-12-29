@@ -668,6 +668,16 @@ history is bounded, writes are best effort and scheduled work need not have an a
 Report only id, action, state and the state transition time. Return null rather than
 claiming idle on standby or blocking a history reader behind a forge request.
 
+## A failed delivery is unseen again (#195)
+A delivery's keys are saved before it is handled, so that two copies at the same time are one job. If
+handling fails, they are forgotten: on an exception, on a 5xx, and on GitLab also when the failure comes after
+the early answer or an access check gave none in time (`_intake.failed`). The one test for "handled" is
+whether the job went into the queue (`_intake.queued`): then the keys stay, whatever fails after it.
+A refusal is handled too, whether or not its reply gets out (`_say_refused`): the answer to a post can be lost
+while the reply is there, and the same event sent again after someone got access would run what was refused.
+Not covered: a kill between saving the keys and queuing. For that, the keys and the job's row would have to
+be saved together; the queue is in memory, so the job is lost then anyway, and a new comment is the way on.
+
 ## A restart believes the change, not the job row (#194)
 The row is written after the comment, so an unfinished row can't tell "died in the run" from "died after
 posting". The posted result is the one durable, signed record of what happened, so `recover_acks` reads it.
@@ -722,3 +732,26 @@ with root SSH access, so "Nothing ran" would be false for them as well. It costs
 reaches a host needs the inventory lock, which is in the same file. `/ferry unlock` goes on: it runs nothing
 against hosts, and its signed comment tells a restart what it did. Scheduled drift and catch-up have no row
 to be wrong about: a restart claims nothing about them.
+
+## The unlock of a closed change is a saved job (#196)
+A close or merge is said once. So its unlock gets a row when it is queued (`reason: closed`, no new column),
+and a row that is still open at startup is run, not reported: `recover_unlocks` hands them to the worker,
+which takes them before its queue. A stop (`tell_waiting`) leaves the row open for the same reason.
+
+- **An old close event is not trusted like a fresh one.** `_unlock` releases when the change can't be read, so
+  that an unreachable code host can't leak a lock (#14). After a restart the change may have been reopened and
+  planned, so there only "closed" or a definite "not found" releases. Else the worker asks again in a minute.
+- **Not while an old run may be going.** A killed ferry leaves its playbook running in the executor, and the
+  change's lock is all that keeps `ferry run` off those hosts. So nothing is released, for a restored unlock,
+  a fresh close or `/ferry unlock`, before the executor was idle once since this ferry works
+  (`_old_runs_over`, the same test as for a drift lock). Only then is the change read again. Without an
+  executor nobody can tell: a restored unlock ends as `skipped` and keeps the lock. Its row isn't kept
+  open, because `active` in `/jobs` would never be empty again, and updates wait for that. A person frees
+  the lock with `/ferry unlock`, which for this works on closed changes too. A fresh close still releases
+  without an executor, as before: otherwise no close ever would.
+- **No lock of another change is at risk:** `release_all` deletes by holder.
+- **A release that failed is tried again** (the file couldn't be written): the row stays open, and the job goes
+  to the same list as those of the last run (`_left`), so its change is read again first.
+- **Twice is harmless:** if ferry dies between the release and closing the row, the next start checks again.
+- **Not covered:** a kill between saving the delivery and the row, a close event that arrives while ferry is
+  down or stopping, and locks that were left before this version. A later plan takes those over, as before.

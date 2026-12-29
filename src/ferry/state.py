@@ -32,7 +32,7 @@ JOB_FIELDS = ("id", "action", "pr", "sha", "user", "inventory", "result", "start
 # finished jobs only; the ack comment's id is stored with the row and never served.
 UNFINISHED = ("queued", "running")
 UNFINISHED_FIELDS = ("id", "action", "pr", "sha", "user", "inventory", "limit", "tags", "skip_tags", "started",
-                     "result", "ack", "apply_tracked")
+                     "reason", "result", "ack", "apply_tracked")
 
 
 class MemoryState:
