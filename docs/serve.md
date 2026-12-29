@@ -80,6 +80,22 @@ run time.
 | `vX.Y.Z`, `X.Y`, `latest` | Release tags |
 | `edge`, `sha-<short>` | Every push to `main` |
 
+Images from releases after 0.23.0 are signed: GitHub attests which workflow and commit built that digest. The SBOM and
+the provenance of each platform hang on the same digest, so a changed SBOM no longer fits. Check it before you rely on
+either:
+
+```sh
+gh attestation verify oci://ghcr.io/jfryman/ferry:vX.Y.Z --repo jfryman/ferry \
+  --signer-workflow jfryman/ferry/.github/workflows/image.yml --source-ref refs/tags/vX.Y.Z
+```
+
+This proves where the image comes from, not that the SBOM is complete or the code is good. Then read the SBOM of the
+digest you checked:
+
+```sh
+docker buildx imagetools inspect ghcr.io/jfryman/ferry@sha256:... --format '{{ json .SBOM }}'
+```
+
 Pin a digest in production: `ghcr.io/jfryman/ferry:vX.Y.Z@sha256:...`.
 
 The image is non-root. It has two users: `ferry` (uid 10001) for the service and `ferry-run`
