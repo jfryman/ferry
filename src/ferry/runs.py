@@ -4,6 +4,7 @@ import logging
 import re
 import sqlite3
 import threading
+import time
 import unicodedata
 import uuid
 from contextlib import closing
@@ -18,6 +19,9 @@ from .workspace import Workspace
 # Upper bound on a public key line from `ferry run`. Room for post-quantum keys, which run to
 # a few kilobytes (ed25519 and ECDSA lines are under 300 characters).
 MAX_PUBLIC_KEY_CHARS = 16384
+# `ferry run` hangs up 10 seconds after it asked. Later than this a start doesn't wait for S3 any more: a run that
+# nobody hears of would hold its lock until its lease ends.
+START_SECONDS = 8
 
 
 def certificate_details(cert, accepted=None):
@@ -76,21 +80,28 @@ class Runs:
         with closing(self.db()) as db:
             db.execute('CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
 
-    def _start_ready(self, *, returning=False):
+    def _start_ready(self, began, *, returning=False):
+        """Before signing, and once more before the credentials leave (`returning`). S3 mode waits here for a save
+        or a renewal, but no longer than until START_SECONDS after the request came."""
         persistence = getattr(self.svc.state, "persistence", None)
-        if self.svc.stopping.is_set() or self.svc.standby or (persistence and not persistence.ready()):
-            raise RunError(503, "S3 ownership or service admission unavailable")
-        if persistence:
-            off = self.svc._disabled('apply', fresh=True)
-            if off:
-                raise RunError(503, off)
-        if persistence and returning:
-            from .runner import RunNotStarted, RunRequest
-            try:
-                persistence.start(RunRequest("", "", check=False), {"receipt": persistence.receipt},
-                                  refusal=lambda: self.svc._disabled('apply', fresh=True))
-            except RunNotStarted as error:
-                raise RunError(503, str(error)) from None
+        off = self.svc.halted()
+        if off:
+            raise RunError(503, f"{off}; nothing started")
+        if not persistence:
+            return
+        from .runner import RunNotStarted, RunRequest
+        end, halted = began + START_SECONDS, lambda: self.svc.halted('apply')
+        try:
+            persistence.require_ready(halted=halted, end=end)
+            if returning:  # reads the switches too
+                persistence.start(RunRequest("", "", check=False), {"receipt": persistence.receipt}, end=end,
+                                  refusal=lambda: self.svc._disabled('apply', fresh=True), halted=halted)
+                return
+        except RunNotStarted as error:
+            raise RunError(503, str(error)) from None
+        off = self.svc._disabled('apply', fresh=True)
+        if off:
+            raise RunError(503, off)
 
     def db(self):
         if getattr(self.svc.state, "deferred", False) and self.svc.state._claim is None:
@@ -328,7 +339,7 @@ class Runs:
         return 200, {'ok': True, 'evidence': svc.inventory_blocks.release_evidence(released[0])}
 
     def start(self, claims, data):
-        svc, now = self.svc, self.svc.clock()
+        svc, now, began = self.svc, self.svc.clock(), time.monotonic()
         if data.get('mode') not in ('check', 'apply') or not re.fullmatch('[a-f0-9]{40}', str(data.get('sha', ''))):
             raise RunError(400, 'invalid mode or sha')
         playbook = data.get('playbook')
@@ -453,7 +464,7 @@ class Runs:
             # CLI certificates are used from operator machines, not from where the service runs:
             # sign with the CLI role (#69) when one is configured, so its source networks, TTL and
             # principal are set in OpenBao separately from the service's role.
-            self._start_ready()
+            self._start_ready(began)
             cert = svc.bao.sign_ssh_key(token, pub, ttl=ttl, role=svc.settings.run_ssh_role,
                                         principal=svc.settings.run_ssh_principal)
             serial, expires = certificate_details(cert, svc.bao.s.ssh_key_types)
@@ -488,7 +499,7 @@ class Runs:
                     'trigger': 'cli', 'user': run['subject'], 'result': 'issued', 'seconds': 0})
                 audit_line('issued', run, serial=serial, certificate_expires_at=int(expires))
                 self.inflight.discard(rid)
-            self._start_ready(returning=True)
+            self._start_ready(began, returning=True)
             return dict(run_id=rid, limit_hosts=limit_hosts, tags=run['tags'], skip_tags=run['skip_tags'], certificate=cert, vault_password=password,
                         lease_expires_at=run['lease_expires_at'], inventory_path=inv.path,
                         ssh_user=svc.settings.ssh_user, known_hosts=host_keys)

@@ -538,11 +538,32 @@ class S3State:
                 self._state_pending = False
                 return self.may_start()
 
-    def _may_start(self, now):
+    def _hindrance(self, now):
+        """The first reason why nothing may start now, or None. The ones that never heal come first."""
         stale = self._refresh_versioning_age(now)
-        return (self._loaded and not self._fenced and not self._state_pending
-                and not self._lease_pending and not self._releasing and not self._versioning_blocked
-                and not stale and now < self._deadline)
+        for name, holds in (("fenced", self._fenced), ("releasing", self._releasing),
+                            ("versioning", self._versioning_blocked), ("versioning_stale", stale),
+                            ("not_loaded", not self._loaded), ("state_pending", self._state_pending),
+                            ("lease_pending", self._lease_pending), ("deadline", now >= self._deadline)):
+            if holds:
+                return name
+        return None
+
+    def _may_start(self, now):
+        return self._hindrance(now) is None
+
+    def hindrance(self):
+        """may_start(), but with the name of what is in the way (None: nothing is)."""
+        return self._hindrance(self.clock())
+
+    def start_fields(self):
+        """What the start gates look at, for the log: flags and seconds, no names and no content."""
+        now, confirmed = self.clock(), self._confirmed_at
+        return dict(state_pending=self._state_pending, lease_pending=self._lease_pending, fenced=self._fenced,
+                    releasing=self._releasing, versioning=self.versioning_status,
+                    versioning_blocked=self._versioning_blocked, versioning_stale=self._versioning_stale,
+                    valid_for=round(self._deadline - now, 1) if self._deadline else 0,
+                    renewed_ago=None if confirmed is None else round(now - confirmed, 1))
 
     def may_start(self):
         now = self.clock()

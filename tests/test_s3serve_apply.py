@@ -33,7 +33,8 @@ def test_apply_requires_running_evidence_and_refreshes_a_stale_receipt():
     assert current.receipt is not receipt
     store.away = True
     clock.now = 8
-    with pytest.raises(RunNotStarted, match='receipt unavailable'):
+    current.START_WAIT = 0
+    with pytest.raises(RunNotStarted, match="S3 didn't answer"):
         current.start(request, {'receipt': current.receipt}, refusal=lambda: None)
     store.away = False
     current.release()
@@ -159,6 +160,7 @@ def test_away_after_running_save_refuses_without_block_and_cleanup_recovers(repo
         with world.svc._execution('homelab', world.sha, 1, [], env={}) as execution:
             store.away = True
             clock.now = 4
+            current.START_WAIT = 0
             world.svc._start_guard(RunRequest('', '', check=False), execution)
             pytest.fail('unconfirmed run dispatched')
     assert current.state.safety_rows('running') == []

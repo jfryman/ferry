@@ -90,6 +90,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **Applies start on an S3 store that is slow but healthy**: a start waits up to 15 seconds for a save or a lease
+  renewal under way. Before, it was refused ("S3 ownership unavailable"), on a slow store each time. A refusal now names
+  its reason. See [when a start waits](docs/s3.md#when-a-start-waits-and-when-it-is-refused).
+
 - **An error no longer ends the worker**: it's logged and the next job runs. Before, ferry went on taking
   comments without running anything.
 - **Post-enqueue publication failures keep deduplication intact**: redelivering the same

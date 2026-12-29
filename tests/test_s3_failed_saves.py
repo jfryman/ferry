@@ -35,6 +35,7 @@ def world(kind, repo, path):
     side.svc.settings.commit_status = True
     side.svc._inventories = ("homelab",)
     current.pause = lambda: None
+    current.START_WAIT = 0  # how long a start waits is test_s3_slow_store's subject
     side.planned("/ferry plan homelab")
     save = current.remote.save
 
@@ -789,7 +790,7 @@ def test_the_notice_about_a_waiting_result_stays_with_its_job(kind, repo, tmp_pa
                 now[0] += 61
                 raise Away()
 
-        current._persist, current.away, persist, away = save, lambda: None, current._persist, current.away
+        current._persist, current.away, persist, away = save, lambda *reason: None, current._persist, current.away
         try:
             current.finishing()  # the next job says how it ended
             current.persist()

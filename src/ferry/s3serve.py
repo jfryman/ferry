@@ -280,9 +280,33 @@ class S3ServiceLocks(SQLiteLocks):
                 raise
 
 
+# What keeps a start from happening, by the field that says so: whether it ends by itself, and an operator's words.
+HINDRANCES = {
+    "failure": (False, "this copy of ferry lost its ownership in S3"),
+    "claimed": (False, "this copy of ferry is a standby"),
+    "denied": (False, "S3 refuses ferry's key"),
+    "keeps_versions": (False, "S3 seems to keep versions in the state bucket"),
+    "fenced": (False, "this copy of ferry lost its ownership in S3"),
+    "releasing": (False, "ferry is stopping"),
+    "versioning": (False, "versioning was turned on in the state bucket"),
+    "versioning_stale": (False, "S3 hasn't confirmed for five minutes that the state bucket keeps no versions"),
+    "not_loaded": (False, "this copy of ferry is a standby"),
+    "switches": (True, "the operator switches in S3 haven't been read yet"),
+    "unavailable": (True, "S3 didn't answer, or didn't take a save"),
+    "state_pending": (True, "ferry's state is still being saved to S3"),
+    "lease_pending": (True, "ferry's lease is still being renewed in S3"),
+    "deadline": (True, "S3 hasn't confirmed ferry's lease lately"),
+}
+UNDER_WAY = ("state_pending", "lease_pending")
+
+
 class Persistence:
     """One ordered mutation/save section; lease renewal is deliberately independent."""
     SWITCH_POLL = 5
+    # How long a start waits for what ends by itself. A save or a renewal under way is through in seconds. After
+    # a failed one the next renewal comes within 10 (S3State.RENEW), and the recovery and its save need a few
+    # more. The lease covers starts for 40 seconds, and it goes on being renewed meanwhile.
+    START_WAIT = 15
     def __init__(self, remote, *, history=200):
         self.remote = remote
         # Never under FERRY_WORKDIR: an executor may write there. mkdtemp is 0700.
@@ -304,6 +328,8 @@ class Persistence:
         self.rollback_lock = threading.Lock()
         self.rollback_requested = self.rollback_applied = self.rollback_saved = 0
         self.unavailable = False
+        self.away_reason = None  # of the last Away, while unavailable
+        self.questions = []  # of the starts that wait for a save to be through
         self.scan_mutex = threading.Lock()
         self.scan_requested = 1
         self.scan_completed = 0
@@ -417,8 +443,8 @@ class Persistence:
             self.dirty = True
             try:
                 self.receipt = self._save()
-            except Away:
-                self.away()
+            except Away as error:
+                self.away(error.reason)
                 raise
             except Fenced as error:
                 self.failure = error
@@ -428,6 +454,7 @@ class Persistence:
             with self.rollback_lock:
                 self.rollback_saved = max(self.rollback_saved, ticket)
                 self.dirty = self.rollback_requested != self.rollback_saved
+            self._answer()
             return self.receipt
 
     def operator_connection(self):
@@ -522,17 +549,17 @@ class Persistence:
                 # acquire may already hold the lease while restoring a slow snapshot.
                 if self.remote.confirmed_at is not None and self.remote.renew_due():
                     self.remote.renew()
-            except Away:
-                self.away()
+            except Away as error:
+                self.away(error.reason)
                 continue
             except (Fenced, InvalidState) as error:
                 self.failure = error
                 return
 
-    def away(self):
+    def away(self, reason="unavailable"):
         with self.rollback_lock:
             changed = not self.unavailable
-            self.unavailable = True
+            self.unavailable, self.away_reason = True, reason
         if changed:
             log.warning("S3 unavailable: new work refused; completed results wait for storage")
         self.observe_ready(False)
@@ -553,7 +580,7 @@ class Persistence:
                         recovered = (self.unavailable and self.rollback_requested == self.rollback_saved
                                      and not self.completing.is_set() and self.remote.may_start())
                         if recovered:
-                            self.unavailable = False
+                            self.unavailable, self.away_reason = False, None
                     if recovered:
                         self.request_scan()
                         log.info("S3 available: durable state recovered; open-change scan pending")
@@ -575,8 +602,8 @@ class Persistence:
         while True:
             try:
                 return operation()
-            except Away:
-                self.away()
+            except Away as error:
+                self.away(error.reason)
                 if waiting and not notified and self.remote.clock() - started >= 60:
                     notified = True
                     waiting()
@@ -634,39 +661,147 @@ class Persistence:
         # Unfinished plans and unrelated inventories do not need a global delay.
         self.persist()
 
-    def require_ready(self):
-        if not self.ready():
-            raise RunNotStarted("S3 ownership unavailable; nothing started")
+    def hindrance(self):
+        """The first reason why nothing may start here now, as a key of HINDRANCES, or None."""
+        if self.failure:
+            return "failure"
+        if not self.claimed:
+            return "claimed"
+        if self.unavailable:  # before the flags that the same failure leaves behind
+            found = {"denied": "denied", "versioning": "keeps_versions"}.get(self.away_reason, "unavailable")
+            own = self.remote.hindrance()
+            return own if own and not HINDRANCES[own][0] else found
+        if self.switch_values is None:
+            return "switches"
+        return None if self.remote.may_start() else self.remote.hindrance() or "deadline"
 
-    def start(self, request, execution=None, *, refusal):
+    def _refuse(self, name, waited, words=None):
+        """The change or the operator hears which reason it was; the log has the fields behind it."""
+        if not words:
+            words = HINDRANCES[name][1] if name != "failure" or not self.failure_note else (
+                f"ferry's lease in S3 ran out: no renewal was confirmed for {self.remote.LENGTH} seconds")
+        log.warning("start refused: %s (%s) after %.1f s; %s", words, name, waited, dict(
+            unavailable=self.unavailable, away=self.away_reason if self.unavailable else None, dirty=self.dirty,
+            failure=type(self.failure).__name__ if self.failure else None, **self.remote.start_fields()))
+        raise RunNotStarted(f"{words}{f' (waited {waited:.0f} seconds)' if waited >= 1 else ''}; nothing started")
+
+    def _comes_true(self, question, seconds):
+        """Whether question() is true within `seconds`; no lock is held meanwhile. Who ends a save asks it too
+        (_answer): with one webhook after the other the next save begins within a millisecond, and a look now
+        and then would hardly ever hit the gap."""
+        asked = (question, threading.Event())
+        end = time.monotonic() + seconds
+        self.questions.append(asked)
+        try:
+            while not question():
+                if asked[1].wait(max(0, min(.05, end - time.monotonic()))):
+                    return True
+                if time.monotonic() >= end:
+                    return False
+            return True
+        finally:
+            self.questions.remove(asked)
+
+    def _answer(self):
+        """A save is through and the next one can't have begun: the caller has the mutex."""
+        for question, true in tuple(self.questions):
+            if question():
+                true.set()
+
+    def require_ready(self, *, halted=None, end=None):
+        """Return when something may start here; else RunNotStarted.
+
+        What ends by itself is waited for, at most START_WAIT seconds (or until `end`, on time.monotonic).
+        What doesn't is refused at once, also in the middle of a wait: `halted()` answers why nothing may start
+        any more, without asking S3. No lock is held meanwhile, and the caller has none of ferry's either: the
+        threads that save, renew and recover need them, and only they talk to S3.
+        """
+        began = time.monotonic()
+        end = min(began + self.START_WAIT, end if end is not None else math.inf)
+        found = first = self.hindrance()
+        while found:
+            waited = time.monotonic() - began
+            off = halted() if halted else None
+            if off:
+                self._refuse(found, waited, off)
+            if not HINDRANCES[found][0] or time.monotonic() >= end:
+                self._refuse(found, waited)
+            if self._comes_true(lambda: self.hindrance() is None, min(.2, end - time.monotonic())):
+                break
+            found = self.hindrance()
+        waited = time.monotonic() - began
+        if waited >= 1:
+            log.info("a start waited %.1f s: %s (%s)", waited, HINDRANCES[first][1], first)
+
+    def _covers(self, receipt, halted):
+        """Whether an apply may start on this receipt. A save or a renewal under way hides the answer until it
+        is through, so ask again then, while the receipt is young enough."""
+        while not self.remote.may_start_apply(receipt):
+            if (self.failure or self.unavailable or self.remote.hindrance() not in UNDER_WAY or halted and halted()
+                    or self.remote.clock() - receipt.started > self.remote.START_WINDOW):
+                return False
+            if self._comes_true(lambda: self.remote.may_start_apply(receipt), .2):
+                break
+        return True
+
+    def start(self, request, execution=None, *, refusal, halted=None, end=None):
         """Guard the exact running snapshot immediately before dispatch, at most three saves.
 
         `refusal()` reads the operator's switches anew and answers why applies are off, or None. It's asked in
-        every round and before the receipt is judged: a slow read then costs the receipt, never the check.
+        every round and before the receipt is judged: a slow read then costs the receipt, never the check. As
+        the receipt is always older than that look, the look is never older than START_WINDOW at the start.
         """
         if request.check:
-            self.require_ready()
+            self.require_ready(halted=halted, end=end)
             return
         if not execution or "receipt" not in execution:
             raise RunNotStarted("apply has no saved running evidence")
         receipt = execution["receipt"]
+        began = time.monotonic()
+        end = min(began + self.START_WAIT, end if end is not None else math.inf)
         for attempt in range(3):
             if self.failure:
                 raise self.failure
             off = refusal()
             if off:
                 raise RunNotStarted(off)
-            if self.remote.may_start_apply(receipt):
+            if self._covers(receipt, halted):
                 # The executor shares this machine's clock, not a remote wall clock.
                 request.latest_start = receipt.started + self.remote.START_WINDOW
                 return
-            if attempt < 2:
-                try:
-                    self.remote.renew()
-                    receipt = self.persist()
-                except Away:
-                    break
-        raise RunNotStarted("apply start receipt unavailable; nothing started")
+            if attempt == 2 or attempt and time.monotonic() >= end:
+                break
+            receipt = self._new_receipt(halted, end)
+        if self.failure:
+            raise self.failure
+        found = self.hindrance()
+        self._refuse(found or "receipt", time.monotonic() - began, None if found else (
+            f"S3 is too slow: a save and a look at the switches took more than {self.remote.START_WINDOW} seconds"))
+
+    def _new_receipt(self, halted, end):
+        """A renewal and a save for the next round. After one that failed, the background threads mend it."""
+        while True:
+            found, off = self.hindrance(), halted() if halted else None
+            if self.failure:
+                raise self.failure
+            if off or found and not HINDRANCES[found][0]:
+                self._refuse(found or "receipt", 0, off)
+            if found in UNDER_WAY:  # else this thread would stand behind a request that hangs, deaf to a stop
+                self._wait_in_round(halted, end)
+            try:
+                self.remote.renew()
+                return self.persist()
+            except Away as error:
+                self.away(error.reason)
+            self._wait_in_round(halted, end)
+
+    def _wait_in_round(self, halted, end):
+        try:
+            self.require_ready(halted=halted, end=end)
+        except RunNotStarted:
+            if self.failure:  # a fenced owner says so, and leaves its running evidence to the next one
+                raise self.failure from None
+            raise
 
     def request_scan(self):
         with self.scan_mutex:
@@ -710,9 +845,7 @@ class Persistence:
                         and self.remote.clock() - confirmed < self.remote.VALID)
 
     def ready(self):
-        return self.observe_ready(self.claimed and self.switch_values is not None
-                                  and not self.failure and not self.unavailable
-                                  and self.remote.may_start())
+        return self.observe_ready(self.hindrance() is None)
 
     def release(self):
         try:

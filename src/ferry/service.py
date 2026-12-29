@@ -623,6 +623,15 @@ class Service:
                 auto, why['autoplan'] = False, 'S3 operator switches unreadable'
         return {"apply": on["apply"], "autoplan": auto, "plan": on["plan"], "why": why}
 
+    def halted(self, action: str | None = None) -> str | None:
+        """Why a start that waits for S3 needn't wait any longer. It doesn't ask S3: for the shared switches it
+        takes what the poll read last, and the look right before the start is a fresh one."""
+        if self.stopping.is_set():
+            return "ferry is stopping"
+        if self.standby:
+            return "this copy of ferry is a standby"
+        return self._disabled(action) if action else None
+
     def _disabled(self, action: str, *, fresh=False) -> str | None:
         """Why `action` won't run on this ferry now, as the note says it; None if it may."""
         sw = self.switches(fresh=fresh)
@@ -2576,7 +2585,8 @@ class Service:
         if persistence:
             from .s3state import Fenced
             try:
-                persistence.start(request, execution, refusal=lambda: self._disabled('apply', fresh=True))
+                persistence.start(request, execution, refusal=lambda: self._disabled('apply', fresh=True),
+                                  halted=lambda: self.halted(None if request.check else 'apply'))
             except Fenced as error:
                 persistence.failure = error
                 raise
@@ -2664,7 +2674,7 @@ class Service:
             off = self._disabled('apply', fresh=True)
             if off:
                 raise RunNotStarted(off)
-            persistence.require_ready()
+            persistence.require_ready(halted=lambda: self.halted('apply'))
             if self.bao is not None and (end is None or end < self.clock() + self.settings.job_timeout_minutes * 60):
                 raise RunNotStarted("SSH certificate does not cover the job limit")
         try:
