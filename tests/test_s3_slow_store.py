@@ -1,7 +1,8 @@
 """A store that is slow but healthy: ferry has to work with it, not refuse everything.
 
 A code host sends ferry's own comments back as events. ferry edits its comment ("running") right before an
-apply starts, so that event's delivery key is being saved while the apply looks whether it may start."""
+apply starts, so that event's delivery key is being saved while the apply looks whether it may start. A request
+under way says nothing against a start. One that failed does."""
 import http.client
 import json
 import threading
@@ -15,10 +16,13 @@ from ferry.runner import RunNotStarted, RunRequest
 from ferry.runs import Runs
 from ferry.s3state import Away, Fenced, Receipt
 from ferry.s3store import AccessDenied
+from ferry.service import Job
+from test_catchup import applied
 from test_gitlab_service import SECRET as TOKEN
 from test_restart import Restartable, kind  # noqa: F401
 from test_runs import api, signer  # noqa: F401
 from test_s3serve import initialized, owner
+from test_s3state import Clock
 from test_s3serve_audit import AuditS3, configure
 from test_service import BOT, World, clean_run, sign
 
@@ -199,41 +203,75 @@ def test_an_apply_starts_while_the_event_of_its_own_comment_is_saved(served):
     assert {status for status, _ in served.answers} == {202}
 
 
-@pytest.mark.parametrize("check", ["first", "last"])
-def test_while_an_apply_waits_everything_else_goes_on_and_a_stop_ends_it(served, check):
-    """The wait holds none of ferry's locks: a webhook, /readyz, saves and the renewal need them."""
-    svc, current = served.svc, served.current
-    assert served.do("/ferry plan homelab")[0] == 1
-    served.approve()
-    ran, said = len(served.runner.requests), len(served.said)
-    name = "require_ready" if check == "first" else "start"
-    waiting, real = threading.Event(), getattr(current, name)
-
-    def checked(*args, **kwargs):
-        served.store.hold("lease")
-        threading.Thread(target=current.remote.renew, daemon=True).start()
-        assert served.store.inside.wait(5)
-        waiting.set()
-        return real(*args, **kwargs)
-    setattr(current, name, checked)
+def successor(service, objects):
+    """Another copy, on what S3 had at some moment; what it says about an apply on the inventory."""
+    store, clock = SlowS3(), Clock()
+    store.objects = objects
+    current = owner(store, clock)
+    assert not current.claim()
+    clock.now += 61
+    assert current.claim()
     try:
-        assert served.send(served.event("/ferry apply homelab")) == 202
-        assert waiting.wait(20)
-        time.sleep(.3)
-        for part in (svc, svc.inventory_blocks, current, svc.audit.store):
-            for name, lock in vars(part).items():
-                if isinstance(lock, (type(threading.Lock()), type(threading.RLock()))):
-                    assert lock.acquire(timeout=2), (type(part).__name__, name)
-                    lock.release()
-        assert served.get("/readyz") == 200
-        assert served.send(served.event("looks good to me")) == 202
-        assert svc._active is not None and len(served.runner.requests) == ran
-        svc.stopping.set()
-        served.until(lambda: svc._active is None, 3)
-        told = "\n".join(served.bodies()[said:])
-        assert "ferry is stopping; nothing started" in told and len(served.runner.requests) == ran, told
+        svc = type(service)(settings=service.settings, vcs=service.vcs, locks=current.locks, workspace=service.workspace,
+                            secret=service.secret, runner_factory=service.runner_factory, clock=service.clock,
+                            state=current.state)
+        current.recovered(svc)
+        svc.inventory_blocks.recover(startup=True)
+        return svc.inventory_blocks.refusal("homelab")
     finally:
-        served.store.gate.set()
+        current.release()
+
+
+@pytest.mark.parametrize("action", ["plan", "drift", "catchup"])
+def test_a_copy_that_dies_at_a_start_leaves_a_block_while_a_save_hangs(served, action):
+    """What S3 has at a start was confirmed before it: the lock and the row of just this run. Another save may
+    hang meanwhile; the next copy makes the block without it."""
+    svc, current, store, run, start = served.svc, served.current, served.store, served.runner.run, served.current.start
+    svc.settings.drift_write_report = True
+    left, hanging = [], []
+
+    def guard(request, *args, **kwargs):
+        if request.check:  # an apply needs a save of its own, so there none can hang
+            hanging.append(under_way(current, store, "state"))
+        return start(request, *args, **kwargs)
+
+    def ran(request):
+        try:
+            assert not request.check or hanging[-1].is_alive()
+            left.append(dict(store.objects))
+        finally:
+            store.gate.set()
+        return run(request)
+    current.start, served.runner.run = guard, ran
+    if action == "plan":
+        served.do("/ferry plan homelab")
+    else:
+        svc.locks.release_all(1)
+        if action == "catchup":
+            svc.state.applied_put("homelab", {"history": [dict(
+                sha=svc.workspace.main("main")[1], pr=1, at=svc.clock() - 9, tree=None)]})
+            svc.state.defer_put(dict(inventory="homelab", host="ntp-1", pr=1, sha=served.w.sha, run_id=None, reasons=[],
+                                     until=None, since=svc.clock(), state="pending", next_check=0, checks=0))
+        served.runner.queue[:] = [applied("ntp-1"), applied("ntp-1")]
+        svc.jobs.put(Job(action, inventory="homelab") if action == "catchup" else Job(action))
+        served.until(lambda: len(left) == 2)
+        served.until(lambda: svc._active is None)
+    assert len(left) == (1 if action == "plan" else 2)
+    kinds = {"plan": ["plan"], "drift": ["drift run", "drift run"], "catchup": ["catch-up", "apply"]}[action]
+    for objects, kind in zip(left, kinds):
+        assert f"blocked after a cut-off {kind}" in (successor(svc, objects) or "no block")
+
+
+def test_readiness_pauses_for_a_failed_save_and_not_for_a_slow_one(served):
+    saving = under_way(served.current, served.store, "state")
+    assert served.get("/readyz") == 200 and served.current.ready()
+    served.store.gate.set()
+    saving.join(5)
+    served.store.fault = "before"
+    assert served.send(served.event("looks good to me")) == 503
+    assert served.get("/readyz") == 503 and not served.current.ready()
+    served.current.remote._renew_at = 0  # else its time comes within ten seconds
+    served.until(lambda: served.get("/readyz") == 200)
 
 
 @pytest.fixture
@@ -273,33 +311,34 @@ def under_way(current, store, key):
 
 
 @pytest.mark.parametrize("key", ["state", "lease"])
-def test_a_start_waits_until_a_save_or_a_renewal_is_through(held, key):
+def test_a_request_under_way_is_no_reason_to_refuse(held, key):
     current, store = held
-    saving = under_way(current, store, key)
-    waiting, ended = aside(current.require_ready)
-    waiting.join(.4)
-    assert waiting.is_alive() and current.accepting()
-    if key == "state":
-        current.remote.renew()  # the renewal goes on, and so do saves in the other case
-    else:
-        current.state.saw_pusher(1, "pip", 1.0)
-    assert waiting.is_alive()
-    store.gate.set()
-    waiting.join(5)
-    saving.join(5)
-    assert ended == [None]
-
-
-def test_a_start_waits_until_a_failed_save_is_mended(held):
-    """A lost answer closes the start until the next renewal and the recovery's save; both come by themselves."""
-    current, store = held
-    current.remote.RENEW, current.remote._renew_at = .5, 0
-    store.fault = "before"
-    with pytest.raises(Away):
-        current.state.saw_pusher(1, "james", 1.0)
-    assert current.hindrance() == "unavailable" and current.remote._deadline == 0
+    execution, request = running(current), APPLY()
+    under_way(current, store, key)
+    assert current.ready() and current.accepting()
     current.require_ready()
-    assert current.ready()
+    current.start(RunRequest("site.yml", "inventory"), refusal=lambda: None)
+    current.start(request, execution, refusal=lambda: None)
+    assert request.latest_start == execution["receipt"].started + current.remote.START_WINDOW
+
+
+@pytest.mark.parametrize("key", ["state", "lease"])
+@pytest.mark.parametrize("fault", ["before", "late"])
+def test_a_failed_one_refuses_until_it_is_mended(held, key, fault):
+    current, store = held
+    current.remote.RENEW = .5
+    store.fault = fault
+    if key == "state":
+        with pytest.raises(Away):
+            current.state.saw_pusher(1, "james", 1.0)
+    else:
+        current.remote._renew_at = 0  # its thread is next
+        Served.until(lambda: current.unavailable, 5)
+    with pytest.raises(RunNotStarted, match="S3 didn't answer, or didn't take a save; nothing started"):
+        current.require_ready()
+    current.remote._renew_at = 0
+    Served.until(lambda: current.hindrance() is None, 5)
+    current.require_ready()
 
 
 NEVER = {
@@ -312,95 +351,37 @@ NEVER = {
     "keeps versions": (lambda c, s: c.away("versioning"), "seems to keep versions"),
     "key refused": (lambda c, s: c.away("denied"), "refuses ferry's key"),
     "versions, and away": (lambda c, s: (setattr(c.remote, "_versioning_blocked", True), c.away()), "versioning was"),
-    "halted": (lambda c, s: s.halt.append("applies are disabled on this ferry"), "applies are disabled"),
+    "versions, switches unread": (lambda c, s: (setattr(c.remote, "_versioning_blocked", True),
+                                               setattr(c, "switch_values", None)), "versioning was"),
+    "switches unread": (lambda c, s: setattr(c, "switch_values", None), "haven't been read yet"),
 }
 
 
-@pytest.mark.parametrize("when", ["before", "during"])
 @pytest.mark.parametrize("why", NEVER)
-def test_what_does_not_end_by_itself_is_refused_at_once(held, why, when):
+def test_a_refusal_names_its_reason_and_the_log_the_fields(held, caplog, why):
     current, store = held
     break_it, words = NEVER[why]
-    store.halt = []
-    under_way(current, store, "lease")
-    if when == "before":
-        break_it(current, store)
-    waiting, ended = aside(lambda: current.require_ready(halted=lambda: store.halt and store.halt[0]))
-    if when == "during":
-        waiting.join(.3)
-        assert waiting.is_alive()
-        break_it(current, store)
-    waiting.join(1)
-    assert len(ended) == 1 and isinstance(ended[0], RunNotStarted)
-    assert words in str(ended[0]) and str(ended[0]).endswith("; nothing started"), ended
+    break_it(current, store)
+    with pytest.raises(RunNotStarted) as refused:
+        current.require_ready()
+    assert words in str(refused.value) and str(refused.value).endswith("; nothing started")
+    [line] = [r.getMessage() for r in caplog.records if "start refused" in r.getMessage()]
+    assert words in line and "'state_pending': False" in line and "'valid_for': " in line
     current.claimed, current.remote._releasing = True, False
 
 
-def test_a_store_that_refuses_the_key_is_refused_at_once(held):
+@pytest.mark.parametrize("whose", ["save", "renewal"])
+def test_a_store_that_refuses_the_key_is_named(held, whose):
     current, store = held
     store.denied = True
-    with pytest.raises(Away):
-        current.state.saw_pusher(1, "james", 1.0)
-    began = time.monotonic()
+    if whose == "save":
+        with pytest.raises(Away):
+            current.state.saw_pusher(1, "james", 1.0)
+    else:
+        current.remote._renew_at = 0
+        Served.until(lambda: current.unavailable, 5)
     with pytest.raises(RunNotStarted, match="S3 refuses ferry's key; nothing started"):
         current.require_ready()
-    current.state.persistence.receipt = receipt = Receipt(current.remote, current.remote.epoch, -9, 1)
-    with pytest.raises(RunNotStarted, match="S3 refuses ferry's key; nothing started"):
-        current.start(APPLY(), {"receipt": receipt}, refusal=lambda: None)
-    assert time.monotonic() - began < 1
-
-
-def test_a_renewal_that_is_refused_the_key_says_so(held):
-    current, store = held
-    store.denied, current.remote._renew_at = True, 0  # its thread is next
-    Served.until(lambda: current.unavailable, 5)
-    with pytest.raises(RunNotStarted, match="S3 refuses ferry's key; nothing started"):
-        current.require_ready()
-
-
-def test_the_last_check_saves_nothing_when_no_round_can_help(held):
-    current, store = held
-    execution = running(current)
-    current.remote._versioning_blocked = True
-    writes = len(store.writes)
-    with pytest.raises(RunNotStarted, match="versioning was turned on"):
-        current.start(APPLY(), execution, refusal=lambda: None)
-    assert len(store.writes) == writes
-
-
-def test_the_wait_ends_and_says_what_it_waited_for(held, caplog):
-    current, store = held
-    current.START_WAIT = 1.1
-    under_way(current, store, "state")
-    began = time.monotonic()
-    with pytest.raises(RunNotStarted) as refused:
-        current.require_ready()
-    assert 1 < time.monotonic() - began < 2
-    assert str(refused.value) == "ferry's state is still being saved to S3 (waited 1 seconds); nothing started"
-    [line] = [r.getMessage() for r in caplog.records if "start refused" in r.getMessage()]
-    assert "(state_pending)" in line and "'state_pending': True" in line and "'lease_pending': False" in line
-
-
-def test_a_steady_stream_of_saves_hides_no_gap(held):
-    """Many webhooks at once: one save follows the other, and each gap is a few milliseconds."""
-    current, store = held
-    store.saving, stop = .2, threading.Event()
-
-    def webhooks(number):
-        while not stop.is_set():
-            current.state.saw_pusher(number, "james", time.monotonic())
-    threads = [threading.Thread(target=webhooks, args=(n,), daemon=True) for n in range(4)]
-    current.START_WAIT = 1.5
-    try:
-        for thread in threads:
-            thread.start()
-        for _ in range(5):
-            time.sleep(.1)
-            current.require_ready()
-    finally:
-        stop.set()
-        for thread in threads:
-            thread.join(10)
 
 
 def APPLY():
@@ -412,166 +393,101 @@ def running(current):
     return {"receipt": current.receipt}
 
 
-@pytest.mark.parametrize("key", ["state", "lease"])
-def test_the_last_check_waits_for_a_save_and_keeps_its_receipt(held, key):
-    current, store = held
-    execution, request, looks = running(current), APPLY(), []
-    under_way(current, store, key)
-    waiting, ended = aside(lambda: current.start(request, execution, refusal=lambda: looks.append(1)))
-    waiting.join(.4)
-    assert waiting.is_alive()
-    store.gate.set()
-    waiting.join(3)
-    assert ended == [None] and looks == [1]
-    assert request.latest_start == execution["receipt"].started + current.remote.START_WINDOW
-
-
-def test_the_rounds_of_the_last_check_do_not_fail_for_the_same_save(held):
-    """Each look at the switches takes long enough for a webhook to come in and to be under way after it."""
-    current, store = held
-    execution, request, looks = running(current), APPLY(), []
-    store.saving = .15
-
-    def look():
-        looks.append(aside(lambda: current.state.saw_pusher(1, "james", time.monotonic()))[0])
-        time.sleep(.05)
-    current.start(request, execution, refusal=look)
-    assert request.latest_start and len(looks) == 1
+def stale(current):
+    return {"receipt": Receipt(current.remote, current.remote.epoch, current.remote.clock() - 9, 1)}
 
 
 def test_the_last_check_looks_at_the_switches_in_each_round(held):
     current, store = held
-    execution, answers = running(current), [None, "applies are disabled on this ferry"]
-    execution["receipt"] = Receipt(current.remote, current.remote.epoch, current.remote.clock() - 9, 1)
+    answers = [None, "applies are disabled on this ferry"]
     with pytest.raises(RunNotStarted, match="applies are disabled"):
-        current.start(APPLY(), execution, refusal=lambda: answers.pop(0))
+        current.start(APPLY(), stale(current), refusal=lambda: answers.pop(0))
     assert answers == []
 
 
-@pytest.mark.parametrize("when", ["save under way", "renewal hangs", "receipt too old"])
-def test_the_last_check_is_ended_by_a_stop(held, when):
+@pytest.mark.parametrize("key", ["state", "lease"])
+def test_a_stop_counts_after_a_renewal_or_save_that_hung(held, key):
     current, store = held
-    current.remote.START_WINDOW = .2 if when == "renewal hangs" else 3  # so it gets to the next round
-    execution, stopping, asked = running(current), [], []
-    if when == "receipt too old":  # it needs no wait, only another round
-        execution["receipt"] = Receipt(current.remote, current.remote.epoch, current.remote.clock() - 9, 1)
-        stopping.append("ferry is stopping")
-    else:
-        under_way(current, store, "lease" if when == "renewal hangs" else "state")
-    waiting, ended = aside(lambda: current.start(APPLY(), execution, refusal=lambda: asked.append(1),
-                                                 halted=lambda: stopping and stopping[0]))
-    if not stopping:
-        waiting.join(.6)
-        assert waiting.is_alive()
-        stopping.append("ferry is stopping")
-    waiting.join(1)
-    assert [str(error) for error in ended] == ["ferry is stopping; nothing started"] and asked == [1]
-
-
-def test_the_rounds_of_the_last_check_have_the_same_bound(held):
-    current, store = held
-    current.remote.START_WINDOW, current.START_WAIT = .1, .3
-    execution, looks = running(current), []
-    with pytest.raises(RunNotStarted, match="too slow"):
-        current.start(APPLY(), execution, refusal=lambda: looks.append(1) or time.sleep(.2))
-    assert len(looks) == 2
-
-
-def test_a_waiting_plan_ends_with_a_stop_but_not_with_the_apply_switch(held, repo, tmp_path):
-    current, store = held
-    svc = World(repo, tmp_path / "world").svc
-    svc.state, svc.locks, svc.standby = current.state, current.locks, False
-    current.switch_values = {**current.switch_values, "apply": {"on": False, "reason": "frozen", "time": 0}}
-    under_way(current, store, "lease")
-    plan, planned = aside(lambda: svc._start_guard(RunRequest("site.yml", "inventory", check=True)))
-    waiting, ended = aside(lambda: current.require_ready(halted=lambda: svc.halted("apply")))
-    waiting.join(1)
-    assert "applies are disabled on this ferry: frozen; nothing started" == str(ended[0])
-    assert plan.is_alive()
+    stopping = []
+    store.hold(key)
+    checking, ended = aside(lambda: current.start(APPLY(), stale(current), refusal=lambda: None,
+                                                  halted=lambda: stopping and stopping[0]))
+    assert store.inside.wait(5)
+    stopping.append("ferry is stopping")
     store.gate.set()
-    plan.join(5)
-    assert planned == [None]
-    under_way(current, store, "lease")
-    plan, planned = aside(lambda: svc._start_guard(RunRequest("site.yml", "inventory", check=True)))
-    plan.join(.3)
-    assert plan.is_alive()
-    svc.stopping.set()
-    plan.join(1)
-    assert [str(error) for error in planned] == ["ferry is stopping; nothing started"]
+    checking.join(5)
+    assert [str(error) for error in ended] == ["ferry is stopping; nothing started"]
 
 
-def test_the_last_check_mends_a_lost_renewal(held):
+@pytest.mark.parametrize("fault", ["renewal", "save"])
+def test_a_round_that_fails_refuses_with_its_reason(held, fault):
     current, store = held
-    execution, request = running(current), APPLY()
-    current.remote.RENEW, current.remote._renew_at = .5, 0
-    execution["receipt"] = Receipt(current.remote, current.remote.epoch, current.remote.clock() - 9, 1)
-    real, lost = current.remote.renew, []
-
-    def renew():
-        if not lost:
-            lost.append(1)
-            store.fault = "before"
-        return real()
-    current.remote.renew = renew
-    current.start(request, execution, refusal=lambda: None)
-    assert lost and request.latest_start > current.remote.clock()
+    if fault == "renewal":
+        store.fault = "before"
+    else:
+        renew = current.remote.renew
+        current.remote.renew = lambda: (renew(), setattr(store, "fault", "before"))
+    began, writes = time.monotonic(), len(store.writes)
+    with pytest.raises(RunNotStarted, match="S3 didn't answer"):
+        current.start(APPLY(), stale(current), refusal=lambda: None)
+    assert time.monotonic() - began < 1 and len(store.writes) - writes == (1 if fault == "renewal" else 2)
 
 
-def test_the_last_check_ends_as_fenced_when_the_lease_goes_meanwhile(held):
+def test_no_round_is_tried_when_none_can_help(held):
     current, store = held
-    execution = running(current)
-    execution["receipt"] = Receipt(current.remote, current.remote.epoch, current.remote.clock() - 9, 1)
-    store.fault, current.remote._renew_at = "before", current.remote.clock() + 99
-    waiting, ended = aside(lambda: current.start(APPLY(), execution, refusal=lambda: None))
-    waiting.join(.5)
-    assert waiting.is_alive()
-    current.failure = Fenced()
-    waiting.join(1)
-    assert len(ended) == 1 and isinstance(ended[0], Fenced)
+    execution = stale(current)
+    current.remote._versioning_blocked = True
+    writes = len(store.writes)
+    with pytest.raises(RunNotStarted, match="versioning was turned on"):
+        current.start(APPLY(), execution, refusal=lambda: None)
+    assert len(store.writes) == writes
 
 
 def test_a_store_too_slow_for_the_window_is_said(held):
     current, store = held
-    current.remote.START_WINDOW = .1
-    execution = running(current)
+    current.remote.START_WINDOW, looks = .1, []
     with pytest.raises(RunNotStarted, match="S3 is too slow.*nothing started"):
-        current.start(APPLY(), execution, refusal=lambda: time.sleep(.15))
+        current.start(APPLY(), running(current), refusal=lambda: looks.append(1) or time.sleep(.15))
+    assert len(looks) == 3
 
 
-@pytest.mark.parametrize("action", ["check", "apply"])
-def test_an_operators_run_waits_too_but_not_after_its_client_hung_up(  # noqa: F811
-        repo, tmp_path, monkeypatch, signer, action):
+@pytest.mark.parametrize("why", ["stop", "own lease", "taken over", "key refused", "versions"])
+@pytest.mark.parametrize("step", ["signing", "answering"])
+def test_an_operators_run_asks_once_more_after_its_slow_look(repo, tmp_path, monkeypatch, signer, step, why):  # noqa: F811
+    """No certificate, and no credentials, for a run that something has overtaken while S3 was asked."""
     w = api.__wrapped__(SimpleNamespace(param="webhook"), repo, tmp_path, monkeypatch, signer)
     store = SlowS3()
     current = configure(w, store)
     w.svc.runs = Runs(w.svc, w.svc.runs.verifier)
     w.svc.runs.initialize()
-    w.payload["mode"], login = action, w.bao.login
-    sign = w.bao.sign_ssh_key
+    look, looks = current.refresh_switches, []
 
-    def signing(*args, **kwargs):
-        sign(*args, **kwargs)
-        under_way(current, store, "lease")
-        return sign.return_value
+    def slow_look():
+        values = look()
+        looks.append(1)
+        if len(looks) == (1 if step == "signing" else 2):  # while the answer was on its way
+            if why == "stop":
+                w.svc.stopping.set()
+            elif why == "own lease":
+                w.now += 61
+            elif why == "key refused":
+                store.denied = True
+                with pytest.raises(Away):
+                    current.remote.renew()
+                current.away("denied")
+            else:
+                NEVER[why][0](current, store)
+        return values
+    current.refresh_switches = slow_look
     try:
-        # under way while it signs: the last check waits for it
-        w.bao.sign_ssh_key = signing
-        waiting, ended = aside(w.request)
-        waiting.join(.5)
-        assert waiting.is_alive()
-        store.gate.set()
-        waiting.join(5)
-        assert ended[0][0] == 201, ended
-        w.svc.locks.release_all(w.svc.locks.get("homelab").holder)
-        # and for longer than its client waits: refused in time, and nothing is left behind
-        w.bao.sign_ssh_key, w.bao.login = sign, lambda: under_way(current, store, "lease") and "token"
-        monkeypatch.setattr("ferry.runs.START_SECONDS", 1.2)
-        began = time.monotonic()
         status, answer = w.request()
-        assert (status, time.monotonic() - began < 2.5) == (503, True)
-        assert "ferry's lease is still being renewed in S3" in answer["error"]
-        assert w.svc.locks.get("homelab") is None and sign.call_count == 1
-        w.bao.login = login
+        assert status == 503, answer
+        if why in ("stop", "own lease"):
+            assert ("stopping" if why == "stop" else "lease expired") in answer["error"]
+            assert w.svc.locks.get("homelab") is None
+        assert w.bao.sign_ssh_key.call_count == (step == "answering")
     finally:
-        store.gate.set()
+        store.denied = False
+        if current.failure:
+            current.claimed = False
         current.release()

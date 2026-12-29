@@ -433,7 +433,8 @@ def test_audit_add_never_uses_strict_create_or_probe(monkeypatch, separate):
     assert first.read_run("add-only").body == b"finished add-only"
 
 
-def test_sent_save_closes_confirmed_running_receipt(monkeypatch):
+def test_sent_save_leaves_a_confirmed_running_receipt_good(monkeypatch):
+    """The row is in S3 and the lease covers the start: neither depends on what comes of another save."""
     store, clock, db, first = setup()
     receipt = first.save(db)
     sent, answer = threading.Event(), threading.Event()
@@ -447,10 +448,58 @@ def test_sent_save_closes_confirmed_running_receipt(monkeypatch):
     saving = Worker(lambda: first.save(db))
     assert sent.wait(5)
     usable = first.may_start_apply(receipt)
+    clock.now += first.VALID
+    expired = first.may_start()
     answer.set()
     saving.join()
-    assert not usable, "sent but unanswered state must close the apply gate"
+    assert usable and not expired
 
+
+@pytest.mark.parametrize("key", ["state", "lease"])
+def test_a_lost_write_closes_the_start_before_it_is_looked_into(monkeypatch, key):
+    """Somebody else wrote it, against all clocks. Reading who it was takes time, and nothing may start meanwhile."""
+    store, clock, db, first = setup()
+    current = store.get(key)
+    store.replace(key, current.body + b" ", current.etag)
+    asked, answer = threading.Event(), threading.Event()
+    original = store.get
+    def slowly(name):
+        asked.set()
+        assert answer.wait(5)
+        return original(name)
+    monkeypatch.setattr(store, "get", slowly)
+    writing = Worker(first.renew if key == "lease" else lambda: first.save(db))
+    assert asked.wait(5)
+    during = first.may_start()
+    answer.set()
+    writing.done.wait(5)
+    assert not during and first.clock() < first._deadline
+
+
+@pytest.mark.parametrize("fault", ["before", "late"])
+@pytest.mark.parametrize("key", ["state", "lease"])
+def test_a_write_in_doubt_closes_the_start_while_it_is_tried_again(monkeypatch, key, fault):
+    store, clock, db, first = setup()
+    write = first.renew if key == "lease" else lambda: first.save(db)
+    store.fault = fault
+    with pytest.raises(module.Away):
+        write()
+    if key == "state":
+        first.renew()  # the lease is good again, the save isn't
+    assert not first.may_start()
+    asked, answer = threading.Event(), threading.Event()
+    original = store.retry
+    def slowly(save):
+        asked.set()
+        assert answer.wait(5)
+        return original(save)
+    monkeypatch.setattr(store, "retry", slowly)
+    again = Worker(write)
+    assert asked.wait(5)
+    during = first.may_start()
+    answer.set()
+    again.join()
+    assert not during and first.may_start()
 
 
 def test_missing_bucket_never_looks_like_uninitialized_state(monkeypatch):

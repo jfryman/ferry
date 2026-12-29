@@ -98,7 +98,14 @@ class SteppedS3(FormS3):
         return answer
 
 
-def scheduled(seed, steps=50, copies=3, order=None):
+def in_doubt(node):
+    """An ownership write that ended without a confirmation, also while it is tried again."""
+    return bool(node._lost) or any(operation.pending is not None for key, operation in node._ops.items()
+                                   if key in ("state", "lease"))
+
+
+def scheduled(seed, steps=50, copies=3, order=None, seen=None):
+    """`seen` counts what the schedules really reached: a proof about starts under way needs some."""
     rng = random.Random(seed)
     world = 0.0
     rates = [.9, 1.1] + [rng.uniform(.9, 1.1) for _ in range(copies - 2)]
@@ -109,7 +116,8 @@ def scheduled(seed, steps=50, copies=3, order=None):
     databases = [database() for _ in nodes]
     nodes[0].initialize(databases[0])
     assert nodes[0].acquire(databases[0])
-    saves, receipts, checks = {}, {}, {}
+    saves, receipts, checks, plans = {}, {}, {}, {}
+    seen = {} if seen is None else seen
     confirmed, finished, trace = set(), set(), []
     def harvest():
         for index, worker in list(saves.items()):
@@ -123,7 +131,7 @@ def scheduled(seed, steps=50, copies=3, order=None):
                 del saves[index]
     try:
         for step in range(steps if order is None else len(order)):
-            index, action = (rng.randrange(copies), rng.randrange(15)) if order is None else order[step]
+            index, action = (rng.randrange(copies), rng.randrange(17)) if order is None else order[step]
             node, local = nodes[index], databases[index]
             trace.append((index, action, round(world, 5)))
             harvest()
@@ -149,6 +157,7 @@ def scheduled(seed, steps=50, copies=3, order=None):
                         clock.now = world * rate
                     # A delayed caller cannot spawn outside its supported pause.
                     checks = {i: check for i, check in checks.items() if world - check[0] <= 10}
+                    plans = {i: check for i, check in plans.items() if world - check[0] <= 10}
                 elif action == 4:
                     store.away = not store.away
                 elif action == 5:
@@ -164,6 +173,7 @@ def scheduled(seed, steps=50, copies=3, order=None):
                     databases[index] = database()
                     receipts.pop(index, None)
                     checks.pop(index, None)
+                    plans.pop(index, None)
                     local.close()
                 elif action == 8 and index in receipts:
                     if node.may_start_apply(receipts[index]):
@@ -176,6 +186,17 @@ def scheduled(seed, steps=50, copies=3, order=None):
                         others = [i for i, other in enumerate(nodes) if other.owner != owner
                                   and i in receipts and other.may_start_apply(receipts[i])]
                         assert not others, ("delayed spawn", seed, trace, others)
+                elif action == 15 and node.may_start():  # a plan: no receipt, its lock was confirmed before
+                    assert all(owner == node.owner for _, owner in [*checks.values(), *plans.values()]), (
+                        "overlapping plan", seed, trace)
+                    plans[index] = (world, node.owner)
+                    phase = saves[index].phase if index in saves else None
+                    seen[phase] = seen.get(phase, 0) + 1
+                elif action == 16 and index in plans:
+                    checked, owner = plans.pop(index)
+                    if world - checked <= 10:
+                        others = [i for i, other in enumerate(nodes) if other.owner != owner and other.may_start()]
+                        assert not others, ("delayed plan", seed, trace, others)
                 elif action in (10, 11) and index in saves:
                     saves[index].step()  # snapshot -> send -> answer -> returned
                 elif action == 12:
@@ -192,9 +213,10 @@ def scheduled(seed, steps=50, copies=3, order=None):
             starters = [node.owner for i, node in enumerate(nodes)
                         if i in receipts and node.may_start_apply(receipts[i])]
             assert len(set(starters)) <= 1, ("two guards", seed, trace)
-            for i, worker in saves.items():
-                if worker.kind == "save" and worker.phase in ("send", "landed", "answer"):
-                    assert not nodes[i].may_start(), ("unresolved start", seed, trace, worker.phase)
+            ready = {node.owner for node in nodes if node.may_start()}
+            assert len(ready) <= 1, ("two owners start", seed, trace)
+            for node in nodes:
+                assert not (in_doubt(node) and node.may_start()), ("start in doubt", seed, trace)
             if not store.away:
                 for run in finished:
                     assert nodes[0].read_run(run).body == run.encode(), (seed, trace)
@@ -219,8 +241,11 @@ def test_scheduler_random():
     seed = int(os.environ.get("FERRY_STEP_SEED", "28601228"))
     count = int(os.environ.get("FERRY_STEP_SCHEDULES", "100"))
     print(f"Stepped S3 model seed={seed} schedules={count} steps=50 copies=2,3 rates=.9..1.1 pause<=10 gateway-form=random")
+    seen = {}
     for offset in range(count):
-        scheduled(seed + offset, copies=2 + offset % 2)
+        scheduled(seed + offset, copies=2 + offset % 2, seen=seen)
+    print(f"Plans checked, by where a request of that copy stood: {seen}")
+    assert count < 100 or seen.get("send") and seen.get("answer"), seen
 
 
 def test_scheduler_small_orders():
@@ -230,3 +255,52 @@ def test_scheduler_small_orders():
     print(f"Stepped S3 model exhaustive schedules={len(orders)} stages=snapshot,send,answer")
     for order in orders:
         scheduled(29, copies=2, order=[(0, 2), *order])
+
+
+@pytest.mark.parametrize("rates", list(itertools.product((.9, 1.1), repeat=2)), ids=str)
+@pytest.mark.parametrize("ends", [10.5, 30, 44, 60, 75, None], ids=lambda at: f"ends-{at}")
+@pytest.mark.parametrize("outcome", ["lands", "before", "after", "late", "killed"])
+@pytest.mark.parametrize("key", ["lease", "state"])
+def test_a_request_under_way_never_lets_two_owners_start(key, outcome, ends, rates):
+    """The owner's renewal or save is sent after ten seconds and answered whenever, or never. The next copy looks
+    all the time and takes over as early as it may. A start may come ten real seconds after its check."""
+    clocks, store = [Clock(), Clock()], SteppedS3()
+    first, second = (S3State(store, clock=clock) for clock in clocks)
+    local, other = database(), database()
+    first.initialize(local)
+    assert first.acquire(local)
+    worker, checked, taken, under_way = None, None, None, 0
+    try:
+        for tick in range(0, 170 * 4):
+            world = tick / 4
+            for clock, rate in zip(clocks, rates):
+                clock.now = world * rate
+            if world == 10:
+                worker = SaveThread(first, local, operation=first.renew if key == "lease" else None)
+                while worker.phase != "send":
+                    worker.step()
+            if world == ends:
+                if outcome == "killed":
+                    worker.crashed = True
+                elif outcome != "lands":
+                    store.fault = outcome
+                worker.close()
+                assert not (in_doubt(first) and first.may_start())
+            if first.may_start() and not (outcome == "killed" and worker and worker.done):
+                checked = world
+                under_way += bool(worker and not worker.done)
+            store.land()
+            try:
+                if taken is None and second.acquire(other):
+                    taken = world
+            except module.Away:
+                pass
+            if second.may_start():
+                assert checked is None or world - checked > 10, (world, checked)
+                assert not first.may_start() or worker.crashed
+        assert taken is not None and under_way
+    finally:
+        if worker:
+            worker.close()
+        local.close()
+        other.close()

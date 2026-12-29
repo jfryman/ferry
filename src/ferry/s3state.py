@@ -18,6 +18,13 @@ time after the function returns. The caller must include time spent in the guard
 Longer pauses and already-running jobs require caller certificate validation,
 job limits, recovery waits and inventory blocks; this module cancels no jobs.
 
+A request under way takes no right away: a start rests on the last CONFIRMED
+renewal, counted from its first send, and a takeover needs LENGTH of an unchanged
+lease observed after that send landed. This holds whether the next renewal lands,
+fails or never answers. A write that failed, was lost or got no answer closes the
+start until the next confirmed one. What a start needs in the store (its lock, its
+running row) is the caller's: each has to be confirmed before the check.
+
 A receipt can guard an apply only if its snapshot includes the committed running
 row, unique run id, job limit and certificate end covering that limit. Check
 may_start_apply() just before spawn. Opaque run/follow-up bodies MUST include
@@ -405,10 +412,7 @@ class S3State:
             operation = self._ops.setdefault(key, _Operation(body, etag, started=self.clock()))
             ownership = key in ("state", "lease")
             store = self.store if ownership else self.run_store
-            if key == "state":
-                self._state_pending = True  # Sent/failed, never merely queued.
-            elif key == "lease":
-                self._lease_pending = True
+            confirmed = False
             try:
                 # operation.started is the first send, never reset by retry.
                 if operation.pending is not None:
@@ -417,6 +421,7 @@ class S3State:
                     result = (store.create if ownership else store.add)(key, operation.body)
                 else:
                     result = store.replace(key, operation.body, operation.etag)
+                confirmed = not isinstance(result, Lost)
             except (Undecided, AccessDenied) as error:
                 operation.pending = error.save
                 if ownership:
@@ -432,6 +437,15 @@ class S3State:
                 if ownership:
                     self._deadline = 0
                 raise Away("refused" if hasattr(error, "save") else "unavailable") from None
+            finally:
+                # Pending means in doubt, not merely sent: whatever the answer to a request under way will be,
+                # the last confirmed renewal covers a start until its own end (module docstring). A write that
+                # ended without a confirmation, or lost, closes the start before anyone can look, and only the
+                # next confirmed one opens it again. A retry changes nothing until then.
+                if not confirmed and key == "state":
+                    self._state_pending = True
+                elif not confirmed and key == "lease":
+                    self._lease_pending = True
             del self._ops[key]
             if key == "lease" and not isinstance(result, Lost):
                 self._lease_pending = False
@@ -539,7 +553,7 @@ class S3State:
                 return self.may_start()
 
     def _hindrance(self, now):
-        """The first reason why nothing may start now, or None. The ones that never heal come first."""
+        """The first reason why nothing may start now, or None. What doesn't end by itself comes first."""
         stale = self._refresh_versioning_age(now)
         for name, holds in (("fenced", self._fenced), ("releasing", self._releasing),
                             ("versioning", self._versioning_blocked), ("versioning_stale", stale),

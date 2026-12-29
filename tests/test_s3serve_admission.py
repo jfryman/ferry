@@ -83,7 +83,7 @@ def test_fifty_ms_store_has_no_readiness_503_during_plan_and_continuous_webhooks
         running.join(6)
         assert not running.is_alive() and result[0]['result'] == 'ok'
         assert len(statuses) >= 20 and set(statuses) == {200}, statuses
-        assert strict_pauses, 'proof never observed a save-in-flight strict pause'
+        assert not strict_pauses, 'a save or a renewal under way closed the start'
         assert lease_pauses, 'proof never overlapped a lease renewal'
     finally:
         release.set()
