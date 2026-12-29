@@ -1418,7 +1418,8 @@ class Service:
         try:
             if not job.id:  # its row couldn't be written when it was queued
                 job.id = self.state.open_job(self._open_row(job))
-            self.state.update_job(job.id, {"result": "running", "ack": job.ack or None})
+            self.state.update_job(job.id, {"result": "running", "ack": job.ack or None,
+                                           "apply_tracked": job.action == "apply"})
             job.saved = True
         except Exception as e:
             log.exception("couldn't save that job %s (%s for #%s) runs", job.id or "without a row", job.action, job.pr)
@@ -2046,8 +2047,6 @@ class Service:
         # it's known, and nothing goes on that isn't saved as running (#197).
         if not job.saved:
             self._start_ack(job)
-        if job.action == "apply":
-            self.state.update_job(job.id, {"apply_tracked": True})
         self._page(job, "inventories", [job.inventory] if job.inventory else [i.name for i in cfg.inventories])
         rebased = self._auto_rebase(cfg, cr, job)
         if rebased is not None:
@@ -3062,7 +3061,7 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
 
     def recover():
         service.open_stores()
-        service.inventory_blocks.recover()
+        service.inventory_blocks.recover(startup=True)
         if webhook:
             service.recover_unlocks()  # before the worker: closed changes whose locks it left (#196)
             service.recover_acks()  # and jobs the last run left queued or running (#89)

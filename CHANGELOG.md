@@ -46,6 +46,9 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **New applies are not mistaken for abandoned older jobs** (#208): their first running save
+  includes dispatch tracking, and legacy recovery runs only at startup. No operator action needed.
+
 - **A webhook that failed can be redelivered** (#195). If the code host's API failed while ferry checked who
   may plan, for example, ferry still counted the delivery as seen: a redelivery got "duplicate delivery", and
   nothing ran. Now it runs, on GitHub and GitLab. A delivery whose job was queued still runs only once. A

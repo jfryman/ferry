@@ -166,8 +166,8 @@ class InventoryBlocks:
             notes.append(f"the run's certificate is valid until {until}")
         return "; ".join(dict.fromkeys(notes))
 
-    def recover(self):
-        """Called before admission, including operator-only service startup."""
+    def recover(self, *, startup=False):
+        """Recover dispatch evidence at admission; scan pre-tracking jobs only at startup."""
         with self.mutex:
             results = {r["run_id"]: r for r in self.svc.state.safety_rows("result")}
             for row in self.svc.state.safety_rows("running"):
@@ -181,7 +181,7 @@ class InventoryBlocks:
                         self.put(row, "ferry ended while it ran")
             # Old state predates per-dispatch records. A bare running apply could have reached any
             # configured inventory; inability to read that set must keep admission closed.
-            for job in self.svc.state.unfinished_jobs():
+            for job in self.svc.state.unfinished_jobs() if startup else ():
                 if job["action"] != "apply" or job["result"] != "running" or job.get("apply_tracked"):
                     continue
                 inventories = [job["inventory"]] if job["inventory"] else None
@@ -313,8 +313,6 @@ class InventoryBlocks:
                        job=job.id if job else None, hosts=hosts, started=now,
                        deadline=now + limit if limit > 0 else None, audit_id=audit_id,
                        certificate_expires_at=certificate_expires_at)
-            if job and job.id:
-                self.svc.state.update_job(job.id, {"apply_tracked": True})
             # This save must succeed before the runner can dispatch even one task.
             self.svc.state.safety_put("running", row["run_id"], row)
             self.active.add(row["run_id"])
