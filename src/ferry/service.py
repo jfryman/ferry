@@ -43,6 +43,7 @@ import logging
 import os
 import queue
 import signal
+import socket
 import re
 import threading
 import time
@@ -56,15 +57,17 @@ from typing import Callable
 from . import config as config_mod
 from . import limits as limits_mod, render, tracing
 from .credentials import OpenBao, job_credentials
+from .inventory_blocks import InventoryBlocks
 from .ssh import known_hosts, host_key_env
-from .engine import Engine, matched_no_hosts, nothing_to_apply, unchanged
+from .engine import Engine, Outcome, matched_no_hosts, nothing_to_apply, unchanged
 from .locks import LockStore, Lock
 from .runner import AnsibleRunner
 from .sanitize import Redactor
 from . import __version__
-from .metrics import Metrics, reject_reason
+from .metrics import RESULTS, Metrics, reject_reason
+from .results import RunResult
 from .state import MemoryState
-from .vcs.base import Note
+from .vcs.base import Note, is_not_found
 from .vcs.github import GitHubBackend
 from .webhook import classify_command, command_groups, command_options
 from .galaxy import collections_path as galaxy_path
@@ -74,6 +77,7 @@ log = logging.getLogger("ferry.service")
 
 PLAN_ACTIONS = {"opened", "reopened", "synchronize", "ready_for_review"}
 WAITING_MARKER = "<!-- ferry:waiting"
+CLOSED = "closed"  # the `reason` in the row of an unlock that a close or merge asked for (#196)
 
 
 def verify_signature(secret: bytes, body: bytes, header: str | None) -> bool:
@@ -127,6 +131,7 @@ def _valid_id(value) -> bool:
 
 
 AUTO_PASS = "no changes, nothing to apply (auto)"  # apply.auto_pass_unchanged
+UNSAVED = "was applied, but ferry couldn't save all of it"  # why the next inventory doesn't run (#194)
 
 
 def job_result(result: dict) -> str:
@@ -134,7 +139,7 @@ def job_result(result: dict) -> str:
     failed (ansible ran and wasn't clean); error (ferry couldn't finish)."""
     if result.get("skipped") is True:
         return "skipped"
-    if result.get("error"):
+    if result.get("error") or any(o.get("unsaved") for o in (result.get("inventories") or {}).values()):
         return "error"
     if result.get("ok"):
         return "ok"
@@ -157,6 +162,14 @@ class HeadMoved(Exception):
 
 class NotOpen(Exception):
     """The PR was closed or merged before the job ran."""
+
+
+class NotSaved(Exception):
+    """The state file doesn't say that the job runs, so it doesn't run (#197)."""
+
+
+class OldRun(Exception):
+    """A plan or apply that ferry started before its restart may still be going on the hosts (#196)."""
 
 
 class NotHandled(Exception):
@@ -193,8 +206,13 @@ class Job:
     # #156: (inventory, url, LiveRun) of each run this job started, and the first host that failed.
     live: list = field(default_factory=list)
     live_failed: str = ""
+    page: object = None  # #198: the job's own page (job_page.JobPage), linked from its first comment on
     queued_at: float = 0
     running_at: float | None = None
+    saved: bool = False  # its row says "running": no plan or apply goes on without (#197)
+    opened: float = 0  # its row's `started`: with the number, what its page is known by after a restart (#198)
+    restored: bool = False  # an unlock after a close, kept over a restart (#196)
+    still_open: bool | None = None  # and the change's state, read just before
 
 
 class _JobVCS:
@@ -237,6 +255,7 @@ class JobLive:
         job = self._job
         if job is None or not job.pr or change != job.pr:
             return run
+        svc._page(job, "run", inventory, rid)
         if job.ack and not job.ack_used:
             job.live.append((inventory, svc.audit.url(rid), run))
             svc._edit_ack(job, svc._ack_body(job, "running", svc._live_note(job)))
@@ -352,6 +371,7 @@ class Service:
         self.jobs: "queue.Queue[Job | None]" = queue.Queue(maxsize=self.settings.max_queued_jobs)
         self.last_job: dict = {}
         self._job_red: Redactor | None = None  # the running job's redactor, for its error report
+        self.inventory_blocks = InventoryBlocks(self)
         self._drift_recovery_pending = True
         self._drift_recovery_mutex = threading.Lock()
         self.runs = None
@@ -364,6 +384,7 @@ class Service:
             self.runs = Runs(self)
         self._status_off = False  # the code host refused a status for lack of permission: stop trying
         self._running: dict[tuple, str] = {}  # statuses this job set to running: (sha, kind, inv) -> kind
+        self._current: Job | None = None  # the job whose statuses _status posts: they link its page (#198)
         # Acks (#89): posted and queued under one mutex, so the acks on a PR are in queue order and an
         # edited result sits where a new comment would have. A result that has to go to a new
         # comment (an edit failed, a second inventory) is newer than the acks of every job queued
@@ -372,9 +393,20 @@ class Service:
         self._enqueue_mutex = threading.Lock()
         self._intake = threading.local()  # when the delivery being handled arrived (tracing, #134)
         self._pending: dict[int, Job] = {}  # queued or running, protected by _enqueue_mutex
-        self.standby = False
+        self.standby = getattr(self.state, "deferred", False)
         self.stopping = threading.Event()  # SIGTERM (#175): the running job ends, nothing else starts
         self._active: Job | None = None  # what the worker runs, protected by _enqueue_mutex
+        # #194: rows of the last run that aren't closed yet (None: any of them), and when to try again.
+        self._unread: set[int] | None = set()
+        self._reread_at = 0.0
+        self._retire_at = 0.0
+        self._pages_left = False  # #198: pages of the last run that couldn't be closed yet
+        self._unclosed: dict[int, dict] = {}  # rows of this run's own jobs that ended, but couldn't be saved
+        self._reclose_at = 0.0
+        self._left: list[Job] = []  # unlocks the last run didn't get to (#196), and when to try them (again)
+        self._left_at = 0.0
+        self._left_unread = False  # their rows couldn't be read yet
+        self._left_waits = False  # the log says that they wait for an old run
         self._seq = 0
         self._fence: dict[int, int] = {}
         self._inventories: tuple = ()  # from the last ferry.yaml a job loaded: for "queued" statuses
@@ -384,7 +416,17 @@ class Service:
         self.audit = None  # audit.AuditSink (#152)
         self.audit_auth = None
         self.live = None  # live.LiveHub (#156), with the audit pages
-        self.setup_audit()
+        if not self.standby:
+            self.setup_audit()
+
+    def open_stores(self):
+        """Called only after claim, before recovery or any database-backed request."""
+        if getattr(self.state, "deferred", False):
+            self.state.initialize()
+            self.locks.initialize()
+            if self.runs is not None:
+                self.runs.initialize()
+            self.setup_audit()
 
     def setup_audit(self) -> None:
         """#152: the audit store and access rule, from the settings (off without audit_db)."""
@@ -395,7 +437,11 @@ class Service:
             self.audit_auth = audit_mod.parse_auth(self.settings.audit_auth, self.settings.audit_user_header,
                                                    self.settings.audit_groups_header, ",".join(self.settings.audit_groups))
             store = audit_mod.AuditStore(self.settings.audit_db, key=self.audit_key())
-            self.audit = audit_mod.AuditSink(store, self.settings.audit_url, self.settings.repo)
+            try:
+                self.audit = audit_mod.AuditSink(store, self.settings.audit_url, self.settings.repo)
+            except BaseException:
+                store.close()
+                raise
         if self.audit is not None and getattr(self, "live", None) is None:
             from .live import LiveHub
             self.live = LiveHub(self.audit.store, clock=self.clock, per_run=self.settings.live_max_per_run,
@@ -417,6 +463,16 @@ class Service:
             if idle_barrier(self.settings.executor_socket):
                 self.locks.release_all('drift')
                 self._drift_recovery_pending = False
+
+    def _old_runs_over(self) -> bool:
+        """Whether no run that a former ferry started can still be going: the executor was idle once since this
+        ferry works. Without an executor nobody can tell, as with a drift lock."""
+        if self._drift_recovery_pending:
+            try:
+                self.recover_drift()
+            except Exception:
+                log.exception("couldn't free the drift lock of the last run")
+        return not self._drift_recovery_pending
 
     def marker_key(self) -> bytes:
         """Signs ferry's plan/apply markers: derived from the webhook secret, which only the service
@@ -514,15 +570,17 @@ class Service:
             self._running[key] = kind
         else:
             self._running.pop(key, None)
-        self._post_status(sha, kind, inv, state, description)
+        self._post_status(sha, kind, inv, state, description, self._current)
 
-    def _post_status(self, sha: str, kind: str, inv: str, state: str, description: str) -> None:
+    def _post_status(self, sha: str, kind: str, inv: str, state: str, description: str,
+                     job: Job | None = None) -> None:
         if not self.settings.commit_status or self._status_off or not sha:
             return
         try:
             with tracing.span("ferry.status", {"ferry.status.kind": kind, "ferry.inventory": inv,
                                                "ferry.status.state": state}):
-                self.vcs.set_status(sha, f"ferry/{kind}: {inv}", state, description)
+                self.vcs.set_status(sha, f"ferry/{kind}: {inv}", state, description,
+                                    self._status_link(job, inv, state))
         except Exception as e:
             code = getattr(e, "status", None)
             if code in (401, 403, 404):
@@ -586,11 +644,12 @@ class Service:
         if job.action == "apply":
             then += ("; your `/ferry apply` didn't run: apply again once the new plan is in "
                      "(an approval of the same diff still counts where `apply.keep_approval_on_same_diff` is on)")
-        self._post_result(job, job.pr, (
-            f"### ferry: rebased onto `{cr.target_branch}`\n\nThis {self.noun} was {behind} commit(s) behind "
-            f"`{cr.target_branch}`, so ferry rebased it with the code host's own rebase (no force-push) "
-            f"instead of {'refusing the apply' if job.action == 'apply' else 'planning a stale branch'}: "
-            f"`{cr.head_sha[:12]}` → `{new[:12]}`. {then[0].upper() + then[1:]}."))
+        why = (
+            f"This {self.noun} was {behind} commit(s) behind `{cr.target_branch}`, so ferry rebased it with "
+            f"the code host's own rebase (no force-push) instead of {'refusing the apply' if job.action == 'apply' else 'planning a stale branch'}: "
+            f"`{cr.head_sha[:12]}` → `{new[:12]}`. {then[0].upper() + then[1:]}.")
+        self._page_reason(job, why)
+        self._post_result(job, job.pr, f"### ferry: rebased onto `{cr.target_branch}`\n\n{why}")
         self.metrics.inc("ferry_rebases_total")
         why = f"rebased onto `{cr.target_branch}` (now `{new[:12]}`); apply again once it is planned"
         if job.action == "apply":
@@ -600,6 +659,8 @@ class Service:
     def _apply_status(self, sha: str, inv: str, out, user: str) -> None:
         if out.ok:
             self._status(sha, "apply", inv, "success", f"applied by {user}"[:140])
+        elif out.run is not None and out.extra.get("ok") and out.extra.get("unsaved") is not None:
+            self._status(sha, "apply", inv, "failure", "applied, but not all of it was saved: see the comment")
         elif out.run is not None:
             self._status(sha, "apply", inv, "failure", "apply had failures")
         else:
@@ -623,6 +684,10 @@ class Service:
             live["ferry_locks_held"] = count
         live["ferry_deferred_hosts_pending"] = lambda: float(len(self.state.defer_rows()))
         live["ferry_deferred_hosts_overdue"] = lambda: float(len(self.overdue_hosts()))
+        live["ferry_standby"] = lambda: float(self.standby)
+        live["ferry_inventory_blocks"] = lambda: float(len({r["inventory"] for r in self.state.blocks()}))
+        if self.standby:
+            live = {"ferry_standby": lambda: 1.0}
         return self.metrics.render(live, version=__version__)
 
     def handle_request(self, headers, body: bytes) -> tuple[int, str]:
@@ -637,13 +702,30 @@ class Service:
 
     def _deduped(self, delivery: str, body: bytes, dispatch) -> tuple[int, str]:
         """Run dispatch() once per delivery (by id and by body digest), persisted across restarts."""
-        keys = delivery_keys(delivery, body)
+        self._intake.failed = self._intake.queued = False
+        return self._sighted(delivery_keys(delivery, body), "duplicate delivery", dispatch)
+
+    def _sighted(self, keys: list[str], duplicate: str, dispatch) -> tuple[int, str]:
+        """dispatch(), unless one of these keys was seen before. If it wasn't acted on (the queue is full, or
+        something failed on the way, #195), the keys are forgotten and the same event may come again."""
         if not self.state.first_sight(keys, self.clock()):
-            return 200, "duplicate delivery"
-        status, text = dispatch()
-        if status >= 500:  # not acted on: let the code host's retry through
-            self.state.forget(keys)
+            return 200, duplicate
+        try:
+            status, text = dispatch()
+        except BaseException:
+            self._forget(keys)
+            raise
+        if status >= 500 or self._intake.failed:
+            self._forget(keys)
         return status, text
+
+    def _forget(self, keys: list[str]) -> None:
+        if self._intake.queued:  # its job is in the queue, whatever failed after that
+            return
+        try:
+            self.state.forget(keys)
+        except Exception:
+            log.exception("couldn't forget a delivery that failed: sending it again will be a duplicate")
 
     def _stale(self, *stamps) -> str | None:
         """Why an event's own timestamps make it unacceptable (too old, in the future, missing)."""
@@ -732,29 +814,97 @@ class Service:
                 p["issue"]["number"], user, kind, m, body.strip().splitlines()[0], delivery, comment_id=cid)
         return self._once(self._comment_key("comment", self.settings.repo.lower(), cid), dispatch)
 
+    def _say_refused(self, number: int, text: str) -> None:
+        """Why ferry doesn't do what a comment asks. That is decided, whether or not the reply gets out (#195):
+        if the same event came in again it could be decided otherwise, and an old apply would run."""
+        try:
+            self.vcs.post_note(number, text)
+        except Exception as e:
+            log.warning("couldn't tell #%s why its comment isn't acted on (%s): %s", number, type(e).__name__, text)
+
     # ---- /ferry unlock, /ferry help, and commands that don't parse (#30) -------------------------
 
     HELP_INTERVAL = 600  # at most one help reply per PR per 10 minutes: it can't make ferry spam
 
     def _on_other_command(self, number: int, user: str, kind: str, m, first_line: str,
                           delivery: str, comment_id: int = 0) -> tuple[int, str]:
+        if kind == "release":
+            return self._release_inventory(number, user, m)
         if kind in ("help", "bad"):
             now = self.clock()
             key = f"help:{self.settings.repo.lower()}:{number}:{int(now // self.HELP_INTERVAL)}"
             if not self.state.first_sight([key], now):
                 return 202, "help already posted recently"
-            self.vcs.post_note(number, render.help_comment(first_line if kind == "bad" else None))
+            try:
+                self.vcs.post_note(number, render.help_comment(first_line if kind == "bad" else None))
+            except BaseException:
+                self._forget([key])
+                raise
             return 202, "help posted" if kind == "help" else "not understood: help posted"
         # unlock: frees a lock other changes wait on, so it needs write access like plan and apply.
         if not self.vcs.can_apply(user):
-            self.vcs.post_note(number, f"`/ferry unlock` needs {self.access}; @{user} doesn't have it.")
+            self._say_refused(number, f"`/ferry unlock` needs {self.access}; @{user} doesn't have it.")
             return 202, f"unlock refused: no {self.access}"
         return self._queue_unlock(number, user, m, delivery, comment_id)
 
-    def _queue_unlock(self, number, user, m, delivery, comment_id):
+    def _release_inventory(self, number, user, match):
+        from .runs import clean_text
+        inventory = match.group(1)
+        words = (match.group(2) or "").split(None, 1)
+        code = words[0] if words else None
+        reason = clean_text(words[1] if len(words) == 2 else "", 1024, spaces=True)
+        unverified = reason == "--unverified" or reason.startswith("--unverified ")
+        if unverified:
+            reason = reason[len("--unverified"):].strip()
+        why = None
+        released = []
         cr = self.vcs.get_change_request(number)
-        if not self._open_or_say(cr, "unlock"):
-            return 202, f"unlock refused: {self.noun} is {cr.state}"
+        cfg = self._default_config()
+        if not cr.open:
+            why = "the change must be open"
+        elif not reason:
+            why = "a reason is required"
+        elif not self.vcs.can_apply(user):
+            why = "apply access is required"
+        elif not getattr(self.vcs, "is_human", lambda _: False)(user):
+            why = "only a human account may release a block; bots are refused"
+        elif cfg is None:
+            why = "trusted inventory configuration is unavailable"
+        else:
+            try:
+                allowed = cfg.apply_for(cfg.inventory(inventory).name).allowed_users
+                if allowed and user not in allowed:
+                    why = "not in apply.allowed_users for this inventory"
+            except KeyError:
+                why = "unknown inventory"
+        with self.inventory_blocks.mutex:
+            self.inventory_blocks.recover()
+            rows = [r for r in self.state.blocks() if r["inventory"] == inventory]
+            if why is None:
+                rows, why = self.inventory_blocks.select_release(inventory, code)
+            if why is None:
+                why = self.inventory_blocks.release_refusal(rows, unverified=unverified)
+            if why is None:
+                for row in rows:
+                    released.append(self.inventory_blocks.release(row, user, reason, verified=not unverified))
+        certificate = self.inventory_blocks.certificate_note(rows)
+        if why is not None:
+            current = self.inventory_blocks.refusal(inventory)
+            if current and current not in why:
+                why += ". " + current
+        text = (f"Inventory {render.inline(inventory)} block released "
+                f"({'unverified' if unverified else 'verified'}); reason: {render.inline(reason)}." if why is None else
+                f"`/ferry release` refused: {why}.")
+        if certificate:
+            text += f" Note: {certificate}."
+        if self.audit is not None and released:
+            text += " Audit: " + ", ".join(f"[run]({self.audit.url(r['audit_id'])})" for r in released) + "."
+        self.vcs.post_note(number, Redactor(values=list(self.startup_secret_values)).text(text))
+        return 202, "inventory block released" if why is None else "release refused"
+
+    def _queue_unlock(self, number, user, m, delivery, comment_id):
+        # Not only on an open change: a closed one can still hold a lock that ferry didn't dare to free (#196).
+        cr = self.vcs.get_change_request(number)
         # Through the queue: never while a plan or apply of this ferry runs, and in the job history.
         return self._enqueue(Job("unlock", number, cr.head_sha, user, m.group(1), delivery, pinned=True,
                                  comment_id=comment_id))
@@ -766,21 +916,21 @@ class Service:
         tags, skip_tags = opts.get("tags"), opts.get("skip-tags")
         bad_tags = self._tags_refusal(action, tags, skip_tags)
         if bad_tags:
-            self.vcs.post_note(number, bad_tags)
+            self._say_refused(number, bad_tags)
             return 202, f"{action} refused: bad tags"
         user = p["comment"]["user"]["login"]
         bad_limit = self._limit_refusal(action, limit)
         if bad_limit:  # before anything else: costs nothing, and says why
-            self.vcs.post_note(number, bad_limit)
+            self._say_refused(number, bad_limit)
             return 202, f"{action} refused: bad --limit"
         # Both commands need write access, checked here: a refused request never costs a checkout or
         # a credential (the engine checks again, along with every other apply gate).
         if not self.vcs.can_apply(user):
-            self.vcs.post_note(number, f"`/ferry {action}` needs write access to this repo; @{user} doesn't have it.")
+            self._say_refused(number, f"`/ferry {action}` needs write access to this repo; @{user} doesn't have it.")
             return 202, f"{action} refused: no write access"
         off = self._disabled(action)
         if off:
-            self.vcs.post_note(number, f"`/ferry {action}` didn't run: {off}.")
+            self._say_refused(number, f"`/ferry {action}` didn't run: {off}.")
             return 202, f"{action} refused: disabled"
         cr = self.vcs.get_change_request(number)
         if not self._open_or_say(cr, action):
@@ -827,23 +977,14 @@ class Service:
     def _once(self, key: str, dispatch) -> tuple[int, str]:
         """A comment triggers at most one job, whatever delivery id or bytes it arrives with (#37): a
         replay re-encoded under a fresh delivery id gets past the delivery dedupe, not this one."""
-        if not self.state.first_sight([key], self.clock()):
-            return 200, "duplicate comment"
-        try:
-            status, text = dispatch()
-        except BaseException:  # not acted on (the code host failed mid-check): retryable
-            self.state.forget([key])
-            raise
-        if status >= 500:  # not acted on (queue full): the same comment may be retried
-            self.state.forget([key])
-        return status, text
+        return self._sighted([key], "duplicate comment", dispatch)
 
     def _open_or_say(self, cr, action: str) -> bool:
         """Commands run on open PRs only (as Atlantis): a closed one never sends another close event,
         so a plan's lock would never be released."""
         if cr.open:
             return True
-        self.vcs.post_note(cr.id, f"`/ferry {action}` didn't run: this {self.noun} is {cr.state}.")
+        self._say_refused(cr.id, f"`/ferry {action}` didn't run: this {self.noun} is {cr.state}.")
         return False
 
     def _head_since(self, number: int, sha: str) -> float | None:
@@ -867,7 +1008,7 @@ class Service:
             why = (f"the {self.noun} head `{head[:12]}` arrived after the comment" if since is not None else
                    f"ferry hasn't seen when the {self.noun} head `{head[:12]}` arrived, so it can't tell "
                    "whether the comment was about it")
-        self.vcs.post_note(cr.id, (
+        self._say_refused(cr.id, (
             f"`/ferry {action}` didn't run: {why}. Read the {self.noun}'s latest commits, then comment "
             f"again, or name the commit you read: `/ferry {action} --sha {head[:12]}`."))
         return None
@@ -939,9 +1080,12 @@ class Service:
             job.queued_ns = tracing.now_ns()
             if self._acked(job):
                 self._open_ack(job)
+            elif job.action == "unlock":
+                self._open_unlock(job)
             job.queued_at = self.clock()
             self._pending[job.seq] = job
             self.jobs.put_nowait(job)  # not full, and only this section puts
+            self._intake.queued = True
         self.metrics.inc("ferry_jobs_queued_total", action=job.action)
         if job.ack:
             self._queued_statuses(job)
@@ -965,6 +1109,11 @@ class Service:
         return job.action in COMMANDS and (job.pinned or not job.base or job.base in self._bases)
 
     def _ack_body(self, job: Job, state: str, note: str = "") -> str:
+        if job.page is not None:
+            url = self.audit.job_url(job.page.id)
+            link = (f"Live: {url} (this job from here to its audit record)" if state in ("queued", "running")
+                    else f"Details: {url}")
+            note = f"{note}\n\n{link}" if note else link
         return render.ack_comment(job.action, job.inventory, job.sha, state, job.id or None, note,
                                   limit=job.limit, tags=job.tags, skip_tags=job.skip_tags)
 
@@ -977,22 +1126,32 @@ class Service:
             since = time.strftime("%H:%M UTC", time.gmtime(run.started))
             eta = run.meta.get("eta")
             usual = f" · usually {eta['usually']}" if eta else ""
+            if job.page is not None:  # the job's link leads to the run (#198)
+                lines.append(f"`{inv}` runs since {since}{usual}")
+                continue
             what = f"`{inv}` " if not job.inventory else ""  # a job over several inventories names it
             lines.append(f"Live: {what}{url} (running since {since}{usual}; it becomes the audit record when the run ends)")
         if job.live_failed:
             lines.append(f"❌ 1 host failed so far: `{red.text(job.live_failed)}`")
         return "\n\n".join(lines)
 
+    def _open_row(self, job: Job) -> dict:
+        job.opened = self.clock()
+        return {"action": job.action, "pr": job.pr, "sha": job.sha[:12] or None, "user": job.user or None,
+                "inventory": job.inventory, "limit": job.limit, "tags": job.tags, "skip_tags": job.skip_tags,
+                "started": job.opened, "trigger": "webhook"}
+
     def _open_ack(self, job: Job) -> None:
         """A row in the job history and the ack comment. Neither may stop the job: without an ack,
         its results are new comments, as before #89."""
         try:
-            job.id = self.state.open_job({"action": job.action, "pr": job.pr, "sha": job.sha[:12] or None,
-                                          "user": job.user or None, "inventory": job.inventory,
-                                          "limit": job.limit, "tags": job.tags, "skip_tags": job.skip_tags,
-                                          "started": self.clock(), "trigger": "webhook"})
+            job.id = self.state.open_job(self._open_row(job))
         except Exception:
             log.exception("couldn't record queued job %s for #%s", job.action, job.pr)
+        self._open_page(job)
+        before = self._pending.values()  # _enqueue holds the mutex
+        running = sum(j.running_at is not None for j in before)
+        self._page(job, "queue", running, len(before) - running)
         ahead = self.jobs.qsize()
         note = f"{ahead} job(s) ahead of it." if ahead else ""
         try:
@@ -1007,6 +1166,72 @@ class Service:
             except Exception:
                 log.exception("couldn't store the ack of job %s", job.id)
 
+    def _open_unlock(self, job: Job) -> None:
+        """The row of an unlock after a close or merge (#196). No other event comes for it, so a restart has
+        to find it. Unsaved, it still runs, unless ferry stops first."""
+        try:
+            job.id = self.state.open_job({"action": "unlock", "pr": job.pr, "sha": job.sha[:12] or None,
+                                          "user": job.user or None, "reason": CLOSED, "started": self.clock(),
+                                          "trigger": "webhook"})
+        except Exception:
+            log.exception("couldn't save the unlock of closed #%s: a stop before it runs keeps its locks", job.pr)
+
+    def recover_unlocks(self) -> None:
+        """At startup: the unlocks after a close or merge that the last run of the service didn't get to."""
+        self._left_unread = False
+        try:
+            with self._enqueue_mutex:
+                mine = {j.id for j in [*self._pending.values(), *self._left]} | set(self._unclosed)
+                for row in self.state.unfinished_jobs():
+                    if row["reason"] != CLOSED or row["id"] in mine:
+                        continue
+                    self._seq += 1
+                    job = Job("unlock", int(row["pr"]), str(row["sha"] or ""), row["user"] or "", id=row["id"],
+                              seq=self._seq, queued_at=self.clock(), restored=True)
+                    self._pending[job.seq] = job
+                    self._left.append(job)
+        except Exception:
+            log.exception("couldn't read the unlocks left by the last run: trying again later")
+            self._left_unread, self._left_at = True, self.clock() + self.LEFT_SECONDS
+
+    LEFT_SECONDS = 60.0
+
+    def _run_left(self) -> None:
+        """The worker, between jobs: unlocks kept over a restart. Their close event is old by now, so unlike
+        a fresh one it isn't believed when the change can't be read: it may be open again. Those that failed
+        in this run come here too. None runs while an old plan or apply may still be going in the executor: the
+        lock is what keeps an operator's run off the same hosts. The change is read after that wait."""
+        if self.clock() < self._left_at:
+            return
+        if self._left_unread:
+            self.recover_unlocks()
+        if self.settings.executor_socket and not self._old_runs_over():
+            if self._left and not self._left_waits:
+                log.info("%d closed change(s) keep their locks until the executor is idle: a run from before the "
+                         "restart may still be going", len(self._left))
+            self._left_waits = bool(self._left)
+            return
+        left, self._left = self._left, []
+        while left and not self.stopping.is_set():
+            job = left.pop(0)
+            try:
+                job.still_open = self.vcs.get_change_request(job.pr).open
+            except Exception as e:
+                if is_not_found(e):
+                    job.still_open = False
+                else:
+                    log.warning("#%s was closed before the restart, but can't be read now (%s): its locks stay, "
+                                "trying again later", job.pr, type(e).__name__)
+                    self._left.append(job)
+                    if getattr(e, "status", None) is None:
+                        break  # no answer at all: don't wait for each of the others too
+                    continue
+            with self._enqueue_mutex:
+                self._active = job
+            self.run_job(job)
+        self._left += left
+        self._left_at = self.clock() + self.LEFT_SECONDS
+
     def _queued_statuses(self, job: Job) -> None:
         """`pending: queued` for the inventories this job will run, where ferry knows them (#89)."""
         if job.action not in COMMANDS:
@@ -1014,7 +1239,144 @@ class Service:
         known = self._inventories
         for inv in ([job.inventory] if job.inventory else known):
             if inv in known:
-                self._post_status(job.sha, job.action, inv, "pending", "queued")
+                self._post_status(job.sha, job.action, inv, "pending", "queued", job)
+
+    # ---- a job's own page (#198) ------------------------------------------------------------------
+    # One link per job, in its first comment and on its statuses: job_page.JobPage behind it. Without
+    # audit storage there is none, and comments and statuses are as before.
+
+    def _open_page(self, job: Job) -> None:
+        if self.live is None or self.audit is None or job.page is not None or job.action not in COMMANDS:
+            return
+        try:
+            job.page = self.live.open_job(
+                {"job": job.id or None, "row": job.opened, "action": job.action, "repo": self.audit.repo, "change": job.pr,
+                 "sha": job.sha, "user": job.user, "inventory": job.inventory, "limit": job.limit,
+                 "tags": job.tags, "skip_tags": job.skip_tags}, self.audit.base_path)
+        except Exception:  # no page, no link: the job runs as it would without audit storage
+            log.exception("couldn't open the page of job %s for #%s", job.id, job.pr)
+
+    def _page(self, job: Job | None, what: str, *args, **kw) -> None:
+        """Tell a job's page something. The page never stops a job."""
+        if job is None or job.page is None:
+            return
+        try:
+            getattr(job.page, what)(*args, **kw)
+        except Exception:
+            log.exception("job page %s: %s not shown", job.page.id, what)
+
+    def _tell_queue(self) -> None:
+        """The waiting jobs' pages say how many are ahead of them."""
+        with self._enqueue_mutex:
+            jobs = list(self._pending.values())
+        running, waiting = sum(j.running_at is not None for j in jobs), 0
+        for j in jobs:
+            if j.running_at is None:
+                self._page(j, "queue", running, waiting)
+                waiting += 1
+
+    def _status_link(self, job: Job | None, inv: str, state: str) -> str | None:
+        """Where a job's status leads: a finished one to its inventory's record, any other to the job."""
+        if job is None or job.page is None:
+            return None
+        rid = job.page.record(inv) if state not in ("pending", "running") else None
+        return self.audit.url(rid) if rid else self.audit.job_url(job.page.id)
+
+    def _settle(self, job: Job, inv: str, ok: bool, reasons: list[str], out=None) -> None:
+        """An inventory of the job is done: its record, or why it has none, as the change is told."""
+        if job.page is None:
+            return
+        red = self._job_red or Redactor(values=list(self.startup_secret_values))
+        reasons = [red.text(str(r)) for r in reasons]
+        if out is not None and out.run is not None:
+            extra = out.extra or {}
+            rid = (extra.get("audit") or {}).get("id")
+            missing = [] if rid else ["It ran, but its record couldn't be stored. The result is in the change's comment."]
+            blocked = self.inventory_blocks.refusal(inv) if job.action == "apply" else None
+            if blocked:
+                return self._page(job, "settle", inv, "blocked", [blocked, *missing], run=rid)
+            if extra.get("unsaved") is not None:  # the record says how Ansible ended, not this (#194)
+                return self._page(job, "settle", inv, "unsaved", [render.unsaved_text(inv, extra["unsaved"], red), *missing],
+                                  run=rid, verdict=render.UNSAVED_WORD if extra.get("ok") else None)
+            return self._page(job, "settle", inv, "record" if rid else "unrecorded", missing, run=rid)
+        if ok:
+            nothing = ("Nothing to plan: no host is affected by this change." if job.action == "plan" else
+                       "Nothing to apply: no host is affected.")
+            return self._page(job, "settle", inv, "nothing", reasons or [nothing])
+        self._page(job, "settle", inv, "refused", reasons)
+
+    def _page_reason(self, job: Job, text: str) -> None:
+        """What the change is told in place of a result, for the job's page."""
+        red = self._job_red or Redactor(values=list(self.startup_secret_values))
+        self._page(job, "tell", red.text(text))
+
+    def _end_page(self, job: Job, result: dict) -> None:
+        if job.page is None:
+            return
+        outcomes, why = result.get("inventories") or {}, ""  # `why` counts where the change was told nothing else
+        for inv, o in outcomes.items():
+            if inv != "*":
+                self._settle(job, inv, o["ok"], o["reasons"])
+            else:
+                why = "\n".join(f"- {r}" for r in o["reasons"])
+        if result.get("skipped") is True:
+            why = self._skipped_why(result)
+        elif not outcomes and result["result"] != "ok":
+            why = NO_RESULT
+        red = self._job_red or Redactor(values=list(self.startup_secret_values))
+        self._page(job, "end", result["result"], red.text(why))
+
+    def _find_page(self, job: Job) -> None:
+        """The page of a job from before a restart (`job.sha` is the state file's short one). Job numbers start
+        again when the state file is lost: the time its row was opened must match too."""
+        if self.live is None or self.audit is None or not job.id:
+            return
+        try:
+            for pid, page in self.audit.store.live_jobs_of(job.id):
+                if (page["row"], page["action"], page["change"]) == (job.opened, job.action, job.pr) \
+                        and str(page["sha"]).startswith(job.sha):
+                    job.page = self.live.adopt_job(pid, self.audit.base_path)
+                    return
+        except Exception:
+            log.exception("couldn't find the page of job %s", job.id)
+
+    def _recover_pages(self) -> None:
+        """After the jobs of the last run: a page that is still open. Its job may be open too, because the change
+        can't be read or told yet: then the page says that, and nothing else. Or the job is closed, and only the
+        page's own end wasn't saved."""
+        self._pages_left = False
+        if self.live is None or self.audit is None:
+            return
+        try:
+            with self._enqueue_mutex:  # a page opens under it, and its job is pending from then on
+                mine = {j.page.id for j in self._pending.values() if j.page is not None}
+                left = [p for p in self.audit.store.live_jobs_unended() if p["id"] not in mine]
+            if not left:
+                return
+            try:
+                waiting = {r["id"]: r for r in self.state.unfinished_jobs()}
+                closed = {r["id"]: r for r in self.state.jobs(self.state.job_history)}
+            except Exception:  # which jobs are open isn't known: no page is closed, and the worker asks again
+                log.exception("couldn't read the jobs of %d open job page(s): trying again later", len(left))
+                self._pages_left, waiting, closed = True, None, None
+            for p in left:
+                page, s = self.live.adopt_job(p["id"], self.audit.base_path), p["state"]
+                number = s["job"]
+                if waiting is None or (number in waiting and waiting[number]["started"] == s["row"]):
+                    page.hold("◌ Checking", CHECKING)
+                    continue
+                # A closed row has the time its job started, not when it was opened: never before its page.
+                row = (closed or {}).get(number)
+                if row and (row["action"], row["pr"]) == (s["action"], s["change"]) \
+                        and str(s["sha"]).startswith(row["sha"] or "-") \
+                        and (row["started"] == s["row"] or (row["started"] or 0) >= s["opened"]) \
+                        and self.audit.store.live_jobs_of(number)[0][0] == p["id"]:
+                    page.end(row["result"], PAGE_LOST)
+                else:
+                    page.end("interrupted", "ferry restarted before this job finished.")
+        except Exception:
+            self._pages_left = True  # the worker asks again
+            log.exception("couldn't close the job pages of the last run: trying again later")
 
     def _edit_ack(self, job: Job, body: str) -> bool:
         """Replace the ack's body; False (and the ack forgotten) if the code host won't."""
@@ -1051,11 +1413,20 @@ class Service:
         self._bases = frozenset({self.settings.default_branch, *cfg.base_branches})
 
     def _start_ack(self, job: Job) -> None:
-        if job.id:
-            try:
-                self.state.update_job(job.id, {"result": "running"})
-            except Exception:
-                log.exception("couldn't mark job %s running", job.id)
+        """Save that the job runs, then say so where there is an ack. Unsaved, a restart would say "Nothing ran"
+        over a run, so a plan or an apply doesn't start (#197). An unlock does: it runs nothing against hosts."""
+        try:
+            if not job.id:  # its row couldn't be written when it was queued
+                job.id = self.state.open_job(self._open_row(job))
+            self.state.update_job(job.id, {"result": "running", "ack": job.ack or None,
+                                           "apply_tracked": job.action == "apply"})
+            job.saved = True
+        except Exception as e:
+            log.exception("couldn't save that job %s (%s for #%s) runs", job.id or "without a row", job.action, job.pr)
+            if job.action in COMMANDS:
+                raise NotSaved("ferry couldn't write its state file") from e
+        self._open_page(job)  # it had none if ferry.yaml took this base branch since it was queued
+        self._page(job, "begin", job.id, job.opened)
         if job.ack:
             self._edit_ack(job, self._ack_body(job, "running"))
         for inv in ([job.inventory] if job.inventory else self._inventories):
@@ -1069,40 +1440,281 @@ class Service:
         if job.posted:
             body = self._ack_body(job, "done", "The result is in the comment below.")
         elif result.get("skipped") is True and not job.pinned:
-            why = ("automatic plans were switched off while it waited" if result.get("error") == "autoplan disabled"
-                   else f"the {self.noun} moved on, was closed, or isn't one ferry plans")
-            body = self._ack_body(job, "skipped", f"Nothing ran: {why}.")
+            body = self._ack_body(job, "skipped", self._skipped_why(result))
         elif result.get("result") == "ok":
             body = self._ack_body(job, "done")
         else:
-            body = self._ack_body(job, "stopped", "ferry didn't report a result; check the service log.")
+            body = self._ack_body(job, "stopped", NO_RESULT)
         self._edit_ack(job, body)
 
-    def recover_acks(self) -> None:
-        """At startup: jobs the last run of the service queued or started but never finished (it was
-        stopped). Their acks say so, and their rows are closed as errors."""
+    def _skipped_why(self, result: dict) -> str:
+        why = ("automatic plans were switched off while it waited" if result.get("error") == "autoplan disabled"
+               else f"the {self.noun} moved on, was closed, or isn't one ferry plans")
+        return f"Nothing ran: {why}."
+
+    # ---- jobs a restart left behind (#89, #194) --------------------------------------------------
+    # A row that never finished doesn't say how far its job got: ferry may have died before it ran, in
+    # the middle of it, or after its result was posted. The change knows: a result ends in a signed
+    # marker that names its job (`job`), and the job's last one also says how the job ended (`end`).
+    # So read the change first, and overwrite only what still is an ack ("queued", "running").
+
+    REREAD_SECONDS = 60.0
+    RETIRE_SECONDS = 3600.0
+
+    def recover_acks(self, only: set[int] | None = None) -> None:
+        """At startup: close the jobs the last run of the service queued or started but never finished,
+        with the result they posted, or as errors. A change that can't be read keeps its comments and
+        rows as they are; the worker asks again (`only`: those rows)."""
         try:
+            self.inventory_blocks.recover()
+            self.inventory_blocks.reconcile()
+            # Asking whether changes are closed costs a request per change with a plan: once an hour is enough.
+            retire = self.clock() >= self._retire_at
+            self.inventory_blocks.maintain(closed=retire)
+            if retire:
+                self._retire_at = self.clock() + self.RETIRE_SECONDS
             with self._enqueue_mutex:  # this ferry's own jobs, taken while it waited for the last one, are fine
-                mine = {j.id for j in self._pending.values()}
-                rows = [r for r in self.state.unfinished_jobs() if r["id"] not in mine]
+                mine = {j.id for j in self._pending.values()} | set(self._unclosed)
+                rows = [r for r in self.state.unfinished_jobs() if r["id"] not in mine and r["reason"] != CLOSED
+                        and (only is None or r["id"] in only)]
         except Exception:
-            log.exception("couldn't read unfinished jobs")
+            log.exception("couldn't read unfinished jobs: trying again later")
+            self._unread, self._reread_at = only, self.clock() + self.REREAD_SECONDS
+            self._recover_pages()
             return
+        changes: dict[int, list[Note] | None] = {}  # ferry's own comments, oldest first; None: unreadable
+        unread = set()
         for row in rows:
-            job = Job(row["action"] or "", int(row["pr"] or 0), str(row["sha"] or ""),
-                      inventory=row["inventory"], id=row["id"], ack=int(row["ack"] or 0))
-            if row["result"] == "running":
-                note = ("ferry restarted while this job ran, so it may have stopped part-way. Check the "
-                        f"service log, then run `/ferry {job.action}` again.")
-            else:
-                note = f"ferry restarted before this job ran. Nothing ran: comment `/ferry {job.action}` to run it."
-            if job.ack and job.pr:
-                self._edit_ack(job, self._ack_body(job, "stopped", note))
+            pr = int(row["pr"] or 0)
+            if pr and pr not in changes:
+                changes[pr] = self._own_notes(pr)
+            notes = changes[pr] if pr else []
+            if notes is None:
+                unread.add(row["id"])
+                log.warning("job %s (%s for #%s) didn't finish before the restart, and its comments can't be "
+                            "read: nothing changed, trying again later", row["id"], row["action"], pr)
+                continue
+            current = self._current
             try:
-                self.state.update_job(job.id, {"result": "error"})
-            except Exception:
-                log.exception("couldn't close job %s", job.id)
+                self._recover_job(row, notes)
+            except Exception:  # one job never keeps the others, or the service, from starting
+                unread.add(row["id"])
+                log.exception("couldn't close job %s: trying again later", row["id"])
+            finally:
+                self._current = current
+        self._unread, self._reread_at = unread, self.clock() + self.REREAD_SECONDS
+        self._recover_pages()
+
+    def _own_notes(self, pr: int) -> list[Note] | None:
+        """ferry's comments on a change; [] if the change is gone; None if that can't be told now."""
+        try:
+            bot = self.vcs.bot_username()
+            return [n for n in self.vcs.list_notes(pr) if n.author == bot]
+        except Exception as e:
+            if is_not_found(e):
+                return []
+            log.warning("couldn't read the comments of #%s (%s)", pr, type(e).__name__)
+            return None
+
+    def _recover_job(self, row: dict, notes: list[Note]) -> None:
+        job = Job(row["action"] or "", int(row["pr"] or 0), str(row["sha"] or ""), row["user"] or "",
+                  inventory=row["inventory"], id=row["id"], ack=int(row["ack"] or 0), limit=row["limit"],
+                  tags=row["tags"], skip_tags=row["skip_tags"], opened=row["started"])
+        self._find_page(job)
+        self._current = job  # its statuses link its page and its records (#198)
+        ack = next((n for n in notes if n.id == job.ack), None)
+        shows = render.ack_state(ack.body) if ack else None
+        done = self._results_of(job, float(row["started"] or 0), notes)
+        for note, m in done:
+            self._settle(job, m["inventory"], bool(m.get("clean" if job.action == "plan" else "ok")), [],
+                         Outcome(True, job.action, run=None if m.get("noop") else RunResult(0), extra=m))
+            for name in m.get("not_run") or []:
+                self._page(job, "settle", name, "notrun", [f"`{m['stopped_by']}` {self._stopped_why(m)}"])
+            self._recover_statuses(job, m, notes)
+        end = self._ended(job, [m for _, m in done])
+        fields: dict = {"result": end or "error"}
+        again = f"Check the service log, then run `/ferry {job.action}` again."
+        if job.action == "apply":
+            blocked = {r["inventory"] for r in self.state.blocks()
+                       if r.get("job") == job.id or r["inventory"] == job.inventory}
+            instructions = [self.inventory_blocks.refusal(inv) for inv in sorted(blocked)]
+            if any(instructions):
+                again = " ".join(text for text in instructions if text)
+        if end:
+            self._say_not_run(job, done, notes)
+            if shows in ("queued", "running"):  # as _close_ack does
+                self._edit_ack(job, self._ack_body(job, "done", "The result is in the comment below."))
+            picked = [(m.get("tags"), m.get("skip_tags")) for _, m in done]
+            if job.action == "apply" and len(set(picked)) == 1:  # the plan's selection, as at a normal end
+                fields["tags"], fields["skip_tags"] = picked[0]
+            self._page(job, "end", end)
+            log.info("job %s (%s for #%s) had posted its result before the restart: %s", job.id, job.action,
+                     job.pr, end)
+        else:
+            if done:
+                got = ", ".join(f"`{m['inventory']}`" for _, m in done)
+                self._say_stopped(job, shows, notes, "ferry restarted while this job ran. Its results so far "
+                                  f"stand: {got}. ferry has none for any other inventory, where it may have "
+                                  f"stopped part-way. {again}")
+            elif ack is not None and shows not in ("queued", "running"):
+                # Something else took the ack's place: a refusal, an error, or text that isn't signed.
+                if row["result"] == "running" and shows is None:
+                    self._say_stopped(job, shows, notes, "ferry restarted before it closed this job. The job's "
+                                      "comment above doesn't end in a result that ferry can confirm; if it doesn't "
+                                      f"say that nothing ran, the job may have stopped part-way. {again}")
+                else:  # the comment has the job's end, and nothing is added to it: the page points there
+                    self._page(job, "end", {"done": "ok", "skipped": "skipped", "stopped": "stopped"}.get(shows, "error"),
+                               PAGE_LOST)
+            elif row["result"] == "running" or shows == "running":
+                self._say_stopped(job, shows, notes, "ferry restarted while this job ran, so it may have "
+                                  f"stopped part-way. {again}")
+            else:
+                self._say_stopped(job, shows, notes, "ferry restarted before this job ran. Nothing ran: comment "
+                                  f"`/ferry {job.action}` to run it.")
             log.warning("job %s (%s for #%s) didn't finish before the restart", job.id, job.action, job.pr)
+        if job.action == "apply":
+            self._say_untracked(job, [m for _, m in done], notes)
+        self.state.update_job(job.id, fields)
+
+    def _results_of(self, job: Job, opened: float, notes: list[Note]) -> list[tuple[Note, dict]]:
+        """The results job got out: signed by this ferry, of its action, commit and inventory, and naming
+        the job. `at` rules out a job of the same number from before the state file was lost."""
+        out = []
+        for note in notes:
+            kind, m = render.trusted_marker(note.body, self.marker_key()) or (None, {})
+            if kind != job.action or not isinstance(m.get("at"), (int, float)) or m["at"] < opened:
+                continue
+            # Up to 0.18.2 a marker named no job. Only the ack is surely the job's own comment then.
+            if (m["job"] != job.id) if "job" in m else (note.id != job.ack):
+                continue
+            if job.inventory and m.get("inventory") != job.inventory:
+                continue
+            if kind != "unlock" and not (job.sha and str(m.get("sha") or "").startswith(job.sha)):
+                continue
+            out.append((note, m))
+        return out
+
+    def _ended(self, job: Job, markers: list[dict]) -> str | None:
+        """How the job ended (one of RESULTS), if its last result is among these; else None."""
+        for m in markers:
+            if m.get("end") in RESULTS:
+                return m["end"]
+        if len(markers) == 1 and "job" not in markers[0]:  # up to 0.18.2
+            [m] = markers
+            cfg = None if job.inventory else self._default_config()
+            if job.inventory or (cfg and [i.name for i in cfg.inventories] == [m.get("inventory")]):
+                return "ok" if m.get("clean" if job.action == "plan" else "ok", job.action == "unlock") else "failed"
+        return None
+
+    def _default_config(self):
+        """The default branch's ferry.yaml, or None if it can't be had now."""
+        try:
+            main_dir, _ = self.workspace.main(self.settings.default_branch)
+            return config_mod.load(main_dir / "ferry.yaml")
+        except Exception as e:
+            log.warning("couldn't load ferry.yaml to close the jobs of the last run (%s)", type(e).__name__)
+            return None
+
+    def _recover_statuses(self, job: Job, m: dict, notes: list[Note]) -> None:
+        """The commit statuses a posted result stands for, unless something newer was said since."""
+        if not self.settings.commit_status or job.action not in COMMANDS:
+            return
+        inv, sha = m["inventory"], m["sha"]
+        if job.action == "apply":
+            out = Outcome(bool(m.get("ok")) and m.get("unsaved") is None, "apply", run=RunResult(0), extra=m)
+            with self._enqueue_mutex:
+                if not self._newer(job, m, inv, notes):
+                    self._apply_status(sha, inv, out, str(m.get("user")))
+            for name in m.get("not_run") or []:
+                with self._enqueue_mutex:
+                    if not self._newer(job, m, name, notes):
+                        self._status(sha, "apply", name, "canceled",
+                                     f"not run: `{m['stopped_by']}` {self._stopped_why(m)}")
+            return
+        rules = None
+        if unchanged(m):  # apply.auto_pass_unchanged may pass it, under the ferry.yaml it was planned with
+            cfg = self._default_config()
+            if cfg is not None and cfg.digest() == m.get("config") and inv in [i.name for i in cfg.inventories]:
+                rules = cfg.apply_for(inv)
+        with self._enqueue_mutex:
+            if not self._newer(job, m, inv, notes):
+                self._plan_status(sha, inv, Outcome(bool(m.get("clean")), "plan", run=RunResult(0), extra=m), rules,
+                                  job.pr)
+
+    def _newer(self, job: Job, m: dict, inv: str, notes: list[Note]) -> bool:
+        """Whether something newer than job's result `m` is known of `inv`: a signed comment, a later job in the
+        history (a refusal is signed by nothing), or one that waits or runs now. Call it, and write, under
+        _enqueue_mutex: then no newer job can come in between and be written over."""
+        for note in notes:
+            kind, other = render.trusted_marker(note.body, self.marker_key()) or (None, {})
+            if kind in ("plan", "apply", "unlock") and other.get("inventory") == inv and other.get("at", 0) > m["at"]:
+                return True
+        if any(j.pr == job.pr and j.action in COMMANDS and j.inventory in (None, inv) for j in self._pending.values()):
+            return True
+        # A row that still says "queued" died with the last run of the service: that job did nothing.
+        return any(r["id"] > job.id and r["pr"] == job.pr and r["action"] in COMMANDS
+                   and r["inventory"] in (None, inv) and r["result"] != "queued"
+                   for r in self.state.jobs(self.state.job_history) + self.state.unfinished_jobs())
+
+    @staticmethod
+    def _stopped_why(m: dict) -> str:
+        if m["stopped_by"] != m["inventory"]:
+            return "was refused"
+        return UNSAVED if m.get("ok") else "didn't apply cleanly"
+
+    def _say_not_run(self, job: Job, done: list[tuple[Note, dict]], notes: list[Note]) -> None:
+        """An apply that stopped before some inventories says so in a comment after its last result."""
+        for note, m in done:
+            names = m.get("not_run")
+            if not names:
+                continue
+            after = [n.body.splitlines()[:1] for n in notes[notes.index(note) + 1:]]
+            if self._not_run_body(names, m["stopped_by"], self._stopped_why(m)).splitlines()[:1] in after:
+                continue
+            with self._enqueue_mutex:
+                names = [name for name in names if not self._newer(job, m, name, notes)]
+                body = self._not_run_body(names, m["stopped_by"], self._stopped_why(m))
+                if names and body.splitlines()[:1] not in after:
+                    self.vcs.post_note(job.pr, body)
+
+    def _say_once(self, pr: int, body: str, notes: list[Note]) -> None:
+        """A new comment, unless an earlier try at closing the same job already posted it."""
+        if not any(n.body.strip() == body.strip() for n in notes):
+            self.vcs.post_note(pr, body)
+
+    def _say_untracked(self, job: Job, markers: list[dict], notes: list[Note]) -> None:
+        """Up to 0.18.2 an apply noted its deferred hosts for catch-up after posting: that may be lost."""
+        for m in markers:
+            deferred = m.get("deferred") if isinstance(m.get("deferred"), dict) else {}
+            hosts = sorted({*(m.get("skipped_deferred") or []), *deferred})
+            if "job" in m or not hosts:
+                continue
+            inv = m["inventory"]
+            known = {r["host"] for r in self.state.defer_rows(inv) if r.get("pr") == job.pr}
+            lost = [h for h in hosts if h not in known]
+            if lost:
+                red = Redactor(values=list(self.startup_secret_values))
+                names = ", ".join(render.inline(red.text(h)) for h in lost[:20])
+                self._say_once(job.pr, (
+                    f"⏳ **ferry catch-up** (`{inv}`): ferry restarted before it noted {len(lost)} deferred "
+                    f"host(s): {names}. They won't be caught up after the merge: once they're free, plan and "
+                    "apply them again."), notes)
+
+    def _say_stopped(self, job: Job, shows: str | None, notes: list[Note], note: str) -> None:
+        """On the job's ack while it still is one, else in a new comment. Then on its page: that never says
+        that a job stopped before the change heard it (#198)."""
+        if not job.pr:
+            return
+        body = self._ack_body(job, "stopped", note)
+        if shows in ("queued", "running") and self._edit_ack(job, body):
+            return self._page(job, "restarted", note)
+        try:
+            self._say_once(job.pr, body, notes)
+        except Exception as e:
+            log.warning("couldn't tell #%s that job %s stopped (%s)", job.pr, job.id, type(e).__name__)
+            if not 400 <= (getattr(e, "status", None) or 0) < 500 or e.status in (408, 429):
+                raise  # not an answer to this comment: the row stays open, and it is said later
+        self._page(job, "restarted", note)
 
     def active_jobs(self) -> list[dict] | None:
         """Snapshot the worker and queue, not the bounded history. Never wait on a forge call."""
@@ -1118,20 +1730,27 @@ class Service:
 
     def tell_waiting(self) -> None:
         """On a stop (#175): the jobs in the queue won't run, and whoever waits for one hears it now, not
-        after the running job and the restart. What this doesn't get to, recover_acks() says later."""
+        after the running job and the restart. What this doesn't get to, or can't say, recover_acks() says
+        later: only the row of a job whose ack took the news is closed. An unlock after a close has none, so
+        its row stays open and the next start runs it (#196)."""
         with self._enqueue_mutex:  # after it, the worker takes no new job
             waiting = [j for j in self._pending.values() if j is not self._active]
         for job in waiting:
-            if job.ack:
-                self._edit_ack(job, self._ack_body(job, "stopped", (
-                    "ferry is stopping (an update or a restart). Nothing ran: comment "
-                    f"`/ferry {job.action}` again in a few minutes.")))
+            acked = bool(job.ack)
+            why = ("ferry is stopping (an update or a restart). Nothing ran: comment "
+                   f"`/ferry {job.action}` again in a few minutes.")
+            told = self._edit_ack(job, self._ack_body(job, "stopped", why))
+            if told:
+                self._page(job, "end", "stopped", why)
+            else:
+                self._page(job, "hold", "⚠️ Stopped", "ferry is stopping, so this job won't run. The change couldn't "
+                                                      "be told yet: ferry does that when it is back.")
             for inv in ([job.inventory] if job.inventory else self._inventories):
-                if job.ack and job.action in COMMANDS and inv in self._inventories:
-                    self._post_status(job.sha, job.action, inv, "canceled", "ferry stopped before this ran")
+                if acked and job.action in COMMANDS and inv in self._inventories:
+                    self._post_status(job.sha, job.action, inv, "canceled", "ferry stopped before this ran", job)
             with self._enqueue_mutex:
                 self._pending.pop(job.seq, None)
-            if job.id:
+            if job.id and told:
                 try:
                     self.state.update_job(job.id, {"result": "error"})
                 except Exception:
@@ -1163,10 +1782,14 @@ class Service:
             try:
                 with self._enqueue_mutex:
                     job.running_at = self.clock()
+                self._page(job, "queue", 0, 0)
+                self._tell_queue()
                 result = self._run_job(job)
             finally:
                 with self._enqueue_mutex:
                     self._pending.pop(job.seq, None)
+                self._current = None
+                self._tell_queue()
             root.set_attributes({"ferry.result": result.get("result"), "ferry.seconds": result.get("seconds")})
             if result.get("result") == "error":
                 root.error("job error")
@@ -1180,17 +1803,21 @@ class Service:
     vcs_kind = "github"
 
     def _run_job(self, job: Job) -> dict:
-        if self.runs:
-            self.runs.expire()
-        self.recover_drift()
+        try:
+            if self.runs:
+                self.runs.expire()
+            self.recover_drift()
+        except Exception:  # what they would have freed stays locked; the worker must live to say so (#197)
+            log.exception("couldn't clean up old leases and drift locks before job %s", job.id or job.action)
         started = self.clock()
         result = {"job": job.action, "pr": job.pr, "sha": job.sha[:12], "ok": False}
         self._job_red = None
         self._running = {}
-        if self._acked(job):
-            with tracing.span("ferry.ack", {"ferry.ack.state": "running"}):
-                self._start_ack(job)
+        self._current = job
         try:
+            if self._acked(job):
+                with tracing.span("ferry.ack", {"ferry.ack.state": "running"}):
+                    self._start_ack(job)
             off = self._disabled(job.action) if job.action in COMMANDS else None
             if job.action == "plan" and not job.pinned and not self.switches()["autoplan"]:
                 result.update(error="autoplan disabled", skipped=True)  # switched off while queued
@@ -1218,6 +1845,19 @@ class Service:
             result.update(error=str(e), skipped=True)
             if job.pinned:
                 self._report_not_run(job, f"{e}. Nothing ran against the hosts.")
+        except OldRun as e:  # its row stays open, and _run_left() tries again
+            result["error"] = str(e)
+            log.info("the unlock of closed #%s waits: %s", job.pr, e)
+        except NotSaved as e:
+            result["error"] = str(e)
+            log.error("job %s (%s for #%s) not started: %s", job.id, job.action, job.pr, e)
+            for inv in ([job.inventory] if job.inventory else self._inventories):
+                if inv in self._inventories:
+                    self._status(job.sha, job.action, inv, "error", "not run: ferry couldn't save its state")
+            self._report_not_run(job, (
+                f"{e}, so it didn't start this {job.action}: after a restart it couldn't have told that it had. "
+                "Nothing ran against the hosts. The service log has the reason (a full disk, for example). Once "
+                f"that is mended, comment `/ferry {job.action}` again."))
         except NotHandled as e:
             result.update(error=str(e), skipped=True)
             log.info("job %s for #%s not run: %s", job.action, job.pr, e)
@@ -1245,6 +1885,10 @@ class Service:
                 self._close_ack(job, result)
         except Exception:  # an ack never fails a job
             log.exception("couldn't close the ack of job %s for #%s", job.action, job.pr)
+        try:
+            self._end_page(job, result)
+        except Exception:  # nor does its page
+            log.exception("couldn't close the page of job %s for #%s", job.action, job.pr)
         self.last_job = result
         log.info("job done: %s", result)
         try:
@@ -1256,28 +1900,59 @@ class Service:
                    "result": result["result"], "started": started, "seconds": result["seconds"],
                    "trigger": "schedule" if job.action in SCHEDULED else "webhook",
                    "trace_id": tracing.trace_id()}
-            if job.id:  # opened when it was queued (#89)
-                self.state.update_job(job.id, {**row, "ack": job.ack or None})
+            if job.action == "unlock" and not job.pinned and result["result"] == "error":
+                # The locks couldn't be written, and no other event comes for them. The row stays open: this
+                # run tries again, or else the next one (#196).
+                self._left.append(job)
+            elif job.id:  # opened when it was queued (#89)
+                self._unclosed[job.id] = {**row, "ack": job.ack or None}
+                self._close_rows()
             else:
                 self.state.record_job(row)
         except Exception:  # bookkeeping never fails a job
             log.exception("couldn't record job %s for #%s", job.action, job.pr)
         return result
 
+    def _close_rows(self) -> None:
+        """Save how jobs ended, also those whose save failed earlier: left open, a restart much later would tell
+        their changes that it had interrupted them."""
+        self._reclose_at = self.clock() + self.REREAD_SECONDS
+        for job_id, row in list(self._unclosed.items()):
+            try:
+                self.state.update_job(job_id, row)
+            except LookupError:
+                log.warning("job %s has no row any more: it isn't in the history", job_id)
+            del self._unclosed[job_id]
+
     def _unlock(self, job: Job) -> dict:
         """Release the PR's locks straight from the lock table: no git, no ferry.yaml, so an
         unreachable code host can't leak a lock (#14). A PR that was reopened in the meantime keeps
-        its locks; if its state can't be read, the (fresh, verified) close event is trusted."""
+        its locks; if its state can't be read, the (fresh, verified) close event is trusted. One kept over
+        a restart brings the state along (_run_left). Neither frees a lock while a run from before a restart may
+        still be going. Without an executor only a restored one keeps it: a fresh close would never free any."""
+        if self.settings.executor_socket and not self._old_runs_over():
+            raise OldRun("a run from before the restart may still be going")
         try:
-            if self.vcs.get_change_request(job.pr).open:
+            if self.vcs.get_change_request(job.pr).open if job.still_open is None else job.still_open:
                 return {"ok": True, "released": [], "skipped": f"{self.noun} is open again"}
         except Exception as e:
             log.warning("#%s: couldn't read its state (%s); releasing its locks anyway", job.pr, e)
+        held = self.locks.held(job.pr) if job.restored and not self._old_runs_over() else []
+        if held:
+            why = "without an executor ferry can't tell whether a run from before the restart is still going"
+            log.warning("#%s is closed, but keeps its lock on %s: %s. Make sure that no ansible-playbook of it runs, "
+                        "then comment `/ferry unlock` on it", job.pr, ", ".join(held), why)
+            return {"ok": True, "released": [], "skipped": True, "error": why}
         return {"ok": True, "released": self.locks.release_all(job.pr)}
 
     def _unlock_command(self, job: Job) -> dict:
         """`/ferry unlock [inventory]` (#30): release the locks this PR holds and say so with a signed
         marker, after which its plan no longer applies (apply re-takes the lock, so it must re-plan)."""
+        if self.settings.executor_socket and not self._old_runs_over():
+            why = f"ferry was restarted, and a plan or apply from before may still be running for this {self.noun}"
+            self._post_result(job, job.pr, f"`/ferry unlock`: nothing changed. {why[0].upper() + why[1:]}. Comment "
+                                           "again in a few minutes.")
+            return {"ok": False, "inventories": {job.inventory or "*": {"ok": False, "reasons": [why]}}}
         if job.inventory:
             released = [job.inventory] if self.locks.release(job.inventory, job.pr) else []
         else:
@@ -1287,7 +1962,8 @@ class Service:
             self._post_result(job, job.pr, f"`/ferry unlock`: this {self.noun} doesn't hold {what}. Nothing changed.")
             return {"ok": False, "inventories": {job.inventory or "*": {"ok": False, "reasons": ["no lock held"]}}}
         for inv in released:
-            self._post_result(job, job.pr, render.unlock_comment(inv, job.user, self.clock(), self.marker_key()))
+            stamp = {"job": job.id, **({"end": "ok"} if inv == released[-1] else {})} if job.id else None
+            self._post_result(job, job.pr, render.unlock_comment(inv, job.user, self.clock(), self.marker_key(), stamp))
         log.info("#%s: %s released %s with /ferry unlock", job.pr, job.user, ", ".join(released))
         return {"ok": True, "released": released}
 
@@ -1316,20 +1992,31 @@ class Service:
                 runner.timeout = self.settings.job_timeout_minutes * 60
         return runner
 
-    def _engine(self, cfg, checkout: Path, env: dict, job: Job | None = None) -> Engine:
+    def _engine(self, cfg, checkout: Path, env: dict, job: Job | None = None, stamp=None) -> Engine:
         red = self._redactor(cfg, env)
         vcs = _JobVCS(self, job) if job is not None else self.vcs
         return Engine(cfg, checkout, self._runner(cfg, checkout, env, red), vcs, self.locks, red,
                       clock=self.clock, config_from_default_branch=True, apply_how="comment `/ferry apply` once the PR is approved",
                       default_branch=self.settings.default_branch, marker_key=self.marker_key(),
                       pushers=self.state.pushers, audit=self.audit,
-                      live=JobLive(self, job) if self.live is not None else None)
+                      live=JobLive(self, job) if self.live is not None else None, stamp=stamp,
+                      apply_guard=self.inventory_blocks.refusal,
+                      plan_guard=self.inventory_blocks.plan_refusal,
+                      plan_observer=self.inventory_blocks.planned,
+                      apply_context=lambda *args, **meta: self.inventory_blocks.execution(*args, job=job,
+                          certificate_expires_at=self._certificate_end(env), **meta))
+
+    @staticmethod
+    def _certificate_end(env):
+        value = env.get("FERRY_CERTIFICATE_EXPIRES_AT")
+        return int(value) if value is not None else None
 
     def _report_moved(self, job: Job, why: str) -> None:
         self._report_not_run(job, f"{why}. Nothing ran against the hosts. Read the new commits, then "
                                   f"comment `/ferry {job.action}` again.")
 
     def _report_not_run(self, job: Job, text: str) -> None:
+        self._page_reason(job, text)
         try:
             self._post_result(job, job.pr, f"### ferry {job.action}: not run\n\n{text}")
         except Exception:
@@ -1340,6 +2027,7 @@ class Service:
         if bad_tags:
             self._report_not_run(job, bad_tags)
             return {"ok": False, "reasons": [bad_tags]}
+        self._page(job, "step", "Reading the change")
         with tracing.span("ferry.change_lookup"):
             cr = self.vcs.get_change_request(job.pr)
         if not cr.open:  # closed while queued: no checkout, no credentials, no lock
@@ -1349,6 +2037,7 @@ class Service:
             if head != job.sha:
                 raise HeadMoved(f"the {self.noun} head moved from `{job.sha[:12]}` to `{head[:12]}` "
                                 f"after the `/ferry {job.action}` comment")
+        self._page(job, "step", "Checking out the default branch")
         with tracing.span("ferry.checkout", {"ferry.checkout.ref": "default_branch"}):
             main_dir, _ = self.workspace.main(self.settings.default_branch)
         cfg = config_mod.load(main_dir / "ferry.yaml")  # from the default branch, never the PR
@@ -1360,12 +2049,20 @@ class Service:
         why = Engine(cfg, main_dir, _NoRunner(), default_branch=self.settings.default_branch).base_reason(cr)
         if why:
             raise NotHandled(why.replace("MR", self.noun))
+        # An automatic plan into a branch ferry didn't know it handles had no ack to start with (_acked). Now
+        # it's known, and nothing goes on that isn't saved as running (#197).
+        if not job.saved:
+            self._start_ack(job)
+        self._page(job, "inventories", [job.inventory] if job.inventory else [i.name for i in cfg.inventories])
         rebased = self._auto_rebase(cfg, cr, job)
         if rebased is not None:
             return rebased
+        self._page(job, "step", "Checking out the change")
         with tracing.span("ferry.checkout", {"ferry.checkout.ref": "change"}):
             checkout = self.workspace.pull_request(job.pr, job.sha)
         try:
+            if self.settings.galaxy != "skip" and (checkout / "requirements.yml").is_file():
+                self._page(job, "step", "Installing the collections of requirements.yml")
             env = {**self._collections(checkout), **host_env}
             invs = [job.inventory] if job.inventory else [i.name for i in cfg.inventories]
             outcomes: dict = {}
@@ -1373,14 +2070,41 @@ class Service:
             selections: dict = {}
             planned: dict = {}
             fresh_locks: set = set()
+            unsaved: set = set()  # inventories whose apply ran, but not all it leaves for later was saved
             culprit, why = None, ""
+
+            def ended(inv: str, ok: bool) -> dict:
+                return {"ok": ok, **({"unsaved": True} if inv in unsaved else {})}
+
+            def stamp(inv: str, ok: bool) -> dict:
+                """What this job's results say of it (#194): its number, and on the last one how it ended."""
+                if not job.id:
+                    return {}
+                failed = job.action == "apply" and not ok
+                if inv != todo[-1] and not failed:
+                    return {"job": job.id}
+                rest = [i for i in invs if i not in outcomes and i != inv]
+                ends = {**outcomes, inv: ended(inv, ok), **{i: {"ok": False, "reasons": ["not run"]} for i in rest}}
+                end = job_result({"ok": all(o["ok"] for o in ends.values()), "inventories": ends})
+                return {"job": job.id, "end": end,
+                        **({"not_run": rest, "stopped_by": inv if failed else culprit} if rest else {})}
+
+            def ran(inv: str):
+                def track(out) -> list[str] | None:
+                    hosts = self._track_deferred(job, inv, out, planned[inv], checkout)
+                    if hosts is not None:
+                        unsaved.add(inv)
+                    return hosts
+                return track
+
             if job.action == "apply":
                 # Every apply gate first, without credentials: a refused apply (no approval, a stale
                 # plan) costs no OpenBao login and no certificate. apply() checks again with them.
                 pre = Engine(cfg, checkout, _NoRunner(), _JobVCS(self, job), self.locks, self._redactor(cfg, env),
                              clock=self.clock, default_branch=self.settings.default_branch,
                              marker_key=self.marker_key(), pushers=self.state.pushers,
-                             config_from_default_branch=True)
+                             config_from_default_branch=True, apply_guard=self.inventory_blocks.refusal,
+                             plan_guard=self.inventory_blocks.plan_refusal)
                 bare = pre.bare_apply_reason(job.inventory)
                 if bare:  # apply.require_inventory (#27): nothing runs, not even the first one
                     out = pre.apply_precheck(job.pr, job.sha, job.user, None)
@@ -1394,11 +2118,14 @@ class Service:
                         # #117: a bare apply skips what has nothing to apply; named, it's checked as ever
                         if matched_no_hosts(plan):
                             outcomes[inv] = {"ok": True, "reasons": ["nothing to apply: its plan matched no hosts"]}
+                            self._settle(job, inv, True, outcomes[inv]["reasons"])
                             self._status(job.sha, "apply", inv, "success", "nothing to apply")
                         else:  # apply.auto_pass_unchanged
                             outcomes[inv] = {"ok": True, "reasons": ["nothing to apply: its plan changed nothing"]}
+                            self._settle(job, inv, True, outcomes[inv]["reasons"])
                             self._status(job.sha, "apply", inv, "success", AUTO_PASS)
                         continue
+                    self._page(job, "step", f"Checking whether {inv} may be applied")
                     with tracing.span("ferry.apply_checks", {"ferry.inventory": inv}):
                         out = pre.apply_precheck(job.pr, job.sha, job.user, inv)
                     if out is None:
@@ -1406,6 +2133,7 @@ class Service:
                         selections[inv] = {k: plan.get(k) for k in ("tags", "skip_tags")}
                     if out is not None:
                         outcomes[inv] = {"ok": False, "reasons": out.reasons}
+                        self._settle(job, inv, False, out.reasons)
                         self._refused_status(job.sha, inv, out.reasons)
                         culprit, why = inv, "was refused"
                         break  # in order: what comes after a refused inventory doesn't run (#27)
@@ -1423,6 +2151,7 @@ class Service:
                     eng = self._engine(cfg, checkout, env, job)
                     for inv in todo:
                         out = eng._refuse("plan", job.pr, inv, job.sha, reasons)
+                        self._settle(job, inv, False, out.reasons)
                         self._plan_status(job.sha, inv, out, cfg.apply_for(inv), job.pr)
                         outcomes[inv] = {"ok": False, "reasons": out.reasons}
                     return {"ok": False, "inventories": {inv: outcomes[inv] for inv in invs}}
@@ -1434,6 +2163,7 @@ class Service:
                 with tracing.span("ferry.changed_files"):
                     files = self.vcs.changed_files(job.pr)
                 for inv in todo:
+                    self._page(job, "step", f"Working out the hosts of {inv} and taking its lock")
                     with tracing.span("ferry.reach", {"ferry.inventory": inv}) as reach_span:
                         if pre.scope_for(files, inv).narrow and isinstance(pre.runner, _NoRunner):
                             pre.runner = self._runner(cfg, checkout, env, self._redactor(cfg, env))  # no credentials
@@ -1452,9 +2182,11 @@ class Service:
                 if job.action == "plan":
                     for inv in todo:
                         self._status(job.sha, "plan", inv, "running", "running")
+                self._page(job, "step", "Getting the job's credentials")
                 with job_credentials(self.bao, self.settings.ssh_user) as creds:
-                    eng = self._engine(cfg, checkout, {**env, **creds}, job)
+                    eng = self._engine(cfg, checkout, {**env, **creds}, job, stamp)
                     for inv in todo:
+                        self._page(job, "step", f"Starting {inv}")
                         if job.action == "plan":
                             out = eng.plan(job.pr, job.sha, job.user, inv, limit=job.limit,
                                            tags=job.tags, skip_tags=job.skip_tags, resolved=resolved.get(inv))
@@ -1462,32 +2194,29 @@ class Service:
                                 # Refused before it ran (policy, limit, ...): there is no plan to apply,
                                 # so the lock this plan took must not hold the inventory (#154 spike).
                                 self.locks.release(inv, job.pr)
+                            self._settle(job, inv, out.ok, out.reasons, out)
                             self._plan_status(job.sha, inv, out, cfg.apply_for(inv), job.pr)
                         else:
                             self._status(job.sha, "apply", inv, "running", "running")
-                            out = eng.apply(job.pr, job.sha, job.user, inv, expected_plan=planned[inv])
+                            out = eng.apply(job.pr, job.sha, job.user, inv, expected_plan=planned[inv],
+                                            ran=ran(inv))
+                            self._settle(job, inv, out.ok, out.reasons, out)
                             self._apply_status(job.sha, inv, out, job.user)
-                            try:
-                                self._track_deferred(job, inv, out, planned[inv], checkout)
-                            except Exception:  # bookkeeping never fails an apply that ran
-                                log.exception("couldn't record the deferred hosts of #%s on %s", job.pr, inv)
                         if out.extra:
                             selections[inv] = {k: out.extra.get(k) for k in ("tags", "skip_tags")}
-                        outcomes[inv] = {"ok": out.ok, "reasons": out.reasons, **selections.get(inv, {})}
+                        outcomes[inv] = {**ended(inv, out.ok), "reasons": out.reasons, **selections.get(inv, {})}
                         if job.action == "apply" and not out.ok:
-                            culprit, why = inv, "didn't apply cleanly" if out.run is not None else "was refused"
+                            culprit, why = inv, ("was refused" if out.run is None else
+                                                 self._stopped_why({**out.extra, "stopped_by": inv}))
                             break  # a half-applied staging doesn't go on to production (#27)
             skipped = [inv for inv in invs if inv not in outcomes]
             for inv in skipped:
                 outcomes[inv] = {"ok": False, "reasons": [f"not run: `{culprit}` {why}"]}
+                self._page(job, "settle", inv, "notrun", [f"`{culprit}` {why}"])
                 if job.action == "apply":
                     self._status(job.sha, "apply", inv, "canceled", f"not run: `{culprit}` {why}")
             if skipped:
-                names = ", ".join(f"`{i}`" for i in skipped)
-                self._post_result(job, job.pr, (
-                    f"### ferry apply: {names} not run\n\n`{culprit}` {why}, and ferry stops at the first "
-                    f"inventory that doesn't apply. Nothing ran against {names}. Fix `{culprit}`, then apply "
-                    "again, or name an inventory: " + ", ".join(f"`/ferry apply {i}`" for i in skipped) + "."))
+                self._post_result(job, job.pr, self._not_run_body(skipped, culprit, why))
             if selections and all(s == next(iter(selections.values())) for s in selections.values()):
                 selection = next(iter(selections.values()))
                 job.tags, job.skip_tags = selection["tags"], selection["skip_tags"]
@@ -1495,6 +2224,15 @@ class Service:
                     "inventories": {inv: outcomes[inv] for inv in invs}}
         finally:
             self.workspace.discard(checkout)
+
+    @staticmethod
+    def _not_run_body(skipped: list[str], culprit: str, why: str) -> str:
+        names = ", ".join(f"`{i}`" for i in skipped)
+        stops, fix = (("there", "Mend the state file") if why == UNSAVED else
+                      ("at the first inventory that doesn't apply", f"Fix `{culprit}`"))
+        return (f"### ferry apply: {names} not run\n\n`{culprit}` {why}, and ferry stops {stops}. "
+                f"Nothing ran against {names}. {fix}, then apply "
+                "again, or name an inventory: " + ", ".join(f"`/ferry apply {i}`" for i in skipped) + ".")
 
     def _collections(self, checkout: Path) -> dict:
         """The change's collections, installed on the executor's side when there is one (#26)."""
@@ -1559,37 +2297,54 @@ class Service:
             log.warning("couldn't read the tree of %s (%s)", path, type(e).__name__)
             return None
 
-    def _track_deferred(self, job: Job, inv: str, out, plan: dict, checkout: Path) -> None:
-        """After an apply: remember what it applied, drop pending hosts it just applied cleanly
-        (covered), and add the hosts it skipped (the plan deferred them) or that deferred during it."""
+    def _track_deferred(self, job: Job, inv: str, out, plan: dict, checkout: Path) -> list[str] | None:
+        """After an apply: add the hosts it skipped (the plan deferred them) or that deferred during it, drop
+        pending hosts it just applied cleanly (covered), and remember what it applied. Returns None once all
+        of that is saved, else the hosts that catch-up may miss (#194): it stops at the first failure."""
         if out.run is None:
-            return
+            return None
         now = self.clock()
-        if out.ok:
-            hist = (self.state.applied_get(inv) or {}).get("history") or []
-            hist = ([{"sha": job.sha, "tree": self._tree(checkout), "pr": job.pr, "at": now}] + hist)[:self.APPLIED_HISTORY]
-            self.state.applied_put(inv, {"history": hist})
-        done = {h for h, r in out.run.hosts.items() if r.state in ("ok", "changed")}
-        for row in self.state.defer_rows(inv):
-            if row["host"] in done and row.get("pr") != job.pr:
-                self.state.defer_drop(inv, row["host"])
-                self._followup(row, "covered", [row["host"]], job.sha, note=f"applied by #{job.pr}")
+        tree = self._tree(checkout)
+        # A signed late result must retain content identity across a merge commit's new SHA.
+        out.extra["tree"] = tree
         deferred = dict(plan.get("deferred") or {}) if isinstance(plan.get("deferred"), dict) else {}
         deferred.update(out.extra.get("deferred") or {})
         skipped = sorted(set(out.extra.get("skipped_deferred") or []) | set(out.extra.get("deferred") or {}))
-        if not skipped:
-            return
+        done = {h for h, r in out.run.hosts.items() if r.state in ("ok", "changed")}
         run_id = ((out.extra.get("audit") or {}).get("id")) or None
-        existing = {r["host"]: r for r in self.state.defer_rows(inv)}
-        for host in skipped:
-            d = deferred.get(host) or {}
-            old = existing.get(host) or {}
-            self.state.defer_put({
-                "inventory": inv, "host": host, "pr": job.pr, "sha": job.sha, "run_id": run_id,
-                "reasons": list(d.get("reasons") or []), "until": d.get("until"),
-                "since": old.get("since") or now, "state": "merge", "next_check": now, "checks": 0,
-                **({"expect": out.expect} if out.expect is not None else {})})
-        log.info("#%s: %d deferred host(s) on %s wait for catch-up after the merge", job.pr, len(skipped), inv)
+        left = set(skipped)
+        try:
+            existing = {r["host"]: r for r in self.state.defer_rows(inv)}
+            covered = [r for r in existing.values() if r["host"] in done and r.get("pr") != job.pr]
+            # Catch-up looks for the default branch among the applied commits: without this one, saved last,
+            # it would skip every host that waits here.
+            if out.ok:
+                left |= set(existing) - done
+            for host in skipped:
+                d = deferred.get(host) or {}
+                old = existing.get(host) or {}
+                self.state.defer_put({
+                    "inventory": inv, "host": host, "pr": job.pr, "sha": job.sha, "run_id": run_id,
+                    "reasons": list(d.get("reasons") or []), "until": d.get("until"),
+                    "since": old.get("since") or now, "state": "merge", "next_check": now, "checks": 0,
+                    **({"expect": out.expect} if out.expect is not None else {})})
+                if not out.ok:
+                    left.discard(host)
+            for row in covered:
+                self.state.defer_drop(inv, row["host"])
+                self._followup(row, "covered", [row["host"]], job.sha, note=f"applied by #{job.pr}")
+            if out.ok:
+                hist = (self.state.applied_get(inv) or {}).get("history") or []
+                hist = ([{"sha": job.sha, "tree": tree, "pr": job.pr, "at": now}]
+                        + hist)[:self.APPLIED_HISTORY]
+                self.state.applied_put(inv, {"history": hist})
+        except Exception:
+            log.exception("couldn't save what the apply of #%s on %s leaves for catch-up (hosts: %s)", job.pr, inv,
+                          ", ".join(sorted(left)) or "none")
+            return sorted(left)
+        if skipped:
+            log.info("#%s: %d deferred host(s) on %s wait for catch-up after the merge", job.pr, len(skipped), inv)
+        return None
 
     def overdue_hosts(self) -> list[dict]:
         limit = self.settings.catchup_overdue_hours * 3600
@@ -1687,7 +2442,19 @@ class Service:
             with self._catchup_mutex:
                 self._catchup_queued.discard(inv)
 
+    def _postpone_blocked_catchup(self, inv):
+        now = self.clock()
+        retry = now + max(60.0, self.settings.catchup_interval_minutes * 60)
+        for row in self.state.defer_rows(inv):
+            if row.get("state") == "pending" and float(row.get("next_check") or 0) <= now:
+                row["next_check"] = retry
+                self.state.defer_put(row)
+
     def _catchup_run(self, inv: str) -> dict:
+        blocked = self.inventory_blocks.refusal(inv)
+        if blocked:
+            self._postpone_blocked_catchup(inv)
+            return {"ok": False, "skipped": "inventory blocked", "reasons": [blocked]}
         now = self.clock()
         rows = [r for r in self.state.defer_rows(inv)
                 if r.get("state") == "pending" and float(r.get("next_check") or 0) <= now]
@@ -1736,6 +2503,10 @@ class Service:
         result: dict = {"ok": True, "sha": sha[:12], "applied": [], "deferred": [], "not_clean": [],
                         "apply_failed": []}
         try:
+            blocked = self.inventory_blocks.refusal(inv)
+            if blocked:
+                self._postpone_blocked_catchup(inv)
+                return {"ok": False, "skipped": "inventory blocked", "reasons": [blocked]}
             host_env = host_key_env(known_hosts(cfg, main_dir)[0])
             env = {**self._collections(main_dir), **host_env}
             with job_credentials(self.bao, self.settings.ssh_user) as creds:
@@ -1743,7 +2514,10 @@ class Service:
                 red = self._redactor(cfg, job_env)
                 eng = Engine(cfg, main_dir, self._runner(cfg, main_dir, job_env, red), redactor=red,
                              clock=self.clock, audit=self.audit,
-                             live=JobLive(self, None) if self.live is not None else None)
+                             live=JobLive(self, None) if self.live is not None else None,
+                             apply_guard=self.inventory_blocks.refusal,
+                             apply_context=lambda *args, **meta: self.inventory_blocks.execution(*args,
+                                 certificate_expires_at=self._certificate_end(job_env), **meta))
                 by_run: dict = {}
                 for r in rows:
                     by_run.setdefault((r.get("run_id"), r.get("pr")), []).append(r)
@@ -1825,15 +2599,27 @@ class Service:
         # The job's own redactor (ferry.yaml patterns, its credentials and vault password), or, if the
         # job failed before it had one, the built-in patterns and the service's environment.
         red = self._job_red or Redactor(values=list(self.startup_secret_values))
+        why = (f"ferry couldn't finish: `{red.text(error)[:500]}`. Check the service log, then try "
+               f"`/ferry {job.action}` again.")
+        self._page_reason(job, why)
         try:
-            self._post_result(job, job.pr, f"### ferry {job.action}: error\n\nferry couldn't finish: "
-                                       f"`{red.text(error)[:500]}`. Check the service log, then try "
-                                       f"`/ferry {job.action}` again.")
+            self._post_result(job, job.pr, f"### ferry {job.action}: error\n\n{why}")
         except Exception:
             log.exception("couldn't report the error on #%s", job.pr)
 
     def worker(self, stop: threading.Event) -> None:
         while not stop.is_set():
+            if self._left or self._left_unread:
+                self._run_left()
+            # Here, so never beside a running job.
+            if self.clock() >= self._reread_at:
+                self.recover_acks(only=self._unread)
+            if self._unclosed and self.clock() >= self._reclose_at:
+                try:
+                    self._close_rows()
+                except Exception as e:
+                    log.warning("couldn't save how %d job(s) ended (%s): trying again later", len(self._unclosed),
+                                type(e).__name__)
             try:
                 job = self.jobs.get(timeout=1)
             except queue.Empty:
@@ -1855,6 +2641,8 @@ class Service:
 def _audit_get(handler, service: Service, path: str, query: dict) -> None:
     """GET /runs, /runs/<id>, /runs/<id>/{record.json,events.jsonl,output.txt} (#152). Read-only:
     there is no route that changes or removes a record."""
+    if getattr(service, "standby", False):
+        return handler._send(503, STANDBY)
     from . import audit as audit_mod
     ok, who = service.audit_auth.check(handler.headers)
     if not ok:
@@ -1867,6 +2655,9 @@ def _audit_get(handler, service: Service, path: str, query: dict) -> None:
     m = re.fullmatch(r"/runs/([0-9A-Z]{26})/events", path)
     if m:
         return _live_events(handler, service, m.group(1), query, who)
+    m = re.fullmatch(r"/runs/job/([0-9A-Z]{26})(?:/(events|[0-9A-Z]{26}))?", path)
+    if m:
+        return _job_page(handler, service, m.group(1), m.group(2), query, who)
     if path in ("/runs", "/runs/"):
         repo = (query.get("repo") or [None])[0] or None
         raw = (query.get("change") or query.get("pr") or query.get("mr") or [""])[0]
@@ -1887,12 +2678,28 @@ def _audit_get(handler, service: Service, path: str, query: dict) -> None:
         run = service.live.get(m.group(1))
         if run is not None and run.ended is None:
             log.info("live run %s read by %s", run.id, who)
-            return handler._send_bytes(200, render_live_page(run, base, audit_mod._page).encode(),
+            page = render_live_page(run, base, audit_mod._page)
+            followups = service.audit.store.followups(m.group(1))
+            if followups:
+                page = page.replace("</main>", audit_mod._followups_html(followups, base) + "</main>", 1)
+            return handler._send_bytes(200, page.encode(),
                                        "text/html; charset=utf-8")
         row = service.audit.store.live_get(m.group(1))
         if row is not None and (run is None or run.sealed is None):
-            return handler._send_bytes(200, render_ended_page(row, run, base, audit_mod._page).encode(),
+            page = render_ended_page(row, run, base, audit_mod._page)
+            followups = service.audit.store.followups(m.group(1))
+            if followups:
+                page = page.replace("</main>", audit_mod._followups_html(followups, base) + "</main>", 1)
+            return handler._send_bytes(200, page.encode(),
                                        "text/html; charset=utf-8")
+    if stored is None and m and not m.group(2):
+        followups = service.audit.store.followups(m.group(1))
+        if followups:
+            # Old/CLI runs may have no execution record. Show real follow-ups without inventing one.
+            page = audit_mod._page("Run follow-ups", "<h1>Run follow-ups</h1><p>No execution record was "
+                "stored for this run. These follow-ups do not certify its execution or outcome.</p>" +
+                audit_mod._followups_html(followups, base))
+            return handler._send_bytes(200, page.encode(), "text/html; charset=utf-8")
     if stored is None:
         return handler._send(404, "not found")
     log.info("audit %s read by %s", stored.id, who)
@@ -1908,25 +2715,60 @@ def _audit_get(handler, service: Service, path: str, query: dict) -> None:
         name = f"ferry-{rec.get('action', 'run')}-{stored.id}-{part}"
         return handler._send_bytes(200, text.encode(), "text/plain; charset=utf-8",
                                    {"Content-Disposition": f'inline; filename="{name}"'})
-    page = audit_mod.render_run(stored, base, service.audit.store.followups(stored.id),
+    _send_record(handler, service, stored)
+
+
+def _send_record(handler, service: Service, stored) -> None:
+    from . import audit as audit_mod
+    page = audit_mod.render_run(stored, service.audit.base_path, service.audit.store.followups(stored.id),
                                 live=service.audit.store.live_get(stored.id))
     handler._send_bytes(200 if stored.intact else 409, page.encode(), "text/html; charset=utf-8")
+
+
+def _job_page(handler, service: Service, pid: str, part: str | None, query: dict, who: str) -> None:
+    """GET /runs/job/<id> (#198): what a job waits for, prepares or ended with. Its only run, live or recorded,
+    is shown here and not redirected to: this address is what the browser asks again, and the run's own doesn't
+    know how the job ends. `part`: "events", its stream; a run's id, that run while it is live, else the job."""
+    from . import audit as audit_mod
+    from .job_page import render_job_page
+    from .live import render_live_page
+    hub = getattr(service, 'live', None)
+    page = hub.job(pid, service.audit.base_path) if hub is not None else None
+    if page is None:
+        return handler._send(404, "not found")
+    if part == "events":
+        last = _last_event(handler, query)
+        return _stream(handler, service, hub.job_stream(pid, last), f"job page {pid} followed by {who} after {last}")
+    with page.cond:
+        rid, over = page.target(part), page.ended is not None
+    run = hub.get(rid) if rid and not over else None
+    stored = service.audit.store.get(rid) if rid and over else None
+    log.info("job page %s%s read by %s", pid, f" with run {rid}" if rid else "", who)
+    if run is not None:
+        return handler._send_bytes(200, render_live_page(run, page.base, audit_mod._page, page).encode(),
+                                   "text/html; charset=utf-8")
+    if stored is not None:
+        return _send_record(handler, service, stored)
+    handler._send_bytes(200, render_job_page(page, audit_mod._page).encode(), "text/html; charset=utf-8")
+
+
+def _last_event(handler, query: dict) -> int:
+    raw = handler.headers.get("Last-Event-ID") or (query.get("after") or ["0"])[0]
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
 
 
 def _live_events(handler, service: Service, rid: str, query: dict, who: str) -> None:
     """GET /runs/<id>/events (#156): the run's stream as server-sent events. Resumes after Last-Event-ID
     (or ?after=N, the page's snapshot), heartbeats every 15 s, ends with the seal. A stream holds its
     connection open, so it gives back its general connection slot and counts against the live caps."""
-    from .live import TooMany, sse
+    from .live import sse
     hub = getattr(service, 'live', None)
     if hub is None:
         return handler._send(404, "not found")
-    raw = handler.headers.get("Last-Event-ID") or (query.get("after") or ["0"])[0]
-    try:
-        last = max(0, int(raw))
-    except ValueError:
-        last = 0
-    frames = None
+    last = _last_event(handler, query)
     if hub.get(rid) is None and service.audit.store.live_get(rid) is None:
         stored = service.audit.store.get(rid)
         if stored is None:
@@ -1936,13 +2778,19 @@ def _live_events(handler, service: Service, rid: str, query: dict, who: str) -> 
                                                     "url": service.audit.url(rid)}))])
     else:
         frames = hub.stream(rid, last)
+    _stream(handler, service, frames, f"live stream {rid} opened by {who} after {last}")
+
+
+def _stream(handler, service: Service, frames, what: str) -> None:
+    """Send server-sent events until they end, ferry stops or the browser goes away."""
+    from .live import TooMany
     try:
         first = next(frames)
     except TooMany as e:
         return handler._send_bytes(503, (str(e) + "\n").encode(), "text/plain", {"Retry-After": "30"})
     except StopIteration:
         first = b""
-    log.info("live stream %s opened by %s after %s", rid, who, last)
+    log.info("%s", what)
     handler.send_response(200)
     for k, v in {**_AUDIT_HEADERS, "Content-Type": "text/event-stream; charset=utf-8",
                  "Cache-Control": "private, no-store, no-transform", "X-Accel-Buffering": "no"}.items():
@@ -1956,6 +2804,9 @@ def _live_events(handler, service: Service, rid: str, query: dict, who: str) -> 
             handler.wfile.write(first)
             handler.wfile.flush()
         for frame in frames:
+            stopping = getattr(service, "stopping", None)
+            if stopping is not None and stopping.is_set():
+                break
             handler.wfile.write(frame)
             handler.wfile.flush()
     except (OSError, ValueError):  # the browser went away
@@ -2042,11 +2893,14 @@ def make_handler(service: Service, max_body: int | None = None):
                 # No error text here: it can name internal hosts and paths, and /healthz is unauthenticated.
                 last = {k: service.last_job[k] for k in ("job", "pr", "ok", "seconds") if k in service.last_job}
                 sw = service.switches()
-                self._send(200, json.dumps({"ok": True, "queued": service.jobs.qsize(), "last_job": last,
+                self._send(200, json.dumps({"ok": True, "standby": service.standby,
+                                            "queued": None if service.standby else service.jobs.qsize(), "last_job": last,
                                             "switches": {k: sw[k] for k in ("plan", "apply", "autoplan")}}))
             elif path == "/metrics":
                 self._send(200, service.render_metrics().rstrip("\n"), "text/plain; version=0.0.4; charset=utf-8")
             elif path == "/jobs":
+                if service.standby:
+                    return self._send(503, STANDBY)
                 # Read-only job history: action, PR, short SHA, user, inventory, result, timing. No
                 # error text or reasons (unauthenticated, like /healthz).
                 try:
@@ -2054,8 +2908,10 @@ def make_handler(service: Service, max_body: int | None = None):
                 except ValueError:
                     return self._send(400, "bad limit")
                 self._send(200, json.dumps({"jobs": service.state.jobs(limit),
-                                            "active": service.active_jobs()}), "application/json")
-            elif (path == "/runs" or path.startswith("/runs/")) and service.audit and not service.settings.audit_port:
+                                            "active": service.active_jobs(),
+                                            "inventory_blocks": [{k: r.get(k) for k in ("inventory", "code", "run_id", "job", "at")}
+                                                                 for r in service.state.blocks()]}), "application/json")
+            elif (path == "/runs" or path.startswith("/runs/")) and (service.audit or service.settings.audit_db) and not service.settings.audit_port:
                 _audit_get(self, service, path, query)
             else:
                 self._send(404, "not found")
@@ -2105,6 +2961,11 @@ def make_handler(service: Service, max_body: int | None = None):
     return Handler
 
 
+NO_RESULT = "ferry didn't report a result; check the service log."
+# On a job's page after a restart (#198): while the change can't be read or told, and when only the page is behind.
+CHECKING = ("ferry restarted, and can't read yet how this job ended, or can't tell the change. It tries again every "
+            "minute.")
+PAGE_LOST = "ferry stopped before it saved the end of this page. The comment on the change says how the job ended."
 STANDBY = "another ferry owns the state file, try again later"
 STOPPING = "ferry is stopping, try again later"
 
@@ -2113,30 +2974,76 @@ class BoundedHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer with a cap on concurrent connections: past it, new ones are closed at once
     instead of each getting a thread."""
 
-    daemon_threads = True
+    # server_close joins every handler, including detached live streams, before ownership ends.
+    daemon_threads = False
 
     def __init__(self, addr, handler, max_connections: int = 32):
         self._size = max_connections
         self._slots = threading.BoundedSemaphore(max_connections)
         self._local = threading.local()
+        self._open: set = set()  # client sockets a handler still works on
+        self._open_mutex = threading.Lock()
+        self._run_mutex = threading.Lock()
+        self._serving = self._stopped = False
         super().__init__(addr, handler)
+
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        with self._run_mutex:
+            if self._stopped:
+                return
+            self._serving = True
+        super().serve_forever(poll_interval)
+
+    def stop(self) -> None:
+        """shutdown() that also works on a server that never served: there, shutdown() waits forever."""
+        with self._run_mutex:
+            self._stopped = True
+            serving = self._serving
+        if serving:
+            self.shutdown()
+
+    def finish_requests(self, seconds: float) -> None:
+        """After stop(): give open requests `seconds`, then disconnect their clients and wait for the
+        handlers. A client that is slow on purpose can't hold up the stop; a handler that still works
+        (an upstream call, a database read) is always waited for."""
+        self.drain(seconds)
+        with self._open_mutex:
+            clients = list(self._open)
+        for client in clients:
+            try:
+                client.shutdown(socket.SHUT_RDWR)  # its reads end and its writes fail
+            except OSError:  # already gone
+                pass
+        self.server_close()
 
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):
             log.warning("too many connections: dropped one from %s", client_address[0])
             self.shutdown_request(request)
             return
+        with self._open_mutex:
+            self._open.add(request)
         try:
             super().process_request(request, client_address)
         except BaseException:
+            # A handler thread that never started: server_close() would raise when it joins it.
+            reap = getattr(self._threads, "reap", None)
+            if callable(reap):
+                reap()
+            self._forget(request)
             self._slots.release()
             raise
+
+    def _forget(self, request) -> None:
+        with self._open_mutex:
+            self._open.discard(request)
 
     def process_request_thread(self, request, client_address):
         self._local.detached = False
         try:
             super().process_request_thread(request, client_address)
         finally:
+            self._forget(request)
             if not self._local.detached:
                 self._slots.release()
 
@@ -2155,15 +3062,25 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             self._slots.release()
 
 
+STOP_REQUEST_SECONDS = 5.0  # what open requests get on a stop, before their clients are disconnected
+
+
 def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
     tracing.setup()  # #134: only with an OTLP endpoint in the OTEL_* environment
     stop = service.stopping
     webhook = service.settings.mode == "webhook"
     httpd: BoundedHTTPServer | None = None
+    audit_httpd = None
+    background = []  # started threads only: joining any other raises
+    stopper: threading.Thread | None = None
+    startup_errors = []
 
     def recover():
+        service.open_stores()
+        service.inventory_blocks.recover(startup=True)
         if webhook:
-            service.recover_acks()  # before the worker: jobs the last run left queued or running (#89)
+            service.recover_unlocks()  # before the worker: closed changes whose locks it left (#196)
+            service.recover_acks()  # and jobs the last run left queued or running (#89)
         if service.live is not None:
             service.live.recover()  # live pages the last run left open (#156)
 
@@ -2172,7 +3089,7 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
         still be finishing its job (#175). Until then refuse new work before deduplication."""
         if not mine:
             log.warning("another ferry still works on this state file: jobs wait until it has stopped")
-            while True:
+            while not stop.is_set():
                 try:
                     if service.state.claim():
                         break
@@ -2180,11 +3097,35 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
                     log.exception("cannot claim the state file; still refusing work")
                 if stop.wait(1):
                     return
-            recover()
+            if stop.is_set():
+                return
+            try:
+                recover()
+            except Exception as error:
+                return give_up("cannot initialize owned databases", error)
             service.standby = False
-        threading.Thread(target=service.drift_scheduler, args=(stop,), daemon=True, name="ferry-drift").start()
-        threading.Thread(target=service.catchup_scheduler, args=(stop,), daemon=True, name="ferry-catchup").start()
-        service.worker(stop)
+        if webhook:
+            try:
+                start(service.drift_scheduler, stop, name="ferry-drift")
+                start(service.catchup_scheduler, stop, name="ferry-catchup")
+            except Exception as error:
+                return give_up("cannot start the schedulers", error)
+            service.worker(stop)
+
+    def start(target, *args, name: str | None = None) -> threading.Thread:
+        thread = threading.Thread(target=target, args=args, daemon=True, name=name)
+        thread.start()
+        background.append(thread)
+        return thread
+
+    def give_up(what: str, error: Exception) -> None:
+        """The worker can't work: stop, and let serve() raise."""
+        log.exception(what)
+        startup_errors.append(error)
+        # Not terminate(): that starts a thread, and running out of threads may be why we are here.
+        stop.set()
+        if httpd is not None:
+            httpd.stop()  # fine from the worker: only the serving thread can't call it
 
     def finish():
         """The running job ends, however long the runtime lets it; the port stays open for operator
@@ -2193,54 +3134,75 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
         if worker is not None:
             service.tell_waiting()
             worker.join()
-        httpd.shutdown()
+        httpd.stop()
 
     def terminate(signum, frame):
+        nonlocal stopper
         if not stop.is_set():
             stop.set()
-            if httpd is not None:  # shutdown() waits for serve_forever(): not on this thread
-                threading.Thread(target=finish, daemon=True, name="ferry-stop").start()
+            if httpd is not None:  # stop() waits for serve_forever(): not on this thread
+                thread = threading.Thread(target=finish, daemon=True, name="ferry-stop")
+                thread.start()
+                stopper = thread
 
     previous = None
     if threading.current_thread() is threading.main_thread():
         previous = signal.signal(signal.SIGTERM, terminate)
-    mine = not webhook or service.state.claim()
-    service.standby = not mine
-    if mine:
-        recover()
     worker = None
-    if webhook:
-        worker = threading.Thread(target=work, daemon=True, name="ferry-worker")
-        worker.start()
-    def expire_runs():
-        while not stop.wait(1):
-            try:
-                service.recover_drift()
-            except Exception:
-                log.error("drift recovery unavailable")
-            if service.runs:
-                try:
-                    service.runs.expire()
-                except Exception:
-                    log.error('run lease cleanup unavailable')
-    threading.Thread(target=expire_runs, daemon=True, name='ferry-leases').start()
-    httpd = BoundedHTTPServer((host, port), make_handler(service), service.settings.max_connections)
-    if service.audit and service.settings.audit_port:
-        audit_httpd = BoundedHTTPServer((host, service.settings.audit_port), make_audit_handler(service),
-                                        service.settings.max_connections)
-        threading.Thread(target=audit_httpd.serve_forever, daemon=True, name="ferry-audit").start()
-        log.info("ferry audit pages on %s:%s", host, service.settings.audit_port)
-    log.info("ferry service for %s listening on %s:%s", service.settings.repo, host, port)
     try:
+        mine = service.state.claim()
+        service.standby = not mine
+        if mine:
+            recover()
+            service.standby = False
+        if webhook or not mine:
+            thread = threading.Thread(target=work, daemon=True, name="ferry-worker")
+            thread.start()
+            worker = thread
+        def expire_runs():
+            while not stop.wait(1):
+                if service.standby:
+                    continue
+                try:
+                    service.recover_drift()
+                except Exception:
+                    log.error("drift recovery unavailable")
+                if service.runs:
+                    try:
+                        service.runs.expire()
+                    except Exception:
+                        log.error('run lease cleanup unavailable')
+        start(expire_runs, name="ferry-leases")
+        httpd = BoundedHTTPServer((host, port), make_handler(service), service.settings.max_connections)
+        if service.settings.audit_db and service.settings.audit_port:
+            audit_httpd = BoundedHTTPServer((host, service.settings.audit_port), make_audit_handler(service),
+                                            service.settings.max_connections)
+            start(audit_httpd.serve_forever, name="ferry-audit")
+            log.info("ferry audit pages on %s:%s", host, service.settings.audit_port)
+        log.info("ferry service for %s listening on %s:%s", service.settings.repo, host, port)
+        if webhook and not service.settings.audit_db:  # #198
+            log.info("no live view: set FERRY_AUDIT_DB and FERRY_AUDIT_URL to link every plan and apply to a page "
+                     "that shows it from the queue to its record")
         if not stop.is_set():  # a SIGTERM while starting
             httpd.serve_forever()
     finally:
         stop.set()
-        httpd.server_close()
         if worker is not None:
             worker.join()
-        httpd.drain(5)
+        if stopper is not None:
+            stopper.join()  # it may still close the queued jobs in the database
+        servers = [server for server in (httpd, audit_httpd) if server is not None]
+        for server in servers:
+            server.stop()
+        for thread in background:
+            thread.join()
+        for server in servers:
+            server.finish_requests(STOP_REQUEST_SECONDS)
+        if service.audit is not None:
+            service.audit.store.close()
         service.state.release_claim()
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
         tracing.shutdown()
+    if startup_errors:
+        raise RuntimeError("ferry couldn't start its work") from startup_errors[0]

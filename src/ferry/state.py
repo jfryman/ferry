@@ -27,10 +27,12 @@ HEAD_MAX_ROWS = 20_000
 JOB_HISTORY = 200
 # What the job history keeps: no error text or refusal reasons (they can name internal hosts and
 # paths, and the history is served unauthenticated); those are on the PR and in the service log.
-JOB_FIELDS = ("id", "action", "pr", "sha", "user", "inventory", "result", "started", "seconds", "trigger", "run_id", "subject", "limit", "mode", "certificate_serial", "counts", "display_name", "playbook", "reason", "tags", "skip_tags", "limit_host_count", "trace_id")
+JOB_FIELDS = ("id", "action", "pr", "sha", "user", "inventory", "result", "started", "seconds", "trigger", "run_id", "subject", "limit", "mode", "certificate_serial", "counts", "display_name", "playbook", "reason", "tags", "skip_tags", "limit_host_count", "trace_id", "apply_tracked")
 # A job opened when it was queued (#89) carries one of these results until it finishes. The jobs array lists
 # finished jobs only; the ack comment's id is stored with the row and never served.
 UNFINISHED = ("queued", "running")
+UNFINISHED_FIELDS = ("id", "action", "pr", "sha", "user", "inventory", "limit", "tags", "skip_tags", "started",
+                     "reason", "result", "ack", "apply_tracked")
 
 
 class MemoryState:
@@ -44,6 +46,47 @@ class MemoryState:
         self._pushers: dict[int, set[str]] = {}  # pr -> users ferry saw push to it (#25)
         self._deferred: dict[tuple[str, str], dict] = {}  # (inventory, host) -> pending catch-up (#154)
         self._applied: dict[str, dict] = {}  # inventory -> the last commit ferry applied cleanly (#154)
+        self._safety: dict[tuple[str, str], dict] = {}
+
+    def safety_put(self, kind: str, key: str, row: dict) -> None:
+        with self._lock:
+            self._safety[(kind, key)] = json.loads(json.dumps(row))
+
+    def safety_rows(self, kind: str) -> list[dict]:
+        with self._lock:
+            return [json.loads(json.dumps(v)) for (k, _), v in self._safety.items() if k == kind]
+
+    def safety_drop(self, kind: str, key: str) -> None:
+        with self._lock:
+            self._safety.pop((kind, key), None)
+
+    def safety_drop_change(self, kind: str, change: int) -> None:
+        """Remove retired plan evidence only; never a block, running record, or release audit."""
+        if kind not in ("plan_hosts", "invalidated"):
+            raise ValueError("not change-scoped plan evidence")
+        with self._lock:
+            for key, row in list(self._safety.items()):
+                if key[0] == kind and row.get("pr") == change:
+                    del self._safety[key]
+
+    def block_put(self, row: dict) -> None:
+        self.safety_put("block", row["run_id"], row)
+
+    def blocks(self) -> list[dict]:
+        return self.safety_rows("block")
+
+    def block_audit(self) -> list[dict]:
+        return self.safety_rows("release")
+
+    def block_release(self, row: dict, audit: dict) -> None:
+        # Audit and release are one operation: no block disappears with its explanation missing.
+        with self._lock:
+            key = ("block", row["run_id"])
+            if self._safety.get(key) != row:
+                raise LookupError("block changed")
+            self._safety[("release", audit.get("release_id", row["run_id"]))] = dict(audit)
+            del self._safety[key]
+            self._safety.pop(("running", row["run_id"]), None)
 
     def first_sight(self, keys: list[str], now: float) -> bool:
         """Record these delivery keys; False if any of them was seen before (a duplicate)."""
@@ -101,13 +144,15 @@ class MemoryState:
             return set(self._pushers.get(pr, set()))
 
     def record_job(self, job: dict) -> int:
-        """Append a finished job (JOB_FIELDS only), keeping the newest job_history."""
+        """Append a job (JOB_FIELDS only), keeping the newest job_history finished ones. An unfinished one is
+        never dropped: it says what runs, and a restart needs it (#194)."""
         with self._lock:
             row = {f: job.get(f) for f in JOB_FIELDS}
             row["id"] = self._next_job
             self._next_job += 1
             self._jobs.append(row)
-            del self._jobs[:-self.job_history]
+            old = [j["id"] for j in self._jobs if j.get("result") not in UNFINISHED][:-self.job_history]
+            self._jobs = [j for j in self._jobs if j["id"] not in old]
             return row["id"]
 
     def open_job(self, job: dict) -> int:
@@ -115,23 +160,26 @@ class MemoryState:
         return self.record_job({**job, "result": "queued"})
 
     def update_job(self, job_id: int, fields: dict) -> None:
-        """Set fields (JOB_FIELDS, and "ack": the ack comment's id) of an opened job."""
+        """Set fields (JOB_FIELDS, and "ack": the ack comment's id) of an opened job. LookupError if there is
+        no such row: then nothing was saved."""
         with self._lock:
             for row in self._jobs:
                 if row["id"] == job_id:
                     row.update({k: v for k, v in fields.items() if k in JOB_FIELDS[1:] or k == "ack"})
+                    return
+        raise LookupError(f"no row for job {job_id}")
 
     def unfinished_jobs(self) -> list[dict]:
-        """Opened jobs that never finished (the service stopped): id, action, pr, sha, inventory,
-        result and ack, oldest first."""
+        """Opened jobs that never finished (the service stopped): UNFINISHED_FIELDS, oldest first."""
         with self._lock:
-            return [{k: j.get(k) for k in ("id", "action", "pr", "sha", "inventory", "result", "ack")}
+            return [{k: j.get(k) for k in UNFINISHED_FIELDS}
                     for j in self._jobs if j.get("result") in UNFINISHED]
 
     def jobs(self, limit: int = 50) -> list[dict]:
         """The newest finished jobs first."""
         with self._lock:
-            done = [{f: j.get(f) for f in JOB_FIELDS} for j in self._jobs if j.get("result") not in UNFINISHED]
+            done = [{f: j.get(f) for f in JOB_FIELDS if f != "apply_tracked"}
+                    for j in self._jobs if j.get("result") not in UNFINISHED]
             return list(reversed(done[-max(0, limit):])) if limit > 0 else []
 
     # ---- deferred hosts waiting for catch-up (#154) ------------------------------------------------
@@ -186,12 +234,17 @@ def _warn_network_storage(path: Path) -> None:
 
 
 class SQLiteState(MemoryState):
-    def __init__(self, path: str | Path, job_history: int = JOB_HISTORY):
+    def __init__(self, path: str | Path, job_history: int = JOB_HISTORY, *, deferred: bool = False):
+        self.deferred = deferred
         self.job_history = max(1, job_history)
         self._claim, self._claim_mutex = None, threading.Lock()
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         _warn_network_storage(self.path)
+        if not deferred:
+            self.initialize()
+
+    def initialize(self) -> None:
         with closing(self._connect()) as db:
             db.execute("CREATE TABLE IF NOT EXISTS deliveries (key TEXT PRIMARY KEY, seen REAL NOT NULL)")
             db.execute("CREATE INDEX IF NOT EXISTS deliveries_seen ON deliveries (seen)")
@@ -203,6 +256,9 @@ class SQLiteState(MemoryState):
             db.execute("CREATE TABLE IF NOT EXISTS deferred (inventory TEXT NOT NULL, host TEXT NOT NULL,"
                        " row TEXT NOT NULL, PRIMARY KEY (inventory, host))")
             db.execute("CREATE TABLE IF NOT EXISTS applied (inventory TEXT PRIMARY KEY, row TEXT NOT NULL)")
+            # Safety records are deliberately outside bounded job history and change locks.
+            db.execute("CREATE TABLE IF NOT EXISTS inventory_safety (kind TEXT NOT NULL, key TEXT NOT NULL,"
+                       " row TEXT NOT NULL, PRIMARY KEY (kind, key))")
 
         with closing(self._connect()) as db:
             existing = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
@@ -238,8 +294,49 @@ class SQLiteState(MemoryState):
                 self._claim = None
 
     def _connect(self) -> sqlite3.Connection:
+        if self.deferred and self._claim is None:
+            raise RuntimeError("state database requires ownership")
         # isolation_level=None: we issue BEGIN IMMEDIATE ourselves. timeout waits out another writer.
         return sqlite3.connect(self.path, timeout=30, isolation_level=None)
+
+    def safety_put(self, kind, key, row):
+        with closing(self._connect()) as db:
+            db.execute("INSERT OR REPLACE INTO inventory_safety VALUES (?, ?, ?)",
+                       (kind, key, json.dumps(row, sort_keys=True)))
+
+    def safety_rows(self, kind):
+        with closing(self._connect()) as db:
+            return [json.loads(r[0]) for r in db.execute(
+                "SELECT row FROM inventory_safety WHERE kind = ? ORDER BY key", (kind,))]
+
+    def safety_drop(self, kind, key):
+        with closing(self._connect()) as db:
+            db.execute("DELETE FROM inventory_safety WHERE kind = ? AND key = ?", (kind, key))
+
+    def safety_drop_change(self, kind, change):
+        if kind not in ("plan_hosts", "invalidated"):
+            raise ValueError("not change-scoped plan evidence")
+        with closing(self._connect()) as db:
+            rows = db.execute("SELECT key, row FROM inventory_safety WHERE kind = ?", (kind,)).fetchall()
+            db.executemany("DELETE FROM inventory_safety WHERE kind = ? AND key = ?",
+                           [(kind, key) for key, row in rows if json.loads(row).get("pr") == change])
+
+    def block_release(self, row, audit):
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                old = db.execute("SELECT row FROM inventory_safety WHERE kind = 'block' AND key = ?",
+                                 (row["run_id"],)).fetchone()
+                if old is None or json.loads(old[0]) != row:
+                    raise LookupError("block changed")
+                db.execute("INSERT OR REPLACE INTO inventory_safety VALUES ('release', ?, ?)",
+                           (audit.get("release_id", row["run_id"]), json.dumps(audit, sort_keys=True)))
+                db.execute("DELETE FROM inventory_safety WHERE kind IN ('block', 'running') AND key = ?",
+                           (row["run_id"],))
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
 
     def first_sight(self, keys, now):
         keys = [k for k in keys if k]
@@ -302,7 +399,8 @@ class SQLiteState(MemoryState):
         with closing(self._connect()) as db:
             cur = db.execute(f"INSERT INTO jobs ({', '.join(chr(34) + c + chr(34) for c in cols)}) VALUES ({', '.join('?' * len(cols))})",
                              [json.dumps(job.get(c)) if c == "counts" and job.get(c) is not None else job.get(c) for c in cols])
-            db.execute("DELETE FROM jobs WHERE id <= ?", (cur.lastrowid - self.job_history,))
+            db.execute("DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE result IS NULL OR result NOT IN (?, ?)"
+                       " ORDER BY id DESC LIMIT -1 OFFSET ?)", (*UNFINISHED, self.job_history))
             return cur.lastrowid
 
     def update_job(self, job_id, fields):
@@ -311,15 +409,16 @@ class SQLiteState(MemoryState):
             return
         values = [json.dumps(fields[c]) if c == "counts" and fields[c] is not None else fields[c] for c in cols]
         with closing(self._connect()) as db:
-            db.execute(f"UPDATE jobs SET {', '.join(chr(34) + c + chr(34) + ' = ?' for c in cols)} WHERE id = ?",
-                       [*values, job_id])
+            cur = db.execute(f"UPDATE jobs SET {', '.join(chr(34) + c + chr(34) + ' = ?' for c in cols)} WHERE id = ?",
+                             [*values, job_id])
+            if cur.rowcount != 1:
+                raise LookupError(f"no row for job {job_id}")
 
     def unfinished_jobs(self):
-        keys = ("id", "action", "pr", "sha", "inventory", "result", "ack")
         with closing(self._connect()) as db:
-            rows = db.execute(f"SELECT {', '.join(chr(34) + c + chr(34) for c in keys)} FROM jobs"
+            rows = db.execute(f"SELECT {', '.join(chr(34) + c + chr(34) for c in UNFINISHED_FIELDS)} FROM jobs"
                               " WHERE result IN (?, ?) ORDER BY id", UNFINISHED).fetchall()
-        return [dict(zip(keys, r)) for r in rows]
+        return [dict(zip(UNFINISHED_FIELDS, r)) for r in rows]
 
     def jobs(self, limit=50):
         if limit <= 0:
@@ -330,6 +429,7 @@ class SQLiteState(MemoryState):
                               (*UNFINISHED, limit)).fetchall()
         jobs = [dict(zip(JOB_FIELDS, r)) for r in rows]
         for job in jobs:
+            job.pop("apply_tracked", None)
             if job.get('counts') is not None:
                 job['counts'] = json.loads(job['counts'])
         return jobs

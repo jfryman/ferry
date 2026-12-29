@@ -54,6 +54,10 @@ class MemoryLocks:
     def __init__(self):
         self.locks: dict[str, Lock] = {}
 
+    def held(self, holder) -> list[str]:
+        """The keys `holder` has now."""
+        return sorted(k for k, lock in self.locks.items() if lock.holder == holder)
+
     def get(self, key):
         return self.locks.get(key)
 
@@ -72,7 +76,7 @@ class MemoryLocks:
         return True
 
     def release_all(self, holder):
-        keys = sorted(k for k, lock in self.locks.items() if lock.holder == holder)
+        keys = self.held(holder)
         for k in keys:
             del self.locks[k]
         return keys
@@ -143,10 +147,15 @@ class SQLiteLocks:
     persistent storage (a Nomad host volume): losing it frees every lock. One ferry service per file.
     """
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, owner=None):
         self.path = Path(path)
+        self.owner = owner
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as db:
+        if owner is None:
+            self.initialize()
+
+    def initialize(self) -> None:
+        with closing(self._connect()) as db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS locks ("
                 " key TEXT PRIMARY KEY, holder INTEGER NOT NULL, sha TEXT NOT NULL,"
@@ -154,6 +163,8 @@ class SQLiteLocks:
             )
 
     def _connect(self) -> sqlite3.Connection:
+        if self.owner is not None and self.owner._claim is None:
+            raise RuntimeError("lock database requires ownership")
         # isolation_level=None: we issue BEGIN IMMEDIATE ourselves. timeout waits out another writer.
         return sqlite3.connect(self.path, timeout=30, isolation_level=None)
 
@@ -198,6 +209,11 @@ class SQLiteLocks:
                 db.execute("ROLLBACK")
                 raise
         return keys
+
+    def held(self, holder) -> list[str]:
+        """The keys `holder` has now."""
+        with closing(self._connect()) as db:
+            return sorted(r[0] for r in db.execute("SELECT key FROM locks WHERE holder = ?", (holder,)))
 
     def count(self) -> int:
         with closing(self._connect()) as db:

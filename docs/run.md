@@ -295,8 +295,10 @@ Answers 201 with `run_id`, `certificate`, `vault_password`, `inventory_path`, `s
 
 **`POST /api/runs/{id}/lease`** renews the lease. Answers `lease_expires_at`.
 
-**`POST /api/runs/{id}/finish`** ends the run. Body: `ok` (boolean) and optionally `counts`, an
-object with the integer keys `hosts`, `changed_tasks` and `failed_tasks`.
+**`POST /api/runs/{id}/finish`** ends the run. Body: `ok` (boolean), optionally `ended` (boolean),
+and optionally `counts`, an object with the integer keys `hosts`, `changed_tasks` and `failed_tasks`.
+`ended=true` asserts a verified Ansible ending and fully read output; after any task starts,
+the callback's final stats must have been read. It does not assert that remote hosts are quiet.
 
 Only the subject that started a run may renew or finish it. A run id alone grants nothing.
 
@@ -402,3 +404,32 @@ system/user known-hosts behavior. `--no-host-key-checking` cannot override confi
 the CLI refuses before launching Ansible (a short-lived certificate may already be issued).
 Upgrade the service to API 5 (`run.known_hosts`) before using this CLI; base runs also require
 that feature so an old service cannot silently omit a configured trust policy.
+
+### Missing finish report
+
+If an active operator apply's lease expires without a finish report, the service records a durable
+inventory block before releasing the ordinary lock. New `ferry run --apply`, comment applies and
+catch-up refuse before credentials; check-mode requests remain available. A failed explicit finish
+avoids quarantine only with `ended=true`. An explicit `ended=false`, or a legacy failed finish without
+`ended`, creates a block before the ordinary lock is released.
+
+Release requires host checks, the current code and the recorded job limit to have passed. Use a
+human's `/ferry release INVENTORY CODE REASON` comment in webhook mode, or
+`ferry run --release INVENTORY --code CODE --reason TEXT` in run-only mode. Certificate expiry is
+shown as a warning, not a release gate. Without a recorded limit, release requires an executor idle
+confirmation or an explicit human `--unverified REASON` override;
+see [the recovery runbook](operations.md#inventory-blocked-after-a-cut-off-apply).
+
+### Releasing a block in run-only mode
+
+`ferry run --release INVENTORY --code CODE --reason "checked old execution and hosts"` authenticates with the
+same identity JWT and global/inventory `run_allowed` rules as an apply. It needs no local clean
+checkout, playbook or SSH key. The service records who, when, why and which cut-off run was released.
+The recorded job deadline must have passed; `--unverified` cannot bypass it. Without a recorded
+limit the executor must confirm idle, or explicitly add `--unverified` after checking the old
+execution and hosts yourself. Plans remain available while blocked. API 9 advertises `run.release_code`
+only in run-only mode. In webhook mode the open-change comment remains the only release route.
+The service sees the authenticated account, not whether a person or an agent uses it.
+
+The public eight-hex `CODE` names the exact current block, not an authorization credential. Copy it
+from the refusal or `/jobs`; a new block, including a reblocked run, requires a new code.

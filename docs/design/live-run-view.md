@@ -292,6 +292,15 @@ the `/runs` index beyond "running runs first, each with its bar's first line".
 
 ## As built
 
+**From 0.19.0 on** ([#198](https://github.com/jfryman/ferry/issues/198)) the first comment has a link after
+all, to a page of the *job*, `/runs/job/<id>`: queued, preparing, refused, superseded. It shows the run as
+soon as there is one, and how the job ends. The run id is still handed out late, so the first two points below hold for the
+run's page only. See [audit pages](../audit.md#from-the-first-comment-on-the-jobs-page).
+Pictures: [waiting](job-page/waiting.png), [preparing](job-page/preparing.png),
+[refused](job-page/refused.png), [several inventories](job-page/overview.png),
+[cut off by a restart](job-page/interrupted.png), [change not read yet after one](job-page/checking.png),
+[applied, but not all saved](job-page/unsaved.png).
+
 0.17.0 follows this design, with these differences:
 
 - **The run id is handed out when ansible is about to start**, after every gate. The "queued"

@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 from . import tracing
-from .sshkeys import KeyType, keygen_command, parse_key_types
+from .sshkeys import KeyType, keygen_command, parse_key_types, read_certificate
 
 Transport = Callable[[str, str, dict, bytes | None], tuple[int, bytes]]
 log = logging.getLogger("ferry.credentials")
@@ -169,6 +169,11 @@ def job_credentials(bao: OpenBao | None, ssh_user: str | None = None,
                 # certificate after its credentials were gone (found in the local lab, Nov 23).
                 "ANSIBLE_SSH_CONTROL_PATH_DIR": str(tmp / "cp"),
             }
+            try:
+                env["FERRY_CERTIFICATE_EXPIRES_AT"] = str(read_certificate(cert, bao.s.ssh_key_types).valid_before)
+            except ValueError:
+                # Diagnostic metadata only; older signing test doubles do not return a real cert.
+                log.warning("the run's certificate expiry could not be read")
             if bao.s.playbook_token:
                 # For lookups (community.hashi_vault reads these).
                 env.update({"VAULT_ADDR": bao.s.addr, "VAULT_TOKEN": token,

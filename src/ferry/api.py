@@ -8,9 +8,12 @@ from functools import cached_property
 
 from . import __version__
 
-API = 6
+API = 9
 # The sole advertised-feature registry: capability -> service predicate.
 FEATURES = {
+    'run.release': lambda service: service.settings.mode == 'run-only',
+    'run.release_code': lambda service: service.settings.mode == 'run-only',
+    'run.ended': lambda service: True,
     'run.known_hosts': lambda service: True,
     'run.limit_checked': lambda service: True,
     'run.skip_tags': lambda service: True,
@@ -21,6 +24,7 @@ FEATURES = {
 }
 # A command/flag declares its requirement here: (command, attribute) -> (feature, remedy).
 REQUIREMENTS = {
+    ('release', None): ('run.release_code', 'use a comment in webhook mode or upgrade the run-only service'),
     ('run', 'limit'): ('run.limit_checked', 'upgrade the service or drop --limit'),
     ('run', 'skip_tags'): ('run.skip_tags', 'upgrade the service or drop --skip-tags'),
     ('run', 'tags'): ('run.tags', 'upgrade the service or drop --tags'),

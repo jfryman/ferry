@@ -46,6 +46,7 @@ Start a persistent `podman system service --time=0` and export `CONTAINER_HOST` 
 | Per-job credentials | `src/ferry/credentials.py` |
 | The executor and its protocol | `src/ferry/executor.py` |
 | Operator runs | `src/ferry/runs.py` (API), `src/ferry/run_identity.py` (JWT), `src/ferry/operator.py` (client) |
+| Audit pages, the live view, a job's page | `src/ferry/audit.py`, `src/ferry/live.py`, `src/ferry/job_page.py`, `src/ferry/static/live.js` |
 | Metrics, job history | `src/ferry/metrics.py`, `src/ferry/state.py` |
 | Scope computation | `src/ferry/scope.py`, `tests/test_scope.py` |
 
