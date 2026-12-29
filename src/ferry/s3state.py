@@ -162,7 +162,7 @@ class S3State:
         self._lease_etag = self._state_etag = None
         self._deadline = self._renew_at = 0
         self._loaded = self._fenced = self._probed = False
-        self._state_pending = False
+        self._state_pending = self._lease_pending = False
         self._observed = None
         self._ops, self._records, self._locks, self._lost = {}, {}, {}, {}
         self._fenced_reason = "takeover"
@@ -237,6 +237,8 @@ class S3State:
             store = self.store if ownership else self.run_store
             if key == "state":
                 self._state_pending = True  # Sent/failed, never merely queued.
+            elif key == "lease":
+                self._lease_pending = True
             try:
                 # operation.started is the first send, never reset by retry.
                 if operation.pending is not None:
@@ -260,6 +262,8 @@ class S3State:
                     self._deadline = 0
                 raise Away("refused" if hasattr(error, "save") else "unavailable") from None
             del self._ops[key]
+            if key == "lease" and not isinstance(result, Lost):
+                self._lease_pending = False
             if isinstance(result, Lost) and key in ("state", "lease"):
                 self._lost[key] = operation
             return result, operation
@@ -352,7 +356,7 @@ class S3State:
 
     def _may_start(self, now):
         return (self._loaded and not self._fenced and not self._state_pending
-                and now < self._deadline)
+                and not self._lease_pending and now < self._deadline)
 
     def may_start(self):
         return self._may_start(self.clock())

@@ -2,8 +2,8 @@
 """Exercise S3State across real processes, suspend, crashes and gateway outages.
 
 Why: fake schedules cannot establish actual process/SQLite/S3 behavior.
-Who: developers with Docker, the cached Ceph 19.2.3 image and Python 3.13.
-Usage: PYTHONPATH=src python deploy/local/s3/state-process-lab.py
+Who: developers with Docker, the selected Ceph image and Python 3.13.
+Usage: PYTHONPATH=src python deploy/local/s3/state-process-lab.py --ceph-version v20.2.4
 Changes: creates/removes ONE uniquely named disposable local container; creates
 throwaway buckets and keys only there, plus private temporary SQLite files.
 Signals only its child processes and its container's first gateway. Reads no
@@ -142,14 +142,14 @@ def expect(answer, **fields):
     return answer
 
 
-def lab():
+def lab(ceph_version):
     name = "ferry-state-" + uuid.uuid4().hex[:10]
     processes = []
     try:
         subprocess.run(["docker", "run", "--detach", "--name", name,
                         "--publish", "127.0.0.1::8000", "--entrypoint", "bash",
                         "--volume", str(ROOT / "deploy/local/s3/start-ceph.sh") + ":/start-ceph.sh:ro",
-                        "quay.io/ceph/ceph:v19.2.3", "/start-ceph.sh"], check=True,
+                        "quay.io/ceph/ceph:" + ceph_version, "/start-ceph.sh"], check=True,
                        stdout=subprocess.DEVNULL)
         subprocess.run(["docker", "exec", name, "ceph", "--version"], check=True)
         port = subprocess.check_output(["docker", "port", name, "8000/tcp"], text=True).strip()
@@ -221,11 +221,19 @@ def lab():
 
             before = control.get("state")
             assert control._request("PUT", "", VERSIONING, query={"versioning": ""})[0] == 200
-            expect(third.call("renew"), ok=False, error="Away", reason="versioning")
-            expect(third.call("gate"), ok=True, ready=False, apply=False)
-            expect(third.call("save", fact=5), ok=False, error="Away", reason="versioning")
-            assert control.get("state").body == before.body
-            print("live versioning: specific Away; no starts; confirmed state unchanged", flush=True)
+            if ceph_version in ("v19.2.3", "v20.2.0"):
+                expect(third.call("renew"), ok=False, error="Away", reason="versioning")
+                expect(third.call("gate"), ok=True, ready=False, apply=False)
+                expect(third.call("save", fact=5), ok=False, error="Away", reason="versioning")
+                assert control.get("state").body == before.body
+                print("live versioning: observed refusal; no starts; confirmed state unchanged", flush=True)
+            else:
+                expect(third.call("renew"), ok=True)
+                expect(third.call("save", fact=5), ok=True)
+                expect(third.call("gate"), ok=True, ready=True, apply=True)
+                assert control.get("state").body != before.body
+                control.probe()  # Modern versioned state buckets can pass.
+                print("live versioning: conditional writes and probe still work; no false error", flush=True)
     finally:
         for process in processes:
             process.stop()
@@ -237,11 +245,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("worker", "endpoint", "bucket", "audit", "directory"):
         parser.add_argument("--" + name)
+    parser.add_argument("--ceph-version", default="v20.2.4")
     arguments = parser.parse_args()
     if arguments.worker is not None:
         worker(arguments)
     else:
-        lab()
+        lab(arguments.ceph_version)
 
 
 if __name__ == "__main__":

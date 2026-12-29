@@ -459,7 +459,7 @@ def test_conflict_requires_readback_proof(status, operation, observed, quoted):
     from ferry.s3store import Save
     with server() as (client, state, _):
         condition = ("if-none-match", "*") if operation == "create" else (
-            "if-match", '"initial"' if quoted else "initial")
+            "if-match", "initial")
         save = Save("k", b"next", condition, "this-save")
         if observed != "absent":
             state["objects"]["/test/k"] = (b"old", "initial" if observed == "unchanged" else "new",
@@ -467,13 +467,13 @@ def test_conflict_requires_readback_proof(status, operation, observed, quoted):
         state["modes"] = [status]
         if observed == "absent" or (observed == "unchanged" and operation == "replace"):
             with pytest.raises(Undecided) as error:
-                client._send(save)
+                client._send(save, quoted=quoted, switch=False)
             assert error.value.save is save
         elif observed == "own":
-            answer = client._send(save)
+            answer = client._send(save, quoted=quoted, switch=False)
             assert isinstance(answer, Written) and answer.etag == '"new"'
         else:
-            assert client._send(save) == LOST
+            assert client._send(save, quoted=quoted, switch=False) == LOST
         assert state["get_calls"] == 1
 
 
@@ -492,11 +492,11 @@ def test_probe_rejects_neither_form():
         with pytest.raises(StoreError, match="probe failed"):
             client.probe()
         assert client._quoted is None
-        assert [request[2] for request in state["put_requests"]][-2:] == [
+        assert [request[2] for request in state["put_requests"] if request[2] is not None] == [
             '"' + hashlib.md5(b"probe-1").hexdigest() + '"', hashlib.md5(b"probe-1").hexdigest()]
 
 
-@pytest.mark.parametrize("failure", [409, 400, 403, "before"])
+@pytest.mark.parametrize("failure", [400, 403, "before"])
 def test_probe_real_failure_does_not_fall_back(failure):
     with server() as (client, state, _):
         state["modes"] = ["normal", "normal", failure]

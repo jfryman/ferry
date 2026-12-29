@@ -51,11 +51,12 @@ class FakeS3:
         self.writes = []
         self.sequence = 0
         self.versioned = False
+        self.modern_versions = False
         self.history = {}
         self.ignore_conditions = False
 
     def probe(self):
-        if self.away or self.versioned or self.ignore_conditions:
+        if self.away or (self.versioned and not self.modern_versions) or self.ignore_conditions:
             raise StoreError("conditional-write probe failed")
 
     def versions(self, key):
@@ -102,9 +103,9 @@ class FakeS3:
         if fault == "before":
             raise Undecided(save)
         old = self.objects.get(save.key)
-        if self.versioned and save.condition[0] == "replace":
+        if self.versioned and not self.modern_versions and save.condition[0] == "replace":
             raise Undecided(save, rejected_match=True)
-        if not self.ignore_conditions and ((save.condition[0] == "create" and old is not None and not self.versioned)
+        if not self.ignore_conditions and ((save.condition[0] == "create" and old is not None and (not self.versioned or self.modern_versions))
                 or (save.condition[0] == "replace"
                     and (old is None or old.etag != save.condition[1]))):
             return LOST
@@ -163,8 +164,8 @@ def values(db):
         return {row[0] for row in connection.execute("select value from facts")}
 
 
-def setup():
-    store, clock, db = FakeS3(), Clock(), database()
+def setup(store=None):
+    store, clock, db = store if store is not None else FakeS3(), Clock(), database()
     first = S3State(store, clock=clock)
     first.initialize(db)
     assert first.acquire(db)
@@ -290,7 +291,8 @@ def test_r6_fail_closed(damage):
 def run_schedule(seed, steps=35, copies=3, actions=None):
     """Oracle stores acknowledged facts independently of the implementation."""
     rng = random.Random(seed)
-    store, world, db, owner = setup()
+    from s3_form_backend import FormS3
+    store, world, db, owner = setup(FormS3())
     clocks = [world] + [Clock() for _ in range(copies - 1)]
     nodes = [(owner, db)] + [(S3State(store, clock=clock), database()) for clock in clocks[1:]]
     confirmed, finished = set(), set()
@@ -298,7 +300,7 @@ def run_schedule(seed, steps=35, copies=3, actions=None):
     active = None
     trace = []
     for step in range(steps if actions is None else len(actions)):
-        index, action = (rng.randrange(copies), rng.randrange(10)) if actions is None else actions[step]
+        index, action = (rng.randrange(copies), rng.randrange(11)) if actions is None else actions[step]
         node, local = nodes[index]
         trace.append((index, action))
         try:
@@ -335,6 +337,8 @@ def run_schedule(seed, steps=35, copies=3, actions=None):
                 if node.may_start_apply(receipts[index]):
                     assert active in (None, index), (seed, trace, "overlapping starts")
                     active = index
+            elif action == 10:
+                store.form = not store.form
             elif action == 9:
                 run = f"{seed}-{index}-{step}"
                 node.write_run(run, b"finished")
@@ -358,7 +362,7 @@ def run_schedule(seed, steps=35, copies=3, actions=None):
 def test_model_random():
     seed = int(os.environ.get("FERRY_MODEL_SEED", "20261228"))
     count = int(os.environ.get("FERRY_MODEL_SCHEDULES", "100"))
-    print(f"S3 state model seed={seed} schedules={count} steps=35 copies=2,3")
+    print(f"S3 state model seed={seed} schedules={count} steps=35 copies=2,3 gateway-form=random")
     for offset in range(count):
         run_schedule(seed + offset, copies=2 + offset % 2)
 

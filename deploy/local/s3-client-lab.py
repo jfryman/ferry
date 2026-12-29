@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise conditional S3 saves and show that nine safety mutations fail tests.
+"""Exercise conditional S3 saves and check conditional-write safety mutations.
 
 Why: leases need a winner that knows it won, even when the PUT reply disappears.
 Who: maintainers, with Docker and this repository's test environment.
@@ -17,6 +17,7 @@ from contextlib import ExitStack
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -40,39 +41,61 @@ def run_mutations():
             'and observed[0].etag.strip(\'"\') == save.condition[1].strip(\'"\'))',
             "and False)"),
         "drop If-Match": (
-            'headers = {save.condition[0]: save.condition[1], "x-amz-meta-ferry-save-id": save.save_id}',
-            'headers = {"x-amz-meta-ferry-save-id": save.save_id} if save.condition[0] == "if-match" else {save.condition[0]: save.condition[1], "x-amz-meta-ferry-save-id": save.save_id}'),
+            'headers = {condition: value, "x-amz-meta-ferry-save-id": save.save_id}',
+            'headers = {"x-amz-meta-ferry-save-id": save.save_id} if condition == "if-match" else {condition: value, "x-amz-meta-ferry-save-id": save.save_id}'),
         "412 final without readback": (
             '        observed, read_failed = None, False\n        try:\n            observed = self._get(save.key)\n        except StoreError:\n            read_failed = True\n        if read_failed:\n            raise Undecided(save, status=status, code=code)\n        if observed and observed[1] == save.save_id:\n            return Written(observed[0].etag)\n        unchanged =',
             '        if status == 412:\n            return LOST\n        observed, read_failed = None, False\n        try:\n            observed = self._get(save.key)\n        except StoreError:\n            read_failed = True\n        if read_failed:\n            raise Undecided(save, status=status, code=code)\n        if observed and observed[1] == save.save_id:\n            return Written(observed[0].etag)\n        unchanged ='),
         "writer instead of save id": (
             'Save(key, body, condition, uuid.uuid4().hex)', 'Save(key, body, condition, "writer")'),
         "skip wrong-etag probe": (
-            'wrong = self.replace(key, b"probe-4", "0" * 32)', 'wrong = LOST'),
+            'if self._send(wrong_save, quoted=quoted, switch=False) != LOST:', 'if False:'),
         "new id in retry": (
-            '        return self._send(save, resuming=True)\n\n    def _send(self, save, resuming=False):',
-            '        return self._send(Save(save.key, save.body, save.condition, uuid.uuid4().hex), resuming=True)\n\n    def _send(self, save, resuming=False):'),
+            '        return self._send(save, resuming=True)\n\n    def _send(self, save, resuming=False, *, quoted=None, switch=True):',
+            '        return self._send(Save(save.key, save.body, save.condition, uuid.uuid4().hex), resuming=True)\n\n    def _send(self, save, resuming=False, *, quoted=None, switch=True):'),
         "retry Lost without readback": (
             '        if observed and observed[1] == save.save_id:\n            return Written(observed[0].etag)\n        return self._send(save, resuming=True)',
             '        if observed:\n            return LOST\n        return self._send(save, resuming=True)'),
+    }
+    mutations["skip alternate proof"] = ('self._prove_match(not quoted)', 'pass')
+    mutations["new id on form switch"] = (
+        'result = self._send(save, resuming=True, quoted=not quoted, switch=False)',
+        'result = self._send(Save(save.key, save.body, save.condition, uuid.uuid4().hex), resuming=True, quoted=not quoted, switch=False)')
+    tests = {
+        "400 retry loses save": "test_s3store.py::test_other_4xx_keeps_save_without_guessing",
+        "408 first send refused": "test_s3store.py::test_uncertain_answer_after_storage_recovers_written",
+        "Lost without etag comparison": "test_s3store_forms.py::test_form_changes_back_and_forth_preserve_save_identity",
+        "drop If-Match": "test_s3store.py::test_create_get_replace_and_stale_refusal",
+        "412 final without readback": "test_s3store.py::test_own_success_resolved_by_save_id",
+        "writer instead of save id": "test_s3store.py::test_create_get_replace_and_stale_refusal",
+        "skip wrong-etag probe": "test_s3store.py::test_probe_rejects_unsafe_server",
+        "new id in retry": "test_s3store.py::test_retry_sends_original_replace_condition_and_id",
+        "retry Lost without readback": "test_s3store.py::test_retry_retains_save_after_lost_reply_and_failed_readback",
+        "skip alternate proof": "test_s3store_forms.py::test_ignored_alternate_form_never_reaches_real_save",
+        "new id on form switch": "test_s3store_forms.py::test_form_changes_back_and_forth_preserve_save_identity",
     }
     driver = '''import sys
 from pathlib import Path
 import ferry.s3store as module
 import pytest
 source = Path(module.__file__).read_text()
-old, new = sys.argv[1:]
+old, new, test, temporary = sys.argv[1:]
 assert source.count(old) == 1
 exec(compile(source.replace(old, new), module.__file__, "exec"), module.__dict__)
-raise SystemExit(pytest.main(["-q", "tests/test_s3store.py"]))
+raise SystemExit(pytest.main(["-q", "tests/" + test, "--basetemp=" + temporary]))
 '''
-    for name, (old, new) in mutations.items():
-        result = subprocess.run([sys.executable, "-c", driver, old, new], cwd=ROOT,
-                                universal_newlines=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        print("Mutation {}: exit {}".format(name, result.returncode), flush=True)
-        print(result.stdout, flush=True)
-        if result.returncode != 1 or " failed" not in result.stdout:
-            raise RuntimeError("mutation was not killed by a test assertion")
+    with tempfile.TemporaryDirectory(prefix="cmut-") as temporary:
+        for number, (name, (old, new)) in enumerate(mutations.items()):
+            result = subprocess.run([sys.executable, "-c", driver, old, new, tests[name],
+                                     str(Path(temporary) / str(number))], cwd=ROOT,
+                                    universal_newlines=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            killed = result.returncode == 1 and " failed" in result.stdout and "ERROR collecting" not in result.stdout
+            print("Mutation {}: {}".format(name, "REJECTED" if killed else "NOT VERIFIED"), flush=True)
+            if not killed:
+                print(result.stdout, flush=True)
+                raise RuntimeError("mutation was not killed by a test assertion")
+        print("client mutations rejected={}/{}".format(len(mutations), len(mutations)), flush=True)
+
 
 
 class ObservedStore(S3Store):
@@ -199,7 +222,7 @@ runpy.run_path("/lab/lossy_proxy.py", run_name="__main__",
         proxy.wait(timeout=10)
 
 
-def run_ceph(harness, rounds):
+def run_ceph(harness, rounds, ceph_version):
     start = (harness / "start-ceph.sh").resolve(strict=True)
     proxy = (harness / "lossy_proxy.py").resolve(strict=True)
     name = "ferry-s3-client-" + uuid.uuid4().hex[:10]
@@ -209,7 +232,7 @@ def run_ceph(harness, rounds):
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["docker", "run", "--detach", "--name", name,
                         "--volume", "{}:/start-ceph.sh:ro".format(start), "--entrypoint", "bash",
-                        "quay.io/ceph/ceph:v19.2.3", "/start-ceph.sh"], check=True)
+                        "quay.io/ceph/ceph:" + ceph_version, "/start-ceph.sh"], check=True)
         subprocess.run(["docker", "exec", name, "mkdir", "--parents", "/src/ferry", "/lab/deploy/local"], check=True)
         for source, target in ((ROOT / "src/ferry/s3store.py", "/src/ferry/s3store.py"),
                                (Path(__file__).resolve(), "/lab/deploy/local/s3-client-lab.py"),
@@ -225,6 +248,7 @@ def run_ceph(harness, rounds):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ceph", action="store_true")
+    parser.add_argument("--ceph-version", default="v20.2.4")
     parser.add_argument("--rounds", type=int, default=200)
     parser.add_argument("--mutations", action="store_true")
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
@@ -234,7 +258,7 @@ def main():
     elif args.inside and args.rounds > 0:
         run_inside(args.rounds)
     elif args.ceph and args.rounds > 0:
-        run_ceph(Path(__file__).resolve().parent / "s3", args.rounds)
+        run_ceph(Path(__file__).resolve().parent / "s3", args.rounds, args.ceph_version)
     else:
         parser.error("give --ceph or --mutations")
 
