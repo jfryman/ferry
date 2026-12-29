@@ -697,6 +697,9 @@ class Persistence:
         read or save then costs the receipt, never the check.
         """
         if request.check:
+            off = halted() if halted else None
+            if off:
+                self._refuse("halted", off)
             self.require_ready()
             return
         if not execution or "receipt" not in execution:

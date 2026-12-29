@@ -419,6 +419,18 @@ def test_a_stop_counts_after_a_renewal_or_save_that_hung(held, key):
     assert [str(error) for error in ended] == ["ferry is stopping; nothing started"]
 
 
+def test_a_plan_that_a_stop_has_overtaken_does_not_start(held, repo, tmp_path):
+    current, store = held
+    svc = World(repo, tmp_path / "world").svc
+    svc.state, svc.locks, svc.standby = current.state, current.locks, False
+    plan = RunRequest("site.yml", "inventory", check=True)
+    current.switch_values = {**current.switch_values, "apply": {"on": False, "reason": "frozen", "time": 0}}
+    svc._start_guard(plan)  # the apply switch is not a plan's
+    svc.stopping.set()
+    with pytest.raises(RunNotStarted, match="ferry is stopping; nothing started"):
+        svc._start_guard(plan)
+
+
 @pytest.mark.parametrize("fault", ["renewal", "save"])
 def test_a_round_that_fails_refuses_with_its_reason(held, fault):
     current, store = held
