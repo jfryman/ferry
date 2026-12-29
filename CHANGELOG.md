@@ -86,8 +86,23 @@ setting, and plans made by 0.18.x stay valid. From 0.18.2, upgrade as usual: wai
 - **A plan or apply doesn't start if the state file can't be written**, on a full disk for example.
 
 The package also contains a client for S3 storage (#206). Nothing uses it yet, and there is nothing to set.
+- **S3 state requires a never-versioned bucket** (#210):
+  state ownership requires `s3:GetBucketVersioning`; enabled and suspended
+  versioning, including object lock, are refused. Live checks permanently close
+  this process's new-work gates on a non-off answer; running work is preserved
+  as far as the store accepts it. Recovery requires stopping all copies and
+  copying state to a new never-versioned bucket. Keep bucket administration separate from ferry's credentials: changes
+  may take about 60 seconds to detect. Five minutes without a readable off
+  answer temporarily closes new-work gates until off is readable again, without
+  delaying lease renewal; the permanent non-off latch remains separate.
+  Separate audit buckets may still retain versions. Conditional-write probes now
+  race eight writers as well as checking sequential conditions.
 
 ### Added
+
+- **S3 callers can bound unsaved audit memory** (#210): `forget_record(key)`
+  discards a run or follow-up's local retained write without deleting remote
+  records. Already-sent unresolved writes may still land; they remain create-only.
 
 - **One link per plan and apply, from the first comment on** (#198): with audit pages on, the "queued"
   comment already links a page that says how many jobs are ahead, then what ferry prepares, then shows
@@ -131,6 +146,11 @@ The package also contains a client for S3 storage (#206). Nothing uses it yet, a
 
 - **New applies are not mistaken for abandoned older jobs** (#208): their first running save
   includes dispatch tracking, and legacy recovery runs only at startup. No operator action needed.
+- **S3 state refuses starts after an uncertain release** (#210): missing snapshot
+  inputs are no longer created, WAL snapshots restore without sidecars, and an
+  incompatible state is checked before claiming its lease. Confirmed save callers
+  return independently of later saves; refused audit records do not block the
+  remaining flush. Interrupted setup now explains safe recovery into a new bucket.
 
 - **A webhook that failed can be redelivered** (#195). If the code host's API failed while ferry checked who
   may plan, for example, ferry still counted the delivery as seen: a redelivery got "duplicate delivery", and

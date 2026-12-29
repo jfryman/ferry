@@ -37,6 +37,14 @@ class FormS3(S3Store):
         # Read retry delays have no meaning on the scheduler's controlled clock.
         return self._request("GET", key, query=query)
 
+    def versioning(self):
+        return self.backend.versioning()
+
+    def _race_conditions(self, quoted, prefix):
+        # This adapter is atomic by construction; actual concurrent transport
+        # proofs are exercised separately, not on the single-step scheduler.
+        pass
+
     def _request(self, method, key, body=b"", headers=None, query=None):
         headers = headers or {}
         self.requests.append((method, key, body, dict(headers)))

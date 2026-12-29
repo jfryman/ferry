@@ -21,7 +21,7 @@ import tempfile
 import time
 import uuid
 
-from ferry.s3state import Away, Fenced, InvalidState, S3State
+from ferry.s3state import Away, Fenced, InvalidState, S3State, UnsafeStateBucket
 from ferry.s3store import S3Store, StoreError
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -59,6 +59,7 @@ def worker(args):
                 state.initialize(path)
             elif operation == "acquire":
                 answer["acquired"] = state.acquire(path)
+                answer["epoch"] = state.epoch
                 if answer["acquired"]:
                     answer["facts"] = facts(path)
             elif operation == "renew":
@@ -68,7 +69,8 @@ def worker(args):
                     connection.execute("insert or ignore into facts values (?)", (command["fact"],))
                 receipt = state.save(path)
             elif operation == "gate":
-                answer.update(ready=state.may_start(), apply=state.may_start_apply(receipt))
+                answer.update(ready=state.may_start(), apply=state.may_start_apply(receipt),
+                              versioning=state.versioning_status, epoch=state.epoch)
             elif operation == "run":
                 body = json.dumps({"run_id": command["id"], "outcome": "finished"}, sort_keys=True).encode()
                 state.write_run(command["id"], body)
@@ -95,7 +97,7 @@ def worker(args):
                 break
             else:
                 raise AssertionError("unknown lab operation")
-        except (Away, Fenced, InvalidState) as error:
+        except (Away, Fenced, InvalidState, UnsafeStateBucket) as error:
             answer = {"ok": False, "error": type(error).__name__, "reason": getattr(error, "reason", None)}
         print(json.dumps(answer), flush=True)
 
@@ -228,12 +230,44 @@ def lab(ceph_version):
                 assert control.get("state").body == before.body
                 print("live versioning: observed refusal; no starts; confirmed state unchanged", flush=True)
             else:
-                expect(third.call("renew"), ok=True)
+                deadline = time.monotonic() + 72
+                while True:
+                    expect(third.call("renew"), ok=True)
+                    answer = third.call("gate")
+                    if answer["versioning"] == "enabled":
+                        break
+                    assert time.monotonic() < deadline, answer
+                    time.sleep(1)
+                expect(answer, ok=True, ready=False, apply=False)
+                epoch = answer["epoch"]
                 expect(third.call("save", fact=5), ok=True)
-                expect(third.call("gate"), ok=True, ready=True, apply=True)
-                assert control.get("state").body != before.body
-                control.probe()  # Modern versioned state buckets can pass.
-                print("live versioning: conditional writes and probe still work; no false error", flush=True)
+                # Stop EVERY old copy before copying either ownership object.
+                for process in processes:
+                    process.stop()
+                processes.clear()
+                replacement = "fresh-" + uuid.uuid4().hex
+                destination = store(endpoint, replacement)
+                assert destination._request("PUT", "")[0] == 200
+                assert control._request("PUT", "switches", b"opaque-switches")[0] == 200
+                for key in ("lease", "state", "switches"):
+                    current = control.get(key)
+                    assert current is not None
+                    assert destination._request("PUT", key, current.body)[0] == 200
+                    assert destination.get(key).body == current.body
+                assert destination.versioning() == "off"
+                replacement_arguments = ["--endpoint", endpoint, "--bucket", replacement,
+                                         "--audit", audit, "--directory", directory]
+                migrated = Process(replacement_arguments, "migrated")
+                processes.append(migrated)
+                expect(migrated.call("acquire"), ok=True, acquired=False)
+                time.sleep(61)
+                expect(migrated.call("acquire"), ok=True, acquired=True,
+                       facts=[1, 2, 3, 4, 5], epoch=epoch + 1)
+                expect(migrated.call("save", fact=6), ok=True)
+                expect(migrated.call("gate"), ok=True, ready=True, apply=True)
+                expect(migrated.call("read", id="late"), ok=True, versions=2, marker=True,
+                       record={"run_id": "late", "outcome": "finished"})
+                print("live versioning: starts latched closed; stopped all copies; new-bucket migration preserved rows, epoch + 1 and audit; apply permitted", flush=True)
     finally:
         for process in processes:
             process.stop()

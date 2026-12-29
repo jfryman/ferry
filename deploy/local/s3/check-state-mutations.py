@@ -21,6 +21,28 @@ FINE = "tests/test_s3state_interleavings.py::"
 
 # Each replacement names one behavior, with an oracle exercising that behavior.
 MUTATIONS = [
+    ("versioning-age-check-removed", [("now - self._versioning_off_at >= self.VERSIONING_MAX_AGE", "False")],
+     "tests/test_s3state_versioning.py::test_stale_versioning_fails_closed_and_readable_off_reopens"),
+    ("retained-save-acknowledges-new-body", [("if operation.body != body:", "if False:")],
+     "tests/test_s3state_mends.py::test_retained_snapshot_is_not_a_receipt_for_new_changes"),
+    ("waiter-acknowledged-one-sequence-early", [("self._confirmed >= sequence", "self._confirmed >= sequence - 1")],
+     "tests/test_s3state_mends.py::test_waiting_save_requires_its_entire_sequence"),
+    ("release-not-permanently-fenced", [("            self._fenced = True\n\n    def _record", "            pass\n\n    def _record")],
+     "tests/test_s3state_mends.py::test_successful_release_is_permanently_fenced"),
+    ("post-write-versioning-look-removed", [("self._confirm_state_bucket()", "pass")],
+     "tests/test_s3state_versioning.py::test_post_write_look_is_terminal_before_ownership"),
+    ("model-post-write-look-removed", [("self._confirm_state_bucket()", "pass")],
+     "tests/test_s3state_concurrent_versions.py::test_every_candidate_write_wins_but_post_look_rejects_all"),
+    ("enabled-state-bucket-accepted", [("elif status != \"off\":", "elif False:")],
+     "tests/test_s3state_versioning.py::test_enabled_bucket_refused_before_any_write"),
+    ("claim-caches-setup-versioning", [("if self._lease_etag is None:\n                        self._check_state_bucket()", "if False:\n                        self._check_state_bucket()")],
+     "tests/test_s3state_versioning.py::test_setup_does_not_cache_permission_for_later_claim"),
+    ("suspended-state-bucket-accepted", [("elif status != \"off\":", "elif status == \"enabled\":")],
+     "tests/test_s3state_versioning.py::test_enabled_bucket_refused_before_any_write"),
+    ("live-versioning-gate-removed", [("and not self._versioning_blocked", "")],
+     "tests/test_s3state_versioning.py::test_live_versioning_closes_permanently_without_blocking_renewal"),
+    ("off-answer-reopens-starts", [('if status != "off":\n            self._versioning_blocked = True\n        else:', 'self._versioning_blocked = status != "off"\n        if status == "off":')],
+     "tests/test_s3state_versioning.py::test_live_versioning_closes_permanently_without_blocking_renewal"),
     ("renewal-proof-leaves-gate-open", [("and not self._lease_pending", "")],
      "tests/test_s3store_forms.py::test_apply_stays_closed_through_alternate_proof[renew]"),
     ("takeover-old-result-race", [("if key == \"state\" and not self._loaded and value[\"epoch\"] < self.epoch:", "if False:")],
@@ -42,15 +64,17 @@ MUTATIONS = [
     ("rule5-stale-receipt", [("<= self.START_WINDOW", "<= self.LENGTH")],
      RULES + "test_r5_receipt_expires_and_cannot_cross_owners"),
     ("rule6-missing-state-accepted", [("if current is None:\n                    raise InvalidState()",
-      "if current is None:\n                    return False")], RULES + "test_r6_fail_closed[missing]"),
+      "if current is None:\n                    return False"),
+      ("if state is None:\n                            raise InvalidState()",
+       "if state is None:\n                            return False")], RULES + "test_r6_fail_closed[missing]"),
     ("review-clock-overlap", [("VALID = 40", "VALID = 60")], FINE + "test_known_clock_drift_check_and_spawn"),
     ("review-snapshot-before-queue", [("        with self._condition:\n            self._alive()\n            if not self._loaded:",
       "        raw = _snapshot(database)\n        with self._condition:\n            self._alive()\n            if not self._loaded:"),
       ("body = self._body(_snapshot(source))", "body = self._body(raw)")], FINE + "test_known_snapshot_reverse_queue"),
     ("review-restore-not-terminal", [("self._fenced = True\n                raise InvalidState()",
       "self._loaded = False\n                raise InvalidState()")], FINE + "test_known_restore_failure_is_terminal"),
-    ("review-renewal-waits-for-state", [("def renew(self):\n        with self._lock(\"lease\"):",
-      "def renew(self):\n        with self._lock(\"state\"):")], FINE + "test_known_renewal_does_not_wait_for_state"),
+    ("review-renewal-waits-for-state", [("def renew(self):\n        self._schedule_versioning_check()\n        with self._lock(\"lease\"):",
+      "def renew(self):\n        self._schedule_versioning_check()\n        with self._lock(\"state\"):")], FINE + "test_known_renewal_does_not_wait_for_state"),
     ("review-renewal-reopens-state", [(" and not self._state_pending", "")],
      FINE + "test_known_unresolved_state_stays_closed_after_renewal"),
     ("clock-excludes-suspend", [("lambda: time.clock_gettime(time.CLOCK_BOOTTIME)", "time.monotonic")],
@@ -112,7 +136,26 @@ def main():
             if not killed:
                 failures.append(name)
                 print(result.stdout, flush=True)
-        print(f"mutations rejected={len(MUTATIONS) - len(failures)}/{len(MUTATIONS)}", flush=True)
+        # The client proof is separate from ownership policy; drop its race
+        # call in an isolated package while retaining the real state module.
+        package = directory / "client" / "ferry"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("__path__.append(" + repr(str(SOURCE.parent)) + ")\n")
+        (package / "s3state.py").write_text(original)
+        client = (SOURCE.parent / "s3store.py").read_text()
+        target = "                self._race_conditions(quoted, prefix)"
+        assert client.count(target) == 1
+        (package / "s3store.py").write_text(client.replace(target, "                pass"))
+        result = run_test(package.parent,
+                          "tests/test_s3store_versioning.py::test_probe_runs_five_eight_way_create_and_replace_races",
+                          directory / "client-result")
+        killed = result.returncode == 1 and "failed" in result.stdout and "ERROR collecting" not in result.stdout
+        print("concurrent-probe-removed: " + ("REJECTED" if killed else "NOT VERIFIED"), flush=True)
+        if not killed:
+            failures.append("concurrent-probe-removed")
+            print(result.stdout, flush=True)
+        total = len(MUTATIONS) + 1
+        print(f"mutations rejected={total - len(failures)}/{total}", flush=True)
     return int(bool(failures))
 
 

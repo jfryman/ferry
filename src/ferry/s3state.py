@@ -26,17 +26,26 @@ Permanence inspection is advisory: callers log/measure warnings, never gate.
 """
 import base64
 import ctypes
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 import json
+import logging
+from pathlib import Path
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import uuid
 import zlib
 
-from .s3store import AccessDenied, Lost, StoreError, Undecided
+from .s3store import AccessDenied, BucketMissing, Lost, StoreError, Undecided, Unreachable
+
+LOG = logging.getLogger(__name__)
+
+
+class UnsafeStateBucket(RuntimeError):
+    """Permanent setup refusal, distinct from a temporarily unreachable store."""
 
 
 class Away(RuntimeError):
@@ -45,7 +54,7 @@ class Away(RuntimeError):
         super().__init__({
             "unavailable": "S3 unavailable; save retained",
             "versioning": "S3 bucket seems to keep versions; save retained",
-            "probe": "S3 state probe failed; versioning or unsupported conditions likely",
+            "probe": "S3 state conditional-write probe failed",
             "refused": "S3 refused save; save retained",
         }[reason])
 
@@ -55,6 +64,8 @@ class Fenced(RuntimeError):
         self.reason = reason
         super().__init__({"takeover": "S3 ownership lost permanently",
                           "self-conflict": "S3 own-writer conflict; instance stopped",
+                          "versioning": "State bucket not confirmed never-versioned (s3:GetBucketVersioning required); stop all copies and recover trusted state into a new never-versioned bucket.",
+                          "setup": "S3 setup already has state; stop all copies. Reinitialize from the verified source database into a new never-versioned bucket only if this installation was provably never owned; otherwise follow trusted-state recovery, reconciling audit and hosts, not the original setup database. Never overwrite live state",
                           "restore": "S3 restore failed; instance stopped"}[reason])
 
 
@@ -108,17 +119,30 @@ def _encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 
 
-def _connection(database):
+def _connection(database, create=False):
     if isinstance(database, sqlite3.Connection):
         raise InvalidState()
-    return database() if callable(database) else sqlite3.connect(database)
+    if callable(database):
+        return database()
+    # Snapshot inputs must exist; only restoration may create a new file.
+    return sqlite3.connect(database) if create else sqlite3.connect(
+        Path(database).absolute().as_uri() + "?mode=rw", uri=True)
 
 
 def _snapshot(database):
     try:
         with closing(_connection(database)) as source, closing(sqlite3.connect(":memory:")) as copy:
             source.backup(copy)
-            return copy.serialize()
+            raw = copy.serialize()
+            if raw[18:20] == b"\x02\x02":
+                # WAL headers cannot be deserialized without sidecar files.
+                # Normalize a private backup, never the live source database.
+                with tempfile.TemporaryDirectory(prefix="ferry-snapshot-") as directory:
+                    with closing(sqlite3.connect(str(Path(directory) / "state.sqlite"))) as disk:
+                        source.backup(disk)
+                        disk.execute("pragma journal_mode=delete")
+                        raw = disk.serialize()
+            return raw
     except Exception:
         raise InvalidState() from None
 
@@ -152,6 +176,7 @@ class S3State:
     VALID = 40
     RENEW = 10
     START_WINDOW = 3
+    VERSIONING_MAX_AGE = 300
 
     def __init__(self, store, run_store=None, *, clock=None):
         self.store = store
@@ -161,10 +186,12 @@ class S3State:
         self.epoch = self.counter = 0
         self._lease_etag = self._state_etag = None
         self._deadline = self._renew_at = 0
+        self._confirmed_at = None
         self._loaded = self._fenced = self._probed = False
         self._state_pending = self._lease_pending = False
         self._observed = None
         self._ops, self._records, self._locks, self._lost = {}, {}, {}, {}
+        self._lock_users = {}
         self._fenced_reason = "takeover"
         self._condition = threading.Condition(threading.RLock())
         self._saving = False
@@ -172,10 +199,148 @@ class S3State:
         self._sequence = self._confirmed = 0
         self._receipt = None
         self._failure = False
+        self._releasing = False
+        self.versioning_status = "unknown"
+        self._versioning_at = 0
+        self._versioning_thread = None
+        self._versioning_failed = False
+        self._versioning_blocked = False
+        self._versioning_off_at = None
+        self._versioning_stale = False
+        self._unsafe_bucket = None
 
+    def _check_state_bucket(self):
+        if self._unsafe_bucket:
+            raise UnsafeStateBucket(self._unsafe_bucket)
+        try:
+            status = self.store.versioning()
+        except BucketMissing:
+            self._unsafe_bucket = "S3 state bucket missing (NoSuchBucket); create the configured bucket"
+            raise UnsafeStateBucket(self._unsafe_bucket) from None
+        except Unreachable:
+            raise Away() from None
+        except StoreError as error:
+            if error.status is not None and error.status >= 500:
+                raise Away() from None
+            self._unsafe_bucket = (
+                "Cannot read state bucket versioning; require s3:GetBucketVersioning "
+                "and a valid GetBucketVersioning response")
+            raise UnsafeStateBucket(self._unsafe_bucket) from None
+        self.versioning_status = status
+        if status not in ("off", "suspended", "enabled"):
+            self._unsafe_bucket = "Cannot read state bucket versioning; require s3:GetBucketVersioning"
+        elif status != "off":
+            self._unsafe_bucket = (
+                "State bucket has enabled or suspended versioning/object lock; stop all ferry copies, "
+                "copy lease/state/switches to a new never-versioned bucket, reconfigure and restart.")
+        if self._unsafe_bucket:
+            raise UnsafeStateBucket(self._unsafe_bucket)
+        now = self.clock()
+        self._versioning_off_at = now
+        self._refresh_versioning_age(now)
+        self._versioning_at = now + 60
+
+    def _schedule_versioning_check(self, now=None):
+        # Only the daemon waits for configuration IO, never the renewal caller.
+        with self._condition:
+            now = self.clock() if now is None else now
+            if (not self._loaded or self._fenced or now < self._versioning_at
+                    or (self._versioning_thread and self._versioning_thread.is_alive())):
+                return
+            self._versioning_at = now + 60
+            self._versioning_thread = threading.Thread(target=self._look_versioning, daemon=True)
+            self._versioning_thread.start()
+
+    def _confirm_state_bucket(self):
+        # A pre-write answer alone cannot exclude a switch during acquisition.
+        # Failure here is terminal, not a retryable ownership attempt.
+        try:
+            self._check_state_bucket()
+        except (Away, UnsafeStateBucket):
+            self._deadline = 0
+            self._fence("versioning")
+
+    def _look_versioning(self):
+        try:
+            status = self.store.versioning()
+            if status not in ("off", "suspended", "enabled"):
+                raise StoreError("S3 GetBucketVersioning response invalid")
+        except StoreError:
+            if not self._versioning_failed:
+                LOG.error("S3 state bucket versioning check failed; last status retained")
+            self._versioning_failed = True
+            return
+        previous = self.versioning_status
+        self.versioning_status = status
+        if status != "off":
+            self._versioning_blocked = True
+        else:
+            now = self.clock()
+            self._versioning_off_at = now
+            self._refresh_versioning_age(now)
+        self._versioning_failed = False
+        if previous != status:
+            LOG.error("S3 state bucket versioning changed: %s", status)
+
+    @contextmanager
     def _lock(self, key):
         with self._condition:
-            return self._locks.setdefault(key, threading.RLock())
+            lock = self._locks.setdefault(key, threading.RLock())
+            self._lock_users[key] = self._lock_users.get(key, 0) + 1
+        try:
+            with lock:
+                yield
+        finally:
+            with self._condition:
+                users = self._lock_users[key] - 1
+                if users:
+                    self._lock_users[key] = users
+                else:
+                    del self._lock_users[key]
+                    # Count waiters as users too: never replace a lock while
+                    # another writer or forgetter can still be using it.
+                    if key not in ("lease", "state"):
+                        del self._locks[key]
+
+    @property
+    def versioning_blocked(self):
+        """Whether a runtime non-off answer permanently closed this process."""
+        return self._versioning_blocked
+
+    @property
+    def confirmed_at(self):
+        """First-send clock of the last confirmed own claim/renewal, or None.
+
+        Read-only and nonblocking; uncertainty, release and closed gates never
+        erase this observation or advance it without a confirmed lease write.
+        """
+        return self._confirmed_at
+
+    def lease_over(self):
+        """Whether LENGTH has elapsed since our last confirmed claim/renewal."""
+        confirmed = self._confirmed_at
+        return confirmed is not None and self.clock() - confirmed >= self.LENGTH
+
+    def _refresh_versioning_age(self, now):
+        with self._condition:
+            stale = (self._versioning_off_at is not None
+                     and now - self._versioning_off_at >= self.VERSIONING_MAX_AGE)
+            if stale != self._versioning_stale:
+                self._versioning_stale = stale
+                if stale:
+                    LOG.error("S3 state bucket versioning freshness expired; new starts closed")
+                else:
+                    LOG.info("S3 state bucket versioning freshness restored")
+            return stale
+
+    @property
+    def versioning_stale(self):
+        """Temporary freshness gate; only a readable off answer clears it.
+
+        Independent of versioning_blocked, which remains a permanent latch.
+        Checking freshness never waits for configuration transport.
+        """
+        return self._refresh_versioning_age(self.clock())
 
     def _alive(self):
         if self._fenced:
@@ -190,6 +355,8 @@ class S3State:
         # Lost can follow a successful, superseded write. Re-read; never infer
         # that its contents were absent. Keep this obligation across read errors.
         current = self._read(key)
+        if key not in self._lost:
+            return  # Another thread settled this lost write during the read.
         if current is None:
             self._fenced = True
             raise InvalidState()
@@ -206,6 +373,7 @@ class S3State:
         self._fence("self-conflict" if own and value.get("epoch") == self.epoch else "takeover")
 
     def probe(self):
+        self._check_state_bucket()
         try:
             self.store.probe()
             self._probed = True
@@ -281,13 +449,15 @@ class S3State:
         """Create-only setup; partial setup requires explicit operator recovery."""
         with self._lock("state"), self._lock("lease"):
             self._alive()
+            self._check_state_bucket()
             if not self._probed:
                 self.probe()
             for key, body in (("state", self._body(_snapshot(database))),
                               ("lease", self._body(released=True))):
                 result, _ = self._write(key, body)
                 if isinstance(result, Lost):
-                    self._classify_lost(key)
+                    self._fence("setup")
+            self._confirm_state_bucket()
 
     def acquire(self, database):
         """Claim, fence and restore; a restoration error terminates this instance."""
@@ -318,11 +488,18 @@ class S3State:
                             self._observed = (lease.etag, now)
                         if not value["released"] and now - self._observed[1] < self.LENGTH:
                             return False
+                        state = self._read("state")
+                        if state is None:
+                            raise InvalidState()
+                        _decode(state.body)  # Do not claim unreadable state.
                         self.epoch = value["epoch"] + 1
+                    if self._lease_etag is None:
+                        self._check_state_bucket()
                     result, operation = self._write("lease", self._body(), lease.etag)
                     if isinstance(result, Lost):
                         self._classify_lost("lease")
                     self._lease_etag = result.etag
+                    self._confirmed_at = operation.started
                     self._deadline = operation.started + self.VALID
                     self._renew_at = operation.started + self.RENEW
             self._state_pending = True
@@ -343,36 +520,46 @@ class S3State:
                 self._classify_lost("state")
             self._state_etag = result.etag
             try:
-                with closing(sqlite3.connect(":memory:")) as source, closing(_connection(database)) as target:
+                with closing(sqlite3.connect(":memory:")) as source, closing(_connection(database, create=True)) as target:
                     source.deserialize(raw)
                     source.backup(target)
             except Exception:
                 self._fenced_reason = "restore"
                 self._fenced = True
                 raise InvalidState() from None
-            self._loaded = True
-            self._state_pending = False
-            return self.may_start()
+            # Finish any renewal already in flight before the last policy read;
+            # no lease PUT may race between that read and publishing ownership.
+            with self._lock("lease"):
+                self._confirm_state_bucket()
+                self._loaded = True
+                self._state_pending = False
+                return self.may_start()
 
     def _may_start(self, now):
+        stale = self._refresh_versioning_age(now)
         return (self._loaded and not self._fenced and not self._state_pending
-                and not self._lease_pending and now < self._deadline)
+                and not self._lease_pending and not self._releasing and not self._versioning_blocked
+                and not stale and now < self._deadline)
 
     def may_start(self):
-        return self._may_start(self.clock())
+        now = self.clock()
+        self._schedule_versioning_check(now)
+        return self._may_start(now)
 
     def renew_due(self):
         return self.clock() >= self._renew_at
 
     def renew(self):
+        self._schedule_versioning_check()
         with self._lock("lease"):
             self._alive()
-            if self._lease_etag is None:
+            if self._lease_etag is None or self._releasing:
                 raise Away()
             result, operation = self._write("lease", self._body(), self._lease_etag)
             if isinstance(result, Lost):
                 self._classify_lost("lease")
             self._lease_etag = result.etag
+            self._confirmed_at = operation.started
             self._deadline = operation.started + self.VALID
             self._renew_at = operation.started + self.RENEW
 
@@ -414,8 +601,7 @@ class S3State:
                         self._receipt = Receipt(self, self.epoch, operation.started, target)
                         self._state_pending = False
                         self._condition.notify_all()
-                        if self._wanted[0] == target:
-                            return self._receipt
+                        return self._receipt  # A waiter writes the later queue.
         except BaseException:
             self._failure = True
             self._state_pending = True
@@ -429,6 +615,7 @@ class S3State:
         # One sample: no extra timing margin between lease and receipt checks.
         # The caller's pause budget includes preemption after this sample.
         now = self.clock()
+        self._schedule_versioning_check(now)
         return (isinstance(receipt, Receipt) and receipt.owner is self
                 and receipt.epoch == self.epoch and self._may_start(now)
                 and 0 <= now - receipt.started <= self.START_WINDOW)
@@ -437,7 +624,7 @@ class S3State:
         """Caller finishes jobs and confirms their saves before release."""
         with self._lock("lease"):
             self._alive()
-            self._deadline = 0
+            self._deadline, self._releasing = 0, True
             while True:
                 result, operation = self._write("lease", self._body(released=True), self._lease_etag)
                 if isinstance(result, Lost):
@@ -475,12 +662,54 @@ class S3State:
     def write_run(self, run_id, body):
         self._record("runs/" + self._id(run_id), body)
 
+    @classmethod
+    def _followup_id(cls, value):
+        # Numeric module callers and independently generated service IDs coexist.
+        if type(value) is int and value >= 0:
+            return str(value)
+        identifier = cls._id(value)
+        if identifier.startswith("-") and identifier[1:].isdecimal():
+            raise InvalidState()
+        return identifier
+
     def write_followup(self, run_id, followup_id, body):
-        self._record(f"followups/{self._id(run_id)}/{self._id(followup_id)}", body)
+        self._record(f"followups/{self._id(run_id)}/{self._followup_id(followup_id)}", body)
+
+    def forget_record(self, key):
+        """Forget one run/follow-up's unsaved local write by its object key.
+
+        Accepts runs/<id> or followups/<id>/<number-or-id>. Idempotent;
+        never deletes remote data or discards ownership writes. An unresolved
+        write that is forgotten may still land: writes are create-only, so this
+        cannot replace an existing immutable result. The caller owns retention
+        and must also forget its own copy to bound total unsaved-record memory.
+        """
+        parts = key.split("/") if isinstance(key, str) else []
+        if len(parts) == 2 and parts[0] == "runs":
+            self._id(parts[1])
+        elif len(parts) == 3 and parts[0] == "followups":
+            self._id(parts[1])
+            self._followup_id(parts[2])
+        else:
+            raise InvalidState()
+        with self._lock(key):
+            self._records.pop(key, None)
+            self._ops.pop(key, None)
 
     def flush_results(self):
-        for key, body in list(self._records.items()):
-            self._record(key, body)
+        failed = None
+        for key in list(self._records):
+            with self._lock(key):
+                # A forgetter may have won this key while earlier keys flushed.
+                # Never resurrect its stale body from a pre-lock snapshot.
+                if key not in self._records:
+                    continue
+                try:
+                    self._record(key, self._records[key])
+                except InvalidState as error:
+                    failed = error
+        if failed:
+            raise failed
 
     def _versions(self, key):
         try:

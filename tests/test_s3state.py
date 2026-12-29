@@ -28,7 +28,7 @@ import uuid
 
 import pytest
 
-from ferry.s3store import LOST, Object, Save, StoreError, Undecided, Version, Written
+from ferry.s3store import LOST, Object, Save, StoreError, Undecided, Unreachable, Version, Written
 from ferry.s3state import Away, Fenced, InvalidState, S3State
 
 
@@ -58,6 +58,11 @@ class FakeS3:
     def probe(self):
         if self.away or (self.versioned and not self.modern_versions) or self.ignore_conditions:
             raise StoreError("conditional-write probe failed")
+
+    def versioning(self):
+        if self.away:
+            raise Unreachable("unavailable")
+        return "enabled" if self.versioned else "off"
 
     def versions(self, key):
         if self.away:
@@ -521,18 +526,19 @@ def test_versioning_enabled_while_running_fails_closed_without_loss():
         first.save(db)
     assert store.objects["state"] == confirmed
     other = S3State(store, clock=clock)
-    with pytest.raises(Away, match="versioning"):
+    from ferry.s3state import UnsafeStateBucket
+    with pytest.raises(UnsafeStateBucket, match="versioning"):
         other.acquire(database())
     assert not other.may_start()
     assert values(db) == {12}
 
 
-def test_state_probe_names_versioning():
+def test_state_probe_names_conditions():
     store = FakeS3()
     def fail():
         raise StoreError("private upstream text")
     store.probe = fail
-    with pytest.raises(Away, match="versioning") as error:
+    with pytest.raises(Away, match="conditional-write") as error:
         S3State(store, clock=Clock()).probe()
     assert "private" not in str(error.value)
 
@@ -546,8 +552,8 @@ def test_followups_use_independent_ids_and_read_oldest_versions():
     store.list = lambda prefix: [key for key in store.history if key.startswith(prefix)]
     second = S3State(store)
     assert second.read_followups("run") == [("001", b"first", 1, False), ("002", b"second", 1, False)]
-    with pytest.raises(InvalidState):
-        first.write_followup("run", 1, b"bad")
+    first.write_followup("run", 1, b"numeric")
+    assert second.read_followups("run")[2] == ("1", b"numeric", 1, False)
     def unavailable(prefix):
         raise StoreError("bucket missing")
     store.list = unavailable

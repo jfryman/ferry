@@ -31,6 +31,10 @@ def server():
             self.close_connection = True
 
         def do_PUT(self):
+            with state["write_lock"]:
+                self.put_object()
+
+        def put_object(self):
             state["auth"].append(dict(self.headers))
             body = self.rfile.read(int(self.headers["Content-Length"]))
             state["put_requests"].append((body, self.headers.get("x-amz-meta-ferry-save-id"),
@@ -115,7 +119,10 @@ def server():
     state = dict(auth=[], objects={}, modes=[], ids=[], quoted=False, ignore_match=False,
                  ignore_create=False, conflict=412, get_fail=False, truncated=False, queries=[],
                  get_modes=[], get_calls=0, put_requests=[], late_ready=False)
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    state["write_lock"] = threading.Lock()
+    class TestServer(ThreadingHTTPServer):
+        request_queue_size = 64
+    httpd = TestServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     client = S3Store(f"http://127.0.0.1:{httpd.server_port}", "test", lambda: ("access", "secret", None),
@@ -162,6 +169,10 @@ def test_probe_rejects_unsafe_server(fault):
         with pytest.raises(StoreError, match="probe failed"):
             client.probe()
         assert client._quoted is None
+        # The race proof must not mask an incomplete sequential proof during
+        # a later form switch, which does not repeat the full probe.
+        with pytest.raises(StoreError):
+            client._prove_match(False)
 
 
 @pytest.mark.parametrize("mode", ["after", "own412", "5xx", "truncated"])
@@ -444,9 +455,12 @@ def test_expired_credentials_while_reconciling_preserve_uncertainty():
             client.create("k", b"one")
         state["get_modes"] = [403]
         before_get = state["get_calls"]
-        with pytest.raises(Undecided) as second:
+        with pytest.raises(AccessDenied) as second:
             client.retry(first.value.save)
+        # A typed read denial must retain the unresolved write's identity and
+        # must not silently repeat its PUT without a successful reconciliation.
         assert second.value.save is first.value.save
+        assert second.value.status == 403
         assert len(state["put_requests"]) == 1
         assert state["get_calls"] == before_get + 1
 
