@@ -34,7 +34,7 @@ inventories:
     apply:
       allowed_users: [alice, bob]
       min_approvals: 2
-      run_allowed: [operators]
+      run_allowed: [group:operators]
 apply:
   require_inventory: true
 base_branches: [release]
@@ -119,7 +119,7 @@ Each entry in `inventories`:
 | `max_plan_age_hours` | `24` | A plan older than this must be re-run |
 | `require_up_to_date` | `true` | Refuse to apply a change that is behind its base branch |
 | `require_inventory` | `false` | With several inventories, refuse a bare apply. Each inventory must be named. Not needed for an inventory whose plan matched no hosts: a bare apply skips it. |
-| `run_allowed` | `[]` | Subjects or groups that may use [`ferry run`](run.md#authorization) on an inventory. Empty refuses all. |
+| `run_allowed` | `[]` | `sub:VALUE` or `group:NAME` selectors that may use [`ferry run`](run.md#authorization) on an inventory. Empty refuses all. |
 | `auto_pass_unchanged` | `false` | A clean plan of the head that changes nothing sets `ferry/apply: <inventory>` to success by itself ("no changes, nothing to apply (auto)"), and a bare apply skips it. Only a whole-change plan (no `--limit`, `--tags` or `--skip-tags`) that reached at least one host, with 0 changed and 0 failed tasks and no [deferred](concepts.md#deferred-hosts) host, of a head that is still the head and not behind its base. See [Fewer round trips](concepts.md#fewer-round-trips). |
 | `auto_rebase` | `false` | GitLab: a change behind its base is rebased with GitLab's rebase API (no force-push) instead of being refused or planned stale; the new head is planned again by its push event. A conflicting rebase falls back to the usual refusal. Top level only. |
 | `keep_approval_on_same_diff` | `false` | GitLab: an approval of an earlier head still counts when the change's diff is unchanged since (a pure rebase): GitLab's patch-id and ferry's verbatim diff fingerprint must both match. Any change to the diff needs a fresh approval. Top level only. |
@@ -279,8 +279,8 @@ Per-job credentials are enabled by setting `FERRY_OPENBAO_ADDR`.
 |---|---|---|
 | `FERRY_RUN_OIDC_ISSUER` | unset | The identity issuer; required in run-only. The run API is off unless this and the audience are set. |
 | `FERRY_RUN_OIDC_AUDIENCE` | unset | The expected audience; required in run-only |
-| `FERRY_RUN_ALLOWED_SUBJECTS` | empty | Comma-separated subjects allowed to use the API; this or the groups allowlist is required in run-only |
-| `FERRY_RUN_ALLOWED_GROUPS` | empty | Comma-separated groups allowed to use the API; this or the subjects allowlist is required in run-only |
+| `FERRY_RUN_ALLOWED_SUBJECTS` | empty | Comma-separated `sub:VALUE` selectors allowed to use the API; this or the groups allowlist is required in run-only |
+| `FERRY_RUN_ALLOWED_GROUPS` | empty | Comma-separated `group:NAME` selectors allowed to use the API; this or the subjects allowlist is required in run-only |
 | `FERRY_RUN_LEASE_SECONDS` | `300` | Lease length |
 | `FERRY_RUN_CERT_TTL` | `15m` | Certificate TTL for CLI runs. Accepts `900`, `900s`, `15m`, `1h`. |
 | `FERRY_RUN_NAME_CLAIM` | `name` | The signed claim used as a display name |

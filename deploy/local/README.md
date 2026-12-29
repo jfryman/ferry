@@ -214,7 +214,7 @@ API clients send `Authorization: Bearer <identity-token>` and JSON to `POST /api
 `{inventory: "lab", limit: "target", mode: "check", sha: "<remote-commit>", public_key: "ssh-ed25519 ..."}`.
 A successful response includes `run_id`, `certificate`, `vault_password`, `lease_expires_at`.
 The same subject renews at `POST /api/runs/{run_id}/lease` and releases at
-`POST /api/runs/{run_id}/finish` with `{ok, counts, changed_hosts}`. Never print the response's
+`POST /api/runs/{run_id}/finish` with `{ok, ended, counts}`. Never print the response's
 credentials into shared logs. A held inventory returns 409, a valid but denied subject 403.
 
 ### Readable operator identities

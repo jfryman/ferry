@@ -244,8 +244,10 @@ def run(args):
                 print(f'ferry run: {run_id} ({"apply" if args.apply else "check"})', flush=True)
                 key.with_name(key.name + '-cert.pub').write_text(result['certificate'])
                 vault = tmp / 'vault-password'
-                vault.write_text(result['vault_password'])
-                os.chmod(vault, 0o600)
+                # Private directory and owner-only file from the first byte.
+                with os.fdopen(os.open(vault, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                               'w') as password_file:
+                    password_file.write(result['vault_password'])
                 expires = [result['lease_expires_at']]
                 def lease():
                     while not stop.wait(max(0.1, min(30, (expires[0]-time.time()) / 3))):

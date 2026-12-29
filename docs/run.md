@@ -130,8 +130,8 @@ Other settings:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FERRY_RUN_ALLOWED_SUBJECTS` | empty | Comma-separated subjects (OpenBao entity IDs) allowed to use the API |
-| `FERRY_RUN_ALLOWED_GROUPS` | empty | Comma-separated group names, matched against the token's signed `groups` claim |
+| `FERRY_RUN_ALLOWED_SUBJECTS` | empty | Comma-separated `sub:ENTITY_ID` selectors allowed to use the API |
+| `FERRY_RUN_ALLOWED_GROUPS` | empty | Comma-separated `group:NAME` selectors, matched against the token's signed `groups` claim |
 | `FERRY_RUN_LEASE_SECONDS` | `300` | Lease length. Renewal never extends past the certificate's expiry. |
 | `FERRY_RUN_CERT_TTL` | `15m` | The TTL requested for CLI certificates. Also the longest a run can last. |
 | `FERRY_RUN_NAME_CLAIM` | `name` | The signed claim used as a display name |
@@ -192,7 +192,9 @@ Two checks, both required. The default is deny.
 
 1. **Service allow-list.** The token's `sub` is in `FERRY_RUN_ALLOWED_SUBJECTS`, or one of its
    `groups` is in `FERRY_RUN_ALLOWED_GROUPS`. Empty entries and empty group claims never match.
-2. **Inventory allow-list.** The subject or one of its groups is listed in `apply.run_allowed` for
+   Keep prefixes in their corresponding variables. Bare values are deprecated (they still match
+   only the variable’s original claim type) and log a warning.
+2. **Inventory allow-list.** A `sub:ENTITY_ID` or `group:NAME` selector matches only its own claim type in `apply.run_allowed` for
    the inventory, in the default branch's `ferry.yaml`:
 
 ```yaml
@@ -200,12 +202,13 @@ inventories:
   - name: staging
     path: inventories/staging
     apply:
-      run_allowed: [operators]  # check and apply; an empty list refuses both
+      run_allowed: [group:operators]  # check and apply; an empty list refuses both
 apply:
   run_allowed: []               # the default for inventories without an override
 ```
 
-`run_allowed` covers both check and apply. Check or apply is chosen by the client and is not
+Bare inventory entries are deprecated and log a warning; during migration they still match either
+claim type. `run_allowed` covers both check and apply. Check or apply is chosen by the client and is not
 enforced by the certificate: both modes receive the same inventory credential.
 
 **Apply runs only the default-branch head.** For `--apply`, the commit must be the current head of

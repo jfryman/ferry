@@ -86,6 +86,19 @@ def test_operator_redacts_both_streams_and_preserves_exit(tmp_path, monkeypatch,
     executable.chmod(0o755)
     monkeypatch.setenv('PATH', str(binary)+':'+__import__('os').environ['PATH'])
     monkeypatch.setattr(operator, 'ferry_ansible_env', lambda *args: {})
+    import os
+    import stat
+    real_open = os.open
+    observed_modes = []
+
+    def check_open(path, flags, mode=0o777, **kwargs):
+        fd = real_open(path, flags, mode, **kwargs)
+        if isinstance(path, Path) and path.name == 'vault-password':
+            observed_modes.append((stat.S_IMODE(os.fstat(fd).st_mode),
+                                   stat.S_IMODE(path.parent.stat().st_mode)))
+        return fd
+
+    monkeypatch.setattr(operator.os, 'open', check_open)
     requests = []
     class Response:
         def __enter__(self): return self
@@ -104,6 +117,7 @@ def test_operator_redacts_both_streams_and_preserves_exit(tmp_path, monkeypatch,
     args = SimpleNamespace(repo=repo, service='http://localhost:18080', insecure_http=False,
         playbook='site.yml', token_command='printf identity-test', inventory='demo', limit=None, apply=False)
     assert operator.run(args) == exit_code
+    assert observed_modes == [(0o600, 0o700)]
     out = capsys.readouterr()
     assert password not in out.out and cert not in out.out and not out.err
     if output_kind == 'overflow':

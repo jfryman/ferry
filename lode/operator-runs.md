@@ -6,7 +6,8 @@
   the shared SQLite inventory lock. OpenBao stores identity/tokens, never locks or job state.
 - API is disabled without issuer + audience. Fixed RS256 verification uses issuer JWKS; no
   token-selected URL or algorithm. Allowlisted entity subject or signed groups plus explicit
-  `apply.run_allowed` (both modes, inventory override) are required. Default deny.
+  `apply.run_allowed` (both modes, inventory override) are required. Default deny. Use `sub:` and `group:` to match only the named claim type;
+  legacy bare inventory entries match both and warn. Env prefixes must agree with the variable.
 - Short-term login is the lab's admin-created entity + token alias + constrained token role.
   Operator token policy mints identity JWTs only. Google OIDC is future login work, not a service
   dependency. OpenBao identity-token endpoint is GET (`bao read`, not `write`).

@@ -6,6 +6,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Security
 
+- **Typed operator allow-lists** (#56): use `sub:` and `group:` in inventory `run_allowed`
+  and the corresponding service environment lists. Legacy bare entries still work, with a
+  deprecation warning. The local Vault password file now has owner-only permissions at creation.
+
 - **Releases name the exact current block** (#208): each block gets a fresh public eight-hex code.
   Copy `/ferry release INVENTORY CODE REASON`, or `ferry run --release INVENTORY --code CODE --reason TEXT`.
   Old comments and old codes cannot release a replacement block; existing authorization and recovery

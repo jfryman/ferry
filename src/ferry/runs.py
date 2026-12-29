@@ -9,7 +9,7 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
-from . import config, limits, sshkeys
+from . import config, limits, run_selectors, sshkeys
 from .run_identity import IdentityVerifier, IdentityError
 from .run_tags import validate_tags
 from .workspace import Workspace
@@ -278,8 +278,7 @@ class Runs:
             inv = cfg.inventory(data.get('inventory'))
         except KeyError:
             raise RunError(400, 'unknown inventory')
-        identities = {claims['sub'], *(g for g in claims.get('groups', []) if g)}
-        if not identities.intersection(cfg.apply_for(inv.name).run_allowed):
+        if not run_selectors.matches(cfg.apply_for(inv.name).run_allowed, claims):
             raise RunError(403, 'inventory not allowed')
         with self.mutex, svc.inventory_blocks.mutex:
             self.expire()
@@ -368,8 +367,7 @@ class Runs:
         if limit_hosts is not None and data.get('limit_inventory_path') != inv.path:
             raise RunError(409, 'checked limit inventory does not match trusted config')
         allowed = cfg.apply_for(inv.name).run_allowed
-        identities = {claims['sub'], *(g for g in claims.get('groups', []) if g)}
-        if not identities.intersection(allowed):
+        if not run_selectors.matches(allowed, claims):
             raise RunError(403, 'inventory not allowed')
         blocked = svc.inventory_blocks.refusal(inv.name) if data['mode'] == 'apply' else None
         if blocked:

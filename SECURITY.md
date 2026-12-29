@@ -31,8 +31,8 @@ Only the latest minor release gets security fixes. Upgrade to the latest release
 
 | Version | Supported |
 |---|---|
-| 0.4.x | yes |
-| < 0.4 | no |
+| [Latest released minor](https://github.com/jfryman/ferry/releases/latest) | yes |
+| Older minors | no |
 
 ### Known advisory: approvals in 0.1.x
 

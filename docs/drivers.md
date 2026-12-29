@@ -41,9 +41,14 @@ GitLab setup.
 |---|---|
 | ferry and `ansible-core` installed in the job image | See [Install](../README.md#install) |
 | GitLab API URL, project, merge request, commit, user | The standard CI variables: `CI_API_V4_URL`, `CI_PROJECT_ID`, `CI_MERGE_REQUEST_IID`, `CI_COMMIT_SHA`, `GITLAB_USER_LOGIN` |
-| An API token for comments, approvals, members and lock tags | `FERRY_GITLAB_TOKEN`. ferry trusts plan records only from this token's user, so give ferry its own account or project access token. Tag locks need a role that may create and delete tags (Maintainer). |
+| An API token for comments, approvals, members and lock tags | `FERRY_GITLAB_TOKEN`. ferry trusts plan records only from this token's user, so give ferry its own account or project access token. The token must be allowed to create and delete `ferry-lock-*` tags. See the tag permissions note below. |
 | SSH access to the hosts | Whatever your runner provides |
 | The default branch | `CI_DEFAULT_BRANCH`, or `FERRY_DEFAULT_BRANCH` to override |
+
+GitLab documents that Developers can delete unprotected tags. For a protected tag,
+[GitLab requires](https://docs.gitlab.com/user/project/protected_tags/#delete-a-protected-tag) a
+Maintainer or Owner who is also on the tag's **Allowed to create** list. Verify both tag creation
+and deletion for your token and rules; Ferry has not verified the minimum role on a live project.
 
 Flags override the environment (`--api-url`, `--project`, `--mr`, `--sha`, `--user`), so the same
 commands also work from a terminal.
@@ -57,7 +62,8 @@ commands also work from a terminal.
 | Unlock | Default branch, after a merge | `ferry unlock` |
 | Drift | Default branch, scheduled | `ferry drift` |
 
-A starting point for `.gitlab-ci.yml`. Adapt the image and the SSH setup to your environment:
+A starting point for `.gitlab-ci.yml`, not an end-to-end verified GitLab workflow. Adapt the
+image and SSH setup to your environment:
 
 ```yaml
 workflow:
@@ -110,10 +116,9 @@ Notes:
 - The plan comment tells the reader to run the manual `ferry:apply` job, so keep that job name.
 - With several inventories, pass `--inventory NAME` to each command.
 - `ferry unlock` releases the locks held by the merge requests that contained the merged commit.
-  Until that pipeline runs, a merged merge request still holds its tag. The engine treats a merged
-  holder as stale and takes the lock over, but
-  [issue #62](https://github.com/jfryman/ferry/issues/62) is an open report of a plan refused in
-  that window. If you hit it, wait for the default-branch pipeline.
+  If the tag remains, Ferry can take over only when it can establish that its holder is merged,
+  closed or no longer exists. An open holder or an indeterminate lookup refuses the operation
+  without releasing the lock.
 - `ferry drift --no-report` skips writing the textfiles on the hosts. `--out DIR` changes where
   `drift.json` and `drift.prom` go (default `ferry-drift`).
 - In the CI driver, a pending or running pipeline does not block the apply, because the apply job

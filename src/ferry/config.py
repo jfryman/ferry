@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 
 import yaml
 
+from . import run_selectors
 from .sshkeys import sensitive_globs
 
 
@@ -217,9 +218,7 @@ def _check_inventory_apply(inv: InventoryConfig) -> None:
     users = inv.apply.get("allowed_users", [])
     if not isinstance(users, list) or not all(isinstance(u, str) and u for u in users):
         raise ValueError(f"{where}: allowed_users must be a list of usernames")
-    allowed = inv.apply.get("run_allowed", [])
-    if not isinstance(allowed, list) or not all(isinstance(x, str) and x for x in allowed):
-        raise ValueError(f"{where}: run_allowed must be a list of subjects/groups")
+    run_selectors.validate(inv.apply.get("run_allowed", []), where)
     if not isinstance(inv.apply.get("auto_pass_unchanged", False), bool):
         raise ValueError(f"{where}: auto_pass_unchanged must be true or false")
     n = inv.apply.get("min_approvals", 0)
@@ -251,9 +250,7 @@ def load(path: str | Path) -> Config:
         raise ValueError("ferry.yaml: at least one inventory is required")
     for inv in cfg.inventories:
         _check_inventory_apply(inv)
-    if not isinstance(cfg.apply.run_allowed, list) or not all(
-            isinstance(x, str) and x for x in cfg.apply.run_allowed):
-        raise ValueError("ferry.yaml: apply.run_allowed must be a list of subjects/groups")
+    run_selectors.validate(cfg.apply.run_allowed, "ferry.yaml: apply")
     for key in ("auto_pass_unchanged", "auto_rebase", "keep_approval_on_same_diff"):
         if not isinstance(getattr(cfg.apply, key), bool):
             raise ValueError(f"ferry.yaml: apply.{key} must be true or false")

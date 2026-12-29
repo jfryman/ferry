@@ -532,7 +532,7 @@ export FERRY_DEFAULT_BRANCH=main
 export FERRY_LOCK_DB=/var/lib/ferry/state/locks.db
 export FERRY_RUN_OIDC_ISSUER=https://identity.example.com
 export FERRY_RUN_OIDC_AUDIENCE=ferry-operators
-export FERRY_RUN_ALLOWED_SUBJECTS=operator-example
+export FERRY_RUN_ALLOWED_SUBJECTS=sub:operator-example
 export FERRY_OPENBAO_ADDR=https://bao.example.com
 export FERRY_OPENBAO_JWT_FILE=/run/secrets/workload.jwt
 ferry serve
