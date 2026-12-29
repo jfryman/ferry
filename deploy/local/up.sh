@@ -99,7 +99,7 @@ say "Config repo with one PR, and its git remote"
 inventories:
   - {name: lab, path: inventories/lab}
 YAML
-  printf 'apply:\n  run_allowed: ["%s"]\n' "$(cat "$LAB/operators/demo.entity")" >> ferry.yaml
+  printf 'apply:\n  run_allowed: ["sub:%s"]\n' "$(cat "$LAB/operators/demo.entity")" >> ferry.yaml
   cat > inventories/lab/hosts.yml <<'YAML'
 all:
   hosts:
@@ -186,7 +186,7 @@ docker run -d --name ferry-lab-ferry --network "$NET" -p 18080:8080 -v "$LAB/git
   -e FERRY_WEBHOOK_SECRET_FILE=/secrets/webhook-secret \
   -e FERRY_COMMIT_STATUS=1 \
   -e FERRY_RUN_OIDC_ISSUER=http://ferry-lab-bao:8200/v1/identity/oidc \
-  -e FERRY_RUN_OIDC_AUDIENCE=ferry -e FERRY_RUN_ALLOWED_SUBJECTS="$(cat "$LAB/operators/demo.entity")" \
+  -e FERRY_RUN_OIDC_AUDIENCE=ferry -e FERRY_RUN_ALLOWED_SUBJECTS="sub:$(cat "$LAB/operators/demo.entity")" \
   -e FERRY_RUN_LEASE_SECONDS=8 \
   -e GITHUB_API_URL=http://ferry-lab-github:8080 -e FERRY_GITHUB_GIT_URL=file:///remote \
   -e FERRY_SSH_USER=root -e ANSIBLE_HOST_KEY_CHECKING=False \

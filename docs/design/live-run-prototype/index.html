@@ -643,7 +643,7 @@ if (innerWidth < 700) $("proto").open = false;
 if (q.has("bare")) document.body.classList.add("bare");
 if (q.has("paused")) { playing = false; $("p-play").textContent = "Play"; }
 setSpeed(+(q.get("speed") || 10));
-const first = FX.scenarios[q.get("s")] ? q.get("s") : "apply";
+const first = Object.hasOwn(FX.scenarios, q.get("s")) ? q.get("s") : "apply";
 sel.value = first;
 const at = q.get("t");
 load(first, at === "mid" ? midOf(first) : at === "end" ? endOf(first).t + 1 : at === "after" ? 1e9 : +at || 0);

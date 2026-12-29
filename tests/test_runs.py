@@ -103,11 +103,11 @@ def api(request, repo, tmp_path, monkeypatch, signer):
   - name: homelab
     path: inventories/homelab
     apply:
-      run_allowed: [operator-example, operators-example]
+      run_allowed: [sub:operator-example, group:operators-example]
   - name: restricted
     path: inventories/restricted
     apply:
-      run_allowed: [restricted-operator-example]
+      run_allowed: [sub:restricted-operator-example]
 ''')
     world.main = Mock(return_value=(trusted, world.sha))
     monkeypatch.setattr(Workspace, 'main', world.main)
@@ -180,7 +180,8 @@ def test_unauthorized_subject_never_mints(api):
 
 @pytest.mark.parametrize('mode', ['check', 'apply'])
 def test_per_inventory_rule_never_mints(api, mode):
-    assert api.request(data={**api.payload, 'inventory': 'restricted', 'mode': mode}) == (
+    token = api.token({'sub': SUBJECT, 'groups': ['restricted-operator-example']})
+    assert api.request(data={**api.payload, 'inventory': 'restricted', 'mode': mode}, token=token) == (
         403, {'error': 'inventory not allowed'})
     assert_not_minted(api)
     api.main.assert_called_once_with('main')

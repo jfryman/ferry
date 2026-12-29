@@ -34,6 +34,7 @@ import urllib.parse
 from pathlib import Path
 
 from . import config as config_mod
+from . import run_selectors
 from .engine import Engine
 from .locks import GitLabTagLocks, SQLiteLocks
 from .state import SQLiteState
@@ -46,6 +47,14 @@ from .vcs.gitlab import GitLabBackend, GitLabClient
 def _env(name: str, default: str | None = None) -> str | None:
     v = os.environ.get(name)
     return v if v else default
+
+
+def _run_allowed_env(suffix, kind):
+    name = f"FERRY_RUN_ALLOWED_{suffix}"
+    try:
+        return run_selectors.env_entries(_env(name) or "", name, kind)
+    except ValueError as exc:
+        sys.exit(f"ferry serve: {exc}")
 
 
 def _vcs_kind(args) -> str:
@@ -383,8 +392,8 @@ def _build_service(vcs: str | None = None):
         sys.exit(f"ferry serve: missing {', '.join(missing)}")
     common = dict(run_name_claim=_env("FERRY_RUN_NAME_CLAIM", "name"), run_oidc_issuer=_env("FERRY_RUN_OIDC_ISSUER"),
                   run_oidc_audience=_env("FERRY_RUN_OIDC_AUDIENCE"),
-                  run_allowed_subjects=tuple(x.strip() for x in (_env("FERRY_RUN_ALLOWED_SUBJECTS") or "").split(",") if x.strip()),
-                  run_allowed_groups=tuple(x.strip() for x in (_env("FERRY_RUN_ALLOWED_GROUPS") or "").split(",") if x.strip()),
+                  run_allowed_subjects=_run_allowed_env("SUBJECTS", "sub"),
+                  run_allowed_groups=_run_allowed_env("GROUPS", "group"),
                   run_lease_seconds=float(_env("FERRY_RUN_LEASE_SECONDS", "300")),
                   run_cert_ttl=_env("FERRY_RUN_CERT_TTL", "15m"),
                   run_ssh_role=_env("FERRY_RUN_SSH_ROLE"), run_ssh_principal=_env("FERRY_RUN_SSH_PRINCIPAL"), ssh_user=_env("FERRY_SSH_USER"), drift_interval_hours=float(_env("FERRY_DRIFT_INTERVAL_HOURS", "0")),
@@ -460,8 +469,8 @@ def _build_run_only_service(vcs=None):
              "FERRY_DEFAULT_BRANCH", "FERRY_RUN_OIDC_ISSUER", "FERRY_RUN_OIDC_AUDIENCE",
              "FERRY_OPENBAO_ADDR", "FERRY_OPENBAO_JWT_FILE")
     missing = [name for name in names if not _env(name)]
-    subjects = tuple(x.strip() for x in (_env("FERRY_RUN_ALLOWED_SUBJECTS") or "").split(",") if x.strip())
-    groups = tuple(x.strip() for x in (_env("FERRY_RUN_ALLOWED_GROUPS") or "").split(",") if x.strip())
+    subjects = _run_allowed_env("SUBJECTS", "sub")
+    groups = _run_allowed_env("GROUPS", "group")
     if not subjects and not groups:
         missing.append("FERRY_RUN_ALLOWED_SUBJECTS or FERRY_RUN_ALLOWED_GROUPS")
     if missing:

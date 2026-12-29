@@ -248,8 +248,8 @@ semantics apply, and a writer can skip guard tasks. See [task selection](concept
 - **`ferry run` certificates are not scoped to the locked inventory**, and cannot be revoked. See
   [`ferry run` limits](run.md#limits-you-should-know) and
   [#53](https://github.com/jfryman/ferry/issues/53).
-- **`run_allowed` mixes subjects and group names** in one list
-  ([#56](https://github.com/jfryman/ferry/issues/56)).
+- **Legacy bare inventory `run_allowed` entries still match both subjects and groups.**
+  Use `sub:` and `group:` selectors to keep the namespaces separate.
 - **GitHub checks are matched by name.** See [Backends](backends.md#branch-protection-and-rulesets).
 - **The unauthenticated endpoints rely on network placement.** Keep `/healthz`, `/metrics` and
   `/jobs` off public routes.
