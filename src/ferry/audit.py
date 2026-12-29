@@ -297,6 +297,53 @@ class AuditStore:
                 self._db.execute(
                     f"CREATE TRIGGER IF NOT EXISTS live_events_no_{op.lower()} BEFORE {op} ON live_events "
                     f"BEGIN SELECT RAISE(ABORT, 'live event logs are append-only'); END")
+            # #198: a job's own page, one JSON document per job. Bookkeeping like live_runs. `job` is the
+            # job's number in the state file, which starts again when that file is lost.
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS live_jobs (id TEXT PRIMARY KEY, job INTEGER, opened REAL NOT NULL,"
+                " ended REAL, state TEXT NOT NULL)")
+            self._db.execute("CREATE INDEX IF NOT EXISTS live_jobs_job ON live_jobs (job, opened)")
+            self._db.execute("CREATE INDEX IF NOT EXISTS live_jobs_ended ON live_jobs (ended)")
+
+    # ---- a job's own page (#198) ----
+
+    def live_job_begin(self, pid: str, state: dict) -> None:
+        if not RUN_ID_RE.match(pid or ""):
+            raise ValueError(f"bad page id {pid!r}")
+        with self._lock:
+            self._db.execute("INSERT INTO live_jobs (id, job, opened, state) VALUES (?,?,?,?)",
+                             (pid, state.get("job"), state["opened"], json.dumps(state, sort_keys=True)))
+
+    def live_job_save(self, pid: str, state: dict) -> None:
+        with self._lock:
+            self._db.execute("UPDATE live_jobs SET job = ?, ended = ?, state = ? WHERE id = ?",
+                             (state.get("job"), state.get("ended"), json.dumps(state, sort_keys=True), pid))
+
+    def live_job_get(self, pid: str) -> dict | None:
+        if not RUN_ID_RE.match(pid or ""):
+            return None
+        with self._lock:
+            row = self._db.execute("SELECT state FROM live_jobs WHERE id = ?", (pid,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def live_jobs_of(self, job: int) -> list[tuple[str, dict]]:
+        """(id, state) of the pages of jobs with this number, newest first: more than one if the state file was
+        lost, and the numbers started again."""
+        with self._lock:
+            rows = self._db.execute("SELECT id, state FROM live_jobs WHERE job = ? ORDER BY opened DESC, rowid DESC",
+                                    (job,)).fetchall()
+        return [(pid, json.loads(state)) for pid, state in rows]
+
+    def live_jobs_unended(self) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute("SELECT id, state FROM live_jobs WHERE ended IS NULL ORDER BY opened").fetchall()
+        return [{"id": pid, "state": json.loads(state)} for pid, state in rows]
+
+    def verdict(self, rid: str) -> str | None:
+        """A stored record's verdict, or None without a record."""
+        with self._lock:
+            row = self._db.execute("SELECT verdict FROM audit_runs WHERE id = ?", (rid,)).fetchone()
+        return None if row is None else row[0] or ""
 
     # ---- live runs (#156) ----
 
@@ -473,6 +520,9 @@ class AuditSink:
 
     def url(self, run_id: str) -> str:
         return f"{self.base_url}/runs/{run_id}"
+
+    def job_url(self, page_id: str) -> str:
+        return f"{self.base_url}/runs/job/{page_id}"
 
 
 # ---- access -------------------------------------------------------------------------------------

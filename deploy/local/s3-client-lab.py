@@ -32,8 +32,8 @@ def run_mutations():
     """Patch only the child interpreter's module; the worktree stays untouched."""
     mutations = {
         "400 retry loses save": (
-            '        observed, read_failed = None, False\n        try:\n            observed = self._get(save.key)\n        except StoreError:\n            read_failed = True\n        if read_failed:\n            raise Undecided(save, status=status, code=code)',
-            '        if resuming and status == 400:\n            raise StoreError("S3 write refused")\n        observed, read_failed = None, False\n        try:\n            observed = self._get(save.key)\n        except StoreError:\n            read_failed = True\n        if read_failed:\n            raise Undecided(save, status=status, code=code)'),
+            '        if read_failed:\n            raise Undecided(save, status=status, code=code)',
+            '        if resuming and status == 400:\n            raise StoreError("S3 write refused")\n        if read_failed:\n            raise Undecided(save, status=status, code=code)'),
         "408 first send refused": (
             '            if status in (200, 201) and response.get("etag"):',
             '            if status == 408:\n                raise WriteRefused(save, status, code)\n            if status in (200, 201) and response.get("etag"):'),
@@ -44,8 +44,8 @@ def run_mutations():
             'headers = {condition: value, "x-amz-meta-ferry-save-id": save.save_id}',
             'headers = {"x-amz-meta-ferry-save-id": save.save_id} if condition == "if-match" else {condition: value, "x-amz-meta-ferry-save-id": save.save_id}'),
         "412 final without readback": (
-            '        observed, read_failed = None, False\n        try:\n            observed = self._get(save.key)\n        except StoreError:\n            read_failed = True\n        if read_failed:\n            raise Undecided(save, status=status, code=code)\n        if observed and observed[1] == save.save_id:\n            return Written(observed[0].etag)\n        unchanged =',
-            '        if status == 412:\n            return LOST\n        observed, read_failed = None, False\n        try:\n            observed = self._get(save.key)\n        except StoreError:\n            read_failed = True\n        if read_failed:\n            raise Undecided(save, status=status, code=code)\n        if observed and observed[1] == save.save_id:\n            return Written(observed[0].etag)\n        unchanged ='),
+            '        if read_failed:\n            raise Undecided(save, status=status, code=code)\n        if observed and observed[1] == save.save_id:',
+            '        if status == 412:\n            return LOST\n        if read_failed:\n            raise Undecided(save, status=status, code=code)\n        if observed and observed[1] == save.save_id:'),
         "writer instead of save id": (
             'Save(key, body, condition, uuid.uuid4().hex)', 'Save(key, body, condition, "writer")'),
         "skip wrong-etag probe": (

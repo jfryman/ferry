@@ -73,7 +73,8 @@ class SaveThread:
         self.thread.join(5)
         assert not self.thread.is_alive()
         if self.error is not None:
-            assert isinstance(self.error, (module.Away, module.Fenced, module.InvalidState, SimulatedCrash))
+            assert isinstance(self.error, (module.Away, module.Fenced, module.InvalidState,
+                                           module.UnsafeStateBucket, SimulatedCrash))
 
 
 def checkpoint(phase):
@@ -185,7 +186,7 @@ def scheduled(seed, steps=50, copies=3, order=None):
                     store.form = not store.form
                 elif action == 13 and rng.randrange(10) == 0:
                     store.versioned = True
-            except (module.Away, module.Fenced):
+            except (module.Away, module.Fenced, module.UnsafeStateBucket):
                 pass
             harvest()
             starters = [node.owner for i, node in enumerate(nodes)

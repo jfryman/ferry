@@ -531,7 +531,10 @@ def test_the_running_comment_links_the_live_page_which_seals_into_the_record(wor
     assert res["ok"], res
     rid = during["rid"]
     url = f"https://ferry.example/audit/runs/{rid}"
-    assert any("Live: " in b and url in b and "running" in b for b in during["ack"]), during["ack"]
+    [page] = world.svc.live.jobs  # the comment links the job's page (#198), which leads to the run now
+    link = f"Live: https://ferry.example/audit/runs/job/{page} "
+    assert any(link in b and "`homelab` runs since" in b and "running" in b for b in during["ack"]), during["ack"]
+    assert world.svc.live.job(page).target() == rid
     assert "data-live=1" in during["page"]
     store = world.svc.audit.store
     stored = store.get(rid)  # the record took the live page's id
@@ -568,8 +571,9 @@ def test_a_run_that_ends_without_a_record_says_so(world, store=None):
 
 
 def test_every_inventory_of_a_job_gets_its_live_link(repo, tmp_path):
-    """A plan over two inventories: the first run's link goes in the ack (which its result replaces); the
-    second run posts its own running comment with its link, and its result replaces that one."""
+    """A plan over two inventories: the ack links the job's page (#198) and names the first run; its result
+    replaces it. The second run posts its own running comment with the same link, and its result replaces
+    that one."""
     from test_service import clean_run, two_inventory_world
     w = two_inventory_world(repo, tmp_path, runs=(clean_run(), clean_run()))
     store = audit.AuditStore(tmp_path / "a2.db", key=b"k")
@@ -587,12 +591,14 @@ def test_every_inventory_of_a_job_gets_its_live_link(repo, tmp_path):
     [res] = w.drain()
     assert res["ok"], res
     first, second = seen
-    assert any("Live: `homelab` https://ferry.example/audit/runs/" in b for b in first)
-    assert any("Live: `prod` https://ferry.example/audit/runs/" in b and "running" in b for b in second)
+    [page] = w.svc.live.jobs
+    link = f"Live: https://ferry.example/audit/runs/job/{page} "
+    assert any("`homelab` runs since" in b and link in b for b in first)
+    assert any("`prod` runs since" in b and link in b and "running" in b for b in second)
     results = [c["body"] for c in w.comments]
     assert len(results) == 2 and all("ferry plan: `" in b for b in results)  # both comments became results
     assert "`homelab`" in results[0] and "`prod`" in results[1]
-    for body in results:  # each result links its own record, the URL its running comment showed
+    for body in results:  # each result links its own record
         rid = body.split("/audit/runs/")[1][:26]
         assert store.get(rid) is not None
 

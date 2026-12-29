@@ -16,6 +16,7 @@ class Stub:
     audit = live = runs = None
     _left, _left_unread = (), False
     _unread = _unclosed = ()
+    _pages_left = False
     jobs = queue.Queue(1)
     worker = Service.worker
     stopping, _enqueue_mutex = threading.Event(), threading.Lock()

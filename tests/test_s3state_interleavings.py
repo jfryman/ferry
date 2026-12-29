@@ -213,7 +213,7 @@ def test_garage_conditions_ignored_are_refused(operation):
     store = FakeS3()
     store.ignore_conditions = True
     owner = S3State(store, clock=Clock())
-    with pytest.raises(module.Away, match="unsupported conditions"):
+    with pytest.raises(module.Away, match="conditional-write"):
         getattr(owner, operation)(database())
     assert not store.objects
     assert not owner.may_start()
