@@ -43,6 +43,7 @@ class RunRequest:
     extra_env: dict[str, str] = field(default_factory=dict)
     tags: str | None = None
     skip_tags: str | None = None
+    list_hosts: bool = False
 
 
 class EventTail:
@@ -195,6 +196,8 @@ class AnsibleRunner:
         for flag, value in (("--tags", req.tags), ("--skip-tags", req.skip_tags)):
             if value is not None:
                 cmd += [flag, value]
+        if req.list_hosts:
+            cmd += ["--list-hosts"]
         if req.check:
             cmd.append("--check")
         if req.diff:

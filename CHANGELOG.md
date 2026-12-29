@@ -37,6 +37,7 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **Drift aborts show which hosts were not reached** without refreshing their drift timestamps (#190).
 - **Local preparation failures do not quarantine an inventory** (#208): temporary-directory,
   callback-file and job-environment OS errors carry explicit pre-dispatch proof before `Popen`.
 

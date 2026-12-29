@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import tempfile
 import time
 from contextlib import nullcontext
@@ -837,12 +838,28 @@ class Engine:
                 continue  # can't (or mustn't) write there; its textfile goes stale -> alert
             metrics[name] = drift_textfile(inv.name, sha, now, h.changed, h.failed)
             report_hosts.append(name)
+        # Ansible can abort before it starts a later play (e.g. an entire serial batch failed).
+        # The recap then contains only the hosts reached, not all of the playbook targets.
+        missing = set()
+        coverage = "complete"
+        if run.rc:
+            listed = tracing.run(self.runner, RunRequest(self.cfg.playbook, inv.path, check=False,
+                                                         diff=False, list_hosts=True), redact=self.red.text)
+            expected = drift_listed_hosts(listed)
+            if expected is None:
+                coverage = "unknown"
+            else:
+                missing = expected - run.hosts.keys()
+                if missing:
+                    coverage = "partial"
+                for name in sorted(missing):
+                    summary[name] = {"state": "not_reached", "changed": None, "failed": None, "blocked": None}
         out = Path(out_dir) if out_dir else None
         if out is not None:
             out.mkdir(parents=True, exist_ok=True)
             (out / "drift.json").write_text(json.dumps({"sha": sha, "inventory": inv.name, "at": now,
-                                                        "hosts": summary}, indent=2, sort_keys=True))
-            (out / "drift.prom").write_text(drift_combined(inv.name, sha, now, run))
+                                                        "hosts": summary, "coverage": coverage}, indent=2, sort_keys=True))
+            (out / "drift.prom").write_text(drift_combined(inv.name, sha, now, run, missing))
         report_rc = None
         if write_report and report_hosts:
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
@@ -864,8 +881,9 @@ class Engine:
             finally:
                 Path(vars_file).unlink(missing_ok=True)
         drifted = [n for n, s in summary.items() if s["changed"]]
-        ok = run.rc in (0, 2) and not any(s["state"] in ("failed", "unreachable") for s in summary.values())
-        return Outcome(ok, "drift", run=run, extra={"drifted": drifted, "hosts": summary, "report_rc": report_rc})
+        ok = coverage == "complete" and run.rc in (0, 2) and not any(
+            s["state"] in ("failed", "unreachable") for s in summary.values())
+        return Outcome(ok, "drift", run=run, extra={"drifted": drifted, "hosts": summary, "coverage": coverage, "report_rc": report_rc})
 
 
 def matched_no_hosts(plan: dict) -> bool:
@@ -924,7 +942,30 @@ def drift_textfile(inventory: str, sha: str, now: float, changed: int, failed: i
     ])
 
 
-def drift_combined(inventory: str, sha: str, now: float, run: RunResult) -> str:
+def drift_listed_hosts(run: RunResult) -> set[str] | None:
+    """Parse Ansible --list-hosts, checking each promised count before trusting coverage."""
+    if run.rc:
+        return None
+    hosts = set()
+    sections = 0
+    remaining = 0
+    for line in run.log.splitlines():
+        header = re.fullmatch(r"\s*hosts \((\d+)\):\s*", line)
+        if header:
+            if remaining:
+                return None
+            sections += 1
+            remaining = int(header[1])
+        elif remaining:
+            name = line.strip()
+            if not name or any(c.isspace() for c in name):
+                return None
+            hosts.add(name)
+            remaining -= 1
+    return hosts if sections and not remaining else None
+
+
+def drift_combined(inventory: str, sha: str, now: float, run: RunResult, missing: set[str] | frozenset[str] = frozenset()) -> str:
     """All hosts in one file (CI artifact / Pushgateway-style consumers); labelled by host."""
     lines = [
         "# TYPE ansible_drift_host_state gauge",
@@ -932,5 +973,7 @@ def drift_combined(inventory: str, sha: str, now: float, run: RunResult) -> str:
     for name, h in sorted(run.hosts.items()):
         lines.append(f'ansible_drift_host_state{{inventory="{inventory}",host="{name}",state="{h.state}"}} 1')
         lines.append(f'ansible_drift_changed_tasks{{inventory="{inventory}",host="{name}"}} {h.changed}')
+    for name in sorted(missing):
+        lines.append(f'ansible_drift_host_state{{inventory="{inventory}",host="{name}",state="not_reached"}} 1')
     lines.append(f'ansible_drift_run_timestamp_seconds{{inventory="{inventory}",commit="{sha[:12]}"}} {now:.0f}')
     return "\n".join(lines) + "\n"

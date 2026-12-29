@@ -22,5 +22,9 @@
 - **Unexpected**: failed/unreachable/blocked; outside the expected classes; not from this change (drift, side effects); divergent (differs from the class majority); gap (missing on class peers). Ranked in that order.
 - **Cohort**: hosts of one class with identical plans (same changes, same variants, same state).
 
+After a failed drift run, Ferry lists the playbook's intended hosts without
+running tasks. Hosts absent from the result are marked `not_reached`, without
+a new per-host drift timestamp. If listing fails, coverage is `unknown`.
+
 Block code – public random eight-hex identifier for one current inventory block; required for human release, never authorization.
 Completion evidence – Ansible ending and final callback stats (or an untouched pre-task file), independent of playbook success or host quietness.
