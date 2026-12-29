@@ -16,6 +16,28 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   Releases are retried into the run's audit follow-ups, and retired safety evidence is bounded.
   Upgrade the service and executor
   together. See [the recovery runbook](docs/operations.md#inventory-blocked-after-a-cut-off-apply).
+### Added
+
+- **One link per plan and apply, from the first comment on** (#198): with audit pages on, the "queued"
+  comment already links a page that says how many jobs are ahead, then what ferry prepares, then shows
+  the run, and then how the job ended: the run's record, or what that doesn't say. It moves on by itself,
+  under one address. Several inventories get an overview that leads to each. A job that is refused, fails, has nothing to plan or is cut off by a restart ends there with
+  the reason its comment gives. The page is `<FERRY_AUDIT_URL>/runs/job/<id>`, behind the same login as
+  the records; a proxy that lets `/runs/` through needs no change. After a restart it says what the comment
+  says. While the change can't be read or told yet, the page says that its comment may be out of date.
+- **Commit statuses link that page** (#198), and the record of their inventory once there is one, on GitHub
+  and GitLab. Before, they had no link. An apply that couldn't be saved completely has a red status and a
+  green record: its status links the job's page, which says why.
+
+### Changed
+
+- **The "running" comment links the job instead of the run** (#198), and says since when each inventory runs.
+  Links to `/runs/<id>` in older comments keep working. If you read comments with a script, the
+  result comment's `🔒 Audit:` link is as before.
+- **An open page survives a restart behind a proxy** (#198): when the stream ends with an HTTP error, the page
+  asks again after 5 to 60 seconds. Before, it stopped until you reloaded it.
+- **Without audit storage, ferry says so once at startup** (#198), with `FERRY_AUDIT_DB` and
+  `FERRY_AUDIT_URL`, which turn on the pages and the live view. Comments and statuses are as before then.
 
 ### Fixed
 

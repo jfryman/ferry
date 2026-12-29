@@ -258,7 +258,9 @@ semantics apply, and a writer can skip guard tasks. See [task selection](concept
 - **Audit pages trust a proxy header.** Anyone who can reach the audit listener without the proxy
   can set it. Use `FERRY_AUDIT_PORT` and let only the proxy reach that port. Someone with write
   access to the audit file can drop its triggers; the hash, the seal and the signed comment marker
-  make a change visible, they don't prevent it. See [audit pages](audit.md).
+  make a change visible, they don't prevent it. See [audit pages](audit.md). A job's page
+  (`/runs/job/<id>`) is behind the same check. It shows the reason that the change's comment gives, through
+  the same redaction, and of other jobs only their number.
 
 ## Repository-managed host trust
 
