@@ -49,3 +49,6 @@ still possible while blocked; older plans remain invalidated by the cut-off appl
 
 Ansible ending does not prove remote tasks are quiet. Lost connections, task `timeout:` and
 unawaited `async` remain an open quarantine-scope decision; see the runbook's known limits.
+
+Every release has a distinct `release_id` and audit event key. Reblocking the same run never
+overwrites a pending or archived explanation of an earlier release; both follow-ups are retried.

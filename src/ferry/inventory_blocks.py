@@ -102,7 +102,7 @@ class InventoryBlocks:
         if not audit_id and getattr(self.svc, "audit", None) is not None:
             from .audit import new_run_id
             audit_id = new_run_id(self.svc.clock())
-        entry = {**row, "who": who, "at": self.svc.clock(), "reason": reason,
+        entry = {**row, "release_id": uuid.uuid4().hex, "who": who, "at": self.svc.clock(), "reason": reason,
                  "verified": verified, "audit_id": audit_id}
         self.svc.state.block_release(row, entry)
         log.warning("inventory block released: inventory=%s run=%s who=%s verified=%s reason=%s",
@@ -133,8 +133,8 @@ class InventoryBlocks:
                             from .audit import new_run_id
                             audit_id = new_run_id(self.svc.clock())
                             row = {**row, "audit_id": audit_id}
-                            self.svc.state.safety_put("release", row["run_id"], row)
-                        event_id = "inventory-release:" + row["run_id"]
+                            self.svc.state.safety_put("release", row.get("release_id", row["run_id"]), row)
+                        event_id = "inventory-release:" + row.get("release_id", row["run_id"])
                         if not self._followup_saved(audit, row):
                             verified = row.get("verified", False)
                             audit.store.add_followup(audit_id, dict(event_id=event_id, at=row["at"],
@@ -142,7 +142,7 @@ class InventoryBlocks:
                                 verified=verified, cutoff_run=row["run_id"], code=row.get("code"), hosts=[], note=(
                                 f"Inventory {row['inventory']}, cut-off run {row['run_id']}. Released by {row['who']}; "
                                 f"{'verified' if verified else 'unverified'}; reason: {row.get('reason', '')}")))
-                        self.svc.state.safety_put("release", row["run_id"], {**row, "audit_saved": True})
+                        self.svc.state.safety_put("release", row.get("release_id", row["run_id"]), {**row, "audit_saved": True})
                     except Exception:
                         log.warning("release follow-up for %s not stored; retrying", row["run_id"], exc_info=True)
                 archived = sorted((r for r in self.svc.state.block_audit() if r.get("audit_saved")),
@@ -151,10 +151,10 @@ class InventoryBlocks:
                     # The immutable audit store has the explanation; retain the newest 200 locally.
                     try:
                         if self._followup_saved(audit, row):
-                            self.svc.state.safety_drop("release", row["run_id"])
+                            self.svc.state.safety_drop("release", row.get("release_id", row["run_id"]))
                         else:
                             # A restored/replaced audit store may not have this old acknowledgement.
-                            self.svc.state.safety_put("release", row["run_id"], {**row, "audit_saved": False})
+                            self.svc.state.safety_put("release", row.get("release_id", row["run_id"]), {**row, "audit_saved": False})
                     except Exception:
                         log.warning("release %s retained: audit archive could not be checked", row["run_id"], exc_info=True)
             if closed:
@@ -163,7 +163,7 @@ class InventoryBlocks:
     @staticmethod
     def _followup_saved(audit, row):
         return any(f.get("intact") is True
-                   and f.get("event_id") == "inventory-release:" + row["run_id"]
+                   and f.get("event_id") == "inventory-release:" + row.get("release_id", row["run_id"])
                    and all(f.get(k) == row.get(k, False if k == "verified" else None)
                            for k in ("who", "at", "reason", "verified"))
                    for f in audit.store.followups(row["audit_id"]))

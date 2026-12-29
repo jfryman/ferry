@@ -57,6 +57,9 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **Releasing the same run twice keeps both explanations** (#208): a repeated block can be released
+  again, and each release has its own retryable audit record, including during an audit-store outage.
+
 - **A reporting outage no longer quarantines a finished apply** (#208): ferry saves Ansible's
   ending before posting its result and retires running evidence only after that save succeeds.
 
