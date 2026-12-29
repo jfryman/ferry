@@ -247,6 +247,7 @@ class Engine:
         from . import __version__
         from . import audit as audit_mod
         rid = meta.pop("_audit_id", None) or (live.id if live is not None else audit_mod.new_run_id(self.clock()))
+        execution_job = meta.pop("_execution_job", meta.get("job"))
         heading = f"ferry {action}: {inventory} @ {sha[:8]}"
         kind = "plan" if action.endswith("plan") else "apply"  # "catch-up plan" reads as a plan (#154)
         try:
@@ -265,7 +266,7 @@ class Engine:
                     change_url=getattr(cr, "web_url", "") if cr is not None else "",
                     catchup_of=meta.get("catchup_of"))
                 record["execution"] = {key: meta.get(key) for key in ("run_id", "job", "inventory", "sha")}
-                record["execution"].update(inventory=inventory, sha=sha)
+                record["execution"].update(inventory=inventory, sha=sha, job=execution_job)
                 record["deferred"] = run.deferred
                 receipt = self.audit.put(record)
                 rid, digest = receipt
@@ -743,7 +744,9 @@ class Engine:
                 "ended": run.ended_by_itself}
         if execution.get("run_id"):
             meta["run_id"] = execution["run_id"]
-            meta["job"] = execution.get("job")
+            if self.audit is not None:
+                # Audit is built before _stamp; do not change legacy marker semantics.
+                meta["_execution_job"] = execution.get("job")
         if execution.get("audit_id"):
             meta["_audit_id"] = execution["audit_id"]
         for key in ("tags", "skip_tags"):

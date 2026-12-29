@@ -300,3 +300,34 @@ def test_webhook_answer_follows_delivery_save(repo, tmp_path, kind):
         assert observed == [200 if kind == "github" else 202]
     finally:
         current.release()
+
+
+@pytest.mark.parametrize("kind", ["github", "gitlab"])
+def test_apply_audit_job_identity_does_not_leak_internal_marker_fields(repo, tmp_path, kind):
+    from ferry import render
+    world = (World if kind == "github" else GitLabWorld)(repo, tmp_path / "world",
+                                                       runs=(clean_run(), clean_run()))
+    current = configure(world, AuditS3())
+    def command(text):
+        if kind == "github":
+            return world.deliver("issue_comment", world.comment_event(text))
+        return world.deliver("Note Hook", world.note_event(text))
+    try:
+        assert command("/ferry plan")[0] == 202
+        assert world.drain()[0]["ok"]
+        if kind == "github":
+            world.reviews.append({"user": {"login": "james"}, "state": "APPROVED", "commit_id": world.sha})
+        else:
+            world.approved_by.append({"user": {"username": "alice"}, "approved_at": "2026-11-20T12:05:00Z"})
+        assert command("/ferry apply")[0] == 202
+        assert world.drain()[0]["ok"]
+        [entry] = [row for row in current.audit_store.list() if row["action"] == "apply"]
+        record = current.audit_store.get(entry["id"]).record()
+        notes = world.comments if kind == "github" else world.notes
+        markers = [render.trusted_marker(note["body"], world.svc.marker_key()) for note in notes]
+        [marker] = [value for kind, value in filter(None, markers) if kind == "apply"]
+        assert record["execution"]["job"] == marker["job"]
+        assert isinstance(marker["job"], int) and marker["job"] > 0
+        assert not any(key.startswith("_") for key in marker)
+    finally:
+        current.release()
