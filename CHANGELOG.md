@@ -4,6 +4,18 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Security
+
+- **S3 state requires a never-versioned bucket** (#210):
+  state ownership requires `s3:GetBucketVersioning`; enabled and suspended
+  versioning, including object lock, are refused. Live checks permanently close
+  this process's new-work gates on a non-off answer; running work is preserved
+  as far as the store accepts it. Recovery requires stopping all copies and
+  copying state to a new never-versioned bucket. Keep bucket administration separate from ferry's credentials: changes
+  may take about 60 seconds to detect, and failed reads retain the last answer.
+  Separate audit buckets may still retain versions. Conditional-write probes now
+  race eight writers as well as checking sequential conditions.
+
 ### Added
 
 - **One link per plan and apply, from the first comment on** (#198): with audit pages on, the "queued"

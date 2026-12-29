@@ -23,11 +23,13 @@ also raise AccessDenied regardless of status. Other refused PUTs carry their sav
 in WriteRefused, or Undecided on retry. Reads do not retry a 4xx.
 """
 from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import hmac
 import http.client
 import ssl
+import threading
 import time
 from urllib.parse import quote, urlsplit
 from typing import Optional
@@ -55,6 +57,15 @@ def error_code(body):
 class _CredentialsError(StoreError):
     """Credentials could not be obtained; no request was sent."""
 
+class Unreachable(StoreError):
+    """No usable response from the endpoint after bounded retries."""
+
+class BucketMissing(StoreError):
+    """The endpoint reports NoSuchBucket, not an absent object."""
+
+class ConditionsNotEnforced(StoreError):
+    """The endpoint failed an explicit conditional-write proof."""
+
 class _SigningError(StoreError):
     """Signing failed before any request was sent."""
 
@@ -66,9 +77,9 @@ class WriteRefused(StoreError):
         self.save = save
 
 class AccessDenied(WriteRefused):
-    """Write authentication failed; retain save for retry with new credentials."""
+    """Read/write authentication failed; reconciliation retains the same save."""
 
-    def __init__(self, save, status=None, code=None):
+    def __init__(self, save=None, status=None, code=None):
         StoreError.__init__(self, "S3 access denied", status, code)
         self.save = save
 
@@ -202,7 +213,7 @@ class S3Store:
         finally:
             if connection is not None:
                 connection.close()
-        raise StoreError("S3 request failed")
+        raise Unreachable("S3 endpoint unreachable")
 
     def _read(self, key, query=None):
         # Only reads are safe to repeat silently. A 4xx is always final.
@@ -218,7 +229,7 @@ class S3Store:
                 pass
             if attempt < 2:
                 time.sleep(0.05)
-        raise StoreError("S3 read retries exhausted", response[0] if response else None,
+        raise Unreachable("S3 read retries exhausted", response[0] if response else None,
                          error_code(response[2]) if response else None)
 
     def _get(self, key):
@@ -226,7 +237,9 @@ class S3Store:
         headers = {k.lower(): v for k, v in headers.items()}
         code = error_code(body) if status >= 300 else None
         if code == "NoSuchBucket":
-            raise StoreError("S3 bucket missing", status, code)
+            raise BucketMissing("S3 bucket missing", status, code)
+        if status in (401, 403) or code == "AccessDenied":
+            raise AccessDenied(status=status, code=code)
         if status == 404 and code in (None, "NoSuchKey", "NotFound"):
             return None
         if status != 200 or not headers.get("etag"):
@@ -236,6 +249,31 @@ class S3Store:
     def get(self, key):
         result = self._get(key)
         return result[0] if result else None
+
+    def versioning(self):
+        """Read bucket versioning; unreadable replies never imply it is off."""
+        status, _, body = self._read("", query={"versioning": ""})
+        code = error_code(body) if status >= 300 else None
+        if code == "NoSuchBucket":
+            raise BucketMissing("S3 bucket missing", status, code)
+        if status in (401, 403) or code == "AccessDenied":
+            raise AccessDenied(status=status, code=code)
+        if status != 200:
+            raise StoreError("S3 GetBucketVersioning failed", status, code)
+        try:
+            root = ET.fromstring(body)
+            for element in root.iter():
+                element.tag = element.tag.rsplit("}", 1)[-1]
+            if root.tag != "VersioningConfiguration":
+                raise ValueError
+            statuses = root.findall("Status")
+            if not statuses:
+                return "off"
+            if len(statuses) == 1 and statuses[0].text in ("Enabled", "Suspended"):
+                return statuses[0].text.lower()
+        except (ET.ParseError, ValueError):
+            pass
+        raise StoreError("S3 GetBucketVersioning response invalid", status)
 
     def add(self, key, body):
         """Send If-None-Match without a probe, for immutable audit records.
@@ -264,6 +302,10 @@ class S3Store:
         observed, read_failed = None, False
         try:
             observed = self._get(save.key)
+        except AccessDenied as error:
+            raise AccessDenied(save, error.status, error.code) from None
+        except BucketMissing as error:
+            raise WriteRefused(save, error.status, error.code) from None
         except StoreError:
             read_failed = True
         if read_failed:
@@ -313,6 +355,10 @@ class S3Store:
         observed, read_failed = None, False
         try:
             observed = self._get(save.key)
+        except AccessDenied as error:
+            raise AccessDenied(save, error.status, error.code) from None
+        except BucketMissing as error:
+            raise WriteRefused(save, error.status, error.code) from None
         except StoreError:
             read_failed = True
         if read_failed:
@@ -361,13 +407,34 @@ class S3Store:
                     if error._rejected_match:
                         continue
                     raise
+                self._race_conditions(quoted, prefix)
                 self._quoted = quoted
                 return
-        except WriteRefused:
+        except (WriteRefused, Unreachable, BucketMissing, ConditionsNotEnforced):
             raise
+        except Undecided as error:
+            if error.status is None or error.status >= 500:
+                raise Unreachable("S3 conditional-write probe unreachable", error.status, error.code) from None
         except StoreError:
             pass
-        raise StoreError("S3 conditional-write probe failed")
+        raise ConditionsNotEnforced("S3 conditional-write probe failed: conditions not enforced")
+
+    def _race_conditions(self, quoted, prefix):
+        # Sequential correctness is insufficient on versioned Ceph buckets.
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            for _ in range(5):
+                key = prefix + uuid.uuid4().hex
+                for kind in ("if-none-match", "if-match"):
+                    etag = "*" if kind == "if-none-match" else self.get(key).etag.strip('"')
+                    barrier = threading.Barrier(8)
+                    def contender(number):
+                        save = Save(key, uuid.uuid4().hex.encode(), (kind, etag), uuid.uuid4().hex)
+                        barrier.wait(timeout=10)
+                        return self._send(save, quoted=quoted, switch=False)
+                    results = list(workers.map(contender, range(8)))
+                    if sum(isinstance(result, Written) for result in results) != 1:
+                        raise ConditionsNotEnforced(
+                            "S3 conditional-write probe failed: concurrent " + kind + " not enforced")
 
     def list(self, prefix):
         """Return keys from every ListObjectsV2 page; malformed pages fail closed."""
