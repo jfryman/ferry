@@ -1960,3 +1960,149 @@ def test_jobs_active_and_restart(world, http, monkeypatch, tmp_path):
     assert len(snapshot()["active"]) == 1
     svc.tell_waiting()
     assert snapshot()["active"] == []
+
+
+@pytest.mark.parametrize("failure", ["conflict", "credentials"])
+@pytest.mark.parametrize("already_held", [False, True])
+def test_early_plan_releases_only_its_own_locks(repo, tmp_path, monkeypatch, failure, already_held):
+    from ferry.locks import new_lock
+
+    config = repo / "ferry.yaml"
+    config.write_text(config.read_text().replace(
+        "  - {name: homelab, path: inventories/homelab}",
+        "  - {name: homelab, path: inventories/homelab}\n"
+        "  - {name: second, path: inventories/homelab}"))
+    w = World(repo, tmp_path / "two-inventory")
+    if already_held:
+        original = new_lock("homelab", 1, "old-sha", "previous")
+        assert w.svc.locks.try_acquire(original) is None
+    if failure == "conflict":
+        other = new_lock("second", "run:other", "other-sha", "operator")
+        assert w.svc.locks.try_acquire(other) is None
+    else:
+        def no_credentials(*args, **kwargs):
+            raise RuntimeError("test credentials failed")
+        monkeypatch.setattr("ferry.service.job_credentials", no_credentials)
+
+    w.deliver("pull_request", w.pr_event())
+    w.drain()
+    assert not w.runner.requests
+    if failure == "conflict":
+        assert w.svc.locks.get("second") == other
+        assert any("locked by an operator run" in c["body"] for c in w.comments)
+    else:
+        assert w.svc.locks.get("second") is None
+        assert any("test credentials failed" in c["body"] for c in w.comments)
+    if already_held:
+        assert w.svc.locks.get("homelab") == original
+    else:
+        different = new_lock("homelab", 2, "other-sha", "other")
+        assert w.svc.locks.try_acquire(different) is None
+
+
+def test_restart_cleans_only_durable_provisional_plan_locks(world, tmp_path):
+    from ferry.locks import SQLiteLocks, new_lock
+    from ferry.state import SQLiteState
+
+    path = tmp_path / "state-and-locks.db"
+    world.svc.state = SQLiteState(path)
+    world.svc.locks = SQLiteLocks(path)
+    world.svc.state.saw_head(1, world.sha, NOW - 120)
+    world.deliver("issue_comment", world.comment_event("/ferry plan"))
+    world.svc.state.update_job(1, {"result": "running"})
+    original = new_lock("prior", 1, "previous-sha", "prior")
+    world.svc.locks.try_acquire(original)
+    world.svc.locks.try_plan_acquire(new_lock("homelab", 1, world.sha, "pip"), 1)
+    world.svc.state = SQLiteState(path)
+    world.svc.locks = SQLiteLocks(path)
+    world.svc._pending.clear()
+    world.svc.recover_acks()
+    assert world.svc.locks.get("prior") == original
+    assert world.svc.locks.try_acquire(new_lock("homelab", 2, "different-sha", "different")) is None
+    assert any("restarted while this job ran" in c["body"] for c in world.comments)
+
+
+SCOPE_PLAY = "playbooks/printers.yml"
+SCOPE_BOOK = "- hosts: {}\n  roles: [klipper_extras]\n"
+SCOPE_CASES = [
+    ("control", "printers"),
+    ("moves", "lab:printers"),
+    ("repairs", None),  # broken base: all inventory hosts
+    ("role_while_base_broken", None),
+]
+
+
+def scope_fixture(repo, case):
+    (repo / "inventories/homelab/hosts.yml").write_text(
+        "all: {children: {printers: {hosts: {printer: {}}}, lab: {hosts: {worker: {}}}}}\n"
+    )
+    if case in ("repairs", "role_while_base_broken"):
+        (repo / SCOPE_PLAY).write_text("- hosts: [\n")
+
+
+def scope_commit(repo, bare, ref, case):
+    targets = "lab" if case == "moves" else "printers"
+    (repo / SCOPE_PLAY).write_text(SCOPE_BOOK.format(targets) + "  gather_facts: false\n")
+    paths = [SCOPE_PLAY]
+    if case == "role_while_base_broken":
+        role = "roles/klipper_extras/tasks/main.yml"
+        (repo / role).write_text("- debug: {msg: changed}\n")
+        paths.append(role)
+    git(repo, "add", *paths)
+    git(repo, "commit", "-qm", "change playbook scope")
+    git(bare, "fetch", "-q", str(repo), f"HEAD:{ref}")
+    return git(repo, "rev-parse", "HEAD"), paths
+
+
+def scope_push_base(repo, bare):
+    # Keep the reviewed feature SHA fixed: a feature push would hit the SHA gate first
+    # and would not exercise the distinct scope guard. The fake forge reports mergeable.
+    git(repo, "switch", "main")
+    scope_commit(repo, bare, "refs/heads/main", "moves")
+    git(repo, "switch", "feature")
+
+
+def github_scope_plan(w):
+    assert w.deliver("issue_comment", w.comment_event(f"/ferry plan --sha {w.sha}"))[1] == "plan queued"
+    [plan] = w.drain()
+    assert plan["ok"], plan
+
+
+def github_scope_apply(w):
+    w.reviews[:] = [{"user": {"login": "james"}, "state": "APPROVED", "commit_id": w.sha}]
+    assert w.deliver("issue_comment", w.comment_event(f"/ferry apply --sha {w.sha}"))[0] == 202
+    [out] = w.drain()
+    return out
+
+
+@pytest.mark.parametrize("case,limit", SCOPE_CASES)
+def test_scope_plan_then_apply(repo, tmp_path, case, limit):
+    scope_fixture(repo, case)
+    w = World(repo, tmp_path / "world", runs=(clean_run(), clean_run()))
+    w.sha, paths = scope_commit(repo, w.tmp / "remote.git", "refs/pull/1/head", case)
+    w.gh.routes[("GET", f"{R}/pulls/1/files")] = [{"filename": f} for f in paths]
+    w.svc.state.saw_head(1, w.sha, NOW - 120)
+    github_scope_plan(w)
+    out = github_scope_apply(w)
+    assert out["ok"], out
+    assert [(r.check, r.limit) for r in w.runner.requests] == [(True, limit), (False, limit)]
+
+
+def test_apply_rejects_changed_scope_until_replanned(repo, tmp_path):
+    scope_fixture(repo, "control")
+    w = World(repo, tmp_path / "world", runs=(clean_run(), clean_run(), clean_run()))
+    bare = w.tmp / "remote.git"
+    w.sha, _ = scope_commit(repo, bare, "refs/pull/1/head", "control")
+    w.gh.routes[("GET", f"{R}/pulls/1/files")] = [{"filename": SCOPE_PLAY}]
+    w.svc.state.saw_head(1, w.sha, NOW - 120)
+    github_scope_plan(w)
+    scope_push_base(repo, bare)
+    out = github_scope_apply(w)
+    assert not out["ok"]
+    assert "scope differs from the plan's: re-run the plan" in out["inventories"]["homelab"]["reasons"]
+    github_scope_plan(w)
+    out = github_scope_apply(w)
+    assert out["ok"], out
+    assert [(r.check, r.limit) for r in w.runner.requests] == [
+        (True, "printers"), (True, "lab:printers"), (False, "lab:printers"),
+    ]

@@ -265,6 +265,14 @@ stateDiagram-v2
 
 While the lock is held, a request from anyone else is refused and the lock stays where it is.
 
+Before it starts a plan, the service acquires the needed inventory locks. If a conflict or setup
+error prevents execution, it returns only the locks that job acquired, not locks already held
+by the same change or another holder. SQLite saves that distinction at acquisition. On restart,
+after reconciling an unfinished job, the service returns its remaining provisional locks. A lock
+promoted at the execution boundary is retained: the executor might still be running. Old lock
+rows with no job ownership cannot be attributed retroactively. This does not change GitLab CI's
+single-inventory tag locks.
+
 **Where locks live**
 
 | Driver | Store |
@@ -301,6 +309,12 @@ ferry maps the files a change touches to the hosts and groups they affect. The r
 | `roles/<role>/...` | the hosts of every play that uses the role, directly, through `include_role` or `import_role`, or through role dependencies |
 | A playbook imported from the main playbook | that playbook's hosts (the main playbook itself means every host) |
 | Anything else (inventory files, `ansible.cfg`, `requirements.yml`, `ferry.yaml`, plugins) | every host |
+
+Scope reads YAML structure, not secret values or templates. Tags such as `!vault` in variables
+do not hide the containing play. If an import, play, task file or role metadata needed to infer
+scope cannot be read, or a dynamic role name cannot be resolved statically, scope widens to all
+hosts and the plan gives the reason. The service also checks its base checkout for read failures;
+the standalone CLI computes scope from its local checkout.
 
 Scope over-approximates. A play with a complex host pattern (`a:&b`, `!c`, globs, templates)
 widens to every host instead of risking a plan that covers less than the apply.

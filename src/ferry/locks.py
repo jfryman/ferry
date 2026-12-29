@@ -53,6 +53,7 @@ class LockStore(Protocol):
 class MemoryLocks:
     def __init__(self):
         self.locks: dict[str, Lock] = {}
+        self.plan_locks: dict[str, tuple[int, Lock]] = {}
 
     def held(self, holder) -> list[str]:
         """The keys `holder` has now."""
@@ -67,6 +68,23 @@ class MemoryLocks:
             return cur
         self.locks[lock.key] = lock
         return None
+
+    def try_plan_acquire(self, lock, job):
+        held = self.try_acquire(lock)
+        if held is None:
+            self.plan_locks[lock.key] = (job, lock)
+        return held
+
+    def finish_plan_locks(self, job, keep=()):
+        for key, (owner, lock) in list(self.plan_locks.items()):
+            if owner == job:
+                if key not in keep and self.get(key) is lock:
+                    self.release(key, lock.holder)
+                del self.plan_locks[key]
+
+    def keep_plan_lock(self, key, job):
+        if key in self.plan_locks and self.plan_locks[key][0] == job:
+            del self.plan_locks[key]
 
     def release(self, key, holder):
         cur = self.locks.get(key)
@@ -162,6 +180,9 @@ class SQLiteLocks:
                 " user TEXT NOT NULL, since REAL NOT NULL)"
             )
 
+            if "plan_job" not in {r[1] for r in db.execute("PRAGMA table_info(locks)")}:
+                db.execute("ALTER TABLE locks ADD COLUMN plan_job INTEGER")
+
     def _connect(self) -> sqlite3.Connection:
         if self.owner is not None and self.owner._claim is None:
             raise RuntimeError("lock database requires ownership")
@@ -174,6 +195,9 @@ class SQLiteLocks:
         return Lock(*row) if row else None
 
     def try_acquire(self, lock):
+        return self.try_plan_acquire(lock, None)
+
+    def try_plan_acquire(self, lock, job):
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
@@ -184,14 +208,26 @@ class SQLiteLocks:
                     db.execute("ROLLBACK")
                     return Lock(*row)
                 db.execute(
-                    "INSERT INTO locks (key, holder, sha, user, since) VALUES (?, ?, ?, ?, ?)",
-                    (lock.key, lock.holder, lock.sha, lock.user, lock.since),
+                    "INSERT INTO locks (key, holder, sha, user, since, plan_job) VALUES (?, ?, ?, ?, ?, ?)",
+                    (lock.key, lock.holder, lock.sha, lock.user, lock.since, job),
                 )
                 db.execute("COMMIT")
                 return None
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
+
+    def keep_plan_lock(self, key, job):
+        with closing(self._connect()) as db:
+            db.execute("UPDATE locks SET plan_job = NULL WHERE key = ? AND plan_job = ?", (key, job))
+
+    def finish_plan_locks(self, job, keep=()):
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            for key in keep:
+                db.execute("UPDATE locks SET plan_job = NULL WHERE key = ? AND plan_job = ?", (key, job))
+            db.execute("DELETE FROM locks WHERE plan_job = ?", (job,))
+            db.execute("COMMIT")
 
     def release(self, key, holder):
         with closing(self._connect()) as db:

@@ -1525,6 +1525,8 @@ class Service:
         ack = next((n for n in notes if n.id == job.ack), None)
         shows = render.ack_state(ack.body) if ack else None
         done = self._results_of(job, float(row["started"] or 0), notes)
+        if job.action == "plan":
+            self.locks.finish_plan_locks(job.id, [m["inventory"] for _, m in done])
         for note, m in done:
             self._settle(job, m["inventory"], bool(m.get("clean" if job.action == "plan" else "ok")), [],
                          Outcome(True, job.action, run=None if m.get("noop") else RunResult(0), extra=m))
@@ -1992,17 +1994,20 @@ class Service:
                 runner.timeout = self.settings.job_timeout_minutes * 60
         return runner
 
-    def _engine(self, cfg, checkout: Path, env: dict, job: Job | None = None, stamp=None) -> Engine:
+    def _engine(self, cfg, checkout: Path, env: dict, job: Job | None = None, stamp=None, scope_base=None,
+                *, runner=None) -> Engine:
         red = self._redactor(cfg, env)
         vcs = _JobVCS(self, job) if job is not None else self.vcs
-        return Engine(cfg, checkout, self._runner(cfg, checkout, env, red), vcs, self.locks, red,
+        return Engine(cfg, checkout, self._runner(cfg, checkout, env, red) if runner is None else runner,
+                      vcs, self.locks, red,
                       clock=self.clock, config_from_default_branch=True, apply_how="comment `/ferry apply` once the PR is approved",
                       default_branch=self.settings.default_branch, marker_key=self.marker_key(),
                       pushers=self.state.pushers, audit=self.audit,
                       live=JobLive(self, job) if self.live is not None else None, stamp=stamp,
                       apply_guard=self.inventory_blocks.refusal,
                       plan_guard=self.inventory_blocks.plan_refusal,
-                      plan_observer=self.inventory_blocks.planned,
+                      plan_observer=self.inventory_blocks.planned, scope_base=scope_base,
+                      plan_job=job.id if job is not None and job.action == "plan" else None,
                       apply_context=lambda *args, **meta: self.inventory_blocks.execution(*args, job=job,
                           certificate_expires_at=self._certificate_end(env), **meta))
 
@@ -2069,7 +2074,6 @@ class Service:
             resolved: dict = {}
             selections: dict = {}
             planned: dict = {}
-            fresh_locks: set = set()
             unsaved: set = set()  # inventories whose apply ran, but not all it leaves for later was saved
             culprit, why = None, ""
 
@@ -2097,14 +2101,14 @@ class Service:
                     return hosts
                 return track
 
+            def job_engine(run_env, *, runner=None, stamp=None):
+                # Plan, preflight and apply must compare the same two trees.
+                return self._engine(cfg, checkout, run_env, job, stamp, scope_base=main_dir, runner=runner)
+
             if job.action == "apply":
                 # Every apply gate first, without credentials: a refused apply (no approval, a stale
                 # plan) costs no OpenBao login and no certificate. apply() checks again with them.
-                pre = Engine(cfg, checkout, _NoRunner(), _JobVCS(self, job), self.locks, self._redactor(cfg, env),
-                             clock=self.clock, default_branch=self.settings.default_branch,
-                             marker_key=self.marker_key(), pushers=self.state.pushers,
-                             config_from_default_branch=True, apply_guard=self.inventory_blocks.refusal,
-                             plan_guard=self.inventory_blocks.plan_refusal)
+                pre = job_engine(env, runner=_NoRunner())
                 bare = pre.bare_apply_reason(job.inventory)
                 if bare:  # apply.require_inventory (#27): nothing runs, not even the first one
                     out = pre.apply_precheck(job.pr, job.sha, job.user, None)
@@ -2158,8 +2162,7 @@ class Service:
                 # Plans also must acquire before credentials: a CLI holder is never a PR to query.
                 # Only where the plan reaches a host (#123): a no-host plan takes no lock and waits
                 # on nobody's. Telling may resolve play patterns (#120), which needs no credential.
-                pre = Engine(cfg, checkout, _NoRunner(), self.vcs, self.locks, clock=self.clock,
-                             config_from_default_branch=True)
+                pre = job_engine(env, runner=_NoRunner())
                 with tracing.span("ferry.changed_files"):
                     files = self.vcs.changed_files(job.pr)
                 for inv in todo:
@@ -2171,9 +2174,6 @@ class Service:
                         reach_span.set_attribute("ferry.reach.hosts", bool(reaches))
                     if not reaches:
                         continue
-                    prior = self.locks.get(inv)
-                    if prior is None or prior.holder != job.pr:
-                        fresh_locks.add(inv)  # taken by this plan: released again if the plan is refused
                     reason = pre._lock_conflict(inv, job.pr, job.sha, job.user)
                     if reason:
                         self._report_not_run(job, reason)
@@ -2184,16 +2184,12 @@ class Service:
                         self._status(job.sha, "plan", inv, "running", "running")
                 self._page(job, "step", "Getting the job's credentials")
                 with job_credentials(self.bao, self.settings.ssh_user) as creds:
-                    eng = self._engine(cfg, checkout, {**env, **creds}, job, stamp)
+                    eng = job_engine({**env, **creds}, stamp=stamp)
                     for inv in todo:
                         self._page(job, "step", f"Starting {inv}")
                         if job.action == "plan":
                             out = eng.plan(job.pr, job.sha, job.user, inv, limit=job.limit,
                                            tags=job.tags, skip_tags=job.skip_tags, resolved=resolved.get(inv))
-                            if out.run is None and not out.ok and not out.extra and inv in fresh_locks:
-                                # Refused before it ran (policy, limit, ...): there is no plan to apply,
-                                # so the lock this plan took must not hold the inventory (#154 spike).
-                                self.locks.release(inv, job.pr)
                             self._settle(job, inv, out.ok, out.reasons, out)
                             self._plan_status(job.sha, inv, out, cfg.apply_for(inv), job.pr)
                         else:
@@ -2223,6 +2219,11 @@ class Service:
             return {"ok": all(o["ok"] for o in outcomes.values()),
                     "inventories": {inv: outcomes[inv] for inv in invs}}
         finally:
+            if job.action == "plan":
+                try:
+                    self.locks.finish_plan_locks(job.id)
+                except Exception:
+                    log.exception("couldn't clean up locks from plan job %s", job.id)
             self.workspace.discard(checkout)
 
     @staticmethod

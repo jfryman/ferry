@@ -72,11 +72,21 @@ class Scope:
         return ", ".join(sorted(self.patterns))
 
 
+class _ScopeLoader(yaml.SafeLoader):
+    """Inspect YAML structure only; never evaluate templates, decrypt, or construct Python objects."""
+
+
+# Custom-tagged values are opaque. They are harmless in vars and module arguments,
+# but must not be mistaken for a static host, role name, import, or list of plays.
+_TAGGED = object()
+_ScopeLoader.add_constructor(None, lambda loader, node: _TAGGED)
+
+
 def _load_yaml(path: Path):
-    try:
-        return yaml.safe_load(path.read_text()) or []
-    except (OSError, yaml.YAMLError):
-        return []
+    return yaml.load(path.read_text(encoding="utf-8"), Loader=_ScopeLoader)
+
+
+_READ_ERRORS = (OSError, UnicodeError, yaml.YAMLError, ValueError, TypeError, RecursionError)
 
 
 def _role_name(entry) -> str | None:
@@ -89,16 +99,19 @@ def _role_name(entry) -> str | None:
 
 def _roles_in_tasks(tasks) -> set[str]:
     found: set[str] = set()
-    if not isinstance(tasks, list):
+    if tasks is None:
         return found
+    if not isinstance(tasks, list):
+        raise ValueError("invalid tasks")
     for task in tasks:
         if not isinstance(task, dict):
             continue
         for key in ROLE_INCLUDE_KEYS:
             if key in task:
                 name = _role_name(task[key])
-                if name:
-                    found.add(name)
+                if not isinstance(name, str) or "{{" in name or "{%" in name:
+                    raise ValueError("dynamic role")
+                found.add(name)
         for key in ("block", "rescue", "always"):
             found |= _roles_in_tasks(task.get(key))
     return found
@@ -140,29 +153,74 @@ class RepoGraph:
         self.roles_dir = roles_dir
         self.plays: list[Play] = []
         self.playbook_files: set[str] = set()
+        self.play_errors: set[str] = set()
+        self.role_errors: set[str] = set()
+        self.imports: dict[str, set[str]] = {}
         self._walk(PurePosixPath(playbook))
-        self.role_deps = self._role_deps()
+        try:
+            self.role_deps = self._role_deps()
+        except _READ_ERRORS:
+            self.role_errors.add(roles_dir)
+            self.role_deps = {}
 
     def _walk(self, rel: PurePosixPath):
         key = str(rel)
         if key in self.playbook_files:
             return
         self.playbook_files.add(key)
-        data = _load_yaml(self.repo / rel)
-        if not isinstance(data, list):
-            return
-        for play in data:
-            if not isinstance(play, dict):
-                continue
-            imported = next((play[k] for k in IMPORT_PLAYBOOK_KEYS if k in play), None)
-            if imported:
-                self._walk(PurePosixPath(rel.parent, str(imported)))
-                continue
-            roles = {r for r in (_role_name(e) for e in play.get("roles", []) or []) if r}
-            for k in ("tasks", "pre_tasks", "post_tasks", "handlers"):
-                roles |= _roles_in_tasks(play.get(k))
-            hosts = play.get("hosts", "all")
-            self.plays.append(Play(key, _simple_pattern(hosts), roles, _pattern(hosts)))
+        try:
+            path = (self.repo / rel).resolve()
+            if not path.is_relative_to(self.repo.resolve()):
+                raise ValueError("import outside checkout")
+            data = _load_yaml(path)
+            if data is None:
+                return
+            if not isinstance(data, list):
+                raise ValueError("invalid playbook")
+            for play in data:
+                if not isinstance(play, dict):
+                    raise ValueError("invalid play")
+                imported = next((k for k in IMPORT_PLAYBOOK_KEYS if k in play), None)
+                if imported:
+                    name = play[imported]
+                    if not isinstance(name, str) or "{{" in name or "{%" in name:
+                        raise ValueError("dynamic import")
+                    target = (path.parent / name).resolve().relative_to(self.repo.resolve())
+                    self.imports.setdefault(key, set()).add(target.as_posix())
+                    self._walk(PurePosixPath(target))
+                    continue
+                roles = self._role_names(play.get("roles"))
+                for k in ("tasks", "pre_tasks", "post_tasks", "handlers"):
+                    roles |= _roles_in_tasks(play.get(k))
+                hosts = play.get("hosts")
+                if (not isinstance(hosts, (str, list)) or not hosts
+                        or isinstance(hosts, list) and any(not isinstance(h, str) for h in hosts)
+                        or _simple_pattern(hosts) == []):
+                    raise ValueError("invalid hosts")
+                self.plays.append(Play(key, _simple_pattern(hosts), roles, _pattern(hosts)))
+        except (*_READ_ERRORS, RuntimeError):
+            self.play_errors.add(key)
+
+    @staticmethod
+    def _role_names(entries) -> set[str]:
+        if entries is None:
+            return set()
+        if not isinstance(entries, list):
+            raise ValueError("invalid roles")
+        names = {_role_name(e) for e in entries}
+        if any(not isinstance(n, str) or "{{" in n or "{%" in n for n in names):
+            raise ValueError("dynamic role")
+        return names
+
+    def descendants(self, key: str) -> set[str]:
+        seen: set[str] = set()
+        pending = [key]
+        while pending:
+            book = pending.pop()
+            if book not in seen:
+                seen.add(book)
+                pending.extend(self.imports.get(book, ()))
+        return seen
 
     def _role_deps(self) -> dict[str, set[str]]:
         deps: dict[str, set[str]] = {}
@@ -171,11 +229,24 @@ class RepoGraph:
             return deps
         for role in sorted(p for p in root.iterdir() if p.is_dir()):
             names: set[str] = set()
-            meta = _load_yaml(role / "meta" / "main.yml")
-            if isinstance(meta, dict):
-                names |= {r for r in (_role_name(e) for e in meta.get("dependencies", []) or []) if r}
-            for tasks_file in sorted((role / "tasks").glob("*.y*ml")) if (role / "tasks").is_dir() else []:
-                names |= _roles_in_tasks(_load_yaml(tasks_file))
+            for meta_file in (role / "meta" / "main.yml", role / "meta" / "main.yaml", role / "meta" / "main.json"):
+                try:
+                    meta = _load_yaml(meta_file)
+                    if meta is not None:
+                        if not isinstance(meta, dict):
+                            raise ValueError("invalid role metadata")
+                        names |= self._role_names(meta.get("dependencies"))
+                except FileNotFoundError:
+                    pass  # role metadata is optional
+                except _READ_ERRORS:
+                    self.role_errors.add(meta_file.relative_to(self.repo).as_posix())
+            for tasks_file in sorted((role / "tasks").rglob("*")):
+                if tasks_file.suffix not in (".yml", ".yaml", ".json"):
+                    continue
+                try:
+                    names |= _roles_in_tasks(_load_yaml(tasks_file))
+                except _READ_ERRORS:
+                    self.role_errors.add(tasks_file.relative_to(self.repo).as_posix())
             deps[role.name] = names
         return deps
 
@@ -208,11 +279,13 @@ def compute(
     ignore: list[str],
     roles_dir: str = "roles",
     inert: dict[str, str] | None = None,
+    base_repo: Path | None = None,
 ) -> Scope:
     """`inert`: changed files known to change no host, with the reason (e.g. a ferry.yaml whose
     only change is display settings, #150); treated like ignored files."""
     repo = Path(repo)
     graph = RepoGraph(repo, playbook, roles_dir)
+    base = RepoGraph(base_repo, playbook, roles_dir) if base_repo is not None else None
     scope = Scope()
     inv = inventory_path.rstrip("/")
     inv_dir = inv if (repo / inv).is_dir() else str(PurePosixPath(inv).parent)
@@ -258,6 +331,10 @@ def compute(
             continue
         if f.startswith(f"{roles_dir}/"):
             role = f[len(roles_dir) + 1:].split("/", 1)[0]
+            for side, g in (("head", graph), ("base", base)):
+                if g is not None:
+                    for problem in sorted(g.play_errors | g.role_errors):
+                        everything(f"could not inspect {side} role usage in {problem}", f)
             users = graph.roles_using(role)
             scope.roles.update(users)
             plays = [p for p in graph.plays if p.roles & users]
@@ -272,10 +349,21 @@ def compute(
                     scope.reasons.append((f, f"role {role} -> {', '.join(p.hosts)}"))
             continue
         if f == playbook:
+            for side, g in (("head", graph), ("base", base)):
+                if g is not None:
+                    for problem in sorted(g.play_errors):
+                        everything(f"could not inspect {side} playbook {problem}", f)
             everything("top-level playbook", f)
             continue
-        if f in graph.playbook_files:
-            for p in (p for p in graph.plays if p.file == f):
+        if f in graph.playbook_files or (base and f in base.playbook_files):
+            plays = []
+            for side, g in (("head", graph), ("base", base)):
+                if g is not None:
+                    descendants = g.descendants(f)
+                    for problem in sorted(g.play_errors & descendants):
+                        everything(f"could not inspect {side} playbook {problem}", f)
+                    plays.extend(p for p in g.plays if p.file in descendants and p not in plays)
+            for p in plays:
                 if p.hosts is None or "all" in p.hosts:
                     everything(f"playbook {f} {p.targets}", f, p)
                 else:
