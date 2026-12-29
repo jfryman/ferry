@@ -80,6 +80,10 @@ class Runs:
         persistence = getattr(self.svc.state, "persistence", None)
         if self.svc.stopping.is_set() or self.svc.standby or (persistence and not persistence.ready()):
             raise RunError(503, "S3 ownership or service admission unavailable")
+        if persistence:
+            off = self.svc._disabled('apply', fresh=True)
+            if off:
+                raise RunError(503, off)
         if persistence and returning:
             from .runner import RunNotStarted, RunRequest
             try:

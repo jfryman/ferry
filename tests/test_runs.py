@@ -882,7 +882,9 @@ def test_s3_admission_is_rechecked_before_signing_and_credential_return(api, whe
     calls = []
     ready = [True]
     persistence = SimpleNamespace(ready=lambda: ready[0], operator_connection=lambda: sqlite3.connect(
-        api.locks.path, timeout=30, isolation_level=None), receipt=object(), start=lambda *args: calls.append('return'))
+        api.locks.path, timeout=30, isolation_level=None), receipt=object(), start=lambda *args: calls.append('return'),
+        switch_values={name: {'on': True, 'reason': ''} for name in ('apply', 'autoplan')},
+        refresh_switches=lambda: {name: {'on': True, 'reason': ''} for name in ('apply', 'autoplan')})
     api.svc.state.persistence = persistence
     if when == 'before-sign':
         api.bao.login.side_effect = lambda: ready.__setitem__(0, False) or 'token'
@@ -894,3 +896,25 @@ def test_s3_admission_is_rechecked_before_signing_and_credential_return(api, whe
     if when == 'before-sign':
         api.bao.sign_ssh_key.assert_not_called()
     assert calls == []
+
+
+@pytest.mark.parametrize('when', ['before-sign', 'before-return'])
+def test_s3_switch_is_fresh_before_signing_and_credential_return(api, when):
+    calls = []
+    on = {name: {'on': True, 'reason': ''} for name in ('apply', 'autoplan')}
+    off = {**on, 'apply': {'on': False, 'reason': 'fixture freeze'}}
+    def fresh():
+        calls.append('read')
+        return off if when == 'before-sign' or len(calls) == 2 else on
+    persistence = SimpleNamespace(ready=lambda: True, operator_connection=lambda: sqlite3.connect(
+        api.locks.path, timeout=30, isolation_level=None), receipt=object(), start=lambda *args: None,
+        switch_values=on, refresh_switches=fresh)
+    api.svc.state.persistence = persistence
+    status, reply = api.request()
+    assert status == 503 and 'fixture freeze' in reply['error']
+    assert 'certificate' not in reply and 'vault_password' not in reply
+    if when == 'before-sign':
+        api.bao.sign_ssh_key.assert_not_called()
+    else:
+        api.bao.sign_ssh_key.assert_called_once()
+    assert len(calls) == (1 if when == 'before-sign' else 2)

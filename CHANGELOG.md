@@ -6,6 +6,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Security
 
+- **Operator freezes survive S3 takeover**: `ferry switch` uses a separate conditional S3 object
+  in S3 mode. Applies, catch-up and operator credentials require a fresh readable switch;
+  local off files still take precedence. Grant read/write access to `switches`, without delete.
+
 - **S3 applies require fresh durable running evidence**: receipt checks precede dispatch,
   configured certificates must cover the job limit, and operator issuance checks ownership
   again before signing and returning credentials. Upgrade the executor with the service

@@ -555,8 +555,9 @@ class Service:
             note = ""
         return True, note or f"{path} exists"
 
-    def switches(self) -> dict:
+    def switches(self, *, fresh=False) -> dict:
         """What this ferry does right now: {"plan", "apply", "autoplan": bool, "why": {off: reason}}."""
+        from .s3store import StoreError
         st, why = self.settings, {}
         on = {c: c in st.allow_commands for c in COMMANDS}
         for c in COMMANDS:
@@ -574,11 +575,24 @@ class Service:
             off, reason = self._switch("disable-autoplan")
             if off:
                 auto, why["autoplan"] = False, reason
+        persistence = getattr(self.state, "persistence", None)
+        if persistence:
+            try:
+                shared = persistence.refresh_switches() if fresh else persistence.switch_values
+                if shared is None:
+                    raise ValueError
+                if not shared['apply']['on']:
+                    on['apply'], why['apply'] = False, shared['apply']['reason'] or 'operator switch'
+                if not shared['autoplan']['on']:
+                    auto, why['autoplan'] = False, shared['autoplan']['reason'] or 'operator switch'
+            except (StoreError, ValueError):
+                on['apply'], why['apply'] = False, 'S3 operator switches unreadable'
+                auto, why['autoplan'] = False, 'S3 operator switches unreadable'
         return {"apply": on["apply"], "autoplan": auto, "plan": on["plan"], "why": why}
 
-    def _disabled(self, action: str) -> str | None:
+    def _disabled(self, action: str, *, fresh=False) -> str | None:
         """Why `action` won't run on this ferry now, as the note says it; None if it may."""
-        sw = self.switches()
+        sw = self.switches(fresh=fresh)
         if action in COMMANDS and not sw[action]:
             why = sw["why"].get(action, "")
             if why.startswith(("FERRY_", "/", "can't check")) or why.endswith(" exists"):
@@ -1763,7 +1777,7 @@ class Service:
             if self._acked(job):
                 with tracing.span("ferry.ack", {"ferry.ack.state": "running"}):
                     self._start_ack(job)
-            off = self._disabled(job.action) if job.action in COMMANDS else None
+            off = self._disabled(job.action, fresh=job.action == "apply") if job.action in COMMANDS else None
             if job.action == "plan" and not job.pinned and not self.switches()["autoplan"]:
                 result.update(error="autoplan disabled", skipped=True)  # switched off while queued
             elif off:  # switched off while the job waited in the queue: nothing runs
@@ -2020,6 +2034,10 @@ class Service:
         persistence = getattr(self.state, "persistence", None)
         end = self._certificate_end(env)
         if persistence:
+            off = self._disabled('apply', fresh=True)
+            if off:
+                from .runner import RunNotStarted
+                raise RunNotStarted(off)
             persistence.require_ready()
             if self.bao is not None and (end is None or end < self.clock() + self.settings.job_timeout_minutes * 60):
                 from .runner import RunNotStarted

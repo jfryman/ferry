@@ -7,12 +7,16 @@ Renewal uses a separate thread and never takes the mutation/snapshot mutex.
 from contextlib import contextmanager
 from functools import wraps
 import logging
+import math
 import json
 import time
 import sqlite3
 from pathlib import Path
 import tempfile
 import threading
+import uuid
+
+from .s3store import StoreError, Undecided, Written
 
 from .runner import RunNotStarted
 from .locks import SQLiteLocks
@@ -95,6 +99,51 @@ def configured(env, secret):
     return S3State(store(bucket), store(env('FERRY_S3_AUDIT_BUCKET', bucket)))
 
 
+def read_switches(store):
+    """Read the independent operator object; absence means both switches are on."""
+    obj = store.get('switches')
+    if obj is None:
+        return {name: {'on': True, 'reason': '', 'time': 0} for name in ('apply', 'autoplan')}, None
+    try:
+        value = json.loads(obj.body)
+        if type(value.get('version')) is not int or value['version'] != 1:
+            raise ValueError
+        result = {}
+        for name in ('apply', 'autoplan'):
+            item = value[name]
+            if (type(item['on']) is not bool or not isinstance(item['reason'], str)
+                    or type(item['time']) not in (int, float)
+                    or not math.isfinite(item['time'])):
+                raise ValueError
+            result[name] = item
+        return result, obj.etag
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        raise StoreError('S3 switches invalid') from None
+
+
+def write_switch(store, name, on, reason):
+    """CAS against other operators, retaining the exact identity of uncertain writes."""
+    for conflict in range(10):
+        switches, etag = read_switches(store)
+        switches[name] = {'on': on, 'reason': reason, 'time': time.time()}
+        body = json.dumps(dict(version=1, writer=uuid.uuid4().hex, **switches),
+                          sort_keys=True, separators=(',', ':')).encode()
+        try:
+            result = store.create('switches', body) if etag is None else store.replace('switches', body, etag)
+        except Undecided as error:
+            for retry in range(3):
+                try:
+                    result = store.retry(error.save)
+                    break
+                except Undecided as pending:
+                    error = pending
+            else:
+                raise StoreError('S3 switch save unconfirmed') from None
+        if isinstance(result, Written):
+            return
+    raise StoreError('S3 switches changed concurrently; retry the command')
+
+
 def durable(method):
     """Wrap one row-changing operation, including nested inherited mutations."""
     @wraps(method)
@@ -137,6 +186,7 @@ class S3ServiceLocks(SQLiteLocks):
 
 class Persistence:
     """One ordered mutation/save section; lease renewal is deliberately independent."""
+    SWITCH_POLL = 5
     def __init__(self, remote, *, history=200):
         self.remote = remote
         # Never under FERRY_WORKDIR: an executor may write there. mkdtemp is 0700.
@@ -147,6 +197,9 @@ class Persistence:
         self.stop = threading.Event()
         self.renewal = None
         self.recovery = None
+        self.switch_thread = None
+        self.switch_mutex = threading.Lock()
+        self.switch_values = None
         self.dirty = False
         self.unavailable = False
         self.scan_mutex = threading.Lock()
@@ -241,7 +294,26 @@ class Persistence:
         if acquired:
             self.state._claim = True
             self.claimed = True
+            try:
+                self.refresh_switches()
+            except StoreError:
+                pass
+            self.switch_thread = threading.Thread(target=self._switch_poll, name='ferry-s3-switches', daemon=True)
+            self.switch_thread.start()
         return acquired
+
+    def refresh_switches(self):
+        with self.switch_mutex:
+            values, _ = read_switches(self.remote.store)
+            self.switch_values = values
+            return values
+
+    def _switch_poll(self):
+        while not self.stop.wait(self.SWITCH_POLL):
+            try:
+                self.refresh_switches()
+            except StoreError:
+                pass  # Cached values remain useful; every apply still requires a fresh read.
 
     def _renew(self):
         while not self.stop.wait(1):
@@ -392,7 +464,8 @@ class Persistence:
         return ready
 
     def ready(self):
-        return self.observe_ready(self.claimed and not self.failure and not self.unavailable
+        return self.observe_ready(self.claimed and self.switch_values is not None
+                                  and not self.failure and not self.unavailable
                                   and self.remote.may_start())
 
     def release(self):
@@ -406,6 +479,8 @@ class Persistence:
                 self.renewal.join(timeout=15)
             if self.recovery:
                 self.recovery.join(timeout=15)
+            if self.switch_thread:
+                self.switch_thread.join(timeout=15)
             self.state._claim = None
             self.directory.cleanup()
 
