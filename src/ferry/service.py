@@ -4021,6 +4021,7 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             self._slots.release()
 
 
+REFUSED_SECONDS = 90.0  # S3: how long a waiting copy goes on asking a store that refuses it
 STOP_REQUEST_SECONDS = 5.0  # what open requests get on a stop, before their clients are disconnected
 
 
@@ -4058,24 +4059,31 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
         if not mine:
             log.warning("another ferry still works on this state file: jobs wait until it has stopped")
             from .s3state import Away
-            away = False
+            away, refused_since = None, None
             while not stop.is_set():
                 try:
                     claimed = service.state.claim()
                     if away:
                         log.info("S3 answers again")
-                        away = False
+                    away = refused_since = None
                     if claimed:
                         break
                 except OSError:
                     log.exception("cannot claim the state file; still refusing work")
                 except Exception as error:
-                    if not isinstance(error, Away) or error.reason == "probe":
+                    reason = error.reason if isinstance(error, Away) else None
+                    if reason not in ("denied", "refused"):
+                        refused_since = None
+                    elif refused_since is None:
+                        refused_since = time.monotonic()
+                    # An outage ends by itself: with this copy gone, only the platform would decide whether one
+                    # waits when the store is back. A refusal gets time for a rotated key to be loaded again.
+                    if reason != "unavailable" and (refused_since is None or
+                                                    time.monotonic() - refused_since > REFUSED_SECONDS):
                         return give_up("cannot claim S3 ownership", error)
-                    # Ending here would leave it to the platform whether a copy waits when the store is back.
-                    if not away:
-                        log.warning("S3 doesn't answer (%s): this copy goes on waiting for the lease", error)
-                    away = True
+                    if away != reason:
+                        log.warning("this copy goes on waiting for the lease: %s", error)
+                    away = reason
                 if stop.wait(1):
                     return
             if stop.is_set():

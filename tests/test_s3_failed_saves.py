@@ -559,6 +559,74 @@ def test_a_waiting_copy_outlives_an_outage(repo, tmp_path, when):
     assert (tmp_path / "seen").read_text() == "False True False", run.stderr[-3000:]
 
 
+REFUSED = """
+import sys, threading, time
+from pathlib import Path
+import ferry.service
+from ferry.s3store import AccessDenied, WriteRefused
+from test_service import World
+from test_s3serve import initialized, owner
+from test_s3state import FakeS3
+root, what = Path(sys.argv[2]), sys.argv[3]
+world, store = World(Path(sys.argv[1]), root / "world"), FakeS3()
+initialized(store)
+current, svc = owner(store), world.svc
+svc.state, svc.locks = current.state, current.locks
+svc.scan_changes = lambda: True
+ferry.service.REFUSED_SECONDS = 3
+svc.standby = True
+get, replace, asked = store.get, store.replace, []
+rotated = what == "rotated"
+def refuse(kind, real, *args):
+    if args[0] == "lease" and (kind == what or rotated and kind == "read" and len(asked) < 2):
+        asked.append(time.monotonic())
+        raise AccessDenied(status=403, code="AccessDenied") if kind == "read" else WriteRefused(
+            type("S", (), {"key": "lease"})(), 400, "InvalidRequest")
+    return real(*args)
+store.get = lambda *args: refuse("read", get, *args)
+store.replace = lambda *args: refuse("write", replace, *args)
+store.retry = lambda save: refuse("write", None, save.key)
+def look():
+    end = time.monotonic() + 12
+    while not svc.stopping.is_set() and svc.standby and time.monotonic() < end:
+        time.sleep(.05)
+    (root / "seen").write_text(f"{svc.standby} {len(asked) > 1} {svc.stopping.is_set()}")
+threading.Thread(target=look, daemon=True).start()
+try:
+    ferry.service.serve(svc, "127.0.0.1", 0)
+except BaseException as error:
+    (root / "error").write_text(str(error))
+    raise
+"""
+
+
+@pytest.mark.parametrize("what", ["read", "write", "rotated"])
+def test_a_waiting_copy_that_stays_refused_ends(repo, tmp_path, what):
+    """A refusal isn't an outage: it doesn't end by itself, except when the rotated key is loaded."""
+    root = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": str(root / "src") + os.pathsep + str(root / "tests")}
+    with (tmp_path / "log").open("w") as output, subprocess.Popen(
+            [sys.executable, "-c", REFUSED, str(repo), str(tmp_path), what], cwd=root, env=env, stdout=output,
+            stderr=subprocess.STDOUT) as process:
+        try:
+            for _ in range(600):
+                if (tmp_path / "seen").exists():
+                    break
+                time.sleep(.05)
+            seen = (tmp_path / "seen").read_text()
+            if seen.endswith("False"):
+                process.send_signal(signal.SIGTERM)
+            code = process.wait(20)
+        finally:
+            if process.poll() is None:
+                process.kill()
+    log = (tmp_path / "log").read_text()
+    assert seen == ("False True False" if what == "rotated" else "True True True"), log[-3000:]
+    assert (tmp_path / "error").exists() is (what != "rotated"), log[-3000:]
+    assert (code != 0) is (what != "rotated"), log[-3000:]
+    assert "refused" in log
+
+
 def test_a_plan_that_had_no_lock_yet_leaves_no_block(kind, repo, tmp_path_factory):  # noqa: F811
     side, store, current = world(kind, repo, tmp_path_factory.mktemp("world"))
     svc = side.svc

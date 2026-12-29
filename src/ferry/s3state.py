@@ -55,6 +55,7 @@ class Away(RuntimeError):
             "versioning": "S3 bucket seems to keep versions; save retained",
             "probe": "S3 state conditional-write probe failed",
             "refused": "S3 refused save; save retained",
+            "denied": "S3 refused the key; save retained",
         }[reason])
 
 
@@ -388,9 +389,9 @@ class S3State:
     def _read(self, key):
         try:
             return self.store.get(key)
-        except StoreError:
+        except StoreError as error:
             self._deadline = 0
-            raise Away() from None
+            raise Away("denied" if isinstance(error, AccessDenied) else "unavailable") from None
 
     def _write(self, key, body, etag=None):
         # Locks are per object: slow state/audit transport never blocks renewal.
@@ -420,7 +421,8 @@ class S3State:
                 operation.pending = error.save
                 if ownership:
                     self._deadline = 0
-                reason = "versioning" if getattr(error, "_rejected_match", False) else "unavailable"
+                reason = ("versioning" if getattr(error, "_rejected_match", False) else
+                          "denied" if isinstance(error, AccessDenied) else "unavailable")
                 raise Away(reason) from None
             except StoreError as error:
                 # WriteRefused, like authentication/uncertainty, carries its save.
