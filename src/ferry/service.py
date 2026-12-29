@@ -396,6 +396,7 @@ class Service:
         self._active: Job | None = None  # what the worker runs, protected by _enqueue_mutex
         # #194: rows of the last run that aren't closed yet (None: any of them), and when to try again.
         self._unread: set[int] | None = set()
+        self._restated: set[tuple[int, str]] = set()  # (job, inventory) whose statuses a restart has written again
         self._reread_at = 0.0
         self._pages_left = False  # #198: pages of the last run that couldn't be closed yet
         self._unclosed: dict[int, dict] = {}  # rows of this run's own jobs that ended, but couldn't be saved
@@ -580,7 +581,7 @@ class Service:
                                     self._status_link(job, inv, state))
         except Exception as e:
             code = getattr(e, "status", None)
-            if code in (401, 403, 404):
+            if code in (401, 403, 404) and not worth_retrying(e):
                 self._status_off = True
                 log.warning("can't post commit statuses (HTTP %s): the GitHub App needs \"Commit statuses: "
                             "write\" (Developer on GitLab); not trying again until restart", code)
@@ -589,23 +590,23 @@ class Service:
                 return not worth_retrying(e)
         return True
 
-    def _plan_status(self, sha: str, inv: str, out, rules=None, pr: int = 0) -> None:
-        if out.ok and out.extra.get("noop"):
-            self._status(sha, "plan", inv, "success", "no host is affected")
-            self._status(sha, "apply", inv, "success", "nothing to apply")
-        elif out.ok and matched_no_hosts(out.extra or {}):  # #117: an empty inventory blocks nothing
-            self._status(sha, "plan", inv, "success", "no host matched")
-            self._status(sha, "apply", inv, "success", "nothing to apply")
-        elif out.ok:
-            self._status(sha, "plan", inv, "success", "plan is clean")
-            if (rules is not None and rules.auto_pass_unchanged and unchanged(out.extra or {})
-                    and self._still_head(pr, sha)):
-                # apply.auto_pass_unchanged: check mode changed nothing on any host it reached
-                self._status(sha, "apply", inv, "success", AUTO_PASS)
-            else:
-                self._status(sha, "apply", inv, "pending", "planned; not applied yet")
-        else:
-            self._status(sha, "plan", inv, "failure", "plan is not clean" if out.run is not None else "plan refused")
+    def _plan_status(self, sha: str, inv: str, out, rules=None, pr: int = 0, alone: bool = False) -> bool:
+        """What a plan says of itself and, unless `alone`, of the apply. False: worth another try, as _status."""
+        if not out.ok:
+            return self._status(sha, "plan", inv, "failure",
+                                "plan is not clean" if out.run is not None else "plan refused")
+        nothing = ("no host is affected" if out.extra.get("noop") else
+                   "no host matched" if matched_no_hosts(out.extra or {}) else None)  # #117: it blocks nothing
+        told = self._status(sha, "plan", inv, "success", nothing or "plan is clean")
+        if alone:
+            return told
+        if nothing:
+            return self._status(sha, "apply", inv, "success", "nothing to apply") and told
+        if (rules is not None and rules.auto_pass_unchanged and unchanged(out.extra or {})
+                and self._still_head(pr, sha)):
+            # apply.auto_pass_unchanged: check mode changed nothing on any host it reached
+            return self._status(sha, "apply", inv, "success", AUTO_PASS) and told
+        return self._status(sha, "apply", inv, "pending", "planned; not applied yet") and told
 
     def _still_head(self, pr: int, sha: str) -> bool:
         """Whether sha is still the change's head (a plan of an older head is never auto-passed).
@@ -655,20 +656,19 @@ class Service:
             return {"ok": False, "rebased": new[:12], "inventories": {"*": {"ok": False, "reasons": [why]}}}
         return {"ok": False, "skipped": True, "rebased": new[:12], "error": why}
 
-    def _apply_status(self, sha: str, inv: str, out, user: str) -> None:
+    def _apply_status(self, sha: str, inv: str, out, user: str) -> bool:
         if out.ok:
-            self._status(sha, "apply", inv, "success", f"applied by {user}"[:140])
-        elif out.run is not None and out.extra.get("ok") and out.extra.get("unsaved") is not None:
-            self._status(sha, "apply", inv, "failure", "applied, but not all of it was saved: see the comment")
-        elif out.run is not None:
-            self._status(sha, "apply", inv, "failure", "apply had failures")
-        else:
-            self._refused_status(sha, inv, out.reasons)
+            return self._status(sha, "apply", inv, "success", f"applied by {user}"[:140])
+        if out.run is not None and out.extra.get("ok") and out.extra.get("unsaved") is not None:
+            return self._status(sha, "apply", inv, "failure", "applied, but not all of it was saved: see the comment")
+        if out.run is not None:
+            return self._status(sha, "apply", inv, "failure", "apply had failures")
+        return self._refused_status(sha, inv, out.reasons)
 
-    def _refused_status(self, sha: str, inv: str, reasons: list[str]) -> None:
+    def _refused_status(self, sha: str, inv: str, reasons: list[str]) -> bool:
         """A refused apply ends its status, with the comment's reason (#117). Never back to pending:
         GitLab refuses running -> pending, and a status left running holds the MR's pipeline."""
-        self._status(sha, "apply", inv, "failure", f"refused: {reasons[0]}" if reasons else "refused")
+        return self._status(sha, "apply", inv, "failure", f"refused: {reasons[0]}" if reasons else "refused")
 
     def render_metrics(self) -> str:
         try:
@@ -1264,15 +1264,16 @@ class Service:
         red = self._job_red or Redactor(values=list(self.startup_secret_values))
         self._page(job, "end", result["result"], red.text(why))
 
-    def _find_page(self, job: Job) -> None:
+    def _find_page(self, job: Job, finished: bool = False) -> None:
         """The page of a job from before a restart (`job.sha` is the state file's short one). Job numbers start
-        again when the state file is lost: the time its row was opened must match too."""
+        again when the state file is lost: the time its row was opened must match too. A `finished` job's row has
+        the time it started instead, never before that: then the newest page counts."""
         if self.live is None or self.audit is None or not job.id:
             return
         try:
             for pid, page in self.audit.store.live_jobs_of(job.id):
-                if (page["row"], page["action"], page["change"]) == (job.opened, job.action, job.pr) \
-                        and str(page["sha"]).startswith(job.sha):
+                if (page["action"], page["change"]) == (job.action, job.pr) and str(page["sha"]).startswith(job.sha) \
+                        and (page["row"] == job.opened or finished and page["row"] <= job.opened):
                     job.page = self.live.adopt_job(pid, self.audit.base_path)
                     return
         except Exception:
@@ -1316,14 +1317,17 @@ class Service:
             self._pages_left = True  # the worker asks again
             log.exception("couldn't close the job pages of the last run: trying again later")
 
-    def _edit_ack(self, job: Job, body: str) -> bool:
-        """Replace the ack's body; False (and the ack forgotten) if the code host won't."""
+    def _edit_ack(self, job: Job, body: str, again: bool = False) -> bool:
+        """Replace the ack's body; False (and the ack forgotten) if the code host won't. With `again`, an error
+        that is no answer is raised: the caller tries later."""
         if not job.ack:
             return False
         try:
             self.vcs.edit_note(job.pr, job.ack, body)
             return True
         except Exception as e:
+            if again and worth_retrying(e):
+                raise
             log.warning("couldn't edit the ack on #%s (%s%s); posting a new comment instead", job.pr,
                         type(e).__name__, f", HTTP {e.status}" if getattr(e, "status", None) else "")
             job.ack = 0
@@ -1469,19 +1473,20 @@ class Service:
         ack = next((n for n in notes if n.id == job.ack), None)
         shows = render.ack_state(ack.body) if ack else None
         done = self._results_of(job, float(row["started"] or 0), notes)
+        told = True  # False: a status is still to be written, so the row stays open for the next try
         for note, m in done:
             self._settle(job, m["inventory"], bool(m.get("clean" if job.action == "plan" else "ok")), [],
                          Outcome(True, job.action, run=None if m.get("noop") else RunResult(0), extra=m))
             for name in m.get("not_run") or []:
                 self._page(job, "settle", name, "notrun", [f"`{m['stopped_by']}` {self._stopped_why(m)}"])
-            self._recover_statuses(job, m, notes)
+            told &= self._recover_statuses(job, m, notes)
         end = self._ended(job, [m for _, m in done])
         fields: dict = {"result": end or "error"}
         again = f"Check the service log, then run `/ferry {job.action}` again."
         if end:
             self._say_not_run(job, done, notes)
             if shows in ("queued", "running"):  # as _close_ack does
-                self._edit_ack(job, self._ack_body(job, "done", "The result is in the comment below."))
+                self._edit_ack(job, self._ack_body(job, "done", "The result is in the comment below."), again=True)
             picked = [(m.get("tags"), m.get("skip_tags")) for _, m in done]
             if job.action == "apply" and len(set(picked)) == 1:  # the plan's selection, as at a normal end
                 fields["tags"], fields["skip_tags"] = picked[0]
@@ -1512,7 +1517,9 @@ class Service:
             log.warning("job %s (%s for #%s) didn't finish before the restart", job.id, job.action, job.pr)
         if job.action == "apply":
             self._say_untracked(job, [m for _, m in done], notes)
-        self._end_statuses(job, row["result"] == "running", [m for _, m in done], notes)
+        told &= self._end_statuses(job, row["result"] == "running", [m for _, m in done], notes)
+        if not told:
+            raise RuntimeError("the code host didn't take a commit status")
         self.state.update_job(job.id, fields)
 
     def _results_of(self, job: Job, opened: float, notes: list[Note]) -> list[tuple[Note, dict]]:
@@ -1554,39 +1561,50 @@ class Service:
             log.warning("couldn't load ferry.yaml to close the jobs of the last run (%s)", type(e).__name__)
             return None
 
-    def _recover_statuses(self, job: Job, m: dict, notes: list[Note]) -> None:
-        """The commit statuses a posted result stands for, unless something newer was said since."""
+    def _recover_statuses(self, job: Job, m: dict, notes: list[Note]) -> bool:
+        """The commit statuses a posted result stands for, unless something newer was said since. False: the code
+        host didn't take one, and may later."""
         if not self.settings.commit_status or job.action not in COMMANDS:
-            return
-        inv, sha = m["inventory"], m["sha"]
+            return True
+        rules, told = self._pass_rules(job, m), True
+        for inv in [m["inventory"], *(m.get("not_run") or [])]:
+            with self._enqueue_mutex:
+                if (job.id, inv) in self._restated or self._newer(job, m, inv, notes):
+                    continue  # written at an earlier try, or not this job's to say any more
+                if self._signed_status(job, m, inv, rules):
+                    self._restated.add((job.id, inv))
+                else:
+                    told = False
+        return told
+
+    def _pass_rules(self, job: Job, m: dict):
+        """The rules by which apply.auto_pass_unchanged may pass the plan `m`, under the ferry.yaml it was planned
+        with; else None."""
+        if job.action == "plan" and unchanged(m):
+            cfg = self._default_config()
+            if cfg is not None and cfg.digest() == m.get("config") and m["inventory"] in [i.name for i in cfg.inventories]:
+                return cfg.apply_for(m["inventory"])
+        return None
+
+    def _signed_status(self, job: Job, m: dict, inv: str, rules=None, alone: bool = False) -> bool:
+        """The status of `inv` as job's signed result `m` has it. `alone`: a plan says nothing of the apply."""
+        if inv != m["inventory"]:
+            return self._status(m["sha"], job.action, inv, "canceled",
+                                f"not run: `{m['stopped_by']}` {self._stopped_why(m)}")
         if job.action == "apply":
             out = Outcome(bool(m.get("ok")) and m.get("unsaved") is None, "apply", run=RunResult(0), extra=m)
-            with self._enqueue_mutex:
-                if not self._newer(job, m, inv, notes):
-                    self._apply_status(sha, inv, out, str(m.get("user")))
-            for name in m.get("not_run") or []:
-                with self._enqueue_mutex:
-                    if not self._newer(job, m, name, notes):
-                        self._status(sha, "apply", name, "canceled",
-                                     f"not run: `{m['stopped_by']}` {self._stopped_why(m)}")
-            return
-        rules = None
-        if unchanged(m):  # apply.auto_pass_unchanged may pass it, under the ferry.yaml it was planned with
-            cfg = self._default_config()
-            if cfg is not None and cfg.digest() == m.get("config") and inv in [i.name for i in cfg.inventories]:
-                rules = cfg.apply_for(inv)
-        with self._enqueue_mutex:
-            if not self._newer(job, m, inv, notes):
-                self._plan_status(sha, inv, Outcome(bool(m.get("clean")), "plan", run=RunResult(0), extra=m), rules,
-                                  job.pr)
+            return self._apply_status(m["sha"], inv, out, str(m.get("user")))
+        return self._plan_status(m["sha"], inv, Outcome(bool(m.get("clean")), "plan", run=RunResult(0), extra=m), rules,
+                                 job.pr, alone)
 
-    def _end_statuses(self, job: Job, ran: bool, markers: list[dict], notes: list[Note]) -> None:
+    def _end_statuses(self, job: Job, ran: bool, markers: list[dict], notes: list[Note]) -> bool:
         """The commit statuses that still say "queued" or "running" for a job that a restart cut off (#202). Its
         row doesn't name them, so the code host is asked. One worker runs one job at a time: what still says so
-        is this job's, unless a job of this process or a later one that was cut off too covers it. Last, before
-        the row closes: if the code host can't be reached, the row stays open for the next try."""
+        is this job's, unless another one that covers it was there later: one of this process, one that was cut
+        off too, or one that finished and couldn't post its status. Last, before the row closes: if the code host
+        can't be reached (it raises, or False), the row stays open for the next try."""
         if not self.settings.commit_status or self._status_off or job.action not in COMMANDS or not job.sha:
-            return
+            return True
         prefix = f"ferry/{job.action}: "
         try:
             left = [(st, st["name"].removeprefix(prefix)) for st in self.vcs.unfinished_statuses(job.sha)
@@ -1595,30 +1613,94 @@ class Service:
             log.warning("couldn't read the commit statuses of job %s (%s)", job.id, type(e).__name__)
             if worth_retrying(e):
                 raise
-            return
+            return True
         said = {inv: m for m in markers for inv in [m["inventory"], *(m.get("not_run") or [])]}
-        later = [r for r in self.state.unfinished_jobs()
-                 if r["id"] > job.id and r["action"] == job.action and r["sha"] == job.sha]
+        # "running" is the word of the last job that ran. If this one only waited, that may be an older one.
+        after = job.id if ran else 0
+        cut = [r for r in self.state.unfinished_jobs()
+               if r["id"] != job.id and r["action"] == job.action and r["sha"] == job.sha]
         told = True
         for st, inv in left:
             running = st["state"] == "running" or st["description"] == "running"
             if not (running or st["description"] == "queued") or job.inventory not in (None, inv):
                 continue  # "planned; not applied yet" is a plan's word, and still true
-            if any(r["inventory"] in (None, inv) and (r["result"] == "running" or not running) for r in later):
+            if any(r["inventory"] in (None, inv) and (r["id"] > after if running and r["result"] == "running" else
+                                                      r["id"] > job.id and not running) for r in cut):
                 continue
+            # Jobs finish in this thread only: neither can change before the write.
+            row = self._finished_after(after if running else job.id, job, inv, notes)
+            rules = self._pass_rules(job, row["signed"]) if row and row["signed"] else None
             with self._enqueue_mutex:  # as in _recover_statuses: no job is queued between the look and the write
                 if any(j.action == job.action and j.sha.startswith(job.sha) and j.inventory in (None, inv)
                        for j in self._pending.values()):
                     continue
-                if inv in said and not self._newer(job, said[inv], inv, notes):
-                    continue  # _recover_statuses has just set it
-                if not (ran or running):
+                if row is not None:
+                    told &= self._end_as_finished(row, st["sha"], inv, rules)
+                elif inv in said:
+                    if self._newer(job, said[inv], inv, notes):  # else _recover_statuses has just set it, or tried
+                        told &= self._signed_status(job, said[inv], inv, alone=True)
+                elif not (ran or running):
                     told &= self._status(st["sha"], job.action, inv, "canceled", "ferry stopped before this ran")
                 else:  # an apply may have changed hosts: never green, and not "canceled" either
                     told &= self._status(st["sha"], job.action, inv, "error", "ferry restarted while this ran" + (
                         ": it may have stopped part-way" if job.action == "apply" else ""))
-        if not told:
-            raise RuntimeError("the code host didn't take a commit status")
+        return told
+
+    def _finished_after(self, after: int, job: Job, inv: str, notes: list[Note]) -> dict | None:
+        """The row of the last job after number `after` that ran to its end on job's commit and covers `inv`, with
+        its signed result (`signed`), if it has one, and its change's comments (`notes`). A row that a stop or a
+        restart closed has no `seconds`: its status was ended first. Only up to 0.19.0 it wasn't. So among the
+        jobs before this one, the last one counts or none: an apply that was cut off then must not turn green by an
+        older one."""
+        rows = {r["id"]: r for r in self.state.jobs(self.state.job_history)
+                if r["id"] > after and r["id"] != job.id and r["action"] == job.action and r["sha"] == job.sha
+                and r["inventory"] in (None, inv)}
+        ran = [n for n, r in rows.items() if r["seconds"] is not None and (n > job.id or n == max(rows))]
+        rows = {n: rows[n] for n in ran}
+        for m in self._signed(job.action, job.sha, inv, notes):
+            if m["job"] > job.id and m["at"] >= job.opened:  # its row may have left the history, which is short
+                rows.setdefault(m["job"], {"id": m["job"], "action": job.action, "pr": job.pr, "sha": job.sha,
+                                           "inventory": None, "user": m.get("user"), "started": m["at"], "result": "ok"})
+        if not rows:
+            return None
+        row = rows[max(rows)]
+        if row["pr"] != job.pr:  # the same commit in another change
+            notes = self._own_notes(row["pr"])
+            if notes is None:
+                raise RuntimeError(f"can't read the comments of #{row['pr']}")
+        signed = [m for m in self._signed(job.action, job.sha, inv, notes)
+                  if m["job"] == row["id"] and m["at"] >= row["started"]]
+        return {**row, "signed": signed[-1] if signed else None, "notes": notes}
+
+    def _signed(self, action: str, sha: str, inv: str, notes: list[Note]) -> list[dict]:
+        """The signed results of an action on a commit that cover `inv` and name their job."""
+        out = []
+        for note in notes:
+            kind, m = render.trusted_marker(note.body, self.marker_key()) or (None, {})
+            if (kind == action and isinstance(m.get("job"), int) and isinstance(m.get("at"), (int, float))
+                    and str(m.get("sha") or "").startswith(sha) and inv in [m["inventory"], *(m.get("not_run") or [])]):
+                out.append(m)
+        return out
+
+    def _end_as_finished(self, row: dict, sha: str, inv: str, rules) -> bool:
+        """End a status as the finished job of `row` did, which couldn't post it. Under _enqueue_mutex."""
+        job = Job(row["action"], row["pr"], row["sha"], row["user"] or "", inventory=row["inventory"], id=row["id"],
+                  opened=row["started"])
+        self._find_page(job, finished=True)
+        mine, self._current = self._current, job  # the status links that job
+        try:
+            m = row["signed"]
+            if m is not None:
+                return self._signed_status(job, m, inv, rules, alone=self._newer(job, m, inv, row["notes"]))
+            if row["result"] == "error":  # no result: in the words that the job had for it
+                return self._status(sha, job.action, inv, "error", f"ferry couldn't finish the {job.action}")
+            if row["result"] == "refused":
+                return self._status(sha, job.action, inv, "failure", "refused" if job.action == "apply" else "plan refused")
+            if job.action == "apply":
+                return self._status(sha, "apply", inv, "canceled", "not applied")
+            return self._status(sha, "plan", inv, "failure", "not run")
+        finally:
+            self._current = mine
 
     def _newer(self, job: Job, m: dict, inv: str, notes: list[Note]) -> bool:
         """Whether something newer than job's result `m` is known of `inv`: a signed comment, a later job in the
@@ -1710,8 +1792,8 @@ class Service:
     def tell_waiting(self) -> None:
         """On a stop (#175): the jobs in the queue won't run, and whoever waits for one hears it now, not
         after the running job and the restart. What this doesn't get to, or can't say, recover_acks() says
-        later: only the row of a job whose ack took the news is closed. An unlock after a close has none, so
-        its row stays open and the next start runs it (#196)."""
+        later: only the row of a job whose ack took the news is closed, and whose statuses the code host took. An
+        unlock after a close has no ack, so its row stays open and the next start runs it (#196)."""
         with self._enqueue_mutex:  # after it, the worker takes no new job
             waiting = [j for j in self._pending.values() if j is not self._active]
         for job in waiting:
@@ -1726,7 +1808,7 @@ class Service:
                                                       "be told yet: ferry does that when it is back.")
             for inv in ([job.inventory] if job.inventory else self._inventories):
                 if acked and job.action in COMMANDS and inv in self._inventories:
-                    self._post_status(job.sha, job.action, inv, "canceled", "ferry stopped before this ran", job)
+                    told &= self._post_status(job.sha, job.action, inv, "canceled", "ferry stopped before this ran", job)
             with self._enqueue_mutex:
                 self._pending.pop(job.seq, None)
             if job.id and told:

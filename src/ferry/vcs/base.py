@@ -20,9 +20,10 @@ def is_not_found(error: BaseException) -> bool:
 
 
 def worth_retrying(error: BaseException) -> bool:
-    """Whether the same call may be taken later: no answer, a 5xx or a rate limit. Any other 4xx is an answer."""
+    """Whether the same call may be taken later: no answer, a 5xx or a rate limit. Any other 4xx is an answer.
+    GitHub's rate limits may come as a 403, and only the text tells them from a missing permission."""
     status = getattr(error, "status", None) or 0
-    return not 400 <= status < 500 or status in (408, 429)
+    return not 400 <= status < 500 or status in (408, 429) or (status == 403 and "rate limit" in str(error).lower())
 
 
 @dataclass

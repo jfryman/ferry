@@ -6,6 +6,7 @@ import logging
 from dataclasses import replace
 
 import pytest
+from fakes import ev_stats, stats
 from test_job_page import BASE, JOB_LINK, Watched, watched  # noqa: F401 (a fixture)
 from test_restart import CUT, Killed, Restartable, disk_full
 from test_service import NOW, clean_run, failed_run
@@ -13,6 +14,9 @@ from test_service import NOW, clean_run, failed_run
 from ferry import render
 from ferry.engine import Engine
 from ferry.locks import new_lock
+from ferry.service import AUTO_PASS
+from ferry.vcs.base import Note
+from ferry.vcs.github import GitHubError
 from ferry.workspace import CheckoutError
 
 PLAN, APPLY = "ferry/plan: homelab", "ferry/apply: homelab"
@@ -325,3 +329,314 @@ def test_without_commit_statuses_none_is_read(cut, monkeypatch):
     monkeypatch.setattr(w.svc.vcs, "unfinished_statuses", raises(AssertionError("read")), raising=False)
     w.restart()
     assert w.rows == ["error"] and not w.posted
+
+
+# ---- the code host is away in between -----------------------------------------------------------------
+
+def unread(w, monkeypatch):
+    """ferry starts again, but can't read the change yet: what was cut off stays open."""
+    with monkeypatch.context() as m:
+        m.setattr(w.svc.vcs, "list_notes", raises(ConnectionError("down")))
+        w.restart()
+    w.svc._inventories = ("homelab",)
+
+
+def away(w, monkeypatch):
+    """The next job runs, and the code host takes no status from then on."""
+    with monkeypatch.context() as m:
+        real = w.runner.run
+        m.setattr(w.runner, "run", lambda req: (w.host.down.update(POST=502), real(req))[1])
+        return w.one()
+
+
+def of(w, name, ack):
+    """The status leads to the job whose first comment had the link `ack`: to its record, if it has one."""
+    if w.svc.audit is None:
+        return w.host.held[name]["target_url"] is None
+    runs = [i["run"] for i in w.svc.live.job(ack).state["invs"] if i["run"]]
+    return w.host.held[name]["target_url"] in [f"{BASE}/runs/{r}" for r in runs] + [f"{BASE}/runs/job/{ack}"]
+
+
+def ack(w):
+    return w.link() if w.svc.audit else None
+
+
+@pytest.mark.parametrize("action", ["plan", "apply"])
+def test_a_newer_job_that_finished_is_never_written_over(cut, monkeypatch, action):
+    """The older job left no result. The newer one's is signed, but the code host was away for its status."""
+    w = cut()
+    if action == "apply":
+        w.planned()
+    w.say(f"/ferry {action}")
+    if action == "plan":  # the apply only waited
+        w.killed_at(monkeypatch, w.runner, "run")
+    unread(w, monkeypatch)
+    w.say(f"/ferry {action}")
+    newer, name = ack(w), f"ferry/{action}: homelab"
+    assert away(w, monkeypatch)["ok"]
+    assert w.host.says(name)[1] == "running" and w.rows[-2:] == ["running" if action == "plan" else "queued", "ok"]
+    w.svc.recover_acks()  # still away: nothing is lost
+    assert w.rows[-2] in ("running", "queued")
+    w.restart()
+    bodies, n = w.bodies(), len(w.posted)
+    w.host.down.clear()
+    w.svc.recover_acks()
+    # It ends as the newer job did, and leads there.
+    assert w.host.says(name) == ("success", "plan is clean" if action == "plan" else f"applied by {w.first}")
+    assert of(w, name, newer) and w.rows[-2:] == ["error", "ok"] and w.bodies() == bodies
+    assert not [p for p in w.posted[n:] if "ferry " in p["description"]]
+    if action == "plan":
+        assert w.host.says(APPLY) == PLANNED and of(w, APPLY, newer)
+    n = len(w.posted)
+    w.restart()
+    assert len(w.posted) == n
+
+
+def test_a_newer_job_that_finished_without_a_result_ends_the_status(cut, monkeypatch):
+    """It was refused, and says so in its comment. The status is still the older job's or its own "queued"."""
+    w = cut()
+    w.say("/ferry plan")
+    w.killed_at(monkeypatch, w.runner, "run")
+    unread(w, monkeypatch)
+    w.say("/ferry plan")
+    newer = ack(w)
+    w.host.down["POST"] = 502
+    with monkeypatch.context() as m:
+        policy(w, m)
+        assert not w.one()["ok"]
+    w.host.down.clear()
+    w.svc.recover_acks()
+    assert w.host.says(PLAN) == ("failed" if w.gitlab else "failure", "plan refused") and of(w, PLAN, newer)
+    assert w.rows == ["error", "refused"]
+
+
+def test_a_job_that_waited_leaves_the_status_of_one_that_finished(cut, monkeypatch):
+    """The one that finished couldn't post its status. The one after it never ran, and says nothing of it."""
+    w = cut()
+    w.svc._inventories = ("homelab",)
+    w.say("/ferry plan")
+    first = ack(w)
+    w.say("/ferry plan --limit ntp-1")
+    assert away(w, monkeypatch)["ok"]
+    w.host.down.clear()
+    if not w.gitlab:
+        assert w.host.says(PLAN)[1] == "running"
+    w.restart()
+    assert w.host.says(PLAN) == ("success", "plan is clean") and of(w, PLAN, first)
+    assert w.rows == ["ok", "error"]
+
+
+def test_a_result_keeps_its_status_when_the_change_moved_on(cut, monkeypatch):
+    """A newer job of the change, but not of this status: an apply after the plan. The plan's own word is said."""
+    w = cut()
+    w.say("/ferry plan")
+    w.killed_at(monkeypatch, w.svc, "_plan_status")
+    unread(w, monkeypatch)
+    w.approve()
+    w.say("/ferry apply")
+    assert w.one()["ok"]
+    applied = dict(w.host.held[APPLY])
+    assert w.host.says(PLAN)[1] == "running"
+    w.svc.recover_acks()
+    assert w.host.says(PLAN) == ("success", "plan is clean") and w.host.held[APPLY] == applied
+    assert w.rows == ["ok", "ok"]
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["", "and_again"])
+@pytest.mark.parametrize("status,again", [(502, True), (429, True), (403, False), (422, False)])
+def test_the_status_of_a_result_is_tried_until_it_is_written(cut, monkeypatch, status, again, restart):
+    w = cut()
+    w.say("/ferry plan")
+    pid = ack(w)
+    w.killed_at(monkeypatch, w.svc, "_plan_status")
+    w.host.down["POST"] = status
+    bodies, calls = w.bodies(), w.comment_calls()
+    w.restart()
+    assert w.host.says(PLAN)[1] == "running" and w.rows == ["running" if again else "ok"]
+    w.svc.recover_acks()
+    w.host.down.clear()
+    w.restart() if restart else w.svc.recover_acks()
+    assert w.rows == ["ok"] and w.bodies() == bodies and w.comment_calls() == calls
+    if again:
+        assert w.host.says(PLAN) == ("success", "plan is clean") and w.host.says(APPLY) == PLANNED and of(w, PLAN, pid)
+    n = len(w.posted)
+    w.svc.recover_acks()
+    w.restart()
+    assert len(w.posted) == n
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["", "and_again"])
+def test_inventories_that_didnt_run_are_tried_again_too(cut, monkeypatch, restart):
+    w = cut(two=True, runs=[clean_run(), clean_run(), failed_run()])
+    w.planned()
+    w.svc._inventories = ("homelab", "prod")
+    w.say("/ferry apply")
+    pid = ack(w)
+    w.killed_at(monkeypatch, w.svc, "_apply_status")
+    real = w.svc.vcs.set_status
+
+    def only_homelab(sha, name, *a):
+        if "prod" in name:
+            raise ConnectionError("down")
+        real(sha, name, *a)
+    n = len(w.posted)
+    with monkeypatch.context() as m:
+        m.setattr(w.svc.vcs, "set_status", only_homelab)
+        w.restart()
+        failed = ("failed" if w.gitlab else "failure", "apply had failures")
+        assert w.host.says(APPLY) == failed and w.rows == ["ok", "running"]
+        bodies, calls = w.bodies(), w.comment_calls()
+        assert "`prod` not run" in bodies[-1].splitlines()[0]
+        w.svc.recover_acks()
+        assert len(w.posted) == n + 1  # what was written isn't written again every minute
+    w.restart() if restart else w.svc.recover_acks()
+    assert w.host.says("ferry/apply: prod") == ("canceled" if w.gitlab else "failure",
+                                                "not run: `homelab` didn't apply cleanly")
+    assert w.host.says(APPLY) == failed and of(w, "ferry/apply: prod", pid)
+    assert w.rows == ["ok", "failed"] and w.bodies() == bodies and w.comment_calls() == calls
+
+
+def test_a_github_rate_limit_is_no_refusal(repo, tmp_path, monkeypatch):
+    """GitHub answers 403 to it, as it does without the permission. Statuses stay on."""
+    w = Restartable("github", repo, tmp_path)
+    w.say("/ferry plan")
+    w.killed_at(monkeypatch, w.svc, "_plan_status")
+    with monkeypatch.context() as m:
+        m.setattr(w.svc.vcs, "set_status", raises(GitHubError(
+            403, "POST", "/statuses", '{"message": "You have exceeded a secondary rate limit."}')))
+        w.restart()
+    assert w.rows == ["running"]
+    w.svc.recover_acks()
+    assert w.rows == ["ok"] and w.host.says(PLAN) == ("success", "plan is clean")
+
+
+@pytest.mark.parametrize("ran", [False, True])
+def test_a_stop_that_couldnt_post_the_status_leaves_it_to_the_next_start(cut, monkeypatch, ran):
+    """The waiting job's comment took the news; the code host didn't take its status."""
+    w = cut()
+    w.svc._inventories = ("homelab",)
+    w.say("/ferry plan")
+    if ran:  # one runs, one waits
+        w.say("/ferry plan --limit ntp-1")
+        w.svc._active = w.svc.jobs.get_nowait()
+        w.svc._start_ack(w.svc._active)
+    w.host.down["POST"] = 502
+    w.svc.tell_waiting()
+    assert "ferry is stopping" in w.said[-1]["body"] and w.rows[-1] == "queued"
+    w.host.down.clear()
+    said = w.said[-1]["body"]
+    w.restart()
+    assert w.said[-1]["body"] == said and set(w.rows) == {"error"}
+    assert w.host.says(PLAN) == (CUT[w.gitlab]["plan"] if ran else queued(w.gitlab))
+
+
+@pytest.mark.parametrize("status,again", [(502, True), (404, False)])
+def test_a_first_comment_that_still_says_running_is_tried_again(cut, monkeypatch, status, again):
+    """The result is in a comment of its own. "Done" on the first one can't be written yet."""
+    w = cut()
+    w.say("/ferry plan")
+    monkeypatch.setitem(w.svc._fence, 1, 99)  # as after a comment newer than the first one
+    w.killed_at(monkeypatch, w.svc, "_close_ack")
+    first = next(c for c in w.said if render.ack_state(c["body"]) == "running")
+    error = type("Down", (Exception,), {"status": status})
+    with monkeypatch.context() as m:
+        m.setattr(w.svc.vcs, "edit_note", raises(error()))
+        w.restart()
+    assert render.ack_state(first["body"]) == "running" and w.rows == ["running" if again else "ok"]
+    n = len(w.said)
+    w.svc.recover_acks()
+    assert render.ack_state(first["body"]) == ("done" if again else "running")
+    assert w.rows == ["ok"] and len(w.said) == n
+
+
+@pytest.mark.parametrize("comes", [False, True])
+def test_a_job_that_comes_in_while_a_status_is_ended_keeps_its_own(cut, monkeypatch, comes):
+    """After the look at the jobs that finished, before the write."""
+    w = cut()
+    w.say("/ferry plan")
+    w.killed_at(monkeypatch, w.runner, "run")
+    unread(w, monkeypatch)
+    look, n = w.svc._finished_after, len(w.posted)
+
+    def then(*a):
+        found = look(*a)
+        if comes:
+            w.say("/ferry plan")
+        return found
+    monkeypatch.setattr(w.svc, "_finished_after", then)
+    w.svc.recover_acks()
+    if comes:
+        assert [p["description"] for p in w.posted[n:]] == ([] if w.gitlab else ["queued"])
+        assert w.one()["ok"] and w.host.says(PLAN) == ("success", "plan is clean")
+    else:
+        assert w.host.says(PLAN) == CUT[w.gitlab]["plan"]
+
+
+def test_a_newer_job_counts_when_its_row_has_left_the_history(cut, monkeypatch):
+    w = cut()
+    w.say("/ferry plan")
+    w.killed_at(monkeypatch, w.runner, "run")
+    unread(w, monkeypatch)
+    w.say("/ferry plan")
+    newer = ack(w)
+    assert away(w, monkeypatch)["ok"]
+    w.host.down.clear()
+    w.svc.state.job_history = 1
+    w.svc.state.record_job({"action": "drift", "result": "ok"})
+    assert [r["action"] for r in w.svc.state.jobs()] == ["drift"]
+    w.svc.recover_acks()
+    assert w.host.says(PLAN) == ("success", "plan is clean") and of(w, PLAN, newer)
+
+
+def test_an_apply_that_an_older_version_left_running_never_turns_green(cut, monkeypatch):
+    """0.19.0 closed the row of a job that was cut off, and not its status. A later job only waited."""
+    w = cut()
+    w.planned()
+    w.svc._inventories = ("homelab",)
+    w.say("/ferry apply")
+    assert w.one()["ok"]
+    w.say("/ferry apply")
+    w.killed_at(monkeypatch, w.svc, "_plan_or_apply")
+    w.svc.state.update_job(3, {"result": "error"})
+    w.say("/ferry apply")
+    n = len(w.posted)
+    w.restart()
+    assert "success" not in [p["state"] for p in w.posted[n:]]
+    assert w.host.says(APPLY) == (CUT[True]["apply"] if w.gitlab else queued(False))
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_a_newer_job_of_another_change_on_the_same_commit_counts(cut, monkeypatch, readable):
+    """Its result is in the other change's comments: they are read too, or it is asked again later."""
+    w = cut()
+    w.say("/ferry plan")
+    w.killed_at(monkeypatch, w.runner, "run")
+    unread(w, monkeypatch)
+    w.say("/ferry plan")
+    assert away(w, monkeypatch)["ok"]
+    w.host.down.clear()
+    result = w.said.pop()  # as if the second plan had been the other change's
+    w.svc.state.update_job(2, {"pr": 2})
+    real = w.svc.vcs.list_notes
+    bot = w.svc.vcs.bot_username()
+    monkeypatch.setattr(w.svc.vcs, "list_notes", lambda pr: real(pr) if pr == 1 else [
+        Note(id=result["id"], author=bot, body=result["body"], created_at="")] if readable else raises(OSError("down"))())
+    w.svc.recover_acks()
+    if readable:
+        assert w.host.says(PLAN) == ("success", "plan is clean") and w.rows == ["error", "ok"]
+    else:
+        assert w.host.says(PLAN)[1] == "running" and w.rows == ["running", "ok"]
+
+
+def test_a_newer_plan_that_changed_nothing_passes_the_apply(repo, tmp_path, monkeypatch, kind):
+    """apply.auto_pass_unchanged, as at the plan's normal end."""
+    (repo / "ferry.yaml").write_text((repo / "ferry.yaml").read_text() + "  auto_pass_unchanged: true\n")
+    w = Restartable(kind, repo, tmp_path, runs=[([ev_stats(**{"ntp-1": stats(ok=5)})], 0)])
+    w.say("/ferry plan")
+    w.killed_at(monkeypatch, w.runner, "run")
+    unread(w, monkeypatch)
+    w.say("/ferry plan")
+    assert away(w, monkeypatch)["ok"]
+    w.host.down.clear()
+    w.svc.recover_acks()
+    assert w.host.says(PLAN) == ("success", "plan is clean") and w.host.says(APPLY) == ("success", AUTO_PASS)

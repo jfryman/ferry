@@ -243,7 +243,12 @@ waits or runs, and isn't called "not run" any more.
 | Was still waiting | Failure (`canceled` on GitLab): "ferry stopped before this ran" |
 
 ferry asks the code host which ones do. If it can't be reached, the comment is written all the same, and
-ferry tries the statuses again every minute.
+ferry tries the statuses again every minute, until the code host takes them or refuses them (a 4xx other than 408,
+429 or a rate limit). That goes for the status of a result that was already posted too, and for inventories that
+didn't run. If ferry restarts again in between, it goes on from there.
+
+A newer job of the same commit always counts more. If it finished, but couldn't post its status, the status ends as
+that job did and links it.
 
 ferry saves that a job runs before it starts it. If the state file can't be written (a full disk, for
 example), a plan or apply doesn't start, gets no credentials, and says so on the change. Comment again

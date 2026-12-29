@@ -890,7 +890,7 @@ def test_a_command_that_arrives_while_recovery_writes_comes_after_it(stopped, mo
 
     def post(*a):
         seen.append(stopped.svc._enqueue_mutex.locked())
-        real(*a)
+        return real(*a)
     monkeypatch.setattr(stopped.svc, "_post_status", post)
     again(stopped)
     assert seen and all(seen) and "`prod` not run" in stopped.bodies()[-1]

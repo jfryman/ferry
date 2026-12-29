@@ -20,6 +20,12 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   job that was still waiting says "ferry stopped before this ran". An apply that was cut off never turns green.
   Run the command again to set them anew. A status that an earlier version left "running" stays until the next plan
   or apply of that commit.
+- **A status that can't be posted during a restart isn't lost** (#202). ferry tries every minute until the code host
+  takes it or refuses it, also for a result that was posted before the restart, for inventories that didn't run, and
+  for jobs that a stop told on their comment. The comment isn't posted again. If a newer job finished in between and
+  couldn't post its own status, the status ends as that job did, never as the older one.
+- **GitHub's rate limit no longer switches commit statuses off until the next restart.** GitHub can answer it with
+  403, which ferry took for a missing permission.
 
 ## [0.19.0] - 2026-12-28
 
