@@ -8,6 +8,12 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Upgrade notes
 
+- **Point the load balancer at `/readyz`, not `/healthz`.** Standbys can pass liveness,
+  but only the active copy admits webhooks. If a `/ferry` comment receives no answer while
+  no copy is ready, send it again once service is back. Handover may take seconds after a
+  normal stop or about a minute after a crash; the service does not replay missed commands
+  ([#217](https://github.com/jfryman/ferry/issues/217)).
+  See [routing and takeover](docs/s3.md#route-to-the-active-owner).
 - **A cut-off apply can now block further applies to its inventory, including with file-backed
   state.** In S3 mode, takeover also blocks an inventory when the former owner left a plan, drift
   run or catch-up that may still be running. Plans and scheduled drift remain available.
@@ -21,9 +27,17 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   and [S3 recovery](docs/s3.md#release-an-inventory-block).
 - **Upgrade the service, executor and CLI together.** Wait for active jobs to finish before
   replacing them. For run-only release commands, put the new service in place before using the
-  new CLI. Do not downgrade to a release that ignores inventory blocks.
+  new CLI. Do not downgrade to a release that ignores inventory blocks. Disable the image's
+  Docker health check on a standalone executor container: it checks the service listener,
+  which the executor does not run.
+- **An upgrade alone does not invalidate a 0.19.0 plan** when keeping existing state and the
+  same legacy single-playbook configuration. Existing head, access and inventory checks
+  still apply, and a block release requires a fresh plan. Changing to named playbooks or
+  starting with empty S3 state requires planning again.
 - **S3 is opt-in.** Without `FERRY_S3_ENDPOINT`, keep using file-backed state with the same
-  storage configuration. For S3, initialize an empty namespace with `ferry s3-init`. The
+  storage configuration. This release does not carry file-backed state over to S3. If
+  switching, first wait until there are no jobs, locks or blocks, initialize empty state
+  with `ferry s3-init`, and make fresh plans for open changes. The
   state bucket must never have had versioning enabled, and the endpoint must enforce conditional
   writes (`If-Match` and `If-None-Match`). Set a finite positive
   `FERRY_JOB_TIMEOUT_MINUTES` and both S3 credentials: `FERRY_S3_ACCESS_KEY_ID` and
