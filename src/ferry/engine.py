@@ -255,7 +255,8 @@ class Engine:
                     run_id=rid, action=action, repo=self.audit.repo,
                     change=cr.id if cr is not None else cr_id, sha=sha, inventory=inventory, user=user,
                     at=float(meta.get("at") or self.clock()),
-                    result={"verdict": report_mod.verdict(rep, kind), "clean": run.clean, "counts": run.counts()},
+                    result={"verdict": report_mod.verdict(rep, kind), "clean": run.clean, "counts": run.counts(),
+                            "ended": run.ended_by_itself, "killed_at_limit": run.timed_out},
                     rollup=report_mod.full(rep, heading, self.red, sc, plain=True, action=kind),
                     run=run, red=self.red, limit=meta.get("user_limit"),
                     run_limit=meta.get("run_limit") or meta.get("limit"),
@@ -263,12 +264,19 @@ class Engine:
                     version=__version__, job_url=self.job_url,
                     change_url=getattr(cr, "web_url", "") if cr is not None else "",
                     catchup_of=meta.get("catchup_of"))
-                rid, digest = self.audit.put(record)
+                record["execution"] = {key: meta.get(key) for key in ("run_id", "job", "inventory", "sha")}
+                record["execution"].update(inventory=inventory, sha=sha)
+                record["deferred"] = run.deferred
+                receipt = self.audit.put(record)
+                rid, digest = receipt
         except Exception as e:  # noqa: BLE001 - the comment must still go out
             log.warning("audit record for %s %s @ %s not stored: %s", action, inventory, sha[:8], type(e).__name__)
             self._live_close(live, "Not recorded", f"the record couldn't be stored ({type(e).__name__})")
             return f"_not recorded ({inline_reason(type(e).__name__)})_"
         meta["audit"] = {"id": rid, "sha256": digest}
+        pending = getattr(receipt, "stored", True) is False
+        if pending:
+            meta["audit"]["stored"] = False
         url = self.audit.url(rid)
         if live is not None:
             try:
@@ -276,7 +284,8 @@ class Engine:
                           {"classes": dict(rep.classes)})
             except Exception:  # noqa: BLE001
                 log.exception("live page not sealed")
-        return f"[{url}]({url})" if _SAFE_URL(url) else f"`{rid}`"
+        link = f"[{url}]({url})" if _SAFE_URL(url) else f"`{rid}`"
+        return link + (" — the audit record is not stored yet" if pending else "")
 
     def _refuse(self, action: str, cr_id: int, inventory: str, sha: str, reasons: list[str]) -> Outcome:
         body = render.refusal_comment(action, inventory, sha, reasons, self.red)
@@ -734,6 +743,7 @@ class Engine:
                 "ended": run.ended_by_itself}
         if execution.get("run_id"):
             meta["run_id"] = execution["run_id"]
+            meta["job"] = execution.get("job")
         if execution.get("audit_id"):
             meta["_audit_id"] = execution["audit_id"]
         for key in ("tags", "skip_tags"):
@@ -807,6 +817,7 @@ class Engine:
             rep = report_mod.build(run, None, self.cfg.report.classes, self.red, exp or {"hosts": set(hosts)})
             rep.expect.source = f"catch-up of {catchup_of}" if catchup_of else "catch-up"
             meta = {"run_limit": limit, "catchup_of": catchup_of, "at": self.clock(),
+                    "run_id": execution.get("run_id"), "job": execution.get("job"),
                     "_audit_id": execution.get("audit_id")}
             self._audit("catch-up plan" if check else "catch-up apply", None, change, inventory, sha, None, run,
                         rep, user, meta, live)

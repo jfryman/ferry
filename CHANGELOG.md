@@ -27,6 +27,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   together. See [the recovery runbook](docs/operations.md#inventory-blocked-after-a-cut-off-apply).
 ### Added
 
+- **S3 audit storage is connected to service recovery**: sealed reports, a shared
+  bounded index and job pages survive takeover; node-local live output does not.
+  Pending audit records are named explicitly in comments and retried.
+
 - **Run-only services can release inventory blocks** (#208): use
   `ferry run --release INVENTORY --reason TEXT` (optionally `--unverified`). The authenticated
   operator needs the inventory's run access; deadlines, idle checks and release audit are shared

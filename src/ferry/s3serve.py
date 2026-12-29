@@ -148,6 +148,7 @@ class Persistence:
         self.renewal = None
         self.recovery = None
         self.dirty = False
+        self.audit_store = None
         self.unavailable = False
         self.scan_pending = True
         self.completing = threading.Event()
@@ -179,6 +180,11 @@ class Persistence:
                             raise
             finally:
                 self.local.depth = depth
+
+    def persist_later(self):
+        """Page bookkeeping is not an acknowledgement; the recovery worker saves it."""
+        with self.mutex:
+            self.dirty = True
 
     def persist(self):
         with self.mutex:
@@ -266,6 +272,9 @@ class Persistence:
             if not self.claimed:
                 continue
             try:
+                if self.audit_store is not None:
+                    # No persistence/state mutex here: audit writers acquire it after their own.
+                    self.audit_store.flush()
                 if self.dirty:
                     self.persist()
                 if self.unavailable and not self.completing.is_set() and self.remote.may_start():

@@ -265,6 +265,7 @@ class JobLive:
             # The ack already holds an earlier inventory's result (several inventories in one job):
             # this run gets a "running" comment of its own, which its result then replaces.
             job.live, job.live_failed = [(inventory, svc.audit.url(rid), run)], ""
+            svc._confirm_pages()
             try:
                 note = svc.vcs.post_note(job.pr, svc._ack_body(job, "running", svc._live_note(job)))
             except Exception as e:  # noqa: BLE001 - a comment never stops a run
@@ -433,24 +434,29 @@ class Service:
     def setup_audit(self) -> None:
         """#152: the audit store and access rule, from the settings (off without audit_db)."""
         persistence = getattr(self.state, "persistence", None)
-        if persistence and not self.settings.audit_url:
-            log.warning("S3 full-audit adapter not connected: only compact dispatch completion evidence is kept")
-        if persistence and self.settings.audit_url and not self.settings.audit_db:
-            self.settings.audit_db = str(persistence.path.parent / "audit.sqlite")
-            log.warning("S3 full-audit adapter not connected: full audit records are local and are not kept after exit")
-        if self.settings.audit_db:
+        if persistence or self.settings.audit_db:
             from . import audit as audit_mod
-            if not self.settings.audit_url:
+            if not persistence and not self.settings.audit_url:
                 raise ValueError("FERRY_AUDIT_DB needs FERRY_AUDIT_URL (the base URL the comment links to)")
             self.audit_auth = audit_mod.parse_auth(self.settings.audit_auth, self.settings.audit_user_header,
                                                    self.settings.audit_groups_header, ",".join(self.settings.audit_groups))
-            store = audit_mod.AuditStore(self.settings.audit_db, key=self.audit_key())
+            if persistence:
+                from .s3audit import S3Audit
+                store = S3Audit(persistence.remote, persistence.persist, self.clock,
+                                persist_later=persistence.persist_later).bind(
+                                    database=persistence.path, key=self.audit_key())
+                store.permanence(self.metrics)
+                persistence.audit_store = store
+                persistence.persist()
+            else:
+                store = audit_mod.AuditStore(self.settings.audit_db, key=self.audit_key())
             try:
-                self.audit = audit_mod.AuditSink(store, self.settings.audit_url, self.settings.repo)
+                self.audit = audit_mod.AuditSink(store, self.settings.audit_url, self.settings.repo,
+                                                 allow_empty=bool(persistence))
             except BaseException:
                 store.close()
                 raise
-        if self.audit is not None and getattr(self, "live", None) is None:
+        if self.audit is not None and self.settings.audit_url and getattr(self, "live", None) is None:
             from .live import LiveHub
             self.live = LiveHub(self.audit.store, clock=self.clock, per_run=self.settings.live_max_per_run,
                                 total=self.settings.live_max_viewers)
@@ -606,6 +612,7 @@ class Service:
             return
         if not self.settings.commit_status or self._status_off or not sha:
             return
+        self._confirm_pages()
         try:
             with tracing.span("ferry.status", {"ferry.status.kind": kind, "ferry.inventory": inv,
                                                "ferry.status.state": state}):
@@ -1012,7 +1019,12 @@ class Service:
         if certificate:
             text += f" Note: {certificate}."
         if self.audit is not None and released:
-            text += " Audit: " + ", ".join(f"[run]({self.audit.url(r['audit_id'])})" for r in released) + "."
+            text += " Audit: " + ", ".join(
+                f"[run]({self.audit.url(r['audit_id'])})" if self.audit.base_url else f"`{r['audit_id']}`"
+                for r in released) + "."
+            pending = {r["run_id"] for r in self.state.block_audit() if not r.get("audit_saved")}
+            if any(r["run_id"] in pending for r in released):
+                text += " The audit record is not stored yet."
         self.vcs.post_note(number, Redactor(values=list(self.startup_secret_values)).text(text))
         return 202, "inventory block released" if why is None else "release refused"
 
@@ -1268,6 +1280,7 @@ class Service:
         before = self._pending.values()  # _enqueue holds the mutex
         running = sum(j.running_at is not None for j in before)
         self._page(job, "queue", running, len(before) - running)
+        self._confirm_pages()
         ahead = self.jobs.qsize()
         note = f"{ahead} job(s) ahead of it." if ahead else ""
         try:
@@ -1393,6 +1406,12 @@ class Service:
                 self._page(j, "queue", running, waiting)
                 waiting += 1
 
+    def _confirm_pages(self):
+        """A linked page is an acknowledgement: its metadata must survive takeover."""
+        persistence = getattr(self.state, "persistence", None)
+        if persistence:
+            persistence.persist()
+
     def _status_link(self, job: Job | None, inv: str, state: str) -> str | None:
         """Where a job's status leads: a finished one to its inventory's record, any other to the job."""
         if job is None or job.page is None:
@@ -1498,6 +1517,7 @@ class Service:
         persistence = getattr(self.state, "persistence", None)
         if not job.ack or (persistence and (persistence.failure or job.id in persistence.old_jobs)):
             return False
+        self._confirm_pages()
         try:
             self.vcs.edit_note(job.pr, job.ack, body)
             return True
@@ -1517,6 +1537,7 @@ class Service:
             if self._edit_ack(job, body):
                 job.ack_used = True
                 return Note(job.ack, self.vcs.bot_username(), body)
+        self._confirm_pages()
         note = self.vcs.post_note(cr_id, body)
         if cr_id == job.pr:
             job.posted = True
@@ -2180,6 +2201,22 @@ class Service:
         try:
             persistence.finish(row, run, waiting=waiting, before_state=complete_state)
         except Fenced:
+            if self.audit is not None and execution and execution.get("audit_id"):
+                # Rendering here is append-only: the normal engine path must not mutate
+                # restored pages/indexes after its immutable dispatch result was fenced.
+                from . import audit as audit_mod
+                red = self._job_red or Redactor(values=list(self.startup_secret_values))
+                record = audit_mod.build_record(
+                    run_id=execution["audit_id"], action="apply", repo=self.settings.repo,
+                    change=row.get("pr"), sha=row.get("sha", ""), inventory=row.get("inventory", ""),
+                    user=job.user if job else "ferry", at=row["at"], run=run, red=red,
+                    result={"clean": run.clean, "ended": run.ended_by_itself,
+                            "killed_at_limit": run.timed_out, "counts": run.counts(),
+                            "verdict": "clean" if run.clean else "failed"},
+                    rollup="Late result from an owner that lost ownership; see full task results and output.")
+                record["execution"] = {k: row.get(k) for k in ("run_id", "job", "inventory", "sha")}
+                record["deferred"] = run.deferred
+                persistence.retry(lambda: self.audit.store.deliver(record), waiting=waiting)
             # Append only: a successor may now own every old ack and status.
             if row.get("pr"):
                 try:
@@ -2561,6 +2598,7 @@ class Service:
         """Record a catch-up outcome on the skipping run's audit page, and (briefly) on its MR."""
         self.metrics.inc("ferry_catchups_total", outcome=outcome)
         rid = row.get("run_id")
+        audit_pending = False
         if self.audit is not None and rid:
             try:
                 entry = {"at": self.clock(), "outcome": outcome, "hosts": sorted(hosts), "sha": sha}
@@ -2568,8 +2606,10 @@ class Service:
                     entry["run"] = run
                 if note:
                     entry["note"] = note
-                self.audit.store.add_followup(rid, entry)
+                receipt = self.audit.store.add_followup(rid, entry)
+                audit_pending = getattr(receipt, "stored", True) is False
             except Exception as e:  # noqa: BLE001
+                audit_pending = True
                 log.warning("couldn't record the catch-up of run %s (%s)", rid, type(e).__name__)
         if not mr_note or not row.get("pr") or self.vcs is None:
             return
@@ -2587,7 +2627,10 @@ class Service:
         link = ""
         if self.audit is not None and rid:
             link = f" · [audit]({self.audit.url(rid)}#catch-up)"
+        if audit_pending:
+            link += " · the audit record is not stored yet"
         inv = row.get("inventory") or ""
+        self._confirm_pages()
         try:
             self.vcs.post_note(int(row["pr"]), f"⏳ **ferry catch-up** (`{inv}`): {what}{link}")
         except Exception as e:  # noqa: BLE001 - a note is a courtesy; the audit page has it
@@ -3132,7 +3175,7 @@ def make_handler(service: Service, max_body: int | None = None):
                                             "active": service.active_jobs(),
                                             "inventory_blocks": [{k: r.get(k) for k in ("inventory", "run_id", "job", "at")}
                                                                  for r in service.state.blocks()]}), "application/json")
-            elif (path == "/runs" or path.startswith("/runs/")) and (service.audit or service.settings.audit_db) and not service.settings.audit_port:
+            elif (path == "/runs" or path.startswith("/runs/")) and (service.audit or service.settings.audit_db or service.settings.audit_url) and not service.settings.audit_port:
                 _audit_get(self, service, path, query)
             else:
                 self._send(404, "not found")
@@ -3417,13 +3460,13 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
                         log.error('run lease cleanup unavailable')
         start(expire_runs, name="ferry-leases")
         httpd = BoundedHTTPServer((host, port), make_handler(service), service.settings.max_connections)
-        if service.settings.audit_db and service.settings.audit_port:
+        if (service.settings.audit_db or service.settings.audit_url) and service.settings.audit_port:
             audit_httpd = BoundedHTTPServer((host, service.settings.audit_port), make_audit_handler(service),
                                             service.settings.max_connections)
             start(audit_httpd.serve_forever, name="ferry-audit")
             log.info("ferry audit pages on %s:%s", host, service.settings.audit_port)
         log.info("ferry service for %s listening on %s:%s", service.settings.repo, host, port)
-        if webhook and not service.settings.audit_db:  # #198
+        if webhook and not service.audit and not service.settings.audit_url:  # #198
             log.info("no live view: set FERRY_AUDIT_DB and FERRY_AUDIT_URL to link every plan and apply to a page "
                      "that shows it from the queue to its record")
         if not stop.is_set():  # a SIGTERM while starting

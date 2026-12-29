@@ -1,0 +1,176 @@
+"""S3 audit wiring at service publication, recovery and process-local output boundaries."""
+import base64
+import json
+import sqlite3
+import zlib
+
+import pytest
+
+from ferry.audit import new_run_id
+from ferry.runner import RunRequest
+from ferry.s3audit import S3Audit
+from ferry.service import Job
+from test_gitlab_service import World as GitLabWorld
+from test_s3audit import record
+from test_s3serve import owner
+from test_s3serve_recovery import attach, clean_result
+from test_s3state import FakeS3
+from test_service import World, clean_run
+
+
+class AuditS3(FakeS3):
+    def list(self, prefix):
+        return [key for key in self.objects if key.startswith(prefix)]
+
+
+def snapshot(store):
+    body = json.loads(zlib.decompress(store.get("state").body))
+    connection = sqlite3.connect(":memory:")
+    connection.deserialize(base64.b64decode(body["database"]))
+    return connection
+
+
+def configure(world, store):
+    current = attach(world, store)
+    world.svc.standby = False
+    world.svc.settings.audit_url = "https://ferry.example"
+    world.svc.settings.audit_auth = "off"
+    world.svc.setup_audit()
+    world.svc.state.saw_head(1, world.sha, world.svc.clock() - 120)
+    return current
+
+
+@pytest.mark.parametrize("kind", ["github", "gitlab"])
+def test_host_acknowledgements_follow_real_snapshot(repo, tmp_path, monkeypatch, kind):
+    world = (World if kind == "github" else GitLabWorld)(repo, tmp_path / "world", runs=(clean_run(),))
+    store = AuditS3()
+    current = configure(world, store)
+    world.svc.settings.commit_status = True
+    checks = []
+    failures = []
+    def confirmed(effect):
+        # Some code-host helpers deliberately catch publication exceptions. Collect
+        # failures as well as raising so such a catch cannot make this assertion pass.
+        try:
+            with snapshot(store) as saved, sqlite3.connect(current.path) as local:
+                for table in ("deliveries", "jobs", "heads", "inventory_safety", "live_jobs"):
+                    expected = local.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+                    assert saved.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall() == expected, (effect, table)
+            checks.append(effect)
+        except AssertionError as error:
+            failures.append(str(error))
+            raise
+    for method in ("post_note", "edit_note", "set_status"):
+        original = getattr(world.svc.vcs, method)
+        def publish(*args, _method=method, _original=original, **kwargs):
+            confirmed(_method)
+            return _original(*args, **kwargs)
+        monkeypatch.setattr(world.svc.vcs, method, publish)
+    try:
+        if kind == "github":
+            answer = world.deliver("issue_comment", world.comment_event("/ferry plan"))
+        else:
+            answer = world.deliver("Note Hook", world.note_event("/ferry plan"))
+        assert answer[0] == 202
+        confirmed("webhook accepted")
+        [result] = world.drain()
+        assert result["ok"], result
+        assert not failures
+        assert "post_note" in checks and "edit_note" in checks and "set_status" in checks
+        [entry] = world.svc.audit.store.list()
+        assert world.svc.audit.store.get(entry["id"]).intact
+        assert len([key for key in store.objects if key.startswith("runs/")]) == 1
+    finally:
+        current.release()
+
+
+def test_new_process_private_output_is_not_restored(repo, tmp_path):
+    world = World(repo, tmp_path / "world")
+    store = AuditS3()
+    first = configure(world, store)
+    first_path = first.path
+    rid = new_run_id()
+    first.audit_store.live_begin(rid, repo="acme/ansible", change=1, action="apply",
+                                 inventory="homelab", scope="all", started=1)
+    first.audit_store.live_append(rid, [(1, "old private output")])
+    first.persist()
+    first.release()
+    second = owner(store)
+    assert second.claim()
+    try:
+        assert second.path != first_path
+        audit = S3Audit(second.remote, second.persist, lambda: 2,
+                        persist_later=second.persist_later).bind(database=second.path, key=world.svc.audit_key())
+        assert audit.live_get(rid) is not None
+        events = audit.live_events(rid)
+        assert "old private output" not in str(events)
+        assert "isn't available" in audit.live_get(rid)["meta"]["output_notice"]
+    finally:
+        second.release()
+
+
+@pytest.mark.parametrize("mismatch", [None, "run_id", "job", "inventory", "sha", "clean", "ended"])
+def test_only_exact_clean_audit_result_lifts_block(repo, tmp_path, mismatch):
+    world = World(repo, tmp_path / "world")
+    store = AuditS3()
+    current = configure(world, store)
+    rid = new_run_id()
+    row = dict(run_id="dispatch-late", audit_id=rid, job=23, inventory="homelab", sha=world.sha,
+               pr=1, hosts=[], started=world.svc.clock() - 100, deadline=world.svc.clock() - 1,
+               reason="ferry ended while it ran", at=world.svc.clock())
+    current.state.block_put(row)
+    value = record()
+    value.update(id=rid, execution={key: row[key] for key in ("run_id", "job", "inventory", "sha")},
+                 result={"clean": True, "ended": True})
+    if mismatch in ("clean", "ended"):
+        value["result"][mismatch] = False
+    elif mismatch:
+        value["execution"][mismatch] = "other"
+    try:
+        assert world.svc.audit.put(value).stored
+        world.svc.inventory_blocks.reconcile()
+        assert bool(current.state.blocks()) is (mismatch is not None)
+        if mismatch is None:
+            [release] = current.state.block_audit()
+            assert release["audit_saved"]
+            assert world.svc.audit.store.followups(rid)[0]["outcome"] == "inventory_released"
+    finally:
+        current.release()
+
+
+def test_page_notification_is_deferred_but_recovery_saves(repo, tmp_path):
+    from test_stop import until
+    world = World(repo, tmp_path / "world")
+    store = AuditS3()
+    current = configure(world, store)
+    try:
+        pid = new_run_id()
+        current.audit_store.live_job_begin(pid, dict(job=1, opened=1, ended=None))
+        assert current.dirty
+        assert until(lambda: not current.dirty, seconds=4)
+        with snapshot(store) as saved:
+            assert saved.execute("SELECT id FROM live_jobs WHERE id=?", (pid,)).fetchone() == (pid,)
+    finally:
+        current.release()
+
+
+def test_unavailable_audit_is_explicit_in_original_comment(repo, tmp_path, monkeypatch):
+    from ferry.s3state import Away
+    world = World(repo, tmp_path / "world", runs=(clean_run(),))
+    store = AuditS3()
+    current = configure(world, store)
+    original = current.remote.write_run
+    def unavailable(*args):
+        raise Away()
+    monkeypatch.setattr(current.remote, "write_run", unavailable)
+    try:
+        assert world.deliver("issue_comment", world.comment_event("/ferry plan"))[0] == 202
+        assert world.drain()[0]["ok"]
+        assert any("audit record is not stored yet" in note["body"] for note in world.comments)
+        historical = [note["body"] for note in world.comments]
+        monkeypatch.setattr(current.remote, "write_run", original)
+        current.audit_store.flush()
+        assert [note["body"] for note in world.comments] == historical
+        assert all(row["stored"] for row in current.audit_store.list())
+    finally:
+        current.release()

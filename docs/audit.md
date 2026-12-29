@@ -310,3 +310,39 @@ or state transport. Persistence and state callbacks must not call audit writers
 while holding their own locks. Page reads, page updates and local output I/O
 never acquire the audit write lock; transactions commit before any persistence
 callback. The deferred callback must only mark a snapshot pending.
+
+
+## Audit storage with S3 state
+
+S3 service mode records full reports through the S3 audit adapter, not a local
+`FERRY_AUDIT_DB`. Its index and job/live-run metadata are part of the shared state
+snapshot. Set `FERRY_AUDIT_URL` to link pages from comments; without it records
+are still written, but no live job pages or public links are produced. Use the
+usual audit authentication settings. A standby answers audit requests with 503,
+just like other database-backed routes; route readers to the active owner.
+
+Applies write two distinct immutable objects: compact execution evidence under
+`runs/<dispatch-id>` before the completion snapshot, then the sealed full report
+under `runs/<audit-id>` before its result comment. The compact object contains no
+output and permits recovery before rendering the report. Plans write full audit
+reports but never dispatch evidence or inventory blocks.
+
+The shared index keeps the newest 2,000 reports; older direct links still read
+S3. All open job pages and the newest 500 ended pages survive a takeover. Local
+live output does not: each process uses a new private directory and the restored
+page explicitly says when its old output is unavailable. The first public page
+link follows a confirmed snapshot, not just a deferred metadata notification.
+
+If the audit bucket is unavailable, bounded pending bodies are retained in shared
+state and retried by the recovery worker. The original result comment explicitly
+says the audit record is not stored yet and is never rewritten merely because a
+retry succeeded. A failed shared-state save never acknowledges durability.
+Pending adapter bodies are limited to 50 records / 5 MiB. The transport can retain
+unresolved bodies separately; this is not a bound on total process memory.
+
+At startup the advisory `ferry_audit_object_lock` gauge is 1 with object lock and
+default retention, 0 when either is absent, and -1 if it cannot be read. Missing
+protection emits a warning, never prevents startup. Put retention on a separate
+audit bucket: the lease/state bucket must have versioning disabled. Reads choose
+the oldest available run/follow-up version, verify its hash and seal, and warn of
+additional versions or delete markers. See [S3 settings](configuration.md#s3-deployment-settings).

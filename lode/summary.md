@@ -114,6 +114,15 @@ from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook ser
   `ghcr.io/jfryman/ferry` (GitHub Actions, linux/amd64 + linux/arm64). The service and the executor
   are the same image with a different command. See practices.md for the release steps.
 
+## S3 service storage
+
+S3 service mode restores a private SQLite working copy after ownership acquisition.
+Apply completion writes compact execution evidence before the block/result/retirement
+snapshot; the sealed full report follows before publication. Audit indexes and page
+metadata share the state snapshot. Live output stays in a fresh per-process directory.
+Standby audit reads return 503. See [audit storage](../docs/audit.md#audit-storage-with-s3-state).
+Transport memory for unresolved audit writes is not bounded by adapter spool limits.
+
 ## Shape
 
 ```mermaid

@@ -509,9 +509,9 @@ class AuditStore:
 class AuditSink:
     """What the engine records to: the store, the public base URL pages are linked at, the repo."""
 
-    def __init__(self, store: AuditStore, base_url: str, repo: str):
+    def __init__(self, store: AuditStore, base_url: str, repo: str, *, allow_empty=False):
         base_url = (base_url or "").rstrip("/")
-        if not re.fullmatch(r"https?://[A-Za-z0-9.\-]+(:[0-9]+)?(/[A-Za-z0-9._~\-/]*)?", base_url):
+        if not (allow_empty and not base_url) and not re.fullmatch(r"https?://[A-Za-z0-9.\-]+(:[0-9]+)?(/[A-Za-z0-9._~\-/]*)?", base_url):
             raise ValueError(f"FERRY_AUDIT_URL must be an http(s) base URL, not {base_url!r}")
         self.store = store
         self.base_url = base_url
@@ -522,7 +522,7 @@ class AuditSink:
         return self.store.put(record)
 
     def url(self, run_id: str) -> str:
-        return f"{self.base_url}/runs/{run_id}"
+        return f"{self.base_url}/runs/{run_id}" if self.base_url else ""
 
     def job_url(self, page_id: str) -> str:
         return f"{self.base_url}/runs/job/{page_id}"

@@ -106,11 +106,13 @@ class InventoryBlocks:
                         event_id = "inventory-release:" + row["run_id"]
                         if not self._followup_saved(audit, row):
                             verified = row.get("verified", False)
-                            audit.store.add_followup(audit_id, dict(event_id=event_id, at=row["at"],
+                            receipt = audit.store.add_followup(audit_id, dict(event_id=event_id, at=row["at"],
                                 outcome="inventory_released", who=row["who"], reason=row.get("reason", ""),
                                 verified=verified, cutoff_run=row["run_id"], hosts=[], note=(
                                 f"Inventory {row['inventory']}, cut-off run {row['run_id']}. Released by {row['who']}; "
                                 f"{'verified' if verified else 'unverified'}; reason: {row.get('reason', '')}")))
+                            if getattr(receipt, "stored", True) is False:
+                                continue
                         self.svc.state.safety_put("release", row["run_id"], {**row, "audit_saved": True})
                     except Exception:
                         log.warning("release follow-up for %s not stored; retrying", row["run_id"], exc_info=True)
@@ -131,7 +133,7 @@ class InventoryBlocks:
 
     @staticmethod
     def _followup_saved(audit, row):
-        return any(f.get("intact") is True
+        return any(f.get("intact") is True and f.get("storage_status", "stored") == "stored"
                    and f.get("event_id") == "inventory-release:" + row["run_id"]
                    and all(f.get(k) == row.get(k, False if k == "verified" else None)
                            for k in ("who", "at", "reason", "verified"))
@@ -234,6 +236,17 @@ class InventoryBlocks:
         with self.mutex:
             for row in self.svc.state.blocks():
                 if not row.get("pr") or not row.get("job"):
+                    continue
+                audit = getattr(self.svc, "audit", None)
+                late = getattr(audit.store, "late_result", None) if audit else None
+                record = late(row["audit_id"]) if late and row.get("audit_id") else None
+                evidence = (record or {}).get("execution") or {}
+                result = (record or {}).get("result") or {}
+                if (record and all(evidence.get(k) == row.get(k) for k in ("run_id", "job", "inventory", "sha"))
+                        and result.get("clean") is True and result.get("ended") is True):
+                    self._merge_deferred(row, {**evidence, "ok": True, "at": record.get("at"),
+                                              "deferred": record.get("deferred") or {}})
+                    self.release(row, "ferry", "clean trusted late audit result")
                     continue
                 notes = self.svc._own_notes(row["pr"])
                 for note in notes or []:
@@ -353,7 +366,7 @@ class InventoryBlocks:
                 self.svc.state.safety_drop("running", row["run_id"])
             outcome["recorded"] = True
 
-        outcome = {"run_id": row["run_id"], "record_result": record_result, "audit_id": audit_id}
+        outcome = {"run_id": row["run_id"], "record_result": record_result, "audit_id": audit_id, "job": row["job"]}
         try:
             try:
                 yield outcome
