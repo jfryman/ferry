@@ -57,6 +57,9 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **A cut-off apply names its block and recovery command** (#208): result comments, restart notices
+  and job pages say how to release the inventory instead of suggesting an immediate apply retry.
+
 - **A blocked catch-up waits before retrying** (#208): pending hosts get the same retry delay as
   a locked inventory, rather than producing a failed history row on every scheduler tick.
 

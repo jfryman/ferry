@@ -1292,6 +1292,9 @@ class Service:
             extra = out.extra or {}
             rid = (extra.get("audit") or {}).get("id")
             missing = [] if rid else ["It ran, but its record couldn't be stored. The result is in the change's comment."]
+            blocked = self.inventory_blocks.refusal(inv) if job.action == "apply" else None
+            if blocked:
+                return self._page(job, "settle", inv, "blocked", [blocked, *missing], run=rid)
             if extra.get("unsaved") is not None:  # the record says how Ansible ended, not this (#194)
                 return self._page(job, "settle", inv, "unsaved", [render.unsaved_text(inv, extra["unsaved"], red), *missing],
                                   run=rid, verdict=render.UNSAVED_WORD if extra.get("ok") else None)
@@ -1531,6 +1534,12 @@ class Service:
         end = self._ended(job, [m for _, m in done])
         fields: dict = {"result": end or "error"}
         again = f"Check the service log, then run `/ferry {job.action}` again."
+        if job.action == "apply":
+            blocked = {r["inventory"] for r in self.state.blocks()
+                       if r.get("job") == job.id or r["inventory"] == job.inventory}
+            instructions = [self.inventory_blocks.refusal(inv) for inv in sorted(blocked)]
+            if any(instructions):
+                again = " ".join(text for text in instructions if text)
         if end:
             self._say_not_run(job, done, notes)
             if shows in ("queued", "running"):  # as _close_ack does

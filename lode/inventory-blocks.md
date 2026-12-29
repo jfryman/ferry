@@ -55,3 +55,7 @@ overwrites a pending or archived explanation of an earlier release; both follow-
 
 A blocked due catch-up moves pending hosts' `next_check` by the configured retry interval
 (at least 60 seconds), as a locked inventory does. It does not flood history on every tick.
+
+Cut-off result comments and restart notices include the current code-bearing release command.
+A blocked inventory stays on the job overview with its recovery reason and record link, rather
+than redirecting to a record that omits the job's recovery state.
