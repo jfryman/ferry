@@ -501,9 +501,21 @@ class InventoryBlocks:
                     f"/ferry release {inventory} {row.get('code', 'CODE')} "
                     + ("--unverified " if row.get("pr") is None else "") + "REASON" for row in rows]
         cut_off = " and a cut-off ".join(sorted({LEFT_RUNNING.get(row.get("left_running"), "apply") for row in rows}))
+        # A cut-off apply can leave a host half changed. What ran in check mode hardly can: people who read the
+        # same words for both get used to releasing without a look.
+        checks = sorted({LEFT_RUNNING[row["left_running"]] for row in rows if row.get("left_running")})
+        advice = "Tasks may still be running on hosts. Check the hosts, then"
+        if checks:
+            report = ", and through its report" if "drift run" in checks else ""
+            why = (f"The {' and the '.join(checks)} ran in check mode, which changes nothing on hosts except through "
+                   f"tasks with `check_mode: false`{report}. Check that no ansible-playbook of it is left on the machine "
+                   "of the ferry that started it")
+            advice = f"{why}, then" if len(rows) == sum(1 for row in rows if row.get("left_running")) else (
+                f"{why}. The apply may have left hosts half changed, and its tasks may still be running there. "
+                "Check the hosts, then")
         release = "uses " + " or ".join(f"`{command}`" for command in commands)
         return (f"inventory {render.inline(inventory)} is blocked after a cut-off {cut_off}: " + "; ".join(details)
-                + f". Tasks may still be running on hosts. Check the hosts, then a person with apply access {release} after any recorded service job limit has passed."
+                + f". {advice} a person with apply access {release} after any recorded service job limit has passed."
                 + (f" {extra} more blocks are listed in /jobs." if extra else "")
                 + (" ferry ended before that run did, and without an executor nothing else enforces the job limit: check"
                    " the machine it ran on for ansible-playbook too." if any(self.unwatched(r) for r in rows) else "")

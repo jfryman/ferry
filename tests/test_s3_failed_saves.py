@@ -236,6 +236,8 @@ def test_a_former_owners_scheduled_run_becomes_a_block(kind, repo, tmp_path_fact
         why = blocks.refusal("homelab")
         assert ("cut-off drift run:" if holder == "drift" else "cut-off catch-up:") in why
         assert f"/ferry release homelab {row['code']} --unverified REASON" in why
+        assert "ran in check mode" in why and "Tasks may still be running" not in why
+        assert ("through its report" in why) is (holder == "drift")
         # An apply is refused before Ansible, a plan isn't.
         now[0] = start + 1  # the comments below are from now, not a week old
         plans = len(side.runner.requests)
@@ -354,6 +356,7 @@ def test_an_older_cut_off_apply_does_not_hide_a_scheduled_run(kind, repo, tmp_pa
         assert scheduled["left_running"] == holder and len(svc.state.blocks()) == 2 and svc.locks.held(holder) == []
         why = blocks.refusal("homelab")
         assert older["code"] in why and scheduled["code"] in why and "cut-off apply" in why
+        assert "ran in check mode" in why and "The apply may have left hosts half changed" in why
         side.say(f"/ferry release homelab {older['code']} looked at the first machine")
         assert svc.state.blocks() == [scheduled]
         plans = len(side.runner.requests)
