@@ -255,7 +255,11 @@ class Inbox:
                 self._mine.discard(row_id)
             except Exception:
                 self._spent[row_id] = list(forget)
-                log.exception("couldn't drop a webhook that was dealt with; retrying cleanup")
+                log.exception(
+                    "couldn't drop a webhook that was dealt with; sending it again will be a duplicate "
+                    "until the clean-up succeeds" if forget else
+                    "couldn't drop a webhook that was dealt with; retrying cleanup"
+                )
                 try:
                     # This is no longer an event to run, even after a restart. An empty
                     # list is meaningful: handled events keep their deduplication keys.
