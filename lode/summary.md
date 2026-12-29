@@ -13,7 +13,8 @@ from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook ser
   working copies, immutable audit objects and shared operator switches. Local-state
   mode remains available. Setup and operations: [S3 guide](../docs/s3.md).
 - The first start on S3 sets up the empty state (0.21.0), only where nothing of an installation is there; a lost
-  state is refused. A refusal or an outage never counts as empty. `ferry s3-init` stays for doing it by hand.
+  state is refused. A refusal or an outage never counts as empty.
+  `owned`, written before the first work, makes a state with epoch 0 unacceptable from then on. `ferry s3-init` stays for doing it by hand.
 - Cut-off applies keep durable per-inventory blocks with exact-block release codes.
   Takeover ends former queued/running statuses; unknown applies stay failed. Exact
   clean late evidence corrects only unsuperseded statuses; human release needs a new plan.

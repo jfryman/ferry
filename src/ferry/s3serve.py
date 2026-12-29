@@ -515,6 +515,7 @@ class Persistence:
             self.failure = error
             raise ValueError('S3 state missing or invalid; see "Recover an unsafe state bucket" in docs/s3.md') from None
         if acquired:
+            self.remote.mark_owned()  # After Away the next try comes back to this.
             self.state._claim = True
             self.claimed = True
             try:

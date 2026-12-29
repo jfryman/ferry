@@ -8,7 +8,9 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Upgrade notes
 
-- **An existing S3 installation needs nothing.** Its lease is there, so its start does not change.
+- **An existing S3 installation starts as before**, from its lease. The next copy that takes over writes one new object,
+  `owned`, next to `lease` and `state`. If your policy names single objects, allow `s3:PutObject` and `s3:GetObject`
+  for it before the upgrade; otherwise no copy becomes ready.
 - **`ferry serve` no longer stops on empty buckets.** If you expected an existing state there, read the warning in
   the log: it names the endpoint, the buckets and the prefix that were set up. This also holds when you come from
   file-backed state and its volume is not mounted: that state is not imported, and Ferry starts empty.
@@ -16,10 +18,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 ### Changed
 
 - **The first start on S3 sets up the empty state itself**; `ferry s3-init` before it is no longer needed. Ferry
-  does it only where nothing of an installation is: no lease, owned state, switches or audit records under the
-  prefix, and no other lease in the state bucket, which would point to a wrong `FERRY_S3_PREFIX`. Otherwise it
+  does it only where nothing of an installation is: no lease, owned state, `owned` mark, switches or audit records
+  under the prefix, and no other lease in the state bucket, which would point to a wrong `FERRY_S3_PREFIX`. Otherwise it
   refuses to start and names what it found. Copies can start together, and a setup that was cut off is finished by
-  the next start. The key needs `s3:ListBucket` on the state bucket for this. See
+  the next start. The key needs `s3:ListBucket` on the state bucket, which the permissions table lacked. See
   [the first start](docs/s3.md#the-first-start).
 
 ## [0.20.0] - 2026-12-29

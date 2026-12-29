@@ -93,7 +93,7 @@ def test_the_log_says_where_it_set_up(caplog):
     assert current.claim()
     assert "https://s3.example.net/the-state/production/" in caplog.text
     assert "https://s3.example.net/the-audit/production/" in caplog.text
-    assert {"production/state", "production/lease"} == set(state.objects)
+    assert {"production/state", "production/lease", "production/owned"} == set(state.objects)
     current.release()
 
 
@@ -113,7 +113,7 @@ def test_a_wrong_prefix_does_not_make_a_second_owner(right, wrong):
         copy.release()
 
 
-@pytest.mark.parametrize("key", ["lease", "state", "switches"])
+@pytest.mark.parametrize("key", ["lease", "state", "owned", "switches"])
 def test_a_refused_read_never_counts_as_empty(key, caplog):
     """Without s3:ListBucket, S3 answers 403 for an object that isn't there."""
     store = AuditS3()
@@ -132,14 +132,14 @@ def test_a_refused_read_never_counts_as_empty(key, caplog):
     current.release()
 
 
-@pytest.mark.parametrize("left", ["runs/r1", "followups/r1/0", "switches"])
+@pytest.mark.parametrize("left", ["runs/r1", "followups/r1/0", "switches", "owned"])
 @pytest.mark.parametrize("unowned", [False, True])
 def test_a_lost_state_is_not_set_up_again(left, unowned):
     state, audit = AuditS3(), AuditS3()
     if unowned:
         owner(state).initialize()
         del state.objects["lease"]
-    (state if left == "switches" else audit).add(left, b"{}")
+    (audit if "/" in left else state).add(left, b"{}")
     before = dict(state.objects)
     current = owner(state, audit)
     with pytest.raises(ValueError, match=left.split("/")[0]):
@@ -157,7 +157,7 @@ def test_an_owned_state_without_its_lease_is_refused():
     del store.objects["lease"]
     before = dict(store.objects)
     second = owner(store)
-    with pytest.raises(ValueError, match="found: state\\."):
+    with pytest.raises(ValueError, match="found: state, owned\\."):
         second.claim()
     assert store.objects == before
     second.release()
@@ -253,6 +253,134 @@ def test_a_copy_that_dies_during_setup_leaves_nothing_to_repair(which):
     assert set(store.objects) == ({"state"} if which == 2 else set())
     second = owner(store)
     assert claim(second) and epoch(store) == 1
+    second.release()
+
+
+@pytest.mark.parametrize("lost", [{"state"}, {"state", "lease"}])
+@pytest.mark.parametrize("where", ["state", "lease"])
+def test_a_setup_that_lands_late_does_not_replace_a_lost_state(lost, where):
+    """One copy sleeps before a create while another one sets up, works and stops, and then the state is lost."""
+    store, clock = AuditS3(), Clock()
+    slow, fast = owner(store, clock=clock), owner(store, clock=clock)
+    create, asleep = store.create, [True]
+    def sleepy(key, body):
+        if key == where and asleep[0]:
+            asleep[0] = False
+            assert claim(fast)
+            fast.state.safety_put("block", "homelab", {"why": "cut off"})  # and no audit record of it
+            fast.release()
+            for name in lost:
+                del store.objects[name]
+        return create(key, body)
+    store.create = sleepy
+    with pytest.raises(ValueError):
+        claim(slow)
+    assert not asleep[0] and not slow.claimed
+    third = owner(store, clock=clock)
+    with pytest.raises(ValueError):
+        claim(third)
+    assert not third.claimed
+    slow.release()
+    third.release()
+
+
+def test_a_state_lost_and_set_up_late_during_a_takeover_is_refused():
+    store, clock = AuditS3(), Clock()
+    first = owner(store, clock=clock)
+    assert claim(first)
+    first.release()
+    other = AuditS3()
+    owner(other).initialize()
+    replace = store.replace
+    def swap(key, body, etag):
+        result = replace(key, body, etag)
+        if key == "lease":
+            store.objects["state"] = other.objects["state"]  # after the look at the state, before its fence
+        return result
+    store.replace = swap
+    second = owner(store, clock=clock)
+    with pytest.raises(ValueError, match="missing or invalid"):
+        claim(second)
+    assert not second.claimed
+    second.release()
+
+
+@pytest.mark.parametrize("fault", ["before", "after"])
+def test_no_work_before_the_mark_is_there(fault):
+    store = AuditS3()
+    create = store.create
+    def faulty(key, body):
+        if key == "owned" and faulty.once:
+            faulty.once = False
+            store.fault = fault
+        return create(key, body)
+    faulty.once, store.create = True, faulty
+    current = owner(store)
+    with pytest.raises(Away):
+        current.claim()
+    assert not current.claimed and not current.ready()
+    for _ in range(100):  # a failed request closes the starts until the next renewal
+        if claim(current, 1):
+            break
+        current.remote.renew()
+    assert current.claimed and "owned" in store.objects
+    current.release()
+
+
+def test_a_first_owner_that_dies_before_its_first_save_leaves_nothing_to_repair():
+    """Epoch 0 under a lease above 0, honestly: nobody has worked here, so there is no mark."""
+    store, clock = AuditS3(), Clock()
+    class Killed(BaseException):
+        pass
+    replace = store.replace
+    def dying(key, body, etag):
+        if key == "state":
+            raise Killed
+        return replace(key, body, etag)
+    store.replace = dying
+    first = owner(store, clock=clock)
+    with pytest.raises(Killed):
+        first.claim()
+    first.stop.set()
+    store.replace = replace
+    assert json.loads(store.objects["lease"].body)["epoch"] == 1 and epoch(store) == 0
+    assert "owned" not in store.objects
+    second = owner(store, clock=clock)
+    assert not claim(second, 1)
+    clock.now += 61
+    get = store.get
+    def refuse(key):
+        if key == "owned":
+            raise StoreError("S3 read failed", 503, "SlowDown")
+        return get(key)
+    store.get = refuse  # as long as the mark can't be read, the state is not accepted
+    with pytest.raises(Away):
+        second.claim()
+    assert not second.claimed and epoch(store) == 0
+    store.get = get
+    assert claim(second) and epoch(store) == 2 and "owned" in store.objects
+    second.release()
+
+
+def test_a_copy_that_dies_between_its_claim_and_the_mark_leaves_nothing_to_repair():
+    store, clock = AuditS3(), Clock()
+    class Killed(BaseException):
+        pass
+    create = store.create
+    def dying(key, body):
+        if key == "owned":
+            raise Killed
+        return create(key, body)
+    store.create = dying
+    first = owner(store, clock=clock)
+    with pytest.raises(Killed):
+        first.claim()
+    first.stop.set()
+    store.create = create
+    second = owner(store, clock=clock)
+    assert not claim(second, 1)
+    clock.now += 61
+    assert claim(second) and "owned" in store.objects
     second.release()
 
 
