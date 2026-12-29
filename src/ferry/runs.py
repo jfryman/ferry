@@ -76,21 +76,32 @@ class Runs:
         with closing(self.db()) as db:
             db.execute('CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
 
-    def _start_ready(self, *, returning=False):
-        persistence = getattr(self.svc.state, "persistence", None)
-        if self.svc.stopping.is_set() or self.svc.standby or (persistence and not persistence.ready()):
-            raise RunError(503, "S3 ownership or service admission unavailable")
-        if persistence:
-            off = self.svc._disabled('apply', fresh=True)
+    def _start_ready(self, run, *, returning=False):
+        """Before signing, and once more before the credentials leave (`returning`). S3 mode reads the switches,
+        and that can take long: whatever else could forbid the start is asked after it, here."""
+        def still():
+            off = self.svc.halted()
             if off:
-                raise RunError(503, off)
-        if persistence and returning:
-            from .runner import RunNotStarted, RunRequest
-            try:
+                raise RunError(503, f"{off}; nothing started")
+            if self.svc.clock() >= run['lease_expires_at']:
+                raise RunError(503, 'initial lease expired')
+        still()
+        persistence = getattr(self.svc.state, "persistence", None)
+        if not persistence:
+            return
+        from .runner import RunNotStarted, RunRequest
+        try:
+            if returning:  # reads the switches in each of its rounds
                 persistence.start(RunRequest("", "", check=False), {"receipt": persistence.receipt},
-                                  refusal=lambda: self.svc._disabled('apply', fresh=True))
-            except RunNotStarted as error:
-                raise RunError(503, str(error)) from None
+                                  refusal=lambda: (self.svc._disabled('apply', fresh=True) or self.svc.halted()))
+            else:
+                off = self.svc._disabled('apply', fresh=True)
+                if off:
+                    raise RunError(503, off)
+                persistence.require_ready()
+        except RunNotStarted as error:
+            raise RunError(503, str(error)) from None
+        still()
 
     def db(self):
         if getattr(self.svc.state, "deferred", False) and self.svc.state._claim is None:
@@ -453,7 +464,7 @@ class Runs:
             # CLI certificates are used from operator machines, not from where the service runs:
             # sign with the CLI role (#69) when one is configured, so its source networks, TTL and
             # principal are set in OpenBao separately from the service's role.
-            self._start_ready()
+            self._start_ready(run)
             cert = svc.bao.sign_ssh_key(token, pub, ttl=ttl, role=svc.settings.run_ssh_role,
                                         principal=svc.settings.run_ssh_principal)
             serial, expires = certificate_details(cert, svc.bao.s.ssh_key_types)
@@ -488,7 +499,7 @@ class Runs:
                     'trigger': 'cli', 'user': run['subject'], 'result': 'issued', 'seconds': 0})
                 audit_line('issued', run, serial=serial, certificate_expires_at=int(expires))
                 self.inflight.discard(rid)
-            self._start_ready(returning=True)
+            self._start_ready(run, returning=True)
             return dict(run_id=rid, limit_hosts=limit_hosts, tags=run['tags'], skip_tags=run['skip_tags'], certificate=cert, vault_password=password,
                         lease_expires_at=run['lease_expires_at'], inventory_path=inv.path,
                         ssh_user=svc.settings.ssh_user, known_hosts=host_keys)

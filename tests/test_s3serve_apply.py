@@ -33,7 +33,7 @@ def test_apply_requires_running_evidence_and_refreshes_a_stale_receipt():
     assert current.receipt is not receipt
     store.away = True
     clock.now = 8
-    with pytest.raises(RunNotStarted, match='receipt unavailable'):
+    with pytest.raises(RunNotStarted, match="S3 didn't answer"):
         current.start(request, {'receipt': current.receipt}, refusal=lambda: None)
     store.away = False
     current.release()

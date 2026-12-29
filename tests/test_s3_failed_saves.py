@@ -791,7 +791,7 @@ def test_the_notice_about_a_waiting_result_stays_with_its_job(kind, repo, tmp_pa
                 now[0] += 61
                 raise Away()
 
-        current._persist, current.away, persist, away = save, lambda: None, current._persist, current.away
+        current._persist, current.away, persist, away = save, lambda *reason: None, current._persist, current.away
         try:
             current.finishing()  # the next job says how it ended
             current.persist()

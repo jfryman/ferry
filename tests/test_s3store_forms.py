@@ -1,8 +1,9 @@
 """Runtime etag form changes must prove conditions before retrying real saves."""
 import pytest
 
-from ferry.s3store import S3Store, StoreError, Undecided, Written
+from ferry.s3store import Lost, Save, S3Store, StoreError, Undecided, WriteRefused, Written
 from s3_form_backend import FormS3
+from ferry.s3state import Away, Fenced
 from test_s3state import Clock, S3State, database
 
 
@@ -90,27 +91,60 @@ def test_two_gateways_change_form_every_second_answer():
 
 
 @pytest.mark.parametrize("operation", ["save", "renew"])
-def test_apply_stays_closed_through_alternate_proof(monkeypatch, operation):
+@pytest.mark.parametrize("outcome", ["confirmed", "proof failed", "refused", "lost"])
+def test_alternate_proof_keeps_starts_open_until_an_unsuccessful_answer(monkeypatch, operation, outcome):
     store, clock, db = FormS3(), Clock(), database()
     state = S3State(store, clock=clock)
     state.initialize(db)
     assert state.acquire(db)
     previous = state.save(db)
     store.form = not store._quoted
-    request = store._request
-    observed = []
+    if outcome == "proof failed":
+        store.hide_probe_metadata = True
+    request, replace = store._request, store.replace
+    observed, classifying = [], []
+    classify = state._classify_lost
+    def classify_closed(key):
+        classifying.append(state.may_start())
+        return classify(key)
+    monkeypatch.setattr(state, "_classify_lost", classify_closed)
     def check_gate(method, key, body=b"", headers=None, query=None):
         if key.startswith(".ferry-probe/"):
             observed.append(state.may_start_apply(previous))
         return request(method, key, body, headers, query)
+    def finish(key, body, etag):
+        written = replace(key, body, etag)
+        if key in ("state", "lease"):
+            if outcome == "refused":
+                method, _, _, headers = store.requests[-1]
+                assert method == "PUT"
+                save = Save(key, body, ("if-match", etag.strip('"')), headers["x-amz-meta-ferry-save-id"])
+                raise WriteRefused(save, 405)
+            if outcome == "lost":
+                return Lost()
+        return written
     monkeypatch.setattr(store, "_request", check_gate)
-    if operation == "save":
-        current = state.save(db)
+    monkeypatch.setattr(store, "replace", finish)
+    write = (lambda: state.save(db)) if operation == "save" else state.renew
+    # The alternate proof is still part of the write; the last confirmed renewal covers it.
+    if outcome == "confirmed":
+        assert state.may_start_apply(write() or previous)
+    elif outcome == "lost":
+        with pytest.raises(Fenced):
+            write()
+        assert classifying == [False]
+        assert not state.may_start()  # a confirmed conflict fences this copy permanently
     else:
+        with pytest.raises(Away):
+            write()
+        assert not state.may_start()
+        monkeypatch.setattr(store, "replace", replace)
+        store.hide_probe_metadata = False
+        assert observed and all(observed)
+        monkeypatch.setattr(store, "_request", request)
         state.renew()
-        current = previous
-    assert observed and not any(observed)
-    assert state.may_start_apply(current)
+        assert state.may_start_apply(state.save(db))
+    assert observed and all(observed)
 
 
 def test_probe_does_not_publish_an_unproven_form(monkeypatch):
