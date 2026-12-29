@@ -62,7 +62,7 @@ class MemoryState:
 
     def safety_drop_change(self, kind: str, change: int) -> None:
         """Remove retired plan evidence only; never a block, running record, or release audit."""
-        if kind not in ("plan_hosts", "invalidated"):
+        if kind not in ("plan_hosts", "invalidated", "status_claim"):
             raise ValueError("not change-scoped plan evidence")
         with self._lock:
             for key, row in list(self._safety.items()):
@@ -318,7 +318,7 @@ class SQLiteState(MemoryState):
             db.execute("DELETE FROM inventory_safety WHERE kind = ? AND key = ?", (kind, key))
 
     def safety_drop_change(self, kind, change):
-        if kind not in ("plan_hosts", "invalidated"):
+        if kind not in ("plan_hosts", "invalidated", "status_claim"):
             raise ValueError("not change-scoped plan evidence")
         with closing(self._connect()) as db:
             rows = db.execute("SELECT key, row FROM inventory_safety WHERE kind = ?", (kind,)).fetchall()

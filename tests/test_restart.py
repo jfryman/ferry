@@ -454,7 +454,8 @@ def test_a_marker_that_is_not_the_jobs_own_does_not_count(side, monkeypatch, lin
     side.said[-1]["body"] = "### ferry apply: `homelab` ✅ applied\n\n" + line(side, m)
     n = len(side.posted)
     side.restart()
-    assert side.rows == ["ok", "ok", "error"] and len(side.posted) == n
+    assert side.rows == ["ok", "ok", "error"] and len(side.posted) == n + 1
+    assert apply_status(side)[0] == failed_status(side)
     assert "may have stopped part-way" in side.bodies()[-1] and len(side.said) == 4
 
 
@@ -911,7 +912,7 @@ def test_only_the_inventories_nothing_newer_is_known_of_are_named(kind, repo, tm
     assert len(two.said) == n
 
 
-def test_a_dead_job_that_only_waited_is_nothing_newer(two, monkeypatch):
+def test_a_dead_newer_queued_job_keeps_its_own_terminal_status(two, monkeypatch):
     """Both died: the bare apply that stopped at homelab, and an apply of prod still in the queue."""
     two.runner.queue[2:3] = [failed_run()]
     two.planned()
@@ -920,7 +921,8 @@ def test_a_dead_job_that_only_waited_is_nothing_newer(two, monkeypatch):
     two.killed_at(monkeypatch, two.svc, "_apply_status")
     two.restart()
     assert two.rows == ["ok", "failed", "error"]
-    assert apply_status(two, "prod")[1] == "not run: `homelab` didn't apply cleanly"
+    assert apply_status(two, "prod")[0] == failed_status(two)
+    assert apply_status(two, "prod")[1] == "ferry restarted before this ran; nothing ran"
 
 
 # ---- "running" is really in the file ----------------------------------------------------------------

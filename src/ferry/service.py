@@ -400,6 +400,8 @@ class Service:
         self.stopping = threading.Event()  # SIGTERM (#175): the running job ends, nothing else starts
         self._active: Job | None = None  # what the worker runs, protected by _enqueue_mutex
         # #194: rows of the last run that aren't closed yet (None: any of them), and when to try again.
+        self._status_recovery = threading.local()
+        self._status_mutex = threading.RLock()
         self._unread: set[int] | None = set()
         self._reread_at = 0.0
         self._retire_at = 0.0
@@ -638,10 +640,30 @@ class Service:
 
     def _post_status(self, sha: str, kind: str, inv: str, state: str, description: str,
                      job: Job | None = None) -> None:
+        # Queue insertion and recovery may already hold _enqueue_mutex. This
+        # separate lock serializes every generation check/save and publication.
+        with self._intake_lock(self._status_mutex):
+            self._write_status(sha, kind, inv, state, description, job)
+
+    def _write_status(self, sha, kind, inv, state, description, job):
         persistence = getattr(self.state, "persistence", None)
         if persistence and persistence.failure:
             return
         if not self.settings.commit_status or self._status_off or not sha:
+            return
+        try:
+            if job is not None and job.id:
+                claims = self.state.safety_rows("status_claim")
+                key = f"{job.pr}:{sha}:{kind}:{inv}"
+                previous = next((claim for claim in claims if claim.get("key") == key), None)
+                if previous and previous["job"] > job.id:
+                    return
+                self.state.safety_put("status_claim", key,
+                    dict(key=key, job=job.id, pr=job.pr, sha=sha, action=kind, inventory=inv))
+        except Exception:
+            if getattr(self._status_recovery, "strict", False):
+                raise
+            log.warning("commit status not sent: its ownership claim could not be saved")
             return
         self._confirm_pages()
         try:
@@ -657,6 +679,9 @@ class Service:
                             "write\" (Developer on GitLab); not trying again until restart", code)
             else:
                 log.warning("couldn't post commit status ferry/%s: %s (%s)", kind, inv, type(e).__name__)
+            if (getattr(self._status_recovery, "strict", False)
+                    and not (isinstance(code, int) and 400 <= code < 500 and code not in (408, 429))):
+                raise
 
     def _plan_status(self, sha: str, inv: str, out, rules=None, pr: int = 0) -> None:
         if out.ok and out.extra.get("noop"):
@@ -1056,7 +1081,7 @@ class Service:
             if current and current not in why:
                 why += ". " + current
         text = (f"Inventory {render.inline(inventory)} block released "
-                f"({'unverified' if unverified else 'verified'}); reason: {render.inline(reason)}." if why is None else
+                f"({'unverified' if unverified else 'verified'}); reason: {render.inline(reason)}. Make a new plan before applying." if why is None else
                 f"`/ferry release` refused: {why}.")
         if certificate:
             text += f" Note: {certificate}."
@@ -1689,6 +1714,7 @@ class Service:
             finally:
                 self._current = current
         self._unread, self._reread_at = unread, self.clock() + self.REREAD_SECONDS
+        self._recover_late_statuses()
         self._recover_pages()
 
     def _own_notes(self, pr: int) -> list[Note] | None:
@@ -1706,6 +1732,17 @@ class Service:
         job = Job(row["action"] or "", int(row["pr"] or 0), str(row["sha"] or ""), row["user"] or "",
                   inventory=row["inventory"], id=row["id"], ack=int(row["ack"] or 0), limit=row["limit"],
                   tags=row["tags"], skip_tags=row["skip_tags"], opened=row["started"])
+        if len(job.sha) < 40:
+            candidates = {m.get("sha") for note in notes
+                          for kind, m in [render.trusted_marker(note.body, self.marker_key()) or (None, {})]
+                          if kind in COMMANDS and isinstance(m.get("sha"), str)
+                          and m["sha"].startswith(job.sha) and len(m["sha"]) >= 40}
+            if not candidates:
+                head = self.vcs.get_change_request(job.pr).head_sha
+                if head.startswith(job.sha):
+                    candidates.add(head)
+            if len(candidates) == 1:
+                job.sha = candidates.pop()
         self._find_page(job)
         self._current = job  # its statuses link its page and its records (#198)
         ack = next((n for n in notes if n.id == job.ack), None)
@@ -1763,6 +1800,8 @@ class Service:
             instructions = [self.inventory_blocks.refusal(inv) for inv in sorted(blocked)]
             if any(instructions):
                 again = " ".join(text for text in instructions if text)
+        self.state.safety_put("job_recovery", str(job.id),
+                              dict(job=job.id, result=fields["result"], reason=again))
         if end:
             self._say_not_run(job, done, notes)
             if shows in ("queued", "running"):  # as _close_ack does
@@ -1797,7 +1836,10 @@ class Service:
             log.warning("job %s (%s for #%s) didn't finish before the restart", job.id, job.action, job.pr)
         if job.action == "apply":
             self._say_untracked(job, [m for _, m in done], notes)
+        if not end:
+            self._end_recovered_statuses(job, row, [m for _, m in done], notes)
         self.state.update_job(job.id, fields)
+        self.state.safety_drop("job_recovery", str(job.id))
 
     def _results_of(self, job: Job, opened: float, notes: list[Note]) -> list[tuple[Note, dict]]:
         """The results job got out: signed by this ferry, of its action, commit and inventory, and naming
@@ -1838,7 +1880,81 @@ class Service:
             log.warning("couldn't load ferry.yaml to close the jobs of the last run (%s)", type(e).__name__)
             return None
 
+    @contextmanager
+    def _retry_recovery_statuses(self):
+        previous = getattr(self._status_recovery, "strict", False)
+        self._status_recovery.strict = True
+        try:
+            yield
+        finally:
+            self._status_recovery.strict = previous
+
     def _recover_statuses(self, job: Job, m: dict, notes: list[Note]) -> None:
+        with self._retry_recovery_statuses():
+            self._restore_result_statuses(job, m, notes)
+
+    def _end_recovered_statuses(self, job, row, markers, notes):
+        """End only the missing inventory statuses, never a newer job's status."""
+        if not self.settings.commit_status or job.action not in COMMANDS:
+            return
+        covered = {m["inventory"] for m in markers}
+        covered.update(inv for m in markers for inv in m.get("not_run") or [])
+        claims = [claim for claim in self.state.safety_rows("status_claim")
+                  if claim["job"] == job.id and claim["action"] == job.action]
+        if job.inventory:
+            inventories = [job.inventory]
+        elif claims:
+            inventories = sorted({claim["inventory"] for claim in claims})
+        else:
+            cfg = self._default_config()
+            if cfg is None:
+                raise NotSaved("trusted configuration unavailable for status recovery")
+            inventories = [inv.name for inv in cfg.inventories]
+        ran = row["result"] == "running"
+        description = ("ferry restarted while this ran; check the job and inventory block" if ran else
+                       "ferry restarted before this ran; nothing ran")
+        state = "failure" if job.action == "apply" else "error" if ran else "canceled"
+        with self._retry_recovery_statuses(), self._intake_lock(self._enqueue_mutex):
+            for inv in inventories:
+                if inv not in covered and not self._newer(job, {"at": row["started"] or 0}, inv, notes):
+                    self._status(job.sha, job.action, inv, state, description)
+
+    def queue_late_status(self, row, marker):
+        """Retain verified evidence before releasing its block, until host publication succeeds."""
+        if row.get("pr") and row.get("job"):
+            self.state.safety_put("late_status", row["run_id"], {"row": row, "marker": marker})
+
+    def _recover_late_statuses(self):
+        for pending in self.state.safety_rows("late_status"):
+            row, marker = pending["row"], pending["marker"]
+            if any(block["run_id"] == row["run_id"] for block in self.state.blocks()):
+                continue
+            released = [entry for entry in self.state.block_audit()
+                        if entry["run_id"] == row["run_id"] and entry.get("code") == row.get("code")]
+            if not released:
+                # Absence is not evidence of a human release; keep the obligation.
+                continue
+            if not any(entry.get("who") == "ferry" for entry in released):
+                # A human release does not assert a clean execution or make the status green.
+                self.state.safety_drop("late_status", row["run_id"])
+                continue
+            current = self._current
+            try:
+                notes = self._own_notes(row["pr"])
+                if notes is None:
+                    continue
+                job = Job("apply", row["pr"], row["sha"], marker.get("user") or "ferry",
+                          inventory=row["inventory"], id=row["job"], opened=row.get("started") or 0)
+                self._find_page(job)
+                self._current = job
+                self._recover_statuses(job, marker, notes)
+                self.state.safety_drop("late_status", row["run_id"])
+            except Exception:
+                log.warning("couldn't restore late-result status for job %s; retrying", row["job"], exc_info=True)
+            finally:
+                self._current = current
+
+    def _restore_result_statuses(self, job: Job, m: dict, notes: list[Note]) -> None:
         """The commit statuses a posted result stands for, unless something newer was said since."""
         if not self.settings.commit_status or job.action not in COMMANDS:
             return
@@ -1868,15 +1984,19 @@ class Service:
         """Whether something newer than job's result `m` is known of `inv`: a signed comment, a later job in the
         history (a refusal is signed by nothing), or one that waits or runs now. Call it, and write, under
         _enqueue_mutex: then no newer job can come in between and be written over."""
+        if any(claim["job"] > job.id and claim["pr"] == job.pr and claim["inventory"] == inv
+               and (claim["sha"].startswith(job.sha) or job.sha.startswith(claim["sha"]))
+               for claim in self.state.safety_rows("status_claim")):
+            return True
         for note in notes:
             kind, other = render.trusted_marker(note.body, self.marker_key()) or (None, {})
             if kind in ("plan", "apply", "unlock") and other.get("inventory") == inv and other.get("at", 0) > m["at"]:
                 return True
         if any(j.pr == job.pr and j.action in COMMANDS and j.inventory in (None, inv) for j in self._pending.values()):
             return True
-        # A row that still says "queued" died with the last run of the service: that job did nothing.
+        # A later queued job already owns its pending status, even if it never ran.
         return any(r["id"] > job.id and r["pr"] == job.pr and r["action"] in COMMANDS
-                   and r["inventory"] in (None, inv) and r["result"] != "queued"
+                   and r["inventory"] in (None, inv)
                    for r in self.state.jobs(self.state.job_history) + self.state.unfinished_jobs())
 
     @staticmethod

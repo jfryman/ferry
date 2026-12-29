@@ -151,7 +151,10 @@ class InventoryBlocks:
                         log.warning("release follow-up for %s not stored; retrying", row["run_id"], exc_info=True)
                 archived = sorted((r for r in self.svc.state.block_audit() if r.get("audit_saved")),
                                   key=lambda r: (r.get("at", 0), r["run_id"]), reverse=True)
+                pending_status = {pending["row"]["run_id"] for pending in self.svc.state.safety_rows("late_status")}
                 for row in archived[200:]:
+                    if row["run_id"] in pending_status:
+                        continue
                     # The immutable audit store has the explanation; retain the newest 200 locally.
                     try:
                         if self._followup_saved(audit, row):
@@ -174,10 +177,11 @@ class InventoryBlocks:
 
     def _retire_closed(self):
         invalidated = self.svc.state.safety_rows("invalidated")
-        rows = self.svc.state.safety_rows("plan_hosts") + invalidated
+        rows = self.svc.state.safety_rows("plan_hosts") + invalidated + self.svc.state.safety_rows("status_claim")
         protected = {r.get("pr") for kind in ("block", "running") for r in self.svc.state.safety_rows(kind)}
         protected.update(r.get("pr") for r in self.svc.state.unfinished_jobs()
                          if r.get("action") in ("plan", "apply"))
+        protected.update(pending["row"].get("pr") for pending in self.svc.state.safety_rows("late_status"))
         for change in sorted({r["pr"] for r in rows if r.get("pr")} - protected):
             try:
                 if self.svc.vcs.get_change_request(change).open:
@@ -200,6 +204,7 @@ class InventoryBlocks:
                 # No running row or block of this change remains to need host or cutoff details.
                 self.svc.state.safety_drop_change("plan_hosts", change)
                 self.svc.state.safety_drop_change("invalidated", change)
+                self.svc.state.safety_drop_change("status_claim", change)
             except Exception:
                 log.warning("closed-change safety evidence for #%s retained; retrying", change, exc_info=True)
 
@@ -302,6 +307,7 @@ class InventoryBlocks:
                 compact = self.compact_result(row)
                 if compact and compact["ok"] is True and compact["ended"] is True:
                     self._merge_deferred(row, {**compact, "audit": {"id": row.get("audit_id")}})
+                    self.svc.queue_late_status(row, compact)
                     self.release(row, "ferry", "clean trusted late dispatch result")
                     continue
                 audit = getattr(self.svc, "audit", None)
@@ -314,6 +320,9 @@ class InventoryBlocks:
                     self._merge_deferred(row, {**evidence, "ok": True, "at": record.get("at"),
                                               "deferred": record.get("deferred") or {},
                                               "audit": {"id": record["id"]}})
+                    self.svc.queue_late_status(row, {**evidence, "ok": True, "ended": True,
+                        "at": record.get("at") or row.get("started") or self.svc.clock(),
+                        "user": record.get("user") or "ferry"})
                     self.release(row, "ferry", "clean trusted late audit result")
                     continue
                 if not row.get("pr") or not row.get("job"):
@@ -333,6 +342,7 @@ class InventoryBlocks:
                         if (marker.get("audit") or {}).get("id") and not row.get("audit_id"):
                             row = {**row, "audit_id": marker["audit"]["id"]}
                             self.svc.state.block_put(row)
+                        self.svc.queue_late_status(row, marker)
                         self.release(row, "ferry", "clean trusted late result")
                         log.info("inventory block cleared by clean result: inventory=%s run=%s",
                                  row["inventory"], row["run_id"])

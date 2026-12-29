@@ -133,7 +133,7 @@ def run(args):
     if releasing:
         request('/api/runs/release', dict(inventory=releasing, code=getattr(args, 'code', None), reason=args.reason,
                                         unverified=getattr(args, 'unverified', False)))
-        print('ferry run: inventory block released', flush=True)
+        print('ferry run: inventory block released; make a new plan before applying', flush=True)
         return 0
     if not getattr(args, 'playbook', None):
         raise OperatorError('a playbook is required unless --release is used')

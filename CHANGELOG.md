@@ -4,6 +4,13 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Fixed
+
+- **Takeover ends the former owner's queued and running commit statuses**: unknown applies stay
+  failed, transient status failures retry before recovery closes the job, and exact clean late
+  evidence can correct only its unsuperseded inventory status. A human block release still needs
+  a new plan and does not report apply success.
+
 ### Security
 
 - **Operator freezes survive S3 takeover**: `ferry switch` uses a separate conditional S3 object
