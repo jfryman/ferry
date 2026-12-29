@@ -409,5 +409,7 @@ If an active operator apply's lease expires without a finish report, the service
 inventory block before releasing the ordinary lock. New `ferry run --apply`, comment applies and
 catch-up refuse before credentials; check-mode requests remain available. A failed explicit finish
 report is not a missing report and does not itself create a block. Release requires host checks and
-a human's `/ferry release INVENTORY REASON` comment, after the recorded certificate expiry;
+a human's `/ferry release INVENTORY REASON` comment, after the recorded job limit. Certificate
+expiry is shown as a warning, not a release gate. Without a recorded limit, release requires an
+executor idle confirmation or an explicit human `--unverified REASON` override;
 see [the recovery runbook](operations.md#inventory-blocked-after-a-cut-off-apply).

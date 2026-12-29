@@ -348,21 +348,43 @@ person or an agent is using it: an agent using a person's login is indistinguish
 not use this command. A verified clean late result for exactly the run, job, inventory and full
 commit clears the block automatically; failed or killed-at-limit results never do.
 
-With no recorded job limit (including older unfinished jobs), comment release is unavailable.
-Setting a new timeout does not put a bound on an old run. An administrator must stop the old
-controller/executor, verify the remote tasks have ended, and arrange reviewed offline state
-recovery. Do not delete the state file or treat an inventory unlock as recovery.
+With no recorded job limit (including older unfinished jobs), the same command asks the executor's
+idle probe to confirm that its previous job and cleanup have ended. If no executor is configured,
+or it is busy or unreachable, the command refuses and says why. After checking the old execution
+and remote hosts yourself, a person can explicitly accept an **unverified** release:
+
+```text
+/ferry release staging --unverified stopped the old controller and checked every remote task
+```
+
+The flag does not bypass a recorded job limit that has not passed, apply access, inventory
+permissions, the human-account check, or the required reason. It is recorded as unverified.
+Setting a new timeout does not bound an old run. Never delete the state file or edit the database
+to release a block.
 
 An operator apply whose renewable lease expires without a finish report also blocks its inventory.
-Its recorded certificate expiry is the conservative release deadline; lease expiry or certificate
-expiry cannot recall a remote task. An explicit finish report is a client assertion, not execution
+Its release deadline is the recorded job limit, not its certificate expiry. Where known, refusal
+and release answers also say **the run's certificate is valid until ...**. A frozen controller may
+resume while its certificate is still valid: check the old execution before releasing. Neither
+lease expiry nor certificate expiry recalls a remote task. An explicit finish report is a client assertion, not execution
 attestation. A pending operator request that never returned credentials does not set a block.
 
 `GET /jobs` includes `inventory_blocks`, with inventory, run id, job and time only (no hosts or
 free-text reason on this unauthenticated endpoint). `ferry_inventory_blocks` is an unlabelled gauge
 counting active blocks. Private logs and the refusal comment identify the run and known hosts;
 unknown hosts are reported as unknown. Release records live in the state database independently
-of job-history retention. Preserve this database in backups.
+of job-history retention. With the audit store enabled, manual releases and clean-result clearing
+also append who, when, reason, and verified/unverified status to the cut-off run's audit page.
+A follow-up write failure leaves the release effective, logs a warning, and is retried; the state
+row is authoritative. Older/CLI runs without an execution page get a clearly labelled follow-up-only
+page, linked in the release answer, not an invented execution record.
+
+Completion evidence is retired only when no running row or block needs it. Host evidence and
+plan invalidations are retained while the change is open or blocked. Closed-change cleanup first
+posts a signed unlock marker, so reopening cannot revive an old plan. A failed marker write retains
+the evidence. The newest 200 releases already present in the audit store stay in state; unarchived
+releases are never pruned. Without an audit store all release records stay in state. Preserve this
+database in backups.
 
 These blocks belong to `ferry serve`'s state. The standalone GitLab CI driver uses code-host tag
 locks, not this database, and does not gain cross-driver quarantine. Do not mix independent CI

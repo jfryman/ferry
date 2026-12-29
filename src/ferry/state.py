@@ -60,6 +60,15 @@ class MemoryState:
         with self._lock:
             self._safety.pop((kind, key), None)
 
+    def safety_drop_change(self, kind: str, change: int) -> None:
+        """Remove retired plan evidence only; never a block, running record, or release audit."""
+        if kind not in ("plan_hosts", "invalidated"):
+            raise ValueError("not change-scoped plan evidence")
+        with self._lock:
+            for key, row in list(self._safety.items()):
+                if key[0] == kind and row.get("pr") == change:
+                    del self._safety[key]
+
     def block_put(self, row: dict) -> None:
         self.safety_put("block", row["run_id"], row)
 
@@ -303,6 +312,14 @@ class SQLiteState(MemoryState):
     def safety_drop(self, kind, key):
         with closing(self._connect()) as db:
             db.execute("DELETE FROM inventory_safety WHERE kind = ? AND key = ?", (kind, key))
+
+    def safety_drop_change(self, kind, change):
+        if kind not in ("plan_hosts", "invalidated"):
+            raise ValueError("not change-scoped plan evidence")
+        with closing(self._connect()) as db:
+            rows = db.execute("SELECT key, row FROM inventory_safety WHERE kind = ?", (kind,)).fetchall()
+            db.executemany("DELETE FROM inventory_safety WHERE kind = ? AND key = ?",
+                           [(kind, key) for key, row in rows if json.loads(row).get("pr") == change])
 
     def block_release(self, row, audit):
         with closing(self._connect()) as db:

@@ -28,6 +28,10 @@ CREDS_DIR_ENV = "FERRY_CREDS_DIR"
 SERVICE_SECRET_ENV = ("FERRY_WEBHOOK_SECRET", "FERRY_GITLAB_TOKEN", "FERRY_GITHUB_TOKEN", "FERRY_GITHUB_APP_KEY")
 
 
+class RunNotStarted(RuntimeError):
+    """The runner can prove that no ansible-playbook process was started."""
+
+
 @dataclass
 class RunRequest:
     playbook: str
@@ -164,6 +168,7 @@ class AnsibleRunner:
         """The job's own variables: credentials and request extras, without the runner-only ones."""
         env = {**self.env, **req.extra_env}
         env.pop(CREDS_DIR_ENV, None)
+        env.pop("FERRY_CERTIFICATE_EXPIRES_AT", None)  # controller diagnostics, not a playbook input
         return env
 
     # The whole output is kept for the audit record (#152); past this many characters the rest is
@@ -191,15 +196,14 @@ class AnsibleRunner:
             env = {k: v for k, v in os.environ.items() if k not in SERVICE_SECRET_ENV} if self.inherit_env else {}
             env.update(ferry_ansible_env(env, str(events)))
             env.update(self.job_env(req))
-            proc = subprocess.Popen(
-                self.command(req),
-                cwd=self.repo_dir,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                start_new_session=True,  # its own process group, so a timeout kills ssh children too
-            )
+            try:
+                proc = subprocess.Popen(
+                    self.command(req), cwd=self.repo_dir, env=env, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True,
+                    start_new_session=True,  # its own group, so a timeout kills ssh children too
+                )
+            except OSError as e:
+                raise RunNotStarted(str(e)) from e
             timed_out = threading.Event()
 
             def kill():

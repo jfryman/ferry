@@ -819,6 +819,7 @@ def test_standby_refuses_starts_and_leases_without_opening_the_store(api):
 
 
 def test_expired_apply_blocks_inventory_before_next_credential(api):
+    api.svc.settings.job_timeout_minutes = 2
     status, run = api.request()
     assert status == 201
     api.now = NOW + 61
@@ -827,7 +828,8 @@ def test_expired_apply_blocks_inventory_before_next_credential(api):
     assert block['run_id'] == run['run_id']
     assert block['inventory'] == 'homelab'
     assert block['sha'] == api.sha
-    assert block['deadline'] == NOW + 180
+    assert block['deadline'] == NOW + 120
+    assert block['certificate_expires_at'] == NOW + 180
     api.bao.reset_mock()
     status, answer = api.request()
     assert status == 409

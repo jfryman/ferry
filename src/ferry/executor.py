@@ -51,7 +51,7 @@ from typing import Iterator
 from . import galaxy as galaxy_mod
 from . import tracing
 from .results import RunResult, parse_file
-from .runner import CREDS_DIR_ENV, AnsibleRunner, EventTail, RunRequest, feed_line, ferry_ansible_env
+from .runner import CREDS_DIR_ENV, AnsibleRunner, EventTail, RunNotStarted, RunRequest, feed_line, ferry_ansible_env
 
 log = logging.getLogger("ferry.executor")
 
@@ -63,6 +63,10 @@ CONNECT_TRIES = 20
 
 class ExecutorError(RuntimeError):
     pass
+
+
+class ExecutorNotStarted(ExecutorError, RunNotStarted):
+    """A connection/setup failure or an explicit pre-Popen executor refusal."""
 
 
 # ---- the service's side ------------------------------------------------------------------------
@@ -95,7 +99,10 @@ class ExecutorRunner(AnsibleRunner):
         return msg
 
     def run(self, req: RunRequest) -> RunResult:
-        msg = self.request(req)
+        try:
+            message = json.dumps(self.request(req)).encode() + b"\n"
+        except Exception as e:
+            raise ExecutorNotStarted(str(e)) from e
         tail: list[str] = []
         full: list[str] = []
         final: dict = {}
@@ -114,21 +121,31 @@ class ExecutorRunner(AnsibleRunner):
                     final.update(m)
                     return
 
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn = None
+        try:
+            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             conn.settimeout(None)
+        except OSError as e:
+            if conn is not None:
+                conn.close()
+            raise ExecutorNotStarted(f"can't reach the executor at {self.socket_path}: {e}") from e
+        with conn:
             for attempt in range(CONNECT_TRIES):  # the executor's container may still be starting
                 try:
                     conn.connect(self.socket_path)
                     break
                 except (FileNotFoundError, ConnectionRefusedError) as e:
                     if attempt == CONNECT_TRIES - 1:
-                        raise ExecutorError(f"can't reach the executor at {self.socket_path}: {e}") from e
+                        raise ExecutorNotStarted(f"can't reach the executor at {self.socket_path}: {e}") from e
                     time.sleep(0.5)
                 except OSError as e:
-                    raise ExecutorError(f"can't reach the executor at {self.socket_path}: {e}") from e
-            conn.sendall(json.dumps(msg).encode() + b"\n")
+                    raise ExecutorNotStarted(f"can't reach the executor at {self.socket_path}: {e}") from e
+            # A failed send may have sent the whole request: from here on, unknown means started.
+            conn.sendall(message)
             self._collect(lines(conn), tail, full)
         if "error" in final or "rc" not in final:
+            if "error" in final and final.get("not_started") is True:
+                raise ExecutorNotStarted(f"executor: {final['error']}")
             raise ExecutorError(f"executor: {final.get('error', 'connection closed mid-job')}")
         if final.get("timed_out"):
             tail.append(f"\nferry: killed after {self.timeout:.0f}s (job timeout)\n")
@@ -352,11 +369,13 @@ class Executor:
                 send(self._galaxy(msg))
                 return
             args, cwd, req_env, files, timeout = self._check(msg)
-        except (ExecutorError, ValueError, OSError) as e:
-            send({"error": str(e)})
+        except (ExecutorError, ValueError, OSError, TypeError, AttributeError) as e:
+            send({"error": str(e), "not_started": True})
             return
-        job = Path(tempfile.mkdtemp(prefix="ferry-job-"))
+        job = None
+        may_have_started = False
         try:
+            job = Path(tempfile.mkdtemp(prefix="ferry-job-"))
             os.chmod(job, 0o700)
             for name, data in files.items():
                 dest = _job_file(job, name)
@@ -372,23 +391,30 @@ class Executor:
             if msg.get("live") is True:  # #156: the events file's lines too, as they are written
                 follow = EventTail(events, lambda line: send({"ev": line})).start()
             try:
+                may_have_started = True
                 rc, timed_out = self._run([self.bin, *[_subst(a, job) for a in args]], cwd, env, timeout, send)
             finally:
                 if follow:
                     follow.stop()
             data = events.read_bytes() if events.exists() else b""
             send({"rc": rc, "timed_out": timed_out, "events": base64.b64encode(data).decode()})
+        except RunNotStarted as e:
+            send({"error": str(e), "not_started": True})
         except ExecutorError as e:
-            send({"error": str(e)})
+            send({"error": str(e), "not_started": not may_have_started})
         except Exception as e:  # report, keep serving
             log.exception("job failed")
-            send({"error": f"{type(e).__name__}: {e}"})
+            send({"error": f"{type(e).__name__}: {e}", "not_started": not may_have_started})
         finally:
-            shutil.rmtree(job, ignore_errors=True)
+            if job is not None:
+                shutil.rmtree(job, ignore_errors=True)
 
     def _run(self, cmd, cwd, env, timeout, send) -> tuple[int, bool]:
-        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, text=True, start_new_session=True)
+        try:
+            proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, text=True, start_new_session=True)
+        except OSError as e:
+            raise ExecutorNotStarted(str(e)) from e
         timed_out = threading.Event()
 
         def kill():

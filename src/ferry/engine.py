@@ -238,7 +238,7 @@ class Engine:
         page's run id, and the live page seals into it."""
         from . import __version__
         from . import audit as audit_mod
-        rid = live.id if live is not None else audit_mod.new_run_id(self.clock())
+        rid = meta.pop("_audit_id", None) or (live.id if live is not None else audit_mod.new_run_id(self.clock()))
         heading = f"ferry {action}: {inventory} @ {sha[:8]}"
         kind = "plan" if action.endswith("plan") else "apply"  # "catch-up plan" reads as a plan (#154)
         try:
@@ -711,7 +711,7 @@ class Engine:
             self._live_close(live)
 
     def _apply_run(self, cr_id, inv, sha, user, plan, run_limit, live, ran=None) -> Outcome:
-        context = (self.apply_context(inv.name, sha, cr_id, [])
+        context = (self.apply_context(inv.name, sha, cr_id, [], audit_id=self._execution_audit_id(live))
                    if self.apply_context else nullcontext({}))
         with context as execution:
             return self._apply_run_result(cr_id, inv, sha, user, plan, run_limit, live, ran, execution)
@@ -725,6 +725,8 @@ class Engine:
                 "at": self.clock(), "user": user, "counts": run.counts(), "killed_at_limit": run.timed_out}
         if execution.get("run_id"):
             meta["run_id"] = execution["run_id"]
+        if execution.get("audit_id"):
+            meta["_audit_id"] = execution["audit_id"]
         for key in ("tags", "skip_tags"):
             if key in plan:
                 meta[key] = plan[key]
@@ -754,6 +756,12 @@ class Engine:
         self._post(cr_id, out.note_body)
         return out
 
+    def _execution_audit_id(self, live):
+        if self.audit is None:
+            return None
+        from .audit import new_run_id
+        return live.id if live is not None else new_run_id(self.clock())
+
     def catchup(self, sha: str, inventory: str, hosts: list[str], *, check: bool, change: int | None = None,
                 catchup_of: str | None = None, user: str = "ferry catch-up",
                 expect: dict | None = None) -> tuple[RunResult, str | None]:
@@ -772,7 +780,7 @@ class Engine:
             self._live_close(live)
 
     def _catchup_run(self, inv, inventory, sha, hosts, limit, check, change, catchup_of, user, exp, live):
-        context = (self.apply_context(inventory, sha, change, hosts)
+        context = (self.apply_context(inventory, sha, change, hosts, audit_id=self._execution_audit_id(live))
                    if not check and self.apply_context else nullcontext({}))
         with context as execution:
             return self._catchup_result(inv, inventory, sha, hosts, limit, check, change, catchup_of,
@@ -789,7 +797,8 @@ class Engine:
             # the change targeted, so they are what's expected.
             rep = report_mod.build(run, None, self.cfg.report.classes, self.red, exp or {"hosts": set(hosts)})
             rep.expect.source = f"catch-up of {catchup_of}" if catchup_of else "catch-up"
-            meta = {"run_limit": limit, "catchup_of": catchup_of, "at": self.clock()}
+            meta = {"run_limit": limit, "catchup_of": catchup_of, "at": self.clock(),
+                    "_audit_id": execution.get("audit_id")}
             self._audit("catch-up plan" if check else "catch-up apply", None, change, inventory, sha, None, run,
                         rep, user, meta, live)
             rid = (meta.get("audit") or {}).get("id")

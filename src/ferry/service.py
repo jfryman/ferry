@@ -792,7 +792,11 @@ class Service:
         from .runs import clean_text
         inventory = match.group(1)
         reason = clean_text(match.group(2), 1024, spaces=True)
+        unverified = reason == "--unverified" or reason.startswith("--unverified ")
+        if unverified:
+            reason = reason[len("--unverified"):].strip()
         why = None
+        released = []
         cr = self.vcs.get_change_request(number)
         cfg = self._default_config()
         if not cr.open:
@@ -818,19 +822,27 @@ class Service:
             if why is None and not rows:
                 why = "inventory is not blocked"
             if why is None and any(r.get("deadline") is None for r in rows):
-                why = ("the cut-off run had no recorded job limit; comment release is unavailable. "
-                       "An administrator must stop the old controller/executor, verify remote tasks have "
-                       "ended, and perform reviewed offline state recovery; restarting or setting a new "
-                       "limit does not bound the old run")
-            if why is None and any(self.clock() < r["deadline"] for r in rows):
+                if not unverified:
+                    from .executor import idle_barrier
+                    if not self.settings.executor_socket:
+                        why = ("the cut-off run has no job limit and no executor is configured to verify idle; "
+                               "use --unverified REASON only after checking the old execution and hosts")
+                    elif not idle_barrier(self.settings.executor_socket):
+                        why = ("the cut-off run has no job limit and the executor idle check did not confirm idle "
+                               "(busy or unreachable); use --unverified REASON only after checking it yourself")
+            if why is None and any(r.get("deadline") is not None and self.clock() < r["deadline"] for r in rows):
                 why = "the cut-off run's job limit has not passed yet"
             if why is None:
                 for row in rows:
-                    self.state.block_release(row, {**row, "who": user, "at": self.clock(), "reason": reason})
-                    log.warning("inventory block released: inventory=%s run=%s who=%s reason=%s",
-                                inventory, row["run_id"], user, reason)
-        text = (f"Inventory {render.inline(inventory)} block released; reason: {render.inline(reason)}." if why is None else
+                    released.append(self.inventory_blocks.release(row, user, reason, verified=not unverified))
+        certificate = self.inventory_blocks.certificate_note(rows)
+        text = (f"Inventory {render.inline(inventory)} block released "
+                f"({'unverified' if unverified else 'verified'}); reason: {render.inline(reason)}." if why is None else
                 f"`/ferry release` refused: {why}.")
+        if certificate:
+            text += f" Note: {certificate}."
+        if self.audit is not None and released:
+            text += " Audit: " + ", ".join(f"[run]({self.audit.url(r['audit_id'])})" for r in released) + "."
         self.vcs.post_note(number, Redactor(values=list(self.startup_secret_values)).text(text))
         return 202, "inventory block released" if why is None else "release refused"
 
@@ -1184,6 +1196,7 @@ class Service:
         try:
             self.inventory_blocks.recover()
             self.inventory_blocks.reconcile()
+            self.inventory_blocks.maintain(closed=True)
             with self._enqueue_mutex:  # this ferry's own jobs, taken while it waited for the last one, are fine
                 mine = {j.id for j in self._pending.values()} | set(self._unclosed)
                 rows = [r for r in self.state.unfinished_jobs()
@@ -1654,7 +1667,13 @@ class Service:
                       apply_guard=self.inventory_blocks.refusal,
                       plan_guard=self.inventory_blocks.plan_refusal,
                       plan_observer=self.inventory_blocks.planned,
-                      apply_context=lambda *args: self.inventory_blocks.execution(*args, job=job))
+                      apply_context=lambda *args, **meta: self.inventory_blocks.execution(*args, job=job,
+                          certificate_expires_at=self._certificate_end(env), **meta))
+
+    @staticmethod
+    def _certificate_end(env):
+        value = env.get("FERRY_CERTIFICATE_EXPIRES_AT")
+        return int(value) if value is not None else None
 
     def _report_moved(self, job: Job, why: str) -> None:
         self._report_not_run(job, f"{why}. Nothing ran against the hosts. Read the new commits, then "
@@ -2135,7 +2154,8 @@ class Service:
                              clock=self.clock, audit=self.audit,
                              live=JobLive(self, None) if self.live is not None else None,
                              apply_guard=self.inventory_blocks.refusal,
-                             apply_context=self.inventory_blocks.execution)
+                             apply_context=lambda *args, **meta: self.inventory_blocks.execution(*args,
+                                 certificate_expires_at=self._certificate_end(job_env), **meta))
                 by_run: dict = {}
                 for r in rows:
                     by_run.setdefault((r.get("run_id"), r.get("pr")), []).append(r)
@@ -2290,12 +2310,28 @@ def _audit_get(handler, service: Service, path: str, query: dict) -> None:
         run = service.live.get(m.group(1))
         if run is not None and run.ended is None:
             log.info("live run %s read by %s", run.id, who)
-            return handler._send_bytes(200, render_live_page(run, base, audit_mod._page).encode(),
+            page = render_live_page(run, base, audit_mod._page)
+            followups = service.audit.store.followups(m.group(1))
+            if followups:
+                page = page.replace("</main>", audit_mod._followups_html(followups, base) + "</main>", 1)
+            return handler._send_bytes(200, page.encode(),
                                        "text/html; charset=utf-8")
         row = service.audit.store.live_get(m.group(1))
         if row is not None and (run is None or run.sealed is None):
-            return handler._send_bytes(200, render_ended_page(row, run, base, audit_mod._page).encode(),
+            page = render_ended_page(row, run, base, audit_mod._page)
+            followups = service.audit.store.followups(m.group(1))
+            if followups:
+                page = page.replace("</main>", audit_mod._followups_html(followups, base) + "</main>", 1)
+            return handler._send_bytes(200, page.encode(),
                                        "text/html; charset=utf-8")
+    if stored is None and m and not m.group(2):
+        followups = service.audit.store.followups(m.group(1))
+        if followups:
+            # Old/CLI runs may have no execution record. Show real follow-ups without inventing one.
+            page = audit_mod._page("Run follow-ups", "<h1>Run follow-ups</h1><p>No execution record was "
+                "stored for this run. These follow-ups do not certify its execution or outcome.</p>" +
+                audit_mod._followups_html(followups, base))
+            return handler._send_bytes(200, page.encode(), "text/html; charset=utf-8")
     if stored is None:
         return handler._send(404, "not found")
     log.info("audit %s read by %s", stored.id, who)

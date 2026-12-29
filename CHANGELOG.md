@@ -11,7 +11,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   The block survives unlocks, change closure and history pruning. A human with inventory apply access
   must check the hosts and use `/ferry release INVENTORY REASON` after the recorded limit; an exact
   signed clean late result may also clear it. Expired operator apply leases block too. Older unfinished
-  applies without a recorded limit require reviewed offline recovery. Upgrade the service and executor
+  applies without a recorded limit require executor idle confirmation or an explicit human
+  `--unverified REASON` release. Failures proven to occur before Ansible starts do not block.
+  Releases are retried into the run's audit follow-ups, and retired safety evidence is bounded.
+  Upgrade the service and executor
   together. See [the recovery runbook](docs/operations.md#inventory-blocked-after-a-cut-off-apply).
 
 ### Fixed
