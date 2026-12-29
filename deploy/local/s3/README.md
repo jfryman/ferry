@@ -65,17 +65,20 @@ only on a pre-write versioning answer. Sequential "running" saves are not a
 general remedy: a delayed takeover can overwrite another owner's confirmed save.
 Setup and acquisition therefore require another off answer after their writes
 and before ownership is published; a non-off or unreadable answer permanently
-rejects that instance without releasing its lease. The model assumes authoritative
-configuration reads and off-era writes remaining atomic across enablement;
-neither a probe nor read-back proves transport-request quiescence. Keep administration of
-the state bucket separate from ferry's credentials.
+rejects that instance without releasing its lease. This relies on the store giving
+its current setting; neither a probe nor a read-back proves that no request is still
+under way. Keep administration of the state bucket separate from ferry's credentials.
 
 **Known late-duplicate limit:** a timed-out duplicate of our own request may
 still land after an administrator enables versioning, even after another
 request with the same save id was confirmed and the post-check said off.
 Ferry's key must not be able to change bucket versioning or object lock.
-Off-era conditional serialization across a versioning change remains an
-assumption, not a measured server-internal guarantee.
+**A write that began before the switch isn't safe on 20.2.4:** its condition is checked
+at the start, not against writes made after the switch, so it can land over them. Measured
+with a PUT whose last 10 bytes came after the switch and two newer saves: 40 of 40 on
+20.2.4, 0 of 40 on 20.2.6. ferry never got two owners from it, also with the switch between
+any two steps of a takeover, but an owner's own repeated save can cover its later ones. The
+owner notices at its next save and stops.
 
 **Measured two-gateway visibility (20.2.4):** across 14 fresh-bucket switches
 (10 normal; two each with the other gateway frozen through enable and held

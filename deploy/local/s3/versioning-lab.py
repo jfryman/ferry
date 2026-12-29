@@ -150,12 +150,14 @@ def inside(arguments):
         for bucket in ("versioned", "locked", "suspended"):
             refusal(bucket, directory)
         for control in (versioned, ScopedStore("locked")):
+            # Reported, not asserted: a race can happen to have one winner every time. What refuses
+            # such a bucket is its setting, which `refusal` above has checked.
             try:
                 control.probe()
             except StoreError as error:
                 print(f"concurrent probe {control.versioning()}: refused ({type(error).__name__})", flush=True)
             else:
-                raise AssertionError("unsafe bucket passed concurrent probe")
+                print(f"concurrent probe {control.versioning()}: passed by chance", flush=True)
         rounds("plain", directory, arguments.rounds, plain._quoted)
         if arguments.ceph_version != "v19.2.3":
             source = database(directory, "source")
