@@ -551,14 +551,14 @@ class _Block:
     extra: str = ""  # below the body, once every body that fits is in
 
 
-_LEFT_OUT = "_{} more task(s) without a diff: what they were asked to do is only in the full report._"
+_LEFT_OUT = "_What some tasks without a diff were asked to do is only in the full report._"
 
 
-def _fit(blocks: list[_Block], budget: int, summary_of, extra: int = 0) -> tuple[list[str], int, int, int]:
+def _fit(blocks: list[_Block], budget: int, summary_of, extra: int = 0) -> tuple[list[str], int, int, list[str]]:
     """Every block's line is kept; drill-downs are added smallest first while the budget allows. The blocks' extras
     never compete with those: they are added the same way within `extra` characters of their own.
     Returns the rendered blocks in their order, how many drill-downs were left out, the characters that extras took,
-    and how many extras were left out."""
+    and the extras that were left out."""
     used = sum(len(b.line) + 2 for b in blocks)
     bodies = {}
     for b in sorted((b for b in blocks if b.body), key=lambda b: len(b.body)):
@@ -567,7 +567,7 @@ def _fit(blocks: list[_Block], budget: int, summary_of, extra: int = 0) -> tuple
             used += cost
             bodies[b.order] = b.body
     left = sum(1 for b in blocks if b.body and b.order not in bodies)
-    grew = missing = 0
+    grew, missing = 0, []
     for b in sorted((b for b in blocks if b.extra), key=lambda b: len(b.extra)):
         shown = bodies.get(b.order, "")
         full = "\n\n".join(x for x in (shown, b.extra) if x)
@@ -576,7 +576,7 @@ def _fit(blocks: list[_Block], budget: int, summary_of, extra: int = 0) -> tuple
             grew += cost
             bodies[b.order] = full
         else:
-            missing += 1
+            missing.append(b.extra)
     out = [_details(summary_of(b), bodies[b.order]) if b.order in bodies else b.line for b in blocks]
     return out, left, grew, missing
 
@@ -614,8 +614,8 @@ def comment(report: Report, head: str, tail: str, budget: int, red: Redactor, sc
 
 def _comment(report: Report, head: str, tail: str, budget: int, red: Redactor, scope_md: str,
              report_link: str, action: str, audit_link: str, extra: int = 0) -> str:
-    extra -= len(_LEFT_OUT) + 8  # for the line that says how many were left out
-    left_out = 0
+    extra -= len(_LEFT_OUT) + 2
+    left_out: list[str] = []
     top = [head, verdict(report, action)]
     cl = _class_line(report)
     if cl:
@@ -677,8 +677,8 @@ def _comment(report: Report, head: str, tail: str, budget: int, red: Redactor, s
         if left:
             body += f"\n\n_{left} diff(s) only in the full report._"
         sections.append(_details(f"✔ As expected: {len(expected)} distinct changes, {total} task results", body))
-    if left_out and extra > 0:
-        sections.append(_LEFT_OUT.format(left_out))
+    if extra > 0 and any(more not in "\n\n".join(sections) for more in left_out):
+        sections.append(_LEFT_OUT)
 
     text = "\n\n".join(top) + "\n\n" + "\n\n".join(sections)
     text += "\n\n" + "\n\n".join(x for x in (cohorts, scope_md, link) if x)

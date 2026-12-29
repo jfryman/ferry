@@ -135,13 +135,16 @@ def test_a_called_url_shows_its_host_only(action, url, shown):
 
 
 @pytest.mark.parametrize("args, line", [
-    ({"repo": "S3CR@example.com:repo.git"}, "git repo=example.com:repo.git"),
+    ({"repo": "S3CR@example.com:repo.git"}, None),
+    ({"repo": "git@example.com:org/repo.git"}, "git repo=git@example.com:org/repo.git"),
+    ({"repo": "git@example.com:org/repo.git?k=S3CR"}, None),
     ({"repo": "https://u:S3CR@example.com/r.git#S3CR"}, "git repo=https://example.com/r.git"),
     ({"repo": "//u:S3CR@[::1]/x?q=S3CR"}, "git repo=//[::1]/x"),
     ({"repo": "https://u:S3/CR@example.com/r.git"}, None),  # where the user part ends isn't clear: nothing
     ({"repo": "https://u:S3?CR@example.com/r.git"}, None),
     ({"repo": "https://a.com/x https://u:S3CR@b.com/y"}, "git repo=https://a.com/x https://b.com/y"),
-    ({"repo": "u:S3CR@example.com:r.git"}, "git repo=example.com:r.git"),
+    ({"repo": "u:S3CR@example.com:r.git"}, None),
+    ({"repo": "example.com/r.git?k=S3CR"}, None),
     ({"repo": "u:S3CR@example.com:r.git?k=S3CR"}, None),
     ({"repo": "S3CR@example.com"}, None),
     ({"repo": "/srv/git//r.git"}, "git repo=/srv/git//r.git"),
@@ -169,6 +172,8 @@ def test_programs(args, program):
     ("pip", {"name": ["git+https://S3CR@e.com/x@v1"], "state": "present"}, "pip state=present"),
     # Never under another name: left out rather than cut.
     ("unarchive", {"src": "archive@2026.tar.gz", "dest": "/opt"}, "unarchive dest=/opt"),
+    ("unarchive", {"src": "archive@2026:01.tar.gz", "dest": "/opt"}, "unarchive dest=/opt"),
+    ("mount", {"src": "LABEL=root@node:disk", "path": "/mnt"}, "mount path=/mnt"),
     ("unarchive", {"src": "/tmp/a#1.tar", "dest": "/opt//x"}, "unarchive dest=/opt//x"),
     ("mount", {"src": "LABEL=root@node", "path": "/mnt"}, "mount path=/mnt"),
     ("mount", {"src": "nas:/export", "path": "/mnt"}, "mount src=nas:/export path=/mnt")])
@@ -214,6 +219,21 @@ def test_each_variant_has_its_own_lines():
         ("no_log task: changed, details hidden.", "")}
 
 
+def test_details_shown_elsewhere_are_not_called_missing():
+    """The same lines can stand under two headings; one is enough."""
+    lines = [event(h, "Restart", role="app", groups=["compute"], asked=["service name=ONE state=restarted"]) for h in ("web01", "web02")]
+    lines.append(event("web03", "Other", status="ok", changed=False, groups=["compute"]))
+    run = parse_events(lines, "BUSY")
+    rep = report.build(run, Scope(everything=True, reasons=[], roles={"app"}, hosts=set()), ["compute"], RED)
+    assert {i.kind for i in rep.items} == {"gap"}
+    seen = set()
+    for budget in range(300, 2000, 10):
+        body = report.comment(rep, "h", "", budget, RED, "")
+        assert not ("name=ONE" in body and "only in the full report" in body), budget
+        seen.add(body.count("name=ONE"))
+    assert seen == {0, 1, 2}
+
+
 def without_asked(lines):
     return [json.dumps({k: v for k, v in json.loads(line).items() if k != "asked"}) for line in lines]
 
@@ -245,11 +265,10 @@ def test_the_new_lines_displace_nothing(final):
         assert len(asked) <= max(budget, len(plain)), budget
         shown = sum(f"ASKED{i} " in asked for i in range(5))
         complete += shown == 5
-        if "is only in the full report" in asked:
-            assert f"_{5 - shown} more task(s) without a diff" in asked
-            counted += 1
-        elif shown < 5:
-            assert budget - len(asked) < 700, budget
+        told = "tasks without a diff were asked to do is only in the full report" in asked
+        assert not (told and shown == 5), budget
+        assert told or shown == 5 or budget - len(asked) < 700, budget
+        counted += told
     assert complete > 20 and counted
 
 
@@ -318,13 +337,18 @@ def test_the_stored_record():
 
 
 def test_galaxy_says_the_reason_first():
-    out = ("Starting galaxy collection install process\n[WARNING]: " + "path " * 200 +
-           "\n[ERROR]: Error when finding available api versions (HTTP Code: 503, Message: Service Unavailable)\nmore\n")
-    assert _reason(out).startswith("[ERROR]: Error when finding") and "503" in _reason(out)
-    assert _reason("[ERROR]: " + "x" * 900) == ("[ERROR]: " + "x" * 900)[:500]
-    assert _reason("a" * 600 + "the end") == ("a" * 600 + "the end")[-500:]
-    assert _reason(None) == ""
-    # Nothing but the error lines, and no address with a user part.
-    assert _reason("[ERROR]: from https://u:S3CR@e.com/x and https://e.com/y?t=S3CR (x)\n" + "z" * 900) == \
-        "[ERROR]: from (address hidden) and https://e.com/y (x)"
-    assert "S3CR" not in _reason("[ERROR]: u:S3CR@e.com:repo.git\n" + "z" * 900)
+    out = ("Starting galaxy collection install process\n[ERROR]: Error when finding available api versions from default "
+           "(https://u:S3CR@galaxy.example.com?k=S3CR) (HTTP Code: 503, Message: Service Unavailable)\n" + "path " * 200)
+    assert _reason(out) == "the server answered HTTP 503 Service Unavailable. End of its output: " + out.strip()[-500:]
+    assert "S3CR" not in _reason(out)
+
+
+@pytest.mark.parametrize("line", ["[ERROR]: https://u:S3CR@e.com/x", "[ERROR]: u:S3CR@e.com:r.git", "[ERROR]: e.com/api?sig=S3CR",
+                                  "(HTTP Code: 401, Message: token=S3CR)", "(HTTP Code: 401, Message: S3CR/x)"])
+def test_galaxy_adds_no_other_text(line):
+    out = line + "\n" + "z" * 1000
+    assert _reason(out) == "z" * 500
+
+
+def test_galaxy_without_an_answer():
+    assert _reason("a" * 600 + "the end") == ("a" * 600 + "the end")[-500:] and _reason(None) == ""

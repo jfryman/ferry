@@ -111,11 +111,12 @@ _ASKED_MAX, _ASKED_ITEMS = 300, 20
 
 
 def _address(word):
-    """A URL or a `user@host:path` without its user part, query and fragment; other words as they are. None when it
-    isn't clear where those end, so that nothing is shown under a wrong name."""
+    """A URL without its user part, query and fragment. Any other word whole, or None when it has one of `@?#`: it
+    could be an address with a secret, or a file's name, and cutting it would show it under a wrong name."""
+    if re.fullmatch(r"git@[\w.-]+:[\w./~-]+", word):
+        return word  # the usual form of a git remote; `git` is no secret
     if "//" not in word:
-        remote = re.fullmatch(r"[^/@\s]+@([^/@\s:]+:[^@\s?#]*)", word)
-        return remote[1] if remote else None if re.search(r"[@?#]", word) else word
+        return None if re.search(r"[@?#]", word) else word
     head, rest = re.match(r"((?:[\w+.-]+:)?//)?(.*)", word).groups()
     if head is None:  # a path with a double slash
         return None if re.search(r"[@?#]", word) else word

@@ -13,8 +13,8 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
-- **A failed collection install shows its reason.** The message now shows `ansible-galaxy`'s error lines. Long
-  warnings used to push them out.
+- **A failed collection install shows its reason.** When the server answered with an HTTP error, the
+  message now starts with it. Long warnings used to push it out.
 
 ## [0.21.0] - 2026-12-29
 

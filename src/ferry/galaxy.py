@@ -81,16 +81,12 @@ def _kill_group(proc: subprocess.Popen) -> None:
         pass
 
 
-def _reason(out: str | None, limit: int = 500) -> str:
-    """Why ansible-galaxy failed: its error lines. Its warnings come first and are long, so the end of the output,
-    which is what's shown when there is no such line, can miss the reason. Words with an `@` are hidden, since they can
-    be an address with a password, and a URL loses its query and fragment."""
+def _reason(out: str | None) -> str:
+    """The end of ansible-galaxy's output, with the server's HTTP answer first when there is one: long warnings can
+    push it out of the end. Only the code and its few plain words are taken from there, never other text."""
     text = (out or "").strip()
-    errors = "\n".join(line for line in text.splitlines() if line.startswith(("[ERROR]", "ERROR!")))
-    if not errors:
-        return text[-limit:]
-    return re.sub(r"\S+", lambda m: "(address hidden)" if "@" in m[0] else
-                  re.split(r"[?#]", m[0])[0] if "//" in m[0] else m[0], errors)[:limit]
+    answer = re.search(r"\(HTTP Code: (\d{3}), Message: ([A-Za-z][A-Za-z ]{0,40})\)", text)
+    return (f"the server answered HTTP {answer[1]} {answer[2]}. End of its output: " if answer else "") + text[-500:]
 
 
 
