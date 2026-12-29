@@ -89,6 +89,8 @@ def _sanitized_event(ev: dict, red: Redactor) -> dict:
                 else:
                     kept.append(d)
             ev["diff"] = kept
+        if "asked" in ev:
+            ev["asked"] = asked_lines(ev)
     text = red.text(json.dumps(ev, sort_keys=True, ensure_ascii=False)) or "{}"
     try:
         return json.loads(text)
@@ -892,7 +894,7 @@ def render_run(stored: Stored, base: str = "", followups: list[dict] | None = No
                          + (f' → <code>{_e(r["target"])}</code>' if r.get("target") else "") + "</div>")
             if r.get("diff"):
                 parts.append(_diff_html(r["diff"]))
-            elif r.get("asked"):
+            if r.get("asked") and not r.get("diff"):
                 parts.append("<pre>" + _e("\n".join(r["asked"])) + "</pre>")
             if r.get("msg"):
                 parts.append("<pre>" + _e(r["msg"]) + "</pre>")

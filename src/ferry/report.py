@@ -43,7 +43,6 @@ _NAME = re.compile(r"\A[A-Za-z0-9_.-]{1,100}\Z")
 _EXPECT_RE = re.compile(r"^[ \t>*-]*ferry-expect:[ \t]*(?P<body>[^\r\n]*)$", re.MULTILINE | re.IGNORECASE)
 # Diffs longer than this stay out of the comment (they're in the full report).
 COMMENT_DIFF_LINES = 40
-MSG_CHARS = 200  # of a module message shown in place of a diff
 
 ICON = {"changed": "🟡", "failed": "❌", "unreachable": "📵", "blocked": "⏸️", "deferred": "⏳", "ok": "✅"}
 KIND_ICON = {"failed": "❌", "unreachable": "📵", "blocked": "⏸️", "outside": "🎯", "drift": "🔀",
@@ -177,7 +176,7 @@ class Variant:
     text: str  # rendered (redacted, host name masked) diff or message; "" = no diff reported
     hosts: list[str] = field(default_factory=list)
     note: str = ""  # e.g. "no_log task: changed, details hidden."
-    more: str = ""  # without a diff: what the task was asked to do and the module's message (markdown)
+    more: str = ""  # without a diff: what the task was asked to do (markdown)
 
     @property
     def lines(self) -> int:
@@ -262,7 +261,7 @@ def _diff_text(c: TaskChange, red: Redactor) -> tuple[str, str]:
             if text:
                 parts.append(red.text(text))
         if not parts:
-            where = f" ({code(red.text(c.target))})" if c.target and not c.asked else ""
+            where = f" ({code(red.text(c.target))})" if c.target else ""
             return "", f"changed; no diff from this module{where}"
         return "\n".join(parts), ""
     if c.status == "blocked":
@@ -272,34 +271,19 @@ def _diff_text(c: TaskChange, red: Redactor) -> tuple[str, str]:
     return red.text(str(c.msg or "")), c.status
 
 
-def _by_host(values: list[str]) -> tuple[str, int]:
-    """(the most common value, how many different ones)."""
-    counts = Counter(values)
-    return min(counts, key=lambda v: (-counts[v], v)), len(counts)
-
-
 def _more(changes: list[TaskChange], red: Redactor) -> str:
-    """What stands in for a missing diff. Not part of the fingerprint: hosts whose modules only word it differently
-    ("3817 bytes", "3820 bytes") stay one change."""
-    if not changes or changes[0].no_log:
-        return ""
+    """What stands in for a missing diff: what the task was asked to do. Not part of the fingerprint. The module's
+    own message isn't shown: it can hold any value, and the audit page has it."""
     single = len(changes) == 1
-    out = []
-    asked = ["\n".join(red.text(a) if single else _mask_host(red.text(a), c.host) for a in c.asked) for c in changes]
-    if any(asked):
-        first, kinds = _by_host([a for a in asked if a])
-        out += [f"- {code(line)}" for line in first.split("\n")]
-        if kinds > 1 or not all(asked):
-            out.append("- _(differs by host; the most common one is shown)_")
-    said = []
-    for c in changes:
-        hidden = c.target and red.sensitive_path(c.target)
-        text = "" if hidden else " ".join(red.text(c.msg or "").split())
-        text = text if len(text) <= MSG_CHARS else text[:MSG_CHARS - 3] + "..."
-        said.append(text if single else _mask_host(text, c.host))
-    if any(said):
-        first, kinds = _by_host([s for s in said if s])
-        out.append(f"- Module: {code(first)}" + (" _(differs by host)_" if kinds > 1 or not all(said) else ""))
+    asked = Counter("\n".join(red.text(a) if single else _mask_host(red.text(a), c.host) for a in c.asked)
+                    for c in changes if not c.no_log)
+    lines = [a for a in asked if a]
+    if not lines:
+        return ""
+    first = min(lines, key=lambda a: (-asked[a], a))
+    out = [f"- {code(line)}" for line in first.split("\n")]
+    if len(asked) > 1:
+        out.append("- _(differs by host; the most common one is shown)_")
     return "\n".join(out)
 
 
@@ -564,6 +548,7 @@ class _Block:
     line: str  # always shown
     body: str  # optional drill-down (shown when the budget allows)
     order: int
+    extra: str = ""  # below the body, once every body that fits is in
 
 
 def _fit(blocks: list[_Block], budget: int, summary_of) -> tuple[list[str], int]:
@@ -576,9 +561,14 @@ def _fit(blocks: list[_Block], budget: int, summary_of) -> tuple[list[str], int]
         if used + cost <= budget:
             used += cost
             with_body.add(b.order)
-    out = []
-    for b in blocks:
-        out.append(_details(summary_of(b), b.body) if b.order in with_body else b.line)
+    bodies = {b.order: b.body for b in blocks if b.order in with_body}
+    for b in sorted((b for b in blocks if b.extra and bool(b.body) == (b.order in with_body)), key=lambda b: len(b.extra)):
+        full = "\n\n".join(x for x in (b.body, b.extra) if x)
+        cost = len(_details(summary_of(b), full)) - len(_details(summary_of(b), b.body) if b.body else b.line)
+        if used + cost <= budget:
+            used += cost
+            bodies[b.order] = full
+    out = [_details(summary_of(b), bodies[b.order]) if b.order in bodies else b.line for b in blocks]
     return out, sum(1 for b in blocks if b.body and b.order not in with_body)
 
 
@@ -598,8 +588,6 @@ def _change_line(ch: Change, report: Report, red: Redactor) -> tuple[str, str]:
     body = ""
     if main.text and main.lines <= COMMENT_DIFF_LINES:
         body = fence(main.text, "diff")
-    elif not main.text:
-        body = main.more
     return line, body
 
 
@@ -630,8 +618,8 @@ def comment(report: Report, head: str, tail: str, budget: int, red: Redactor, sc
             if item.text and len(item.text.splitlines()) <= COMMENT_DIFF_LINES * 2:
                 body = _drill(item.text) if item.kind not in _RANK or _RANK[item.kind] else fence(item.text)
             else:
-                body = _noted(item.note, item.more) if item.note and not item.text else ""
-            blocks.append(_Block("- " + _item_line(item, report, red), body, i))
+                body = _noted(item.note, "") if item.note and not item.text else ""
+            blocks.append(_Block("- " + _item_line(item, report, red), body, i, "" if item.text else item.more))
         rendered, left = _fit(blocks, room // 2 if len(report.changes) > len(report.items) else room,
                               lambda b: _strip_md_line(b.line))
         unexpected = "#### ⚠️ Unexpected\n\n" + "\n\n".join(rendered)
@@ -653,7 +641,8 @@ def comment(report: Report, head: str, tail: str, budget: int, red: Redactor, sc
             lines_by_role.append((role, len(blocks), len(chs)))
             for ch in chs:
                 line, body = _change_line(ch, report, red)
-                blocks.append(_Block(line, body, n))
+                main = ch.variants[0]
+                blocks.append(_Block(line, body, n, "" if main.text else main.more))
                 n += 1
         overhead = 200 + sum(len(f"**{code(r or 'tasks')}** ({k})\n\n") + 2 * k for r, _, k in lines_by_role)
         rendered, left = _fit(blocks, max(room - overhead, 0), lambda b: _strip_md_line(b.line))

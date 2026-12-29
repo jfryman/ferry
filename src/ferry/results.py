@@ -10,11 +10,11 @@ from pathlib import Path
 
 
 def asked_lines(ev: dict) -> list[str]:
-    """The event's `asked`, if it has the callback's shape."""
+    """The event's `asked` within the callback's own bounds: the events file can hold anything."""
     asked = ev.get("asked")
     if ev.get("no_log") or not isinstance(asked, list):
         return []
-    return [a for a in asked if isinstance(a, str)][:21]
+    return [a[:300] for a in asked[:21] if isinstance(a, str)]
 
 
 @dataclass
@@ -224,7 +224,6 @@ def parse_events(lines, busy_marker: str, rc: int = 0, log_tail: str = "", log: 
                     ev.get("role"),
                     "changed",
                     diffs=ev.get("diff") or [],
-                    msg=msg if isinstance(msg, str) and not ev.get("no_log") else None,
                     no_log=ev.get("no_log", False),
                     target=target,
                     asked=asked_lines(ev),

@@ -82,11 +82,15 @@ def _kill_group(proc: subprocess.Popen) -> None:
 
 
 def _reason(out: str | None, limit: int = 500) -> str:
-    """Why ansible-galaxy failed: from its first error line on. Its warnings come before that and can push
-    the reason out of the end of the output, which is what's shown when there is no such line."""
+    """Why ansible-galaxy failed: its error lines. Its warnings come first and are long, so the end of the output,
+    which is what's shown when there is no such line, can miss the reason. An address with a user part is hidden,
+    and any other loses its query and fragment."""
     text = (out or "").strip()
-    error = re.search(r"^(\[ERROR\]|ERROR!)", text, re.MULTILINE)
-    return text[error.start():][:limit].rstrip() if error else text[-limit:]
+    errors = "\n".join(line for line in text.splitlines() if line.startswith(("[ERROR]", "ERROR!")))
+    if not errors:
+        return text[-limit:]
+    return re.sub(r"\S*//\S*", lambda m: "(address hidden)" if "@" in m[0] else re.split(r"[?#]", m[0])[0],
+                  errors)[:limit]
 
 
 

@@ -1,4 +1,4 @@
-"""A changed task without a diff: the report says what the task was asked to do and what its module answered.
+"""A changed task without a diff: the report says what the task was asked to do.
 
 Arguments are chosen in the callback, so whatever isn't on its list must be missing from the events file itself."""
 import json
@@ -111,12 +111,12 @@ def test_no_argument_outside_the_list_gets_out(ran):
 def test_the_reader_sees_what_would_happen(ran):
     body = report.comment(report.build(ran, None, [], RED), "h", "", 20000, RED, "")
     assert "_changed; no diff from this module_\n\n- " in body
-    assert "example.com/a.asc" in body and "- Module: " in body and "3817 bytes" in body
+    assert "example.com/a.asc" in body
     assert "name=b.service state=restarted" in body
     secret = body[body.index("Secret download"):]
     assert "no_log task: changed, details hidden." in secret[:300]
-    # A module that isn't on the list: its message only.
-    assert "- Module: `done`" in body
+    # A module's own message can hold anything: it stays on the audit page.
+    assert "3817 bytes" not in body and "done" not in body
 
 
 @pytest.mark.parametrize("action", ["uri", "ansible.builtin.uri"])
@@ -133,6 +133,41 @@ def test_a_called_url_shows_its_host_only(action, url, shown):
     assert line == "uri method=POST" + (f" url={shown}" if shown else "")
 
 
+@pytest.mark.parametrize("args, line", [
+    ({"repo": "S3CR@example.com:repo.git"}, "git repo=example.com:repo.git"),
+    ({"repo": "https://u:S3CR@example.com/r.git#S3CR"}, "git repo=https://example.com/r.git"),
+    ({"repo": "//u:S3CR@[::1]/x?q=S3CR"}, "git repo=//[::1]/x"),
+    ({"repo": "https://u:S3/CR@example.com/r.git"}, None),  # where the user part ends isn't clear: nothing
+    ({"repo": "https://u:S3?CR@example.com/r.git"}, None),
+    ({"repo": "https://a.com/x https://u:S3CR@b.com/y"}, "git repo=https://a.com/x https://b.com/y"),
+    ({"repo": "VALUE_SPECIFIED_IN_NO_LOG_PARAMETER"}, None)])
+def test_addresses(args, line):
+    pytest.importorskip("ansible")
+    from ferry.ansible.callback_plugins.ferry_events import _asked
+    assert _asked(SimpleNamespace(action="git"), {"changed": True, "invocation": {"module_args": args}}) == ([line] if line else [])
+
+
+@pytest.mark.parametrize("args, program", [
+    ({"argv": ["/usr/bin/gpg", "--passphrase", "S3CR"]}, "/usr/bin/gpg"), ({"cmd": "systemctl reload x"}, "systemctl"),
+    ({"_raw_params": "S3CR=1 run"}, ""), ({"argv": ["/tmp/S3CR"]}, ""), ({"cmd": "/opt/tool/S3CR/run"}, ""),
+    ({"cmd": "'unbalanced"}, ""), ({"argv": []}, ""), ({}, "")])
+def test_programs(args, program):
+    pytest.importorskip("ansible")
+    from ferry.ansible.callback_plugins.ferry_events import _asked
+    line, = _asked(SimpleNamespace(action="command"), {"changed": True, "invocation": {"module_args": args}})
+    assert line == " ".join(w for w in ("command", program, "(arguments not shown)") if w)
+
+
+@pytest.mark.parametrize("module, args, line", [
+    ("systemd", {"name": "agent@web.service", "state": "restarted"}, "systemd name=agent@web.service state=restarted"),
+    ("apt", {"package": ["curl", "https://u:S3CR@e.com/a.deb?k=S3CR"], "state": "present"}, "apt name=curl,https://e.com/a.deb state=present"),
+    ("pip", {"name": ["git+https://S3CR@e.com/x@v1"], "state": "present"}, "pip state=present")])
+def test_names_can_be_addresses(module, args, line):
+    pytest.importorskip("ansible")
+    from ferry.ansible.callback_plugins.ferry_events import _asked
+    assert _asked(SimpleNamespace(action=module), {"changed": True, "invocation": {"module_args": args}}) == [line]
+
+
 def event(host, task="Get it", **more):
     return json.dumps({"type": "result", "play": "p", "host": host, "task": task, "action": "get_url", "role": None,
                        "status": "changed", "changed": True, "no_log": False, "diff": [], "msg": None, **more})
@@ -147,8 +182,28 @@ def test_ten_messages_stay_one_change():
     _, rep = built(*(event(f"web{i:02}", msg=f"OK ({3800 + i} bytes)", asked=["get_url url=https://e.com/x dest=/x"])
                      for i in range(10)))
     assert len(rep.changes) == 1 and len(rep.changes[0].variants) == 1
-    more = rep.changes[0].variants[0].more
-    assert more.count("get_url") == 1 and more.count("Module:") == 1 and "differs by host" in more
+    assert rep.changes[0].variants[0].more == "- `get_url url=https://e.com/x dest=/x`"
+
+
+def test_targets_still_tell_hosts_apart():
+    """What a task was asked to do is an addition: hosts are grouped as they were without it."""
+    def fingerprints(**more):
+        _, rep = built(*(event(h, target=t, **({k: [f"get_url dest={t}"] for k in more})) for h, t in
+                         (("web01", "/a"), ("web02", "/a"), ("web03", "/b"))))
+        return [(v.fp, v.hosts) for v in rep.changes[0].variants]
+    assert fingerprints(asked=1) == fingerprints() and len(fingerprints()) == 2
+
+
+def test_failures_keep_their_place_in_a_short_comment():
+    failure = "FAILURE_DETAIL_" + "x" * 286
+    lines = [event("web01", "Broken", status="failed", changed=False, msg=failure)]
+    for budget in range(1200, 6000, 100):
+        def comment(*more):
+            _, rep = built(*lines, *(event("web01", f"Restart {i}", action="service", **dict(more)) for i in range(8)))
+            return report.comment(rep, "h", "", budget, RED, "")
+        plain, asked = comment(), comment(("asked", ["service name=x state=restarted"]))
+        assert (failure in asked) == (failure in plain), budget
+        assert len(asked) <= max(budget, len(plain)), budget
 
 
 def test_what_was_asked_can_differ_by_host():
@@ -181,10 +236,17 @@ def test_an_events_file_with_other_content_is_harmless(asked):
     assert run.changes[0].asked == [] and rep.changes[0].variants[0].more == ""
 
 
+def test_an_events_file_with_too_much_content_is_cut():
+    ev = json.loads(event("web01", asked=["x" * 1_000_000] * 500))
+    run, _ = built(json.dumps(ev))
+    for asked in (run.changes[0].asked, _sanitized_event(ev, RED)["asked"], task_results([ev], RED)[0]["asked"]):
+        assert len(asked) == 21 and max(map(len, asked)) == 300
+
+
 def test_markup_from_the_events_file_stays_text():
-    _, rep = built(event("web01", asked=["get_url url=https://e.com/<img src=x> @everyone `x`"], msg="</details><b>hi"))
+    _, rep = built(event("web01", asked=["get_url url=https://e.com/<img src=x> @everyone `x`"]))
     more = rep.changes[0].variants[0].more
-    assert "<img" not in more and "</details>" not in more
+    assert "<img" not in more and "@everyone" not in more.replace("@\u200b", "")
 
 
 @needs_ansible
@@ -211,3 +273,6 @@ def test_galaxy_says_the_reason_first():
     assert _reason("[ERROR]: " + "x" * 900) == ("[ERROR]: " + "x" * 900)[:500]
     assert _reason("a" * 600 + "the end") == ("a" * 600 + "the end")[-500:]
     assert _reason(None) == ""
+    # Nothing but the error lines, and no address with a user part.
+    assert _reason("[ERROR]: from https://u:S3CR@e.com/x and https://e.com/y?t=S3CR (x)\n" + "z" * 900) == \
+        "[ERROR]: from (address hidden) and https://e.com/y (x)"

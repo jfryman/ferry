@@ -105,39 +105,53 @@ _ASKED["yum"] = _ASKED["dnf"]
 _COMMANDS = ("command", "shell", "script", "raw")
 _NAMESPACES = ("", "ansible.builtin", "ansible.legacy", "ansible.posix")
 _ONLY_IF_TRUE = ("daemon_reload", "update_cache")
+_ADDRESSES = ("url", "repo", "src", "deb")  # always read as an address; other arguments when they contain "//"
 _NO_LOG = "VALUE_SPECIFIED_IN_NO_LOG_PARAMETER"  # what Ansible writes for an argument its module marks no_log
 _ASKED_MAX, _ASKED_ITEMS = 300, 20
 
 
-def _shown(value):
-    """An argument as one line, without a URL's user part, query and fragment; None when there's nothing to show."""
+def _address(word):
+    """A URL or a `host:path` without its user part, query and fragment. None when it isn't clear where those end."""
+    head, rest = re.match(r"((?:[\w+.-]+:)?//)?(.*)", word).groups()
+    kept = re.split(r"[?#]", rest)[0]
+    if "@" in rest[len(kept):]:
+        return None
+    kept = re.sub(r"^[^/@]*@", "", kept)
+    return None if "@" in kept else (head or "") + kept
+
+
+def _shown(value, address=False):
+    """An argument as one line, or None when there's nothing that can be shown."""
     if isinstance(value, bool):
         return "true" if value else "false"
-    if isinstance(value, (list, tuple)):
-        value = ",".join(str(v) for v in value if isinstance(v, (str, int, float)))
-    if value is None or isinstance(value, dict):
-        return None
-    text = " ".join(str(value).split())
-    if not text or _NO_LOG in text:
-        return None
-    text = re.sub(r"//[^/\s]*@", "//", text)
-    return re.sub(r"(\w://[^\s?#]*)[?#]\S*", r"\1", text)
+    items = value if isinstance(value, (list, tuple)) else [value]
+    out = []
+    for item in items:
+        if not isinstance(item, (str, int, float)):
+            continue
+        words = [_address(w) if address or "//" in w else w for w in str(item).split()]
+        if None in words or _NO_LOG in str(item):
+            return None
+        out.append(" ".join(words))
+    return ",".join(o for o in out if o) or None
 
 
 def _host_only(url):
     """scheme://host of a URL that a task calls: a webhook's or a bot's address carries its secret in the path."""
-    match = re.match(r"(\w+://)([^/\s]+)", _shown(url) or "")
+    match = re.match(r"(\w+://)([^/\s]+)", _shown(url, address=True) or "")
     return "".join(match.groups()) + "/..." if match else None
 
 
 def _program(args):
-    """A command's program, never its arguments: passwords there are common. None when it isn't plain."""
+    """A command's program when it is an ordinary one, by name or from a system directory. Never its arguments:
+    passwords there are common. Any other path is a value like the rest."""
     line = args.get("argv") or args.get("cmd") or args.get("_raw_params")
     try:
         words = [str(w) for w in line] if isinstance(line, (list, tuple)) else shlex.split(str(line or ""))
     except ValueError:
         return None
-    return words[0] if words and re.fullmatch(r"[\w./+-]{1,200}", words[0]) else None
+    ordinary = r"(/(usr/(local/)?)?s?bin/)?[a-z][a-z0-9._+-]{0,30}"
+    return words[0] if words and re.fullmatch(ordinary, words[0]) else None
 
 
 def _asked(task, res):
@@ -160,8 +174,10 @@ def _asked(task, res):
             words = [module]
             for names in _ASKED[module]:
                 value = next((args[n] for n in names if args.get(n) not in (None, "", [])), None)
-                show = _host_only if module == "uri" and names[0] == "url" else _shown
-                text = None if value is False and names[0] in _ONLY_IF_TRUE else show(value)
+                if value is False and names[0] in _ONLY_IF_TRUE:
+                    continue
+                called = module == "uri" and names[0] == "url"
+                text = _host_only(value) if called else _shown(value, address=names[0] in _ADDRESSES)
                 if text is not None:
                     words.append(f"{names[0]}={text}")
             if len(words) == 1:

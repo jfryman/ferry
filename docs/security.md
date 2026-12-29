@@ -230,8 +230,11 @@ When ferry cannot determine something, it refuses. This is a rule, and changes m
   run sees only the run id ([#57](https://github.com/jfryman/ferry/issues/57)).
 - **Few task arguments are recorded.** For a changed task, the comment, the audit page and the stored events name
   what it was asked to do, such as a download's URL and target. Ferry's callback picks these from a fixed list of
-  modules and arguments, inside the Ansible process. No other argument is written. For commands it is the program only.
-  A URL loses its user part, its query and its fragment, and a URL that a task calls (`uri`) also its path. `no_log` tasks and items show nothing.
+  modules and arguments, inside the Ansible process. No other argument is written. An address loses its user part, its
+  query and its fragment, and is left out when it isn't clear where those end. For a URL that a task calls (`uri`) only
+  the host is shown, for a command only the name of an ordinary program. `no_log` tasks and items show nothing.
+  Ferry can't tell that a listed argument, such as a path or a service name, holds a secret: use `no_log` on such a task.
+- **A changed task's own message stays on the audit page.** It isn't in the comment, because it can hold any value.
 
 ## Partial task plans
 
