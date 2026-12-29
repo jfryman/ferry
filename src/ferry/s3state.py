@@ -1,0 +1,497 @@
+"""S3 ownership and SQLite snapshots, independent of service schema and lifecycle.
+
+Each process uses a new instance. initialize() is explicit; missing state is
+never local-file fallback. Pass a database path or a function OPENING a fresh
+SQLite connection: commit before queueing save(), never share connections among
+threads. All callers of an instance save the same database. Probe precedes setup
+or takeover. Renew every ten seconds, independently of state saves.
+
+Supported clocks count suspend, with rates between .9 and 1.1 local seconds per
+real second. Owner validity is 40 local seconds from the FIRST send of a confirmed
+claim or renewal; takeover observes an unchanged lease for 60 local seconds
+from the ANSWER first showing it, not the request. A final check permits at most
+TEN real seconds before spawn: 40/.9 + 10 = 490/9 < 600/11 = 60/1.1
+(the margin is 10/99 real seconds). The three-second receipt window adds no time:
+the lease is checked at the same instant. The pause budget starts at that single
+clock sample and INCLUDES remaining guard execution/preemption, not just the
+time after the function returns. The caller must include time spent in the guard.
+Longer pauses and already-running jobs require caller certificate validation,
+job limits, recovery waits and inventory blocks; this module cancels no jobs.
+
+A receipt can guard an apply only if its snapshot includes the committed running
+row, unique run id, job limit and certificate end covering that limit. Check
+may_start_apply() just before spawn. Opaque run/follow-up bodies MUST include
+their unique run id; content comparison then identifies the immutable record.
+Permanence inspection is advisory: callers log/measure warnings, never gate.
+"""
+import base64
+import ctypes
+from contextlib import closing
+from dataclasses import dataclass, field
+import json
+import sqlite3
+import sys
+import threading
+import time
+import uuid
+import zlib
+
+from .s3store import AccessDenied, Lost, StoreError, Undecided
+
+
+class Away(RuntimeError):
+    def __init__(self, reason="unavailable"):
+        self.reason = reason
+        super().__init__({
+            "unavailable": "S3 unavailable; save retained",
+            "versioning": "S3 bucket seems to keep versions; save retained",
+            "probe": "S3 state probe failed; versioning or unsupported conditions likely",
+            "refused": "S3 refused save; save retained",
+        }[reason])
+
+
+class Fenced(RuntimeError):
+    def __init__(self, reason="takeover"):
+        self.reason = reason
+        super().__init__({"takeover": "S3 ownership lost permanently",
+                          "self-conflict": "S3 own-writer conflict; instance stopped",
+                          "restore": "S3 restore failed; instance stopped"}[reason])
+
+
+class InvalidState(RuntimeError):
+    def __init__(self):
+        super().__init__("S3 state missing, incompatible or invalid")
+
+
+def continuous_clock():
+    """Monotonic seconds including suspend; fail closed on unsupported systems."""
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return lambda: time.clock_gettime(time.CLOCK_BOOTTIME)
+    if sys.platform == "darwin":
+        library = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        class Timebase(ctypes.Structure):
+            _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+        scale = Timebase()
+        library.mach_timebase_info(ctypes.byref(scale))
+        library.mach_continuous_time.restype = ctypes.c_uint64
+        return lambda: library.mach_continuous_time() * scale.numer / scale.denom / 1e9
+    raise InvalidState()
+
+
+@dataclass(frozen=True, repr=False)
+class Receipt:
+    owner: object
+    epoch: int
+    started: float
+    sequence: int
+
+
+@dataclass(repr=False)
+class _Operation:
+    body: bytes
+    etag: str | None
+    pending: object = None
+    started: float = 0
+
+
+def _json(body):
+    try:
+        result = json.loads(body)
+        if not isinstance(result, dict):
+            raise ValueError
+        return result
+    except (ValueError, TypeError, UnicodeError):
+        raise InvalidState() from None
+
+
+def _encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _connection(database):
+    if isinstance(database, sqlite3.Connection):
+        raise InvalidState()
+    return database() if callable(database) else sqlite3.connect(database)
+
+
+def _snapshot(database):
+    try:
+        with closing(_connection(database)) as source, closing(sqlite3.connect(":memory:")) as copy:
+            source.backup(copy)
+            return copy.serialize()
+    except Exception:
+        raise InvalidState() from None
+
+
+def _decode(body):
+    try:
+        value = _json(zlib.decompress(body))
+        if (value["version"] != 1 or type(value["epoch"]) is not int
+                or type(value["counter"]) is not int or value["epoch"] < 0
+                or value["counter"] < 1 or not isinstance(value["writer"], str)):
+            raise ValueError
+        raw = base64.b64decode(value["database"], validate=True)
+        with sqlite3.connect(":memory:") as copy:
+            copy.deserialize(raw)
+            if copy.execute("pragma quick_check").fetchone() != ("ok",):
+                raise ValueError
+        return value, raw
+    except (KeyError, ValueError, TypeError, sqlite3.Error, zlib.error):
+        raise InvalidState() from None
+
+
+@dataclass(frozen=True)
+class RunRecord:
+    body: bytes = field(repr=False)
+    versions: int
+    delete_marker: bool
+
+
+class S3State:
+    LENGTH = 60
+    VALID = 40
+    RENEW = 10
+    START_WINDOW = 3
+
+    def __init__(self, store, run_store=None, *, clock=None):
+        self.store = store
+        self.run_store = run_store if run_store is not None else store
+        self.clock = clock or continuous_clock()
+        self.owner = uuid.uuid4().hex  # Never recover a previous process identity.
+        self.epoch = self.counter = 0
+        self._lease_etag = self._state_etag = None
+        self._deadline = self._renew_at = 0
+        self._loaded = self._fenced = self._probed = False
+        self._state_pending = False
+        self._observed = None
+        self._ops, self._records, self._locks, self._lost = {}, {}, {}, {}
+        self._fenced_reason = "takeover"
+        self._condition = threading.Condition(threading.RLock())
+        self._saving = False
+        self._wanted = None
+        self._sequence = self._confirmed = 0
+        self._receipt = None
+        self._failure = False
+
+    def _lock(self, key):
+        with self._condition:
+            return self._locks.setdefault(key, threading.RLock())
+
+    def _alive(self):
+        if self._fenced:
+            raise Fenced(self._fenced_reason)
+
+    def _fence(self, reason="takeover"):
+        self._fenced_reason = reason
+        self._fenced = True
+        raise Fenced(reason)
+
+    def _classify_lost(self, key):
+        # Lost can follow a successful, superseded write. Re-read; never infer
+        # that its contents were absent. Keep this obligation across read errors.
+        current = self._read(key)
+        if current is None:
+            self._fenced = True
+            raise InvalidState()
+        try:
+            value = _json(current.body) if key == "lease" else _decode(current.body)[0]
+        except InvalidState:
+            self._fenced = True
+            raise
+        if key == "state" and not self._loaded and value["epoch"] < self.epoch:
+            # Until our fence lands, preserve the old owner's confirmed results.
+            self._lost.pop(key, None)
+            return
+        own = value.get("owner" if key == "lease" else "writer") == self.owner
+        self._fence("self-conflict" if own and value.get("epoch") == self.epoch else "takeover")
+
+    def probe(self):
+        try:
+            self.store.probe()
+            self._probed = True
+        except StoreError:
+            self._deadline = 0
+            raise Away("probe") from None
+
+    def permanence(self):
+        return self.run_store.object_lock()
+
+    def _read(self, key):
+        try:
+            return self.store.get(key)
+        except StoreError:
+            self._deadline = 0
+            raise Away() from None
+
+    def _write(self, key, body, etag=None):
+        # Locks are per object: slow state/audit transport never blocks renewal.
+        with self._lock(key):
+            if key in ("state", "lease"):
+                self._alive()
+                # A Lost awaiting classification is terminal uncertainty, not
+                # an ordinary slow state save: neither ownership object may PUT.
+                for lost in tuple(self._lost):
+                    self._classify_lost(lost)
+            operation = self._ops.setdefault(key, _Operation(body, etag, started=self.clock()))
+            ownership = key in ("state", "lease")
+            store = self.store if ownership else self.run_store
+            if key == "state":
+                self._state_pending = True  # Sent/failed, never merely queued.
+            try:
+                # operation.started is the first send, never reset by retry.
+                if operation.pending is not None:
+                    result = store.retry(operation.pending)
+                elif operation.etag is None:
+                    result = (store.create if ownership else store.add)(key, operation.body)
+                else:
+                    result = store.replace(key, operation.body, operation.etag)
+            except (Undecided, AccessDenied) as error:
+                operation.pending = error.save
+                if ownership:
+                    self._deadline = 0
+                reason = "versioning" if getattr(error, "_rejected_match", False) else "unavailable"
+                raise Away(reason) from None
+            except StoreError as error:
+                # WriteRefused, like authentication/uncertainty, carries its save.
+                # Read/setup failures have no save and cannot become missing state.
+                if hasattr(error, "save"):
+                    operation.pending = error.save
+                if ownership:
+                    self._deadline = 0
+                raise Away("refused" if hasattr(error, "save") else "unavailable") from None
+            del self._ops[key]
+            if isinstance(result, Lost) and key in ("state", "lease"):
+                self._lost[key] = operation
+            return result, operation
+
+    def _body(self, raw=None, released=False):
+        with self._condition:
+            self.counter += 1
+            value = dict(epoch=self.epoch, counter=self.counter)
+        if raw is None:
+            return _encode(dict(value, owner=self.owner, length=self.LENGTH, released=released))
+        return zlib.compress(_encode(dict(value, version=1, writer=self.owner,
+            database=base64.b64encode(raw).decode("ascii"))))
+
+    def initialize(self, database):
+        """Create-only setup; partial setup requires explicit operator recovery."""
+        with self._lock("state"), self._lock("lease"):
+            self._alive()
+            if not self._probed:
+                self.probe()
+            for key, body in (("state", self._body(_snapshot(database))),
+                              ("lease", self._body(released=True))):
+                result, _ = self._write(key, body)
+                if isinstance(result, Lost):
+                    self._classify_lost(key)
+
+    def acquire(self, database):
+        """Claim, fence and restore; a restoration error terminates this instance."""
+        with self._lock("state"):
+            self._alive()
+            for key in ("state", "lease"):
+                if key in self._lost:
+                    self._classify_lost(key)
+            if not self._probed:
+                self.probe()
+            if self._loaded:
+                return self.may_start()
+            with self._lock("lease"):
+                if self._lease_etag is None or "lease" in self._ops:
+                    lease = self._read("lease")
+                    if lease is None:
+                        raise InvalidState()
+                    value = _json(lease.body)
+                    if (set(value) != {"owner", "epoch", "length", "counter", "released"}
+                            or not isinstance(value["owner"], str)
+                            or type(value["epoch"]) is not int or value["epoch"] < 0
+                            or type(value["counter"]) is not int or value["counter"] < 1
+                            or value["length"] != self.LENGTH or type(value["released"]) is not bool):
+                        raise InvalidState()
+                    now = self.clock()  # Read ANSWER time; network delay is not observation.
+                    if "lease" not in self._ops:
+                        if self._observed is None or self._observed[0] != lease.etag:
+                            self._observed = (lease.etag, now)
+                        if not value["released"] and now - self._observed[1] < self.LENGTH:
+                            return False
+                        self.epoch = value["epoch"] + 1
+                    result, operation = self._write("lease", self._body(), lease.etag)
+                    if isinstance(result, Lost):
+                        self._classify_lost("lease")
+                    self._lease_etag = result.etag
+                    self._deadline = operation.started + self.VALID
+                    self._renew_at = operation.started + self.RENEW
+            self._state_pending = True
+            while True:
+                if self.renew_due():
+                    self.renew()  # Repeated fence races must not outlive the lease.
+                current = self._read("state")
+                if current is None:
+                    raise InvalidState()
+                envelope, raw = _decode(current.body)
+                if "state" in self._ops:
+                    _, raw = _decode(self._ops["state"].body)
+                elif envelope["epoch"] >= self.epoch:
+                    self._fence()
+                result, _ = self._write("state", self._body(raw), current.etag)
+                if not isinstance(result, Lost):
+                    break
+                self._classify_lost("state")
+            self._state_etag = result.etag
+            try:
+                with closing(sqlite3.connect(":memory:")) as source, closing(_connection(database)) as target:
+                    source.deserialize(raw)
+                    source.backup(target)
+            except Exception:
+                self._fenced_reason = "restore"
+                self._fenced = True
+                raise InvalidState() from None
+            self._loaded = True
+            self._state_pending = False
+            return self.may_start()
+
+    def _may_start(self, now):
+        return (self._loaded and not self._fenced and not self._state_pending
+                and now < self._deadline)
+
+    def may_start(self):
+        return self._may_start(self.clock())
+
+    def renew_due(self):
+        return self.clock() >= self._renew_at
+
+    def renew(self):
+        with self._lock("lease"):
+            self._alive()
+            if self._lease_etag is None:
+                raise Away()
+            result, operation = self._write("lease", self._body(), self._lease_etag)
+            if isinstance(result, Lost):
+                self._classify_lost("lease")
+            self._lease_etag = result.etag
+            self._deadline = operation.started + self.VALID
+            self._renew_at = operation.started + self.RENEW
+
+    def save(self, database):
+        """Queue committed changes; the writer opens its own connection to snapshot."""
+        with self._condition:
+            self._alive()
+            if not self._loaded:
+                raise Away()
+            self._sequence += 1
+            sequence = self._sequence
+            self._wanted = (sequence, database)
+            self._condition.notify_all()
+            while self._saving:
+                self._condition.wait()
+                self._alive()
+                if self._confirmed >= sequence:
+                    return self._receipt
+                if self._failure:
+                    raise Away()
+            self._saving, self._failure = True, False
+        try:
+            with self._lock("state"):
+                while True:
+                    self._alive()
+                    # Fix the answered prefix BEFORE snapshot. Every prefix
+                    # caller committed before queueing; later commits may join.
+                    with self._condition:
+                        target, source = self._wanted
+                    body = self._body(_snapshot(source))
+                    result, operation = self._write("state", body, self._state_etag)
+                    if isinstance(result, Lost):
+                        self._classify_lost("state")
+                    with self._condition:
+                        self._state_etag = result.etag
+                        if operation.body != body:
+                            continue  # Resolve retained old save, then snapshot anew.
+                        self._confirmed = target
+                        self._receipt = Receipt(self, self.epoch, operation.started, target)
+                        self._state_pending = False
+                        self._condition.notify_all()
+                        if self._wanted[0] == target:
+                            return self._receipt
+        except BaseException:
+            self._failure = True
+            self._state_pending = True
+            raise
+        finally:
+            with self._condition:
+                self._saving = False
+                self._condition.notify_all()
+
+    def may_start_apply(self, receipt):
+        # One sample: no extra timing margin between lease and receipt checks.
+        # The caller's pause budget includes preemption after this sample.
+        now = self.clock()
+        return (isinstance(receipt, Receipt) and receipt.owner is self
+                and receipt.epoch == self.epoch and self._may_start(now)
+                and 0 <= now - receipt.started <= self.START_WINDOW)
+
+    def release(self):
+        """Caller finishes jobs and confirms their saves before release."""
+        with self._lock("lease"):
+            self._alive()
+            self._deadline = 0
+            while True:
+                result, operation = self._write("lease", self._body(released=True), self._lease_etag)
+                if isinstance(result, Lost):
+                    self._classify_lost("lease")
+                self._lease_etag = result.etag
+                if _json(operation.body)["released"]:
+                    break
+            self._fenced = True
+
+    def _record(self, key, body):
+        with self._lock(key):
+            if not isinstance(body, bytes) or (key in self._records and self._records[key] != body):
+                raise InvalidState()
+            self._records[key] = body
+            versions = self._versions(key)
+            current = next((item for item in versions if not item.delete_marker), None)
+            # An unversioned uncertain save still goes through retry(): only
+            # its own metadata id confirms that write, not merely equal text.
+            if current is None or (key in self._ops and current.version_id == "null"):
+                self._write(key, body)
+                versions = self._versions(key)
+                current = next((item for item in versions if not item.delete_marker), None)
+            if current is None or current.body != body:
+                raise InvalidState()
+            self._ops.pop(key, None)
+            del self._records[key]
+
+    @staticmethod
+    def _id(value):
+        if not isinstance(value, str) or not value or any(
+                character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for character in value):
+            raise InvalidState()
+        return value
+
+    def write_run(self, run_id, body):
+        self._record("runs/" + self._id(run_id), body)
+
+    def write_followup(self, run_id, number, body):
+        if type(number) is not int or number < 0:
+            raise InvalidState()
+        self._record(f"followups/{self._id(run_id)}/{number}", body)
+
+    def flush_results(self):
+        for key, body in list(self._records.items()):
+            self._record(key, body)
+
+    def _versions(self, key):
+        try:
+            return self.run_store.versions(key)
+        except StoreError:
+            raise Away() from None
+
+    def read_run(self, run_id):
+        versions = self._versions("runs/" + self._id(run_id))
+        records = [item for item in versions if not item.delete_marker]
+        return RunRecord(records[0].body, len(records), any(
+            item.delete_marker for item in versions)) if records else None
+
+    def save_result(self, run_id, body, database):
+        self.write_run(run_id, body)
+        return self.save(database)
