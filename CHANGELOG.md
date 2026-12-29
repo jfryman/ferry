@@ -4,26 +4,28 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-29
+
 ### Changed
 
 - **A change without a diff now says what would happen.** Many modules (downloads, mounts, services, package
   repositories) report "changed" and no diff. The comment, the full report and the audit page then name what the task
   was asked to do, from a fixed list of arguments per module. Commands show an ordinary program's name only. See
-  [secrets handling](docs/security.md#secrets-handling).
+  [secrets handling](docs/security.md#secrets-handling). (#243)
 
 ### Fixed
 
 - **A failed collection install shows its reason.** When the server answered with an HTTP error, the
-  message now starts with it. Long warnings used to push it out.
+  message now starts with it. Long warnings used to push it out. (#243)
 - **GitHub: a branch protected only by rulesets no longer needs "Administration: read".** GitHub calls such a
   branch protected too, so ferry asked for its classic protection, got a 403 and refused every apply. It now
   asks only when GitHub doesn't say that classic protection is off. With classic protection, or when GitHub's answer
-  leaves it open, ferry still refuses until it can read the rules.
+  leaves it open, ferry still refuses until it can read the rules. (#244)
 
 ### Documentation
 
 - GitHub can move an approval to a new head by itself when the pull request's diff is unchanged, and ferry counts
-  it. See [approvals](docs/security.md#an-unreviewed-commit-gets-applied).
+  it. See [approvals](docs/security.md#an-unreviewed-commit-gets-applied). (#244)
 
 ## [0.21.0] - 2026-12-29
 
@@ -1204,7 +1206,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/jfryman/ferry/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/jfryman/ferry/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/jfryman/ferry/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/jfryman/ferry/compare/v0.18.2...v0.19.0
