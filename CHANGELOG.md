@@ -90,8 +90,8 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 - **Post-enqueue publication failures keep deduplication intact**: redelivering the same
   command cannot dispatch another apply, including after an ownership handoff.
-- **Queued and running statuses cannot overwrite the same job's terminal status**:
-  durable status claims order phases within a job as well as newer job identities.
+- **Delayed queued statuses cannot overwrite the same job's later status**:
+  durable status claims order queued before later publication, as well as newer job identities.
 - **Operator releases do not rely on an unenforced service timeout**: remote operator
   runs require explicit `--unverified`, including older service-derived deadline rows.
 - **Legacy contextless jobs and pre-start save errors recover without changing local
