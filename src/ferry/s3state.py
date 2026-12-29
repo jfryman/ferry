@@ -405,10 +405,9 @@ class S3State:
             operation = self._ops.setdefault(key, _Operation(body, etag, started=self.clock()))
             ownership = key in ("state", "lease")
             store = self.store if ownership else self.run_store
-            if key == "state":
-                self._state_pending = True  # Sent/failed, never merely queued.
-            elif key == "lease":
-                self._lease_pending = True
+            # Only what failed or was lost stands in the way of a start, not what is under way: a start rests on
+            # the last CONFIRMED renewal, and nothing on its way can shorten that.
+            settled = False
             try:
                 # operation.started is the first send, never reset by retry.
                 if operation.pending is not None:
@@ -432,9 +431,14 @@ class S3State:
                 if ownership:
                     self._deadline = 0
                 raise Away("refused" if hasattr(error, "save") else "unavailable") from None
+            else:
+                settled = not isinstance(result, Lost)
+            finally:
+                if key == "state" and not settled:
+                    self._state_pending = True
+                elif key == "lease":
+                    self._lease_pending = not settled
             del self._ops[key]
-            if key == "lease" and not isinstance(result, Lost):
-                self._lease_pending = False
             if isinstance(result, Lost) and key in ("state", "lease"):
                 self._lost[key] = operation
             return result, operation
