@@ -389,3 +389,15 @@ database in backups.
 These blocks belong to `ferry serve`'s state. The standalone GitLab CI driver uses code-host tag
 locks, not this database, and does not gain cross-driver quarantine. Do not mix independent CI
 applies with a service-managed inventory.
+
+### Completion evidence and known limits
+
+An apply blocks when Ansible is stopped or killed, including signals outside ferry and an operator
+client stopped by Ctrl-C, SIGTERM or lost lease renewal. After a task starts, ferry requires the
+callback's final `stats` event. A lost or truncated callback file blocks conservatively. A failed
+playbook that ended by itself does not block. Older clients reporting `ok=false` without optional
+finish `ended` block too; an older successful finish (`ok=true`) does not.
+
+Ansible ending by itself does **not** prove the hosts are quiet. A task may continue after its
+connection was lost mid-task, after its own `timeout:`, or with `async` that nobody waits for.
+These cases are not covered by this quarantine; the scope decision remains open.

@@ -95,12 +95,14 @@ class Runs:
     def complete(self, run, result):
         # Record before releasing the lock; a failed audit write fails closed.
         now = self.svc.clock()
-        if result == 'error' and run['mode'] == 'apply' and run.get('state', 'active') == 'active':
+        from .inventory_blocks import finished_block_reason
+        reason = finished_block_reason(ended=run.get('ended', result == 'ok'))
+        if reason and run['mode'] == 'apply' and run.get('state', 'active') == 'active':
             self.svc.inventory_blocks.put(
                 dict(run_id=run['run_id'], inventory=run['inventory'], sha=run['sha'],
                      hosts=run.get('limit_hosts') or [], job=None, pr=None, started=run['started'],
                      deadline=run.get('job_deadline'), certificate_expires_at=run.get('certificate_expires_at')),
-                'ferry ended while it ran')
+                'ferry ended while it ran' if result == 'error' else reason)
         self.svc.state.record_job({**run, 'action': 'apply' if run['mode'] == 'apply' else 'plan',
             'trigger': 'cli', 'user': run['subject'], 'result': result,
             'seconds': max(0, now-run['started'])})
@@ -142,7 +144,7 @@ class Runs:
             route = re.fullmatch(r'/api/runs/([a-f0-9]{32})/(lease|finish)', path)
             allowed = fields.get(path)
             if route:
-                allowed = set() if route[2] == 'lease' else {'ok', 'counts', 'changed_hosts'}
+                allowed = set() if route[2] == 'lease' else {'ok', 'ended', 'counts', 'changed_hosts'}
             if allowed is None:
                 raise RunError(404, 'unknown run')
             unknown = data.keys() - allowed
@@ -185,6 +187,9 @@ class Runs:
                         not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= 10**9
                         for k, v in counts.items()):
                     raise RunError(400, 'invalid counts')
+                if 'ended' in data and type(data['ended']) is not bool:
+                    raise RunError(400, 'ended must be boolean')
+                run['ended'] = data.get('ended', data['ok'])
                 run['counts'] = counts
                 self.complete(run, 'ok' if data['ok'] else 'failed')
                 return 200, {'ok': True}

@@ -6,6 +6,11 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Security
 
+- **Stopped operator applies and interrupted Ansible block their inventory** (#208): finish now
+  reports whether Ansible ended by itself, independently of task success (API 7, `run.ended`).
+  After a task starts, the callback's final stats must have been read. Failed older-client finishes
+  without `ended` block conservatively. Upgrade service, executor and CLI together.
+
 - **Cut-off applies quarantine their inventory**: service applies killed at the job limit or found
   unfinished after restart now block further comment, catch-up and operator applies before credentials.
   The block survives unlocks, change closure and history pruning. A human with inventory apply access

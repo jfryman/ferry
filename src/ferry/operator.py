@@ -16,7 +16,7 @@ import urllib.request
 from .ssh import host_key_env, MAX_KNOWN_HOSTS
 from .run_tags import validate_tags
 from . import limits
-from .runner import ferry_ansible_env, AnsibleRunner
+from .runner import ferry_ansible_env, AnsibleRunner, CompletionEvidence
 from .results import parse_file
 from .sanitize import Redactor
 from . import config
@@ -120,15 +120,19 @@ def run(args):
     run_id = None
     renewer = None
     ok = False
+    ended = False
+    killed = threading.Event()
     counts, changed = {}, []
     old_handlers = {}
     reader = None
+    evidence = None
 
     def interrupted(signum, frame):
         raise KeyboardInterrupt()
 
     def terminate():
         if proc is not None and proc.poll() is None:
+            killed.set()
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
                 proc.wait(timeout=3)
@@ -246,6 +250,7 @@ def run(args):
                     (tmp / '.ssh').mkdir(mode=0o700)
                     (tmp / '.ssh' / 'known_hosts').write_bytes(known.read_bytes())
                 events = tmp / 'events.jsonl'
+                evidence = CompletionEvidence(events)
                 env.update(ferry_ansible_env(env, str(events)))
                 inventory = result['inventory_path']
                 if not (repo / inventory).resolve().is_relative_to(repo):
@@ -268,12 +273,15 @@ def run(args):
                 # not a raw/truncated prefix which could contain an incomplete secret.
                 output = bytearray()
                 truncated = threading.Event()
+                output_ended = threading.Event()
                 proc = subprocess.Popen(cmd, cwd=repo, env=env, start_new_session=True,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                evidence.start()
                 def drain():
                     while True:
                         chunk = proc.stdout.read(8192)
                         if not chunk:
+                            output_ended.set()
                             break
                         if not truncated.is_set():
                             if len(output) + len(chunk) > 1024 * 1024:
@@ -306,6 +314,9 @@ def run(args):
                 else:
                     sys.stdout.write(red.text(output.decode('utf-8', errors='replace')))
                     sys.stdout.flush()
+                evidence.stop()
+                ended = (rc >= 0 and not killed.is_set() and output_ended.is_set()
+                         and not reader.is_alive() and not lease_failed.is_set() and evidence.ended())
                 ok = rc == 0 and not lease_failed.is_set()
                 if events.exists():
                     summary = parse_file(events, 'FERRY_HOST_BUSY', rc)
@@ -314,6 +325,8 @@ def run(args):
                 return rc if rc > 0 else (0 if ok else 1)
             finally:
                 terminate()
+                if evidence is not None and evidence._thread.ident is not None:
+                    evidence.stop()
                 if reader is not None:
                     reader.join(timeout=3)
                     if not reader.is_alive() and proc.stdout:
@@ -323,7 +336,10 @@ def run(args):
                     renewer.join(timeout=25)
                 if run_id:
                     try:
-                        request(f'/api/runs/{run_id}/finish', dict(ok=ok, counts=counts, changed_hosts=changed))
+                        finish = dict(ok=ok, counts=counts, changed_hosts=changed)
+                        if 'run.ended' in contract.info['features']:
+                            finish['ended'] = ended
+                        request(f'/api/runs/{run_id}/finish', finish)
                     except Exception:
                         print('ferry run: finish unavailable; service lease will expire', flush=True)
     except KeyboardInterrupt:

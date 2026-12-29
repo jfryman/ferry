@@ -14,6 +14,16 @@ from .runner import RunNotStarted
 log = logging.getLogger(__name__)
 
 
+def finished_block_reason(*, ended, timed_out=False):
+    """Decide quarantine from Ansible's ending, not whether its tasks succeeded.
+
+    This does not cover remote tasks surviving lost connections, task timeouts or unawaited async.
+    """
+    if ended:
+        return None
+    return "killed at the job limit" if timed_out else "Ansible was stopped or killed"
+
+
 class InventoryBlocks:
     def __init__(self, service):
         self.svc = service
@@ -164,7 +174,7 @@ class InventoryBlocks:
                 if row["run_id"] not in self.active:
                     result = results.get(row["run_id"], {})
                     if (all(result.get(k) == row.get(k) for k in ("run_id", "inventory", "sha", "job"))
-                            and isinstance(result.get("ok"), bool)):
+                            and isinstance(result.get("ok"), bool) and result.get("ended", not result.get("killed_at_limit", True)) is True):
                         self.svc.state.safety_drop("running", row["run_id"])
                         continue
                     if not any(b["run_id"] == row["run_id"] for b in self.svc.state.blocks()):
@@ -219,7 +229,7 @@ class InventoryBlocks:
                     if not matches:
                         continue
                     self._merge_deferred(row, marker)
-                    if (marker.get("ok") is True and marker.get("killed_at_limit") is False
+                    if (marker.get("ok") is True and marker.get("ended", marker.get("killed_at_limit") is False) is True
                             and marker.get("unsaved") is None):
                         if (marker.get("audit") or {}).get("id") and not row.get("audit_id"):
                             row = {**row, "audit_id": marker["audit"]["id"]}
@@ -310,8 +320,9 @@ class InventoryBlocks:
             self.active.add(row["run_id"])
         def record_result(result):
             outcome["result"] = result
-            if result.timed_out:
-                self.put({**row, "hosts": sorted(result.hosts) or hosts}, "killed at the job limit")
+            reason = finished_block_reason(ended=result.ended_by_itself, timed_out=result.timed_out)
+            if reason:
+                self.put({**row, "hosts": sorted(result.hosts) or hosts}, reason)
                 outcome["blocked"] = True
 
         outcome = {"run_id": row["run_id"], "record_result": record_result, "audit_id": audit_id}
@@ -328,12 +339,13 @@ class InventoryBlocks:
                 raise
             else:
                 result = outcome["result"]
-                if result.timed_out and not outcome.get("blocked"):
-                    self.put({**row, "hosts": sorted(result.hosts) or hosts}, "killed at the job limit")
+                reason = finished_block_reason(ended=result.ended_by_itself, timed_out=result.timed_out)
+                if reason and not outcome.get("blocked"):
+                    self.put({**row, "hosts": sorted(result.hosts) or hosts}, reason)
                 # Keep authoritative completion evidence before retiring running evidence. This is
                 # also the result source for catch-up, which need not have a code-host comment.
                 self.svc.state.safety_put("result", row["run_id"],
-                    {**row, "ok": result.clean, "killed_at_limit": result.timed_out,
+                    {**row, "ok": result.clean, "killed_at_limit": result.timed_out, "ended": result.ended_by_itself,
                      "deferred": result.deferred, "finished": self.svc.clock()})
                 self.svc.state.safety_drop("running", row["run_id"])
         finally:

@@ -850,7 +850,7 @@ def test_expired_check_does_not_block_inventory(api):
 def test_finished_apply_never_sets_cutoff_block(api):
     status, run = api.request()
     assert status == 201
-    assert api.request(f"/api/runs/{run['run_id']}/finish", data={'ok': False})[0] == 200
+    assert api.request(f"/api/runs/{run['run_id']}/finish", data={'ok': False, 'ended': True})[0] == 200
     assert api.svc.state.blocks() == []
 
 

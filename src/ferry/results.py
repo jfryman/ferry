@@ -53,6 +53,8 @@ class HostResult:
 class RunResult:
     rc: int
     timed_out: bool = field(default=False, kw_only=True)
+    # Explicit evidence from new runners; older executors and test runners derive it below.
+    ended: bool | None = field(default=None, kw_only=True)
     hosts: dict[str, HostResult] = field(default_factory=dict)
     changes: list[TaskChange] = field(default_factory=list)
     log_tail: str = ""
@@ -68,10 +70,15 @@ class RunResult:
     timeline: list[dict] = field(default_factory=list)
 
     @property
+    def ended_by_itself(self) -> bool:
+        """Ansible was not stopped or killed; this does not establish that hosts are quiet."""
+        return self.rc >= 0 and not self.timed_out and self.ended is not False
+
+    @property
     def clean(self) -> bool:
         """No host failed, was unreachable or was blocked, and ansible itself exited cleanly. A deferred
         host (#154) keeps the run clean: apply skips it and a later plan picks it up."""
-        if self.timed_out or self.rc not in (0, 2):  # 2 = some host failed; reflected per host below
+        if not self.ended_by_itself or self.rc not in (0, 2):  # 2 = some host failed; reflected per host below
             return False
         return all(h.state in ("ok", "changed", "deferred") for h in self.hosts.values())
 

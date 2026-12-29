@@ -722,7 +722,8 @@ class Engine:
         execution.get("record_result", lambda result: None)(run)
         execution["result"] = run
         meta = {"v": 1, "inventory": inv.name, "sha": sha, "limit": plan.get("limit"), "ok": run.clean,
-                "at": self.clock(), "user": user, "counts": run.counts(), "killed_at_limit": run.timed_out}
+                "at": self.clock(), "user": user, "counts": run.counts(), "killed_at_limit": run.timed_out,
+                "ended": run.ended_by_itself}
         if execution.get("run_id"):
             meta["run_id"] = execution["run_id"]
         if execution.get("audit_id"):
