@@ -1,7 +1,7 @@
 """Webhooks between the answer and their job (#93, #137).
 
 The handler checks a delivery without asking the code host anything, saves what it needs of it and answers. One
-thread takes these events in the order they came: who may do that, is the head still the one meant, the ack, the
+thread takes ready events in arrival order, skipping changes with a retry pending: who may do that, is the head still the one meant, the ack, the
 queue. So the code host never waits for its own API, and comments on a change stay in queue order.
 
 The row goes in one step with the job's first row (state.record_job) or when the event is dealt with, so a killed
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 
@@ -31,6 +32,8 @@ class Item:
     again: bool = False  # it was begun before: by a ferry that was stopped, or in a try that failed
     background: bool = False
     queued: bool = False  # its job is in the queue
+    restored: bool = False  # an unanswered close needs the restart unlock checks
+    ready_at: float = 0  # monotonic delay for retries other than persisted rate limits
 
 
 class Inbox:
@@ -103,15 +106,16 @@ class Inbox:
             thread.join()
 
     def recover(self) -> None:
-        """At startup: what the last ferry answered and didn't get to. Closes went to recover_unlocks()."""
+        """At startup: what the last ferry answered and didn't get to. Closes with no earlier event went to recover_unlocks()."""
         try:
             with self.lock:
-                left = [Item(i, row, again=True) for i, row in self.svc.state.intake_rows()
-                        if i not in self._mine and row.get("do") != "close"]
+                left = [Item(i, row, again=True, restored=True) for i, row in self.svc.state.intake_rows()
+                        if i not in self._mine]
                 self._mine.update(i.id for i in left)
                 self._unread = False
                 with self._wake:
                     self._items.extendleft(reversed(left))  # they came before anything this ferry took
+                    self._wake.notify()
         except Exception:
             log.exception("couldn't read the webhooks left by the last run: trying again later")
             self._unread = True
@@ -130,17 +134,18 @@ class Inbox:
             for row_id in list(self._spent):
                 self._drop(row_id)
             with self._wake:
-                if not self._items:
-                    self._wake.wait(0.5)
-                    continue
-                item = self._items[0]
-            if item.row.get("retry_at"):
-                if stop.wait(max(0, item.row["retry_at"] - self.svc.clock())):
+                if stop.is_set():
                     return
-                item.row.pop("retry_at")
-            if self.svc.jobs.full():  # answered is answered: it waits for its place
-                stop.wait(self.FULL_SECONDS)
-                continue
+                item, delay = self._ready()
+                if item is None:
+                    self._wake.wait(0.5 if delay is None else delay)
+                    continue
+                if self.svc.jobs.full():  # answered is answered: it waits for its place
+                    self._wake.wait(self.FULL_SECONDS)
+                    continue
+                item.row.pop("retry_at", None)
+            if stop.is_set():
+                return
             try:
                 pause, (status, text) = self._deal(item, background=True)
             except Exception:  # one event never keeps the others
@@ -148,13 +153,28 @@ class Inbox:
                 pause, status, text = 0, 202, "intake failed"
             if pause:
                 item.again = True
-                if stop.wait(pause):
-                    return
-                item.row.pop("retry_at", None)
+                if "retry_at" not in item.row:
+                    item.ready_at = time.monotonic() + pause
                 continue
             self.svc.count_reject(status, text)
             with self._wake:
                 self._items.remove(item)
+
+    def _ready(self) -> tuple[Item | None, float | None]:
+        """Under _wake: choose only among lane heads; no change number is its own FIFO lane."""
+        seen = set()
+        wall, mono = self.svc.clock(), time.monotonic()
+        earliest = None
+        for item in self._items:
+            change = item.row.get("pr") or None
+            if change in seen:
+                continue
+            seen.add(change)
+            delay = (item.row["retry_at"] - wall if "retry_at" in item.row else item.ready_at - mono)
+            if delay <= 0:
+                return item, None
+            earliest = delay if earliest is None else min(earliest, delay)
+        return None, earliest
 
     def _deal(self, item: Item, background: bool) -> tuple[float, tuple[int, str]]:
         """(seconds until it has to be tried again, or 0 if it is over; what became of it)."""

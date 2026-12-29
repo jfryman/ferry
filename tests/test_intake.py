@@ -382,17 +382,20 @@ def test_outage_table(side, monkeypatch, fault, delay, old, restart, event):
         return int(fault), b'{}'
 
     def control_wait(svc):
-        wait = svc.stopping.wait
+        wait = svc.inbox._wake.wait
 
         def paused(seconds=None):
+            if seconds == 0.5:  # idle inbox
+                return wait(seconds)
             waits.append(seconds)
             wait_started.set()
             while not resume.is_set():
-                if wait(0.01):
+                wait(0.01)
+                if svc.stopping.is_set():
                     return True
             return svc.stopping.is_set()
 
-        monkeypatch.setattr(svc.stopping, "wait", paused)
+        monkeypatch.setattr(svc.inbox._wake, "wait", paused)
 
     side.client._transport = transport
     control_wait(side.svc)
@@ -845,14 +848,18 @@ def test_rate_limited_refusal_is_replayed_without_rechecking_rights(side, monkey
             return 429, b'{}'
         return real(method, url, headers, data)
 
+    real_wait = side.svc.inbox._wake.wait
+
     def wait(delay):
+        if delay == 0.5:  # idle inbox
+            return real_wait(delay)
         waits.append(delay)
         now[0] += delay
         # The original denial stays decided even if access changes meanwhile.
         monkeypatch.setattr(side.svc.vcs, "can_apply", lambda user: True)
         return False
 
-    monkeypatch.setattr(side.svc.stopping, "wait", wait)
+    monkeypatch.setattr(side.svc.inbox._wake, "wait", wait)
     monkeypatch.setattr(side.svc.vcs, "can_apply", lambda user: False)
     side.client._transport = transport
     side.accept(side.event("/ferry plan"))
@@ -878,12 +885,16 @@ def test_gitlab_diff_versions_outage_defers_the_command(side, monkeypatch):
             return 429, b'{}'
         return real(method, url, headers, data)
 
+    real_wait = side.svc.inbox._wake.wait
+
     def wait(delay):
+        if delay == 0.5:  # idle inbox
+            return real_wait(delay)
         waits.append(delay)
         now[0] += delay
         return False
 
-    monkeypatch.setattr(side.svc.stopping, "wait", wait)
+    monkeypatch.setattr(side.svc.inbox._wake, "wait", wait)
     side.client._transport = transport
     side.accept(side.event("/ferry plan"))
     side.svc.inbox.start()
@@ -892,3 +903,134 @@ def test_gitlab_diff_versions_outage_defers_the_command(side, monkeypatch):
     assert [at - NOW for at, url in calls if "/versions" in url] == [0, 60, 180]
     assert next(at for at, url in calls if "/notes" in url) == NOW + 180
     assert [j.action for j in side.svc.jobs.queue] == ["plan"]
+
+
+def on_change(event, number):
+    name, raw = event
+    body = json.loads(raw)
+    if name == "Note Hook":
+        body["merge_request"]["iid"] = number
+    elif name == "Merge Request Hook":
+        body["object_attributes"]["iid"] = number
+    elif name == "issue_comment":
+        body["issue"]["number"] = number
+    else:
+        body["number"] = body["pull_request"]["number"] = number
+    return name, json.dumps(body).encode()
+
+
+def test_pending_expiry_notice_isolated_across_restart(side):
+    now = [NOW]
+    unavailable = [True]
+    count = []
+    event = side.event("/ferry plan")
+    side.accept(event)
+    close = side.event("closed")
+    side.accept(close)  # same change: must not jump the expired command after restart
+    side.accept(on_change(side.event("closed"), 2))  # different change, already durable
+    plan = on_change(side.event("opened"), 3)
+
+    def install():
+        svc = side.svc
+        svc.clock = lambda: now[0]
+        original = side.client._transport
+        notes = f"{GL_MR}/notes" if side.gitlab else f"{R}/issues/1/comments"
+
+        def transport(method, url, headers, data):
+            if method == "POST" and url.endswith(notes):
+                count.append(now[0])
+                if unavailable[0]:
+                    return 500, b'{}'
+            if side.gitlab and method == "GET" and url.endswith(GL_MR[:-1] + "3"):
+                return original(method, url[:-1] + "1", headers, data)
+            reply = original(method, url, headers, data)
+            if method == "GET" and url.split("?")[0].endswith(notes):
+                rows = json.loads(reply[1])
+                return reply[0], json.dumps([{"id": 99, "body": "orphan", "user": None, "author": None}, *rows]).encode()
+            return reply
+
+        side.client._transport = transport
+
+    now[0] += 601
+    install()
+    side.svc.inbox.start()
+    assert until(lambda: count and [(j.action, j.pr) for j in side.svc.jobs.queue] == [("unlock", 2)])
+    assert [(r["do"], r["pr"]) for _, r in side.svc.state.intake_rows()] == [("comment", 1), ("close", 1)]
+    side.svc.stopping.set()
+    side.svc.inbox.join()
+    side.restart(recover=False)
+    install()
+    side.svc.recover_unlocks()
+    side.svc.inbox.recover()
+    assert until(lambda: len(count) >= 2)
+    assert [(j.action, j.pr) for j in side.svc._left] == [("unlock", 2)]
+    # New webhook at the current fake time: an unrelated plan can be accepted and queued now.
+    stamp = datetime.fromtimestamp(now[0], timezone.utc).isoformat()
+    name, raw = plan
+    body = json.loads(raw)
+    (body["object_attributes"] if side.gitlab else body["pull_request"])["updated_at"] = stamp
+    with serving(side.svc) as httpd:
+        assert side.post(httpd, (name, json.dumps(body).encode())) == (202, "received")
+        assert until(lambda: [(j.action, j.pr) for j in side.svc.jobs.queue] == [("plan", 3)], 2)
+    unavailable[0] = False
+    side.settle()
+    [notice] = side.said
+    assert "didn't run" in notice["body"]
+    assert [(j.action, j.pr) for j in side.svc._left] == [("unlock", 2), ("unlock", 1)]
+    assert not side.svc.state.intake_rows()
+
+
+def test_twenty_pending_notices_do_not_delay_a_plan(side, monkeypatch):
+    from collections import Counter
+
+    now = [NOW]
+    attempts = Counter()
+    svc = side.svc
+    svc.clock = lambda: now[0]
+    post_note = svc.vcs.post_note
+    list_notes = svc.vcs.list_notes
+
+    def post(number, text):
+        if number != 1:
+            attempts[number, now[0]] += 1
+            error = type("RateLimit", (Exception,), {"status": 429})
+            raise error()
+        return post_note(number, text)
+
+    monkeypatch.setattr(svc.vcs, "post_note", post)
+    monkeypatch.setattr(svc.vcs, "list_notes", lambda n: [] if n != 1 else list_notes(n))
+
+    with serving(svc) as httpd:
+        for number in range(2, 22):
+            assert side.post(httpd, on_change(side.event("/ferry plan", "mallory"), number)) == (202, "received")
+        assert until(lambda: len(attempts) == 20)
+        assert side.post(httpd, side.event("/ferry plan")) == (202, "received")
+        assert until(lambda: [(j.action, j.pr) for j in svc.jobs.queue] == [("plan", 1)], 2)
+        now[0] += 60
+        with svc.inbox._wake:
+            svc.inbox._wake.notify()
+        assert until(lambda: len(attempts) == 40)
+        started = time.monotonic()
+        svc.stopping.set()
+        svc.inbox.join()
+        assert time.monotonic() - started < 0.5
+    assert attempts == {(pr, at): 1 for pr in range(2, 22) for at in (NOW, NOW + 60)}
+
+
+def test_changeless_events_share_a_fifo_lane(side):
+    from ferry.intake import Item
+
+    inbox = side.svc.inbox
+    now = [NOW]
+    side.svc.clock = lambda: now[0]
+    items = [Item(1, {"pr": 1, "retry_at": NOW + 120}),
+             Item(2, {"retry_at": NOW + 60}), Item(3, {"pr": 0}), Item(4, {"pr": 2})]
+    with inbox._wake:
+        inbox._items.extend(items)
+        assert inbox._ready() == (items[3], None)
+        inbox._items.remove(items[3])
+        assert inbox._ready() == (None, 60)
+        now[0] += 60
+        assert inbox._ready() == (items[1], None)
+        inbox._items.remove(items[1])
+        assert inbox._ready() == (items[2], None)

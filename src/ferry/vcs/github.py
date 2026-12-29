@@ -354,7 +354,7 @@ class GitHubBackend:
 
     def list_notes(self, cr_id: int) -> list[Note]:
         comments = self.client.paged(f"{self._r}/issues/{cr_id}/comments")
-        return [Note(c["id"], c["user"]["login"], c.get("body") or "", c.get("created_at", "")) for c in comments]
+        return [Note(c["id"], (c.get("user") or {}).get("login") or "", c.get("body") or "", c.get("created_at", "")) for c in comments]
 
     def post_note(self, cr_id: int, body: str) -> Note:
         c = self.client.request("POST", f"{self._r}/issues/{cr_id}/comments", data={"body": body})

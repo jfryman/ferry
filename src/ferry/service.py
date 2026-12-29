@@ -855,6 +855,19 @@ class Service:
             self._reply(do["pr"], do["say"])
             return 202, "reply repeated"
         if do["do"] == "close":
+            if item.restored:
+                # It waited behind an older event on the same change. Still treat it as a
+                # recovered close: the worker must recheck the change and old executor runs.
+                with self._enqueue_mutex:
+                    if self.stopping.is_set():
+                        return 503, STOPPING
+                    try:
+                        job_id = self._save_close(item.id, do)
+                        self._restore_unlock(job_id, do["pr"], do["sha"][:12], do["user"])
+                    except Exception:
+                        log.exception("couldn't restore the unlock of closed #%s", do["pr"])
+                        return 503, "unlock not restored"
+                return 202, "unlock restored"
             return self._enqueue(Job("unlock", do["pr"], do["sha"], do["user"], delivery=do["delivery"]))
         if do["do"] == "approvals":
             return self._say_stale_approvals(do["pr"], do["sha"])
@@ -1344,23 +1357,31 @@ class Service:
         self._left_unread = False
         try:
             with self._enqueue_mutex, self.inbox.lock:
-                for row_id, do in self.state.intake_rows():  # a close that was answered, and no more (#93)
-                    if do.get("do") == "close" and not self.inbox.took(row_id):
-                        self.state.open_job({"action": "unlock", "pr": do["pr"], "sha": do["sha"][:12] or None,
-                                             "user": do["user"] or None, "reason": CLOSED, "started": do["at"],
-                                             "trigger": "webhook"}, row_id)
+                seen = set()
+                for row_id, do in self.state.intake_rows():
+                    number = do.get("pr")
+                    if number not in seen and do.get("do") == "close" and not self.inbox.took(row_id):
+                        self._save_close(row_id, do)
+                    seen.add(number)
                 mine = {j.id for j in [*self._pending.values(), *self._left]} | set(self._unclosed)
                 for row in self.state.unfinished_jobs():
-                    if row["reason"] != CLOSED or row["id"] in mine:
-                        continue
-                    self._seq += 1
-                    job = Job("unlock", int(row["pr"]), str(row["sha"] or ""), row["user"] or "", id=row["id"],
-                              seq=self._seq, queued_at=self.clock(), restored=True)
-                    self._pending[job.seq] = job
-                    self._left.append(job)
+                    if row["reason"] == CLOSED and row["id"] not in mine:
+                        self._restore_unlock(row["id"], row["pr"], row["sha"], row["user"])
         except Exception:
             log.exception("couldn't read the unlocks left by the last run: trying again later")
             self._left_unread, self._left_at = True, self.clock() + self.LEFT_SECONDS
+
+    def _save_close(self, row_id: int, do: dict) -> int:
+        return self.state.open_job({"action": "unlock", "pr": do["pr"], "sha": do["sha"][:12] or None,
+                                    "user": do["user"] or None, "reason": CLOSED, "started": do["at"],
+                                    "trigger": "webhook"}, row_id)
+
+    def _restore_unlock(self, job_id, pr, sha, user) -> None:
+        self._seq += 1
+        job = Job("unlock", int(pr), str(sha or ""), user or "", id=job_id,
+                  seq=self._seq, queued_at=self.clock(), restored=True)
+        self._pending[job.seq] = job
+        self._left.append(job)
 
     LEFT_SECONDS = 60.0
 
@@ -1379,7 +1400,9 @@ class Service:
                          "restart may still be going", len(self._left))
             self._left_waits = bool(self._left)
             return
-        left, self._left = self._left, []
+        with self._enqueue_mutex:
+            left, self._left = self._left, []
+        retry = []
         while left and not self.stopping.is_set():
             job = left.pop(0)
             try:
@@ -1390,14 +1413,15 @@ class Service:
                 else:
                     log.warning("#%s was closed before the restart, but can't be read now (%s): its locks stay, "
                                 "trying again later", job.pr, type(e).__name__)
-                    self._left.append(job)
+                    retry.append(job)
                     if getattr(e, "status", None) is None:
                         break  # no answer at all: don't wait for each of the others too
                     continue
             with self._enqueue_mutex:
                 self._active = job
             self.run_job(job)
-        self._left += left
+        with self._enqueue_mutex:
+            self._left[:0] = retry + left
         self._left_at = self.clock() + self.LEFT_SECONDS
 
     def _queued_statuses(self, job: Job) -> None:

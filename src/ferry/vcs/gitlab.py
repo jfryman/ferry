@@ -417,7 +417,7 @@ class GitLabBackend:
             f"{self._p}/merge_requests/{cr_id}/notes", {"sort": "asc", "order_by": "created_at"}
         )
         return [
-            Note(n["id"], n["author"]["username"], n.get("body", ""), n.get("created_at", ""))
+            Note(n["id"], (n.get("author") or {}).get("username") or "", n.get("body", ""), n.get("created_at", ""))
             for n in notes
             if not n.get("system")
         ]
