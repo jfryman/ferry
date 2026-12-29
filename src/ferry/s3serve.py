@@ -611,8 +611,12 @@ class Persistence:
         if not self.ready():
             raise RunNotStarted("S3 ownership unavailable; nothing started")
 
-    def start(self, request, execution=None):
-        """Guard the exact running snapshot immediately before dispatch, at most three saves."""
+    def start(self, request, execution=None, *, refusal):
+        """Guard the exact running snapshot immediately before dispatch, at most three saves.
+
+        `refusal()` reads the operator's switches anew and answers why applies are off, or None. It's asked in
+        every round and before the receipt is judged: a slow read then costs the receipt, never the check.
+        """
         if request.check:
             self.require_ready()
             return
@@ -622,6 +626,9 @@ class Persistence:
         for attempt in range(3):
             if self.failure:
                 raise self.failure
+            off = refusal()
+            if off:
+                raise RunNotStarted(off)
             if self.remote.may_start_apply(receipt):
                 # The executor shares this machine's clock, not a remote wall clock.
                 request.latest_start = receipt.started + self.remote.START_WINDOW

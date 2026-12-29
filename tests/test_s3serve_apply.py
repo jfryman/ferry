@@ -24,17 +24,17 @@ def test_apply_requires_running_evidence_and_refreshes_a_stale_receipt():
     assert current.claim()
     request = RunRequest('site.yml', 'inventory', check=False)
     with pytest.raises(RunNotStarted, match='no saved'):
-        current.start(request)
+        current.start(request, refusal=lambda: None)
     current.state.safety_put('running', 'r1', {'run_id': 'r1', 'deadline': 60})
     receipt = current.receipt
     clock.now = 4
-    current.start(request, {'receipt': receipt})
+    current.start(request, {'receipt': receipt}, refusal=lambda: None)
     assert request.latest_start == 7
     assert current.receipt is not receipt
     store.away = True
     clock.now = 8
     with pytest.raises(RunNotStarted, match='receipt unavailable'):
-        current.start(request, {'receipt': current.receipt})
+        current.start(request, {'receipt': current.receipt}, refusal=lambda: None)
     store.away = False
     current.release()
 
@@ -49,7 +49,7 @@ def test_apply_receipt_retries_are_bounded(monkeypatch):
     monkeypatch.setattr(current.remote, 'may_start_apply', lambda receipt: False)
     monkeypatch.setattr(current.remote, 'renew', renew)
     with pytest.raises(RunNotStarted):
-        current.start(RunRequest('', '', check=False), {'receipt': current.receipt})
+        current.start(RunRequest('', '', check=False), {'receipt': current.receipt}, refusal=lambda: None)
     assert renew.call_count == 2
     assert current.state.blocks() == []
     current.release()
@@ -132,7 +132,7 @@ def test_fenced_guard_never_dispatches_or_writes_cleanup(repo, tmp_path, monkeyp
     world.svc.state = current.state
     world.svc.locks = current.locks
     before = []
-    def fenced(*args):
+    def fenced(*args, **kwargs):
         before.append(store.get('state').body)
         raise Fenced()
     monkeypatch.setattr(current, 'start', fenced)

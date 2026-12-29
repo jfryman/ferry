@@ -87,9 +87,10 @@ class Runs:
         if persistence and returning:
             from .runner import RunNotStarted, RunRequest
             try:
-                persistence.start(RunRequest("", "", check=False), {"receipt": persistence.receipt})
-            except RunNotStarted:
-                raise RunError(503, "S3 issuance receipt unavailable") from None
+                persistence.start(RunRequest("", "", check=False), {"receipt": persistence.receipt},
+                                  refusal=lambda: self.svc._disabled('apply', fresh=True))
+            except RunNotStarted as error:
+                raise RunError(503, str(error)) from None
 
     def db(self):
         if getattr(self.svc.state, "deferred", False) and self.svc.state._claim is None:

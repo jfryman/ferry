@@ -4,9 +4,10 @@ import threading
 
 import pytest
 
-from ferry.runner import RunNotStarted
+from ferry.runner import RunNotStarted, RunRequest
 from ferry.s3serve import read_switches, write_switch
 from ferry.s3store import StoreError
+from ferry.service import Job
 from test_s3serve import initialized, owner
 from test_s3state import Clock, FakeS3
 from test_s3serve_recovery import attach
@@ -171,4 +172,46 @@ def test_malformed_timestamp_does_not_kill_polling_and_repair_is_observed(monkey
         assert until(lambda: current.switch_values['apply']['reason'] == 'repaired freeze', seconds=2)
         assert current.switch_thread.is_alive()
     finally:
+        current.release()
+
+
+@pytest.mark.parametrize('case', ['off', 'unreadable', 'off while the receipt is renewed'])
+def test_switch_is_read_again_in_the_last_check(repo, tmp_path, monkeypatch, case):
+    """Applies switched off after "running" was saved: Ansible doesn't start, and nothing is blocked."""
+    from test_s3serve import initialized
+    world = World(repo, tmp_path / 'world')
+    store, clock = FakeS3(), Clock()
+    initialized(store)
+    current = owner(store, clock)
+    assert current.claim()
+    world.svc.state, world.svc.locks = current.state, current.locks
+    world.svc.settings.job_timeout_minutes = 1
+    request = RunRequest('site.yml', 'inventory', check=False)
+    renewed = []
+    try:
+        with pytest.raises(RunNotStarted) as refused:
+            with world.svc._execution('homelab', world.sha, 1, [], job=Job('apply'), env={}) as execution:
+                assert current.state.safety_rows('running')
+                if case == 'off':
+                    write_switch(store, 'apply', False, 'incident')
+                elif case == 'unreadable':
+                    def broken(*args):
+                        raise StoreError('switches unreadable')
+                    monkeypatch.setattr('ferry.s3serve.read_switches', broken)
+                else:
+                    clock.now += 4  # the receipt is too old: renew, save, and only then may it start
+                    renew = current.remote.renew
+
+                    def switched_off_meanwhile():
+                        renewed.append(1)
+                        write_switch(store, 'apply', False, 'incident')
+                        return renew()
+                    monkeypatch.setattr(current.remote, 'renew', switched_off_meanwhile)
+                world.svc._start_guard(request, execution)
+        assert request.latest_start is None
+        assert ('unreadable' if case == 'unreadable' else 'incident') in str(refused.value)
+        assert len(renewed) == (case == 'off while the receipt is renewed')
+        assert current.state.blocks() == [] and current.state.safety_rows('running') == []
+    finally:
+        monkeypatch.undo()
         current.release()

@@ -2546,7 +2546,7 @@ class Service:
             from .s3state import Fenced
             from .runner import RunNotStarted
             try:
-                persistence.start(request, execution)
+                persistence.start(request, execution, refusal=lambda: self._disabled('apply', fresh=True))
             except Fenced as error:
                 persistence.failure = error
                 raise
