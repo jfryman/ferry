@@ -217,6 +217,7 @@ def test_a_key_nobody_classified_is_a_need_that_nobody_knows():
 
 def test_every_written_plan_key_is_classified(repo):
     from test_cut_off import CutRunner
+    from ferry.audit import AuditSink, AuditStore
     from ferry.service import Job, Service
 
     written = set()
@@ -229,6 +230,25 @@ def test_every_written_plan_key_is_classified(repo):
             eng.runner = CutRunner()
         eng.plan(1, SHA, "pip", **kw)
         written.update(record(vcs))
+
+    eng, vcs, _ = world(repo, run())
+    store = AuditStore(":memory:", key=KEY)
+    eng.audit = AuditSink(store, "https://ferry.example.invalid", "example/ansible")
+    eng.cfg.apply.require_up_to_date = True
+    vcs.behind[1] = 2
+    assert eng.plan(1, SHA, "pip").ok
+    audited = record(vcs)
+    assert audited["behind"] == 2
+    stored = store.get(audited["audit"]["id"])
+    assert stored.intact and stored.sha256 == audited["audit"]["sha256"]
+    written.update(audited)
+
+    no_hosts = ([], 1, "Specified inventory, host pattern and/or --limit leaves us with no hosts to target.")
+    eng, vcs, _ = world(repo, no_hosts)
+    assert eng.plan(1, SHA, "pip").ok
+    empty = record(vcs)
+    assert empty["resolved_empty"] is True and empty["narrow"] == ["dns-1"]
+    written.update(empty)
 
     path = repo / "ferry.yaml"
     path.write_text("playbooks: [{name: site, path: site.yml}]\n" + path.read_text())
