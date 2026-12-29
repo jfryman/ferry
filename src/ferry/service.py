@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import config as config_mod
-from . import limits as limits_mod, render, tracing
+from . import limits as limits_mod, render, tracing, why as why_mod
 from .credentials import OpenBao, job_credentials
 from .s3state import Away, Fenced
 from .inventory_blocks import InventoryBlocks
@@ -73,6 +73,7 @@ from .vcs.base import Note, is_not_found
 from .vcs.github import GitHubBackend
 from .webhook import classify_command, command_groups, command_options
 from .galaxy import collections_path as galaxy_path
+from .why import Why, because
 from .workspace import CheckoutError, Workspace
 
 log = logging.getLogger("ferry.service")
@@ -169,9 +170,13 @@ class NotOpen(Exception):
 class NotSaved(Exception):
     """The state file doesn't say that the job runs, so it doesn't run (#197)."""
 
+    cause = "state_not_saved"
+
 
 class OldRun(Exception):
     """A plan or apply that ferry started before its restart may still be going on the hosts (#196)."""
+
+    cause = "earlier_run"
 
 
 class NotHandled(Exception):
@@ -637,7 +642,8 @@ class Service:
             if why.startswith(("FERRY_", "/", "can't check")) or why.endswith(" exists"):
                 why = "the operator switched them off"  # paths and variable names stay in the log
             from .render import inline
-            return f"{ {'apply': 'applies', 'plan': 'plans'}[action]} are disabled on this ferry: {inline(why)}"
+            return Why("switched_off",
+                       f"{ {'apply': 'applies', 'plan': 'plans'}[action]} are disabled on this ferry: {inline(why)}")
         return None
 
     # ---- commit statuses (#29) ----------------------------------------------------------------
@@ -771,7 +777,7 @@ class Service:
         self._page_reason(job, why)
         self._post_result(job, job.pr, f"### ferry: rebased onto `{cr.target_branch}`\n\n{why}")
         self.metrics.inc("ferry_rebases_total")
-        why = f"rebased onto `{cr.target_branch}` (now `{new[:12]}`); apply again once it is planned"
+        why = Why("rebased", f"rebased onto `{cr.target_branch}` (now `{new[:12]}`); apply again once it is planned")
         if job.action == "apply":
             return {"ok": False, "rebased": new[:12], "inventories": {"*": {"ok": False, "reasons": [why]}}}
         return {"ok": False, "skipped": True, "rebased": new[:12], "error": why}
@@ -1872,7 +1878,7 @@ class Service:
                 self._page(job, "settle", name, "notrun", [f"`{m['stopped_by']}` {self._stopped_why(m)}"])
             self._recover_statuses(job, m, notes)
         end = self._ended(job, [m for _, m in done])
-        fields: dict = {"result": end or "error"}
+        fields: dict = {"result": end or "error", "cause": self._recovered_cause(end, [m for _, m in done])}
         again = f"Check the service log, then run `/ferry {job.action}` again."
         if job.action == "apply":
             blocked = {r["inventory"] for r in self.state.blocks()
@@ -1988,7 +1994,8 @@ class Service:
             self._edit_ack(job, self._ack_body(job, "done" if end else "stopped",
                            "The results are in the comments below." if end else
                            "ferry restarted before every selected project reported a result; see the comments below."))
-        self.state.update_job(job.id, {"result": end or "error"})
+        self.state.update_job(job.id, {"result": end or "error",
+                                       "cause": self._recovered_cause(end, [m for _, m in done])})
         self._page(job, "end", end or "interrupted", recovery_note, note=recovery_note)
 
     def _recover_project_statuses(self, job: Job, meta: dict, notes: list[Note], *, batch_wide=False) -> None:
@@ -2046,6 +2053,19 @@ class Service:
                 continue
             out.append((note, m))
         return out
+
+    @staticmethod
+    def _recovered_cause(end: str | None, markers: list[dict]) -> str | None:
+        """Why, as far as the posted results say it: they carry no cause, and a named project's refusal says
+        "failed" too, with its reasons."""
+        if end in ("ok", "skipped"):
+            return None
+        if end is None:
+            return "restarted"
+        if any(m.get("unsaved") is not None for m in markers):
+            return "state_not_saved"
+        ran = any(not m.get("reasons") for m in markers if not m.get("clean", m.get("ok")))
+        return "playbook_failed" if end == "failed" and ran else why_mod.OTHER
 
     def _ended(self, job: Job, markers: list[dict]) -> str | None:
         """How the job ended (one of RESULTS), if its last result is among these; else None."""
@@ -2294,7 +2314,7 @@ class Service:
                 self._pending.pop(job.seq, None)
             if job.id and told:
                 try:
-                    self.state.update_job(job.id, {"result": "error"})
+                    self.state.update_job(job.id, {"result": "error", "cause": "restarted"})
                 except Exception:
                     log.exception("couldn't close job %s", job.id)
 
@@ -2393,6 +2413,7 @@ class Service:
             # The dispatch result is archived separately. Never edit an ack or write state.
             return {**result, "error": "S3 ownership lost", "result": "error", "fenced": True}
         except (RunNotStarted, Away) as e:
+            result["cause"] = why_mod.cause_of(e)
             # Away only comes from a save before Ansible started: later ones wait (Persistence.finishing).
             red = self._job_red or Redactor(values=list(self.startup_secret_values))
             result["error"] = "ferry couldn't save its state" if isinstance(e, Away) else red.text(str(e))
@@ -2419,10 +2440,10 @@ class Service:
             if job.pinned:
                 self._report_not_run(job, f"{e}. Nothing ran against the hosts.")
         except OldRun as e:  # its row stays open, and _run_left() tries again
-            result["error"] = str(e)
+            result.update(error=str(e), cause=why_mod.cause_of(e))
             log.info("the unlock of closed #%s waits: %s", job.pr, e)
         except NotSaved as e:
-            result["error"] = str(e)
+            result.update(error=str(e), cause=why_mod.cause_of(e))
             log.error("job %s (%s for #%s) not started: %s", job.id, job.action, job.pr, e)
             for inv in ([job.inventory] if job.inventory else self._inventories):
                 if inv in self._inventories:
@@ -2438,7 +2459,7 @@ class Service:
                 self._report_not_run(job, f"{e}. Nothing ran against the hosts.")
         except Exception as e:  # report on the PR, keep the service up
             red = self._job_red or Redactor(values=list(self.startup_secret_values))
-            result["error"] = red.text(f"{type(e).__name__}: {e}")
+            result.update(error=red.text(f"{type(e).__name__}: {e}"), cause=why_mod.cause_of(e))
             log.error("job %s for #%s failed: %s", job.action, job.pr, result["error"])
             for (sha, kind, inv) in list(self._running):
                 self._status(sha, kind, inv, "error", f"ferry couldn't finish the {kind}")
@@ -2453,6 +2474,7 @@ class Service:
         finished = self.clock()
         result["seconds"] = round(finished - started, 1)
         result["result"] = job_result(result)
+        result["cause"] = why_mod.of_job(result)
         try:
             with tracing.span("ferry.ack", {"ferry.ack.state": "done"}):
                 self._close_ack(job, result)
@@ -2470,7 +2492,7 @@ class Service:
             row = {"action": job.action, "pr": job.pr or None, "sha": job.sha[:12] or None,
                    "user": job.user or None, "inventory": job.inventory, "limit": job.limit,
                    "tags": job.tags, "skip_tags": job.skip_tags, "playbook": job.playbook,
-                   "result": result["result"], "started": started, "seconds": result["seconds"],
+                   "result": result["result"], "cause": result["cause"], "started": started, "seconds": result["seconds"],
                    "trigger": "schedule" if job.action in SCHEDULED else "webhook",
                    "trace_id": tracing.trace_id()}
             if job.action == "unlock" and not job.pinned and result["result"] == "error":
@@ -2522,7 +2544,8 @@ class Service:
         """`/ferry unlock [inventory]` (#30): release the locks this PR holds and say so with a signed
         marker, after which its plan no longer applies (apply re-takes the lock, so it must re-plan)."""
         if self.settings.executor_socket and not self._old_runs_over():
-            why = f"ferry was restarted, and a plan or apply from before may still be running for this {self.noun}"
+            why = Why("earlier_run", "ferry was restarted, and a plan or apply from before may still be running for "
+                      f"this {self.noun}")
             self._post_result(job, job.pr, f"`/ferry unlock`: nothing changed. {why[0].upper() + why[1:]}. Comment "
                                            "again in a few minutes.")
             return {"ok": False, "inventories": {job.inventory or "*": {"ok": False, "reasons": [why]}}}
@@ -2533,7 +2556,8 @@ class Service:
         if not released:
             what = f"the lock on `{job.inventory}`" if job.inventory else "any inventory lock"
             self._post_result(job, job.pr, f"`/ferry unlock`: this {self.noun} doesn't hold {what}. Nothing changed.")
-            return {"ok": False, "inventories": {job.inventory or "*": {"ok": False, "reasons": ["no lock held"]}}}
+            none = Why("nothing_to_unlock", "no lock held")
+            return {"ok": False, "inventories": {job.inventory or "*": {"ok": False, "reasons": [none]}}}
         for inv in released:
             stamp = {"job": job.id, **({"end": "ok"} if inv == released[-1] else {})} if job.id else None
             self._post_result(job, job.pr, render.unlock_comment(inv, job.user, self.clock(), self.marker_key(), stamp))
@@ -2675,7 +2699,7 @@ class Service:
                 raise RunNotStarted(off)
             persistence.require_ready()
             if self.bao is not None and (end is None or end < self.clock() + self.settings.job_timeout_minutes * 60):
-                raise RunNotStarted("SSH certificate does not cover the job limit")
+                raise RunNotStarted(Why("credentials_failed", "SSH certificate does not cover the job limit"))
         try:
             with self.inventory_blocks.execution(*args, certificate_expires_at=end, **meta) as execution:
                 if persistence:
@@ -2706,7 +2730,7 @@ class Service:
         bad_tags = self._tags_refusal(job.action, job.tags, job.skip_tags)
         if bad_tags:
             self._report_not_run(job, bad_tags)
-            return {"ok": False, "reasons": [bad_tags]}
+            return {"ok": False, "reasons": [Why("bad_request", bad_tags)]}
         self._page(job, "step", "Reading the change")
         with tracing.span("ferry.change_lookup"):
             cr = self.vcs.get_change_request(job.pr)
@@ -2720,8 +2744,9 @@ class Service:
         self._page(job, "step", "Checking out the default branch")
         with tracing.span("ferry.checkout", {"ferry.checkout.ref": "default_branch"}):
             main_dir, _ = self.workspace.main(self.settings.default_branch)
-        cfg = config_mod.load(main_dir / "ferry.yaml")  # from the default branch, never the PR
-        host_env = host_key_env(known_hosts(cfg, main_dir)[0])
+        with because("config_invalid"):
+            cfg = config_mod.load(main_dir / "ferry.yaml")  # from the default branch, never the PR
+            host_env = host_key_env(known_hosts(cfg, main_dir)[0])
         self._redactor(cfg, {})  # the error report masks ferry.yaml's patterns from here on
         self._learn(cfg)
         # Only PRs into the default branch or ferry.yaml's base_branches (#22): checked before the PR
@@ -2738,7 +2763,7 @@ class Service:
                 job.playbook = cfg.select_playbook(job.playbook)
         except ValueError as e:  # before the checkout, the lock and any credential
             self._report_not_run(job, f"`--playbook` {render.inline(job.playbook[:120])}: {e}.")
-            return {"ok": False, "reasons": [str(e)]}
+            return {"ok": False, "reasons": [Why("bad_request", str(e))]}
         self._page(job, "inventories", [job.inventory] if job.inventory else [i.name for i in cfg.inventories])
         rebased = self._auto_rebase(cfg, cr, job)
         if rebased is not None:
@@ -2835,7 +2860,7 @@ class Service:
                                config_from_default_branch=True)
                 violations = probe.policy_check()
                 if violations:
-                    reasons = ["policy check failed:"] + violations
+                    reasons = [Why("policy", "policy check failed:")] + violations
                     eng = self._engine(cfg, checkout, env, job)
                     for inv in todo:
                         out = eng._refuse("plan", job.pr, inv, job.sha, reasons)
@@ -2893,7 +2918,8 @@ class Service:
                             self._apply_status(job.sha, inv, out, job.user)
                         if out.extra:
                             selections[inv] = {k: out.extra.get(k) for k in ("tags", "skip_tags", "playbook")}
-                        outcomes[inv] = {**ended(inv, out.ok), "reasons": out.reasons, **selections.get(inv, {})}
+                        outcomes[inv] = {**ended(inv, out.ok), "reasons": out.reasons, "cause": why_mod.of_outcome(out),
+                                         **selections.get(inv, {})}
                         if job.action == "apply" and not out.ok:
                             culprit, why = inv, ("was refused" if out.run is None else
                                                  self._stopped_why({**out.extra, "stopped_by": inv}))
@@ -2967,7 +2993,7 @@ class Service:
                 return {"ok": False, "reasons": [bare]}
         except (ValueError, KeyError) as exc:
             self._report_not_run(job, str(exc))
-            return {"ok": False, "reasons": [str(exc)]}
+            return {"ok": False, "reasons": [Why("bad_request", str(exc))]}
 
         def update_gate(engine, inv):
             done, missing = engine.project_gate(job.pr, job.sha, inv, files=files)
@@ -3021,7 +3047,7 @@ class Service:
                 for inv in invs:
                     self._status(job.sha, "plan", inv, "failure", "policy check failed")
                     self._status(job.sha, "apply", inv, "failure", "policy check failed")
-                return {"ok": False, "reasons": violations}
+                return {"ok": False, "reasons": [Why("policy", v) for v in violations]}
             for inv, name in pairs:
                 if pre.scope_for(files, inv, name).narrow and isinstance(pre.runner, _NoRunner):
                     pre.runner = self._runner(cfg, checkout, env, self._redactor(cfg, env))
@@ -3046,7 +3072,8 @@ class Service:
                     for inv, name in pairs:
                         out = eng.apply_precheck(job.pr, job.sha, job.user, inv, playbook=name)
                         if out is not None or eng.latest_plan(job.pr, inv, name) != plans[inv, name]:
-                            reasons = out.reasons if out else ["latest plan changed since the apply precheck"]
+                            reasons = out.reasons if out else [
+                                Why("plan_outdated", "latest plan changed since the apply precheck")]
                             self._refused_status(job.sha, inv, reasons)
                             report_not_run([pair for pair in pairs if pair != (inv, name)],
                                            "another project's apply precheck failed")
@@ -3078,7 +3105,7 @@ class Service:
                         self._post_result(job, job.pr,
                                           f"### ferry {job.action}: {render.inline(inv)}/{render.inline(name)} {state}\n\n" +
                                           render.marker(job.action, meta, self.marker_key()))
-                    outcomes[inv, name] = {"ok": out.ok, "reasons": out.reasons,
+                    outcomes[inv, name] = {"ok": out.ok, "reasons": out.reasons, "cause": why_mod.of_outcome(out),
                                            **({"unsaved": True} if out.extra.get("unsaved") is not None else {})}
                     previous = page_outcomes.get(inv)
                     # Match recovery: never hide a failed execution behind a clean sibling.
@@ -3108,6 +3135,8 @@ class Service:
                                         "reasons": ["not run after earlier failure"]})["reasons"]],
                         **({"unsaved": True} if any(out.get("unsaved") for (target, _), out in outcomes.items()
                                                     if target == inv) else {}),
+                        "cause": next((outcomes[inv, name].get("cause") for target_inv, name in all_pairs
+                                       if target_inv == inv and not outcomes.get((inv, name), {"ok": True})["ok"]), None),
                         "playbooks": {name: outcomes.get((inv, name), {"ok": False, "reasons": ["not run after earlier failure"]})
                                       for target_inv, name in all_pairs if target_inv == inv}}
                   for inv in invs}
@@ -3151,7 +3180,8 @@ class Service:
         st = self.settings
         if st.galaxy == "skip" or not (checkout / "requirements.yml").is_file():
             return {}
-        with tracing.span("ferry.collections", {"ferry.collections.where": "executor" if st.executor_socket else "local"}):
+        with because("collections_failed"), tracing.span(
+                "ferry.collections", {"ferry.collections.where": "executor" if st.executor_socket else "local"}):
             if st.executor_socket:
                 from .executor import install_collections
                 path = install_collections(st.executor_socket, checkout, timeout=st.galaxy_timeout_seconds,
@@ -3166,9 +3196,10 @@ class Service:
             return {"ok": True, "skipped": "waiting for executor idle recovery"}
         with tracing.span("ferry.checkout", {"ferry.checkout.ref": "default_branch"}):
             main_dir, sha = self.workspace.main(self.settings.default_branch)
-        cfg = config_mod.load(main_dir / "ferry.yaml")
-        self._learn(cfg)
-        host_env = host_key_env(known_hosts(cfg, main_dir)[0])
+        with because("config_invalid"):
+            cfg = config_mod.load(main_dir / "ferry.yaml")
+            self._learn(cfg)
+            host_env = host_key_env(known_hosts(cfg, main_dir)[0])
         env = {**self._collections(main_dir), **host_env}
         results = {}
         for inv in cfg.inventories:
@@ -3386,7 +3417,8 @@ class Service:
             return {"ok": True, "skipped": "apply disabled"}
         with tracing.span("ferry.checkout", {"ferry.checkout.ref": "default_branch"}):
             main_dir, sha = self.workspace.main(self.settings.default_branch)
-        cfg = config_mod.load(main_dir / "ferry.yaml")
+        with because("config_invalid"):
+            cfg = config_mod.load(main_dir / "ferry.yaml")
         if cfg.playbooks:
             # Legacy pending rows have no playbook identity. A named first project may differ
             # from the playbook that deferred them, so retire them without running anything.
@@ -3434,7 +3466,8 @@ class Service:
             if blocked:
                 self._postpone_blocked_catchup(inv)
                 return {"ok": False, "skipped": "inventory blocked", "reasons": [blocked]}
-            host_env = host_key_env(known_hosts(cfg, main_dir)[0])
+            with because("config_invalid"):
+                host_env = host_key_env(known_hosts(cfg, main_dir)[0])
             env = {**self._collections(main_dir), **host_env}
             with job_credentials(self.bao, self.settings.ssh_user) as creds:
                 job_env = {**env, **creds}
@@ -3872,12 +3905,13 @@ def make_handler(service: Service, max_body: int | None = None):
                 if service.standby:
                     return self._send(503, STANDBY)
                 # Read-only job history: action, PR, short SHA, user, inventory, result, timing. No
-                # error text or reasons (unauthenticated, like /healthz).
+                # error text or refusal reasons (unauthenticated, like /healthz): `cause` has only why.CAUSES.
                 try:
                     limit = min(max(int((query.get("limit") or ["50"])[0]), 1), 200)
                 except ValueError:
                     return self._send(400, "bad limit")
-                self._send(200, json.dumps({"jobs": service.state.jobs(limit),
+                history = [{**j, "cause": why_mod.known(j["cause"])} for j in service.state.jobs(limit)]
+                self._send(200, json.dumps({"jobs": history,
                                             "active": service.active_jobs(),
                                             "inventory_blocks": [{k: r.get(k) for k in ("inventory", "code", "run_id", "job", "at")}
                                                                  for r in service.state.blocks()]}), "application/json")

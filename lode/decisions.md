@@ -115,7 +115,8 @@ name the unmet rule and find required checks that never reported. GitHub's verdi
 re-implementing the rules; the rules are still checked independently because `mergeStateStatus` is
 computed for the viewer (an App with bypass sees CLEAN). Checks posted by ferry's own App, or named in
 `FERRY_GITHUB_OWN_CHECKS` (service env, never the repo), are ignored so a required ferry check can't
-deadlock the apply. Unreadable rules (missing App permission) refuse, naming the permission. 2026-12-29:
+deadlock the apply. Unreadable rules (missing App permission) refuse, naming the permission, and that the
+installation has to accept it: in one setup the App had it already and GitHub still said 403. 2026-12-29:
 `GET /branches/{b}` says `protected: true` for rulesets alone; its `protection.enabled` is about classic
 protection only. Tried on five throwaway branches as owner and with an Actions App token without Administration:
 true for classic (reviews only, no rules at all, together with a ruleset), false for a ruleset alone. Only a
@@ -256,6 +257,13 @@ neither add series nor smuggle text into `/metrics`. Rejects are classified from
 (`reject_reason`) in `Service.receive` and the HTTP handler, the same for both backends. Job history
 is a bounded `jobs` table in the state file (`FERRY_JOB_HISTORY`, default 200), served read-only at
 `/jobs` without error text or reasons, for the same reason `/healthz` has none.
+
+2026-12-29: a watcher outside saw `refused` and no why. `cause` is a value from the fixed set in
+`why.py`, in a new column that 0.21.0 ignores. It is named where the text is written (`Why`, a string that knows
+its value; `cause` on an exception, or `because()`), never guessed from the text. Turned down: the comment's
+text (no login on `/jobs`), and filling `reason`: it is the operator's words, and `closed` in it is how a restart
+finds unlocks. The set is part of the HTTP answer: add values, don't rename them. After a restart the signed
+results carry no cause, so a job closed then has `restarted`, or what its results show.
 
 ## Ack, then edit that comment into the result (#89)
 A queued plan, apply or `/ferry unlock` posts one comment at once and the worker edits it to

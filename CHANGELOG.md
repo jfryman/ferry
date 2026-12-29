@@ -4,6 +4,19 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Added
+
+- **`GET /jobs` says why a job was refused or failed**, in the new field `cause`: one of a fixed set of values, for
+  example `merge_rules_unreadable`, `collections_failed` or `approval_missing`. The text of the reason stays on the change
+  and in the service log, because `/jobs` has no login. `reason` is unchanged. The state file gets one column, which
+  0.21.0 ignores if you go back. See
+  [why a job was refused or failed](docs/operations.md#why-a-job-was-refused-or-failed).
+
+### Changed
+
+- **GitHub: a refusal over a missing App permission names the second step.** Granting the permission to the App isn't
+  enough: its installation has to accept it too.
+
 ### Fixed
 
 - **GitHub: a branch protected only by rulesets no longer needs "Administration: read".** GitHub calls such a
@@ -15,6 +28,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 - GitHub can move an approval to a new head by itself when the pull request's diff is unchanged, and ferry counts
   it. See [approvals](docs/security.md#an-unreviewed-commit-gets-applied).
+- How to install collections [from Git when Ansible Galaxy is down](docs/serve.md#without-ansible-galaxy).
+- Put `FERRY_EXECUTOR_COLLECTIONS` on [storage that outlives a restart](docs/serve.md#keep-the-cache-across-restarts):
+  the default is under `$TMPDIR`, so every restart needs the collections' source again.
+- GitHub: [a new App permission also has to be accepted](docs/backends.md#create-the-app) by the installation.
 
 ## [0.21.0] - 2026-12-29
 

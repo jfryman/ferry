@@ -25,6 +25,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable
 
+from ..why import Why
+
 # Rule types GitHub enforces at merge time that ferry doesn't evaluate itself. When one is active
 # and GitHub says BLOCKED, ferry can't tell whether it's the cause, so it refuses.
 OPAQUE_RULES = {
@@ -270,4 +272,4 @@ def evaluate(pr: dict, req: Requirements, is_own: Callable[[str, Context | None,
         elif not own_pending:
             reasons.append("GitHub reports the PR as blocked by a rule ferry can't identify; check the PR's merge box")
         # else: the only thing ferry can see blocking the merge is ferry's own required check.
-    return reasons
+    return [Why("not_mergeable", reason) for reason in reasons]

@@ -16,6 +16,7 @@ from typing import Callable
 
 from . import github_protection as protection
 from .base import ChangeRequest, Note
+from ..why import Why, because
 
 API = "https://api.github.com"
 
@@ -33,6 +34,8 @@ PERMISSION_FOR = {
     "rules": "Metadata: read",
     "protection": "Administration: read",
 }
+ACCEPT = ("Granting it to the App isn't enough: the App's installation has to accept the new permission too, and "
+          "until then GitHub answers as before")
 
 # Collaborator roles that may trigger applies (GitLab's Developer+).
 APPLY_ROLES = {"admin", "maintain", "write"}
@@ -42,6 +45,8 @@ Token = str | Callable[[], str]
 
 
 class GitHubError(RuntimeError):
+    cause = "code_host_failed"
+
     def __init__(self, status: int, method: str, path: str, body: str):
         super().__init__(f"GitHub {method} {path} -> {status}: {body[:300]}")
         self.status = status
@@ -49,6 +54,8 @@ class GitHubError(RuntimeError):
 
 
 class GraphQLError(RuntimeError):
+    cause = "code_host_failed"
+
     def __init__(self, errors: list[dict]):
         super().__init__("GitHub GraphQL: " + "; ".join(str(e.get("message", e))[:200] for e in errors[:3]))
         self.errors = errors
@@ -96,7 +103,8 @@ class GitHubClient:
         if data is not None:
             body = json.dumps(data).encode()
             headers["Content-Type"] = "application/json"
-        status, raw = self._transport(method, url, headers, body)
+        with because("code_host_failed"):  # it can't be reached
+            status, raw = self._transport(method, url, headers, body)
         if status >= 400:
             raise GitHubError(status, method, path, raw.decode(errors="replace"))
         return json.loads(raw) if raw else None
@@ -247,24 +255,29 @@ class GitHubBackend:
         except GraphQLError as e:
             what = "checks" if any(p in ("statusCheckRollup", "contexts", "checkSuite") for p in e.paths) else "graphql"
             if e.forbidden:
-                return [f"ferry can't read the PR's review/check state on GitHub: the App needs "
-                        f"**{PERMISSION_FOR[what]}**"]
-            return [f"ferry can't read the PR's review/check state on GitHub ({e}); refusing rather than guessing"]
+                return [Why("merge_rules_unreadable", "ferry can't read the PR's review/check state on GitHub: the App "
+                            f"needs **{PERMISSION_FOR[what]}**. {ACCEPT}")]
+            return [Why("merge_rules_unreadable", f"ferry can't read the PR's review/check state on GitHub ({e}); "
+                        "refusing rather than guessing")]
         except GitHubError as e:
             return [self._unreadable("graphql", e)]
         pr = ((data.get("repository") or {}).get("pullRequest")) or {}
         if not pr:
-            return ["ferry can't read the PR's review/check state on GitHub; refusing rather than guessing"]
+            return [Why("merge_rules_unreadable",
+                        "ferry can't read the PR's review/check state on GitHub; refusing rather than guessing")]
         if pr.get("headRefOid") and pr["headRefOid"] != cr.head_sha:
-            return [f"the PR head moved to `{pr['headRefOid'][:8]}` while ferry was checking; re-run for the newest commit"]
+            return [Why("head_moved", f"the PR head moved to `{pr['headRefOid'][:8]}` while ferry was checking; "
+                        "re-run for the newest commit")]
         return protection.evaluate(pr, req, self._is_own_check)
 
     @staticmethod
     def _unreadable(what: str, e: GitHubError) -> str:
         if e.status in (401, 403) or (e.status == 404 and what == "protection"):
-            return (f"ferry can't read the target branch's {'rulesets' if what == 'rules' else 'protection rules'} "
-                    f"(HTTP {e.status}): the App needs **{PERMISSION_FOR[what]}**; refusing until it can")
-        return f"ferry can't read GitHub's merge rules (HTTP {e.status}); refusing rather than guessing"
+            return Why("merge_rules_unreadable",
+                       f"ferry can't read the target branch's {'rulesets' if what == 'rules' else 'protection rules'} "
+                       f"(HTTP {e.status}): the App needs **{PERMISSION_FOR[what]}**; refusing until it can. {ACCEPT}")
+        return Why("merge_rules_unreadable",
+                   f"ferry can't read GitHub's merge rules (HTTP {e.status}); refusing rather than guessing")
 
     def behind_by(self, cr: ChangeRequest) -> int:
         """Commits on the base the head doesn't have: the compare API's behind_by (base...head)."""

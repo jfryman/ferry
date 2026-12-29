@@ -48,6 +48,7 @@ Start a persistent `podman system service --time=0` and export `CONTAINER_HOST` 
 | Operator runs | `src/ferry/runs.py` (API), `src/ferry/run_identity.py` (JWT), `src/ferry/operator.py` (client) |
 | Audit pages, the live view, a job's page | `src/ferry/audit.py`, `src/ferry/live.py`, `src/ferry/job_page.py`, `src/ferry/static/live.js` |
 | Metrics, job history | `src/ferry/metrics.py`, `src/ferry/state.py` |
+| Why a job was refused or failed, for `/jobs` | `src/ferry/why.py`; a new reason is a `Why` with a value |
 | Scope computation | `src/ferry/scope.py`, `tests/test_scope.py` |
 
 The engine knows nothing about CI or HTTP. Drivers build an `Engine` from a `Config`, a
@@ -110,7 +111,7 @@ Do not break these. If a task seems to require it, stop and ask.
     file or environment.
 20. No secret, error text, username, commit, branch or URL in `/metrics`, `/healthz` or `/jobs`
     beyond the fields already there. Metric label values come only from the fixed sets in
-    `metrics.py`.
+    `metrics.py`, and a job's `cause` in `/jobs` only from the one in `why.py`.
 21. Everything posted to a change goes through the `Redactor`, including error paths. Text that
     comes from a change or a host is escaped (`render.neutralize`, `render.inline`).
 22. Error messages returned to API clients and printed by `ferry run` stay short and never echo

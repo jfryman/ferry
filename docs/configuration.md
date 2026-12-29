@@ -325,7 +325,7 @@ Per-job credentials are enabled by setting `FERRY_OPENBAO_ADDR`.
 | `FERRY_EXECUTOR_SOCKET` | required | The Unix socket to listen on, for example `/run/ferry/executor.sock` |
 | `FERRY_WORKDIR` | `/var/lib/ferry/work` | The service's work directory. Jobs may only run in checkouts under it. |
 | `FERRY_EXECUTOR_MUST_NOT_READ` | empty | Colon-separated paths of service secrets. The executor refuses to start if it can read any. |
-| `FERRY_EXECUTOR_COLLECTIONS` | `$TMPDIR/ferry-collections` | A writable cache for collections |
+| `FERRY_EXECUTOR_COLLECTIONS` | `$TMPDIR/ferry-collections` | A writable cache for collections. Put it on [storage that outlives a restart](serve.md#keep-the-cache-across-restarts). |
 | `FERRY_EXECUTOR_ANSIBLE_PLAYBOOK` | `ansible-playbook` | The `ansible-playbook` binary to run |
 | `FERRY_EXECUTOR_ANSIBLE_GALAXY` | `ansible-galaxy` | The `ansible-galaxy` binary to run |
 

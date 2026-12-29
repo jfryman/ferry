@@ -30,12 +30,15 @@ from typing import Callable, Iterator
 
 from . import tracing
 from .sshkeys import KeyType, keygen_command, parse_key_types, read_certificate
+from .why import because
 
 Transport = Callable[[str, str, dict, bytes | None], tuple[int, bytes]]
 log = logging.getLogger("ferry.credentials")
 
 
 class CredentialError(RuntimeError):
+    cause = "credentials_failed"
+
     def __init__(self, message, status=None):
         super().__init__(message)
         self.status = status
@@ -89,7 +92,8 @@ class OpenBao:
         if token:
             headers["X-Vault-Token"] = token
         body = json.dumps(data).encode() if data is not None else None
-        status, raw = self._transport(method, f"{self.s.addr.rstrip('/')}/v1/{path}", headers, body)
+        with because("credentials_failed"):  # OpenBao can't be reached
+            status, raw = self._transport(method, f"{self.s.addr.rstrip('/')}/v1/{path}", headers, body)
         if status >= 400:
             # OpenBao error bodies don't echo secrets; keep only the error list.
             try:

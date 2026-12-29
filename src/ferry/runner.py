@@ -32,6 +32,8 @@ SERVICE_SECRET_ENV = ("FERRY_WEBHOOK_SECRET", "FERRY_GITLAB_TOKEN", "FERRY_GITHU
 class RunNotStarted(RuntimeError):
     """The runner can prove that no ansible-playbook process was started."""
 
+    cause = "not_started"
+
 
 @dataclass
 class RunRequest:

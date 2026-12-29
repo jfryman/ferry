@@ -225,7 +225,8 @@ When ferry cannot determine something, it refuses. This is a rule, and changes m
 - Each job has its own SSH ControlPath, so no job reuses another job's authenticated connection.
 - The state file holds no tokens or passwords.
 - `/healthz`, `/metrics` and `/jobs` return no error text. Metric label values come from fixed
-  sets, so no username, branch, commit or URL can appear in them.
+  sets, so no username, branch, commit or URL can appear in them. The `cause` of a refused or failed job in
+  `/jobs` comes from a [fixed set](operations.md#why-a-job-was-refused-or-failed) too.
 - Everything posted to a change passes the [redactor](concepts.md#output-redaction), including the
   error path.
 - The identity token command's output and the service's error bodies are never echoed by the CLI.

@@ -259,6 +259,9 @@ def test_no_permission_for_classic_protection(gh):
     fake.routes[("GET", f"{R}/branches/main/protection")] = lambda q, d: NO_ACCESS
     [reason] = be.merge_rule_blockers(cr())
     assert "**Administration: read**" in reason and "403" in reason
+    # The App may have it already: then the installation hasn't accepted it.
+    assert "installation has to accept the new permission too" in reason
+    assert reason.cause == "merge_rules_unreadable"
 
 
 def ruleset_only(fake, protection, **kw):
@@ -312,6 +315,7 @@ def test_graphql_forbidden_names_the_permission(gh, path, perm):
         {"type": "FORBIDDEN", "path": path, "message": "Resource not accessible by integration"}]})
     [reason] = be.merge_rule_blockers(cr())
     assert f"**{perm}**" in reason
+    assert "installation has to accept the new permission too" in reason
 
 
 def test_graphql_other_error_refuses(gh):

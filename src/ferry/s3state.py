@@ -56,6 +56,8 @@ class UnsafeStateBucket(RuntimeError):
 
 
 class Away(RuntimeError):
+    cause = "state_not_saved"
+
     def __init__(self, reason="unavailable"):
         self.reason = reason
         super().__init__({

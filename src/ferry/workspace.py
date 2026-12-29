@@ -25,11 +25,13 @@ from . import galaxy as galaxy_mod
 
 
 class CheckoutError(RuntimeError):
-    pass
+    cause = "checkout_failed"
 
 
 class WorkspaceTimeout(RuntimeError):
     """A git command took longer than the workspace's timeout (a remote that never answers)."""
+
+    cause = "checkout_failed"
 
 
 GIT_TIMEOUT = 300.0
