@@ -169,6 +169,7 @@ class S3State:
         self.epoch = self.counter = 0
         self._lease_etag = self._state_etag = None
         self._deadline = self._renew_at = 0
+        self._confirmed_at = None
         self._loaded = self._fenced = self._probed = False
         self._state_pending = self._lease_pending = False
         self._observed = None
@@ -261,6 +262,20 @@ class S3State:
     def versioning_blocked(self):
         """Whether a runtime non-off answer permanently closed this process."""
         return self._versioning_blocked
+
+    @property
+    def confirmed_at(self):
+        """First-send clock of the last confirmed own claim/renewal, or None.
+
+        Read-only and nonblocking; uncertainty, release and closed gates never
+        erase this observation or advance it without a confirmed lease write.
+        """
+        return self._confirmed_at
+
+    def lease_over(self):
+        """Whether LENGTH has elapsed since our last confirmed claim/renewal."""
+        confirmed = self._confirmed_at
+        return confirmed is not None and self.clock() - confirmed >= self.LENGTH
 
     def _alive(self):
         if self._fenced:
@@ -413,6 +428,7 @@ class S3State:
                     if isinstance(result, Lost):
                         self._classify_lost("lease")
                     self._lease_etag = result.etag
+                    self._confirmed_at = operation.started
                     self._deadline = operation.started + self.VALID
                     self._renew_at = operation.started + self.RENEW
             self._state_pending = True
@@ -471,6 +487,7 @@ class S3State:
             if isinstance(result, Lost):
                 self._classify_lost("lease")
             self._lease_etag = result.etag
+            self._confirmed_at = operation.started
             self._deadline = operation.started + self.VALID
             self._renew_at = operation.started + self.RENEW
 
