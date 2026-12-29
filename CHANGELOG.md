@@ -42,7 +42,7 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   writes (`If-Match` and `If-None-Match`). Set a finite positive
   `FERRY_JOB_TIMEOUT_MINUTES` and both S3 credentials: `FERRY_S3_ACCESS_KEY_ID` and
   `FERRY_S3_SECRET_KEY`, or the corresponding `_OPENBAO` sources.
-  See [S3 setup and requirements](docs/s3.md).
+  See [S3 setup and requirements](docs/s3.md) and [going back to state in files](docs/s3.md#going-back-to-state-in-files).
 
 ### Known and open
 
