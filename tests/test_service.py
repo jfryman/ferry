@@ -2020,3 +2020,89 @@ def test_restart_cleans_only_durable_provisional_plan_locks(world, tmp_path):
     assert world.svc.locks.get("prior") == original
     assert world.svc.locks.try_acquire(new_lock("homelab", 2, "different-sha", "different")) is None
     assert any("restarted while this job ran" in c["body"] for c in world.comments)
+
+
+SCOPE_PLAY = "playbooks/printers.yml"
+SCOPE_BOOK = "- hosts: {}\n  roles: [klipper_extras]\n"
+SCOPE_CASES = [
+    ("control", "printers"),
+    ("moves", "lab:printers"),
+    ("repairs", None),  # broken base: all inventory hosts
+    ("role_while_base_broken", None),
+]
+
+
+def scope_fixture(repo, case):
+    (repo / "inventories/homelab/hosts.yml").write_text(
+        "all: {children: {printers: {hosts: {printer: {}}}, lab: {hosts: {worker: {}}}}}\n"
+    )
+    if case in ("repairs", "role_while_base_broken"):
+        (repo / SCOPE_PLAY).write_text("- hosts: [\n")
+
+
+def scope_commit(repo, bare, ref, case):
+    targets = "lab" if case == "moves" else "printers"
+    (repo / SCOPE_PLAY).write_text(SCOPE_BOOK.format(targets) + "  gather_facts: false\n")
+    paths = [SCOPE_PLAY]
+    if case == "role_while_base_broken":
+        role = "roles/klipper_extras/tasks/main.yml"
+        (repo / role).write_text("- debug: {msg: changed}\n")
+        paths.append(role)
+    git(repo, "add", *paths)
+    git(repo, "commit", "-qm", "change playbook scope")
+    git(bare, "fetch", "-q", str(repo), f"HEAD:{ref}")
+    return git(repo, "rev-parse", "HEAD"), paths
+
+
+def scope_push_base(repo, bare):
+    # Keep the reviewed feature SHA fixed: a feature push would hit the SHA gate first
+    # and would not exercise the distinct scope guard. The fake forge reports mergeable.
+    git(repo, "switch", "main")
+    scope_commit(repo, bare, "refs/heads/main", "moves")
+    git(repo, "switch", "feature")
+
+
+def github_scope_plan(w):
+    assert w.deliver("issue_comment", w.comment_event(f"/ferry plan --sha {w.sha}"))[1] == "plan queued"
+    [plan] = w.drain()
+    assert plan["ok"], plan
+
+
+def github_scope_apply(w):
+    w.reviews[:] = [{"user": {"login": "james"}, "state": "APPROVED", "commit_id": w.sha}]
+    assert w.deliver("issue_comment", w.comment_event(f"/ferry apply --sha {w.sha}"))[0] == 202
+    [out] = w.drain()
+    return out
+
+
+@pytest.mark.parametrize("case,limit", SCOPE_CASES)
+def test_scope_plan_then_apply(repo, tmp_path, case, limit):
+    scope_fixture(repo, case)
+    w = World(repo, tmp_path / "world", runs=(clean_run(), clean_run()))
+    w.sha, paths = scope_commit(repo, w.tmp / "remote.git", "refs/pull/1/head", case)
+    w.gh.routes[("GET", f"{R}/pulls/1/files")] = [{"filename": f} for f in paths]
+    w.svc.state.saw_head(1, w.sha, NOW - 120)
+    github_scope_plan(w)
+    out = github_scope_apply(w)
+    assert out["ok"], out
+    assert [(r.check, r.limit) for r in w.runner.requests] == [(True, limit), (False, limit)]
+
+
+def test_apply_rejects_changed_scope_until_replanned(repo, tmp_path):
+    scope_fixture(repo, "control")
+    w = World(repo, tmp_path / "world", runs=(clean_run(), clean_run(), clean_run()))
+    bare = w.tmp / "remote.git"
+    w.sha, _ = scope_commit(repo, bare, "refs/pull/1/head", "control")
+    w.gh.routes[("GET", f"{R}/pulls/1/files")] = [{"filename": SCOPE_PLAY}]
+    w.svc.state.saw_head(1, w.sha, NOW - 120)
+    github_scope_plan(w)
+    scope_push_base(repo, bare)
+    out = github_scope_apply(w)
+    assert not out["ok"]
+    assert "scope differs from the plan's: re-run the plan" in out["inventories"]["homelab"]["reasons"]
+    github_scope_plan(w)
+    out = github_scope_apply(w)
+    assert out["ok"], out
+    assert [(r.check, r.limit) for r in w.runner.requests] == [
+        (True, "printers"), (True, "lab:printers"), (False, "lab:printers"),
+    ]

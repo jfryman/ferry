@@ -1994,10 +1994,12 @@ class Service:
                 runner.timeout = self.settings.job_timeout_minutes * 60
         return runner
 
-    def _engine(self, cfg, checkout: Path, env: dict, job: Job | None = None, stamp=None, scope_base=None) -> Engine:
+    def _engine(self, cfg, checkout: Path, env: dict, job: Job | None = None, stamp=None, scope_base=None,
+                *, runner=None) -> Engine:
         red = self._redactor(cfg, env)
         vcs = _JobVCS(self, job) if job is not None else self.vcs
-        return Engine(cfg, checkout, self._runner(cfg, checkout, env, red), vcs, self.locks, red,
+        return Engine(cfg, checkout, self._runner(cfg, checkout, env, red) if runner is None else runner,
+                      vcs, self.locks, red,
                       clock=self.clock, config_from_default_branch=True, apply_how="comment `/ferry apply` once the PR is approved",
                       default_branch=self.settings.default_branch, marker_key=self.marker_key(),
                       pushers=self.state.pushers, audit=self.audit,
@@ -2099,14 +2101,14 @@ class Service:
                     return hosts
                 return track
 
+            def job_engine(run_env, *, runner=None, stamp=None):
+                # Plan, preflight and apply must compare the same two trees.
+                return self._engine(cfg, checkout, run_env, job, stamp, scope_base=main_dir, runner=runner)
+
             if job.action == "apply":
                 # Every apply gate first, without credentials: a refused apply (no approval, a stale
                 # plan) costs no OpenBao login and no certificate. apply() checks again with them.
-                pre = Engine(cfg, checkout, _NoRunner(), _JobVCS(self, job), self.locks, self._redactor(cfg, env),
-                             clock=self.clock, default_branch=self.settings.default_branch,
-                             marker_key=self.marker_key(), pushers=self.state.pushers,
-                             config_from_default_branch=True, apply_guard=self.inventory_blocks.refusal,
-                             plan_guard=self.inventory_blocks.plan_refusal)
+                pre = job_engine(env, runner=_NoRunner())
                 bare = pre.bare_apply_reason(job.inventory)
                 if bare:  # apply.require_inventory (#27): nothing runs, not even the first one
                     out = pre.apply_precheck(job.pr, job.sha, job.user, None)
@@ -2160,8 +2162,7 @@ class Service:
                 # Plans also must acquire before credentials: a CLI holder is never a PR to query.
                 # Only where the plan reaches a host (#123): a no-host plan takes no lock and waits
                 # on nobody's. Telling may resolve play patterns (#120), which needs no credential.
-                pre = Engine(cfg, checkout, _NoRunner(), self.vcs, self.locks, clock=self.clock,
-                             config_from_default_branch=True, scope_base=main_dir, plan_job=job.id)
+                pre = job_engine(env, runner=_NoRunner())
                 with tracing.span("ferry.changed_files"):
                     files = self.vcs.changed_files(job.pr)
                 for inv in todo:
@@ -2183,7 +2184,7 @@ class Service:
                         self._status(job.sha, "plan", inv, "running", "running")
                 self._page(job, "step", "Getting the job's credentials")
                 with job_credentials(self.bao, self.settings.ssh_user) as creds:
-                    eng = self._engine(cfg, checkout, {**env, **creds}, job, stamp, scope_base=main_dir)
+                    eng = job_engine({**env, **creds}, stamp=stamp)
                     for inv in todo:
                         self._page(job, "step", f"Starting {inv}")
                         if job.action == "plan":

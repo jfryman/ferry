@@ -12,7 +12,8 @@ from http.server import ThreadingHTTPServer
 import pytest
 from fakes import FakeRunner
 from test_gitlab import API, FakeGitLab
-from test_service import clean_run, git
+from test_service import (SCOPE_CASES, clean_run, git, scope_commit, scope_fixture,
+                          scope_push_base)
 
 from ferry.gitlab_service import GitLabService, verify_token
 from ferry.locks import SQLiteLocks, new_lock
@@ -1198,3 +1199,51 @@ def test_gitlab_scope_renders_unreadable_playbook_reason(repo, tmp_path):
     assert w.runner.requests and w.runner.requests[0].limit is None
     assert any("could not inspect head role usage in playbooks/not-present.yml" in n["body"]
                for n in w.notes)
+
+
+def gitlab_scope_world(repo, tmp_path, case, runs):
+    scope_fixture(repo, case)
+    path = tmp_path / "world"
+    w = World(repo, path, runs=runs)
+    bare = path / "remote.git"
+    w.sha, paths = scope_commit(repo, bare, "refs/merge-requests/1/head", case)
+    w.gl.routes[("GET", f"{MR}/diffs")] = [{"old_path": f, "new_path": f} for f in paths]
+    w.gl.routes[("GET", f"{MR}/versions")] = [{"head_commit_sha": w.sha, "created_at": PUSHED}]
+    w.approved_by = [{"user": {"username": "alice"}, "approved_at": "2026-11-20T12:05:00Z"}]
+    return w, bare
+
+
+def gitlab_scope_plan(w):
+    assert w.deliver("Note Hook", w.note_event("/ferry plan"))[1] == "plan queued"
+    [plan] = w.drain()
+    assert plan["ok"], plan
+
+
+def gitlab_scope_apply(w):
+    assert w.deliver("Note Hook", w.note_event("/ferry apply homelab"))[1] == "apply queued"
+    [out] = w.drain()
+    return out
+
+
+@pytest.mark.parametrize("case,limit", SCOPE_CASES)
+def test_scope_plan_then_apply(repo, tmp_path, case, limit):
+    w, _ = gitlab_scope_world(repo, tmp_path, case, (clean_run(), clean_run()))
+    gitlab_scope_plan(w)
+    out = gitlab_scope_apply(w)
+    assert out["ok"], out
+    assert [(r.check, r.limit) for r in w.runner.requests] == [(True, limit), (False, limit)]
+
+
+def test_apply_rejects_changed_scope_until_replanned(repo, tmp_path):
+    w, bare = gitlab_scope_world(repo, tmp_path, "control", (clean_run(), clean_run(), clean_run()))
+    gitlab_scope_plan(w)
+    scope_push_base(repo, bare)
+    out = gitlab_scope_apply(w)
+    assert not out["ok"]
+    assert "scope differs from the plan's: re-run the plan" in out["inventories"]["homelab"]["reasons"]
+    gitlab_scope_plan(w)
+    out = gitlab_scope_apply(w)
+    assert out["ok"], out
+    assert [(r.check, r.limit) for r in w.runner.requests] == [
+        (True, "printers"), (True, "lab:printers"), (False, "lab:printers"),
+    ]
