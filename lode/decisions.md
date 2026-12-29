@@ -703,8 +703,11 @@ in the state file (`intake` table), in one transaction with the delivery's keys.
 - **A refusal is saved before it is posted** (`say` in the row). After a kill the reply is posted if it isn't on the change
   yet, and nothing is decided again: someone may have got access since (#195).
 - **Only the needed fields are saved**, not the payload: descriptions and comments can hold anything.
-- **Older than `max_event_age_minutes` after a restart**: said, not run. A close is never too old; `recover_unlocks()` turns
-  it into the saved unlock of #196, which reads the change before it frees a lock.
+- **Older than `max_event_age_minutes` at intake**: report that it did not run, including when an outage outlasts the
+  age limit. Keep the saved reply until delivered or the forge rejects it definitively. A close is never too old;
+  `recover_unlocks()` turns it into the saved unlock of #196, which reads the change before it frees a lock.
+- **A forge rate limit is not a permission denial.** Pause intake until the server deadline or back off from a
+  minute when it provides none. The row carries the retry deadline across restarts; a stop interrupts the wait.
 - **GitLab's four-second access deadline is gone.** It existed because GitLab waited for the check. A slow "yes" now counts.
 - With no other job around, the `queued` status isn't posted: the worker posts `running` at once. Where it is posted, that
   is before the worker can have the job, so it can't land after `running`.

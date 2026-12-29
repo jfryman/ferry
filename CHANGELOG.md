@@ -66,6 +66,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Changed
 
+- Accepted webhooks survive forge outages and rate limits, even over restarts. Intake honors server retry deadlines
+  or backs off from a minute. A command or automatic plan that expires while waiting is reported, not run; closes
+  still queue their unlocks. Ordinary permission denials are not retried.
+
 - **Webhooks are answered at once, on GitHub and GitLab** (#93): ferry saves the event, answers `202 received` and
   then asks the code host, so a slow API can't time out or disable the webhook. An event that was answered
   survives a kill or a restart and is handled once. The answer no longer says what became of a command: read the

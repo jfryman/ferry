@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from typing import Callable
 
 from .base import ChangeRequest, Note
+from .retry import unpack
 
 log = logging.getLogger("ferry.gitlab")
 
@@ -57,23 +58,24 @@ BLOCKING_MERGE_STATUS = {
 # these block, as GitHub's required checks do (mergeable_state "blocked").
 PIPELINE_MERGE_STATUS = {"ci_must_pass", "ci_still_running"}
 
-Transport = Callable[[str, str, dict, bytes | None], tuple[int, bytes]]
+Transport = Callable[[str, str, dict, bytes | None], tuple[int, bytes] | tuple[int, bytes, dict]]
 Token = str | Callable[[], str]
 
 
 class GitLabError(RuntimeError):
-    def __init__(self, status: int, method: str, path: str, body: str):
+    def __init__(self, status: int, method: str, path: str, body: str, headers: dict | None = None):
         super().__init__(f"GitLab {method} {path} -> {status}: {body[:300]}")
         self.status = status
+        self.headers = headers or {}
 
 
-def urllib_transport(method: str, url: str, headers: dict, body: bytes | None) -> tuple[int, bytes]:
+def urllib_transport(method: str, url: str, headers: dict, body: bytes | None) -> tuple[int, bytes, dict]:
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return resp.status, resp.read()
+            return resp.status, resp.read(), dict(resp.headers)
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        return e.code, e.read(), dict(e.headers)
 
 
 class GitLabClient:
@@ -92,9 +94,9 @@ class GitLabClient:
         if data is not None:
             body = json.dumps(data).encode()
             headers["Content-Type"] = "application/json"
-        status, raw = self._transport(method, url, headers, body)
+        status, raw, response_headers = unpack(self._transport(method, url, headers, body))
         if status >= 400:
-            raise GitLabError(status, method, path, raw.decode(errors="replace"))
+            raise GitLabError(status, method, path, raw.decode(errors="replace"), response_headers)
         return json.loads(raw) if raw else None
 
     def upload(self, path: str, filename: str, content: bytes, content_type: str = "text/plain"):
@@ -106,9 +108,9 @@ class GitLabClient:
         token = self._token() if callable(self._token) else self._token
         headers = {"PRIVATE-TOKEN": token, "Accept": "application/json",
                    "Content-Type": f"multipart/form-data; boundary={boundary}"}
-        status, raw = self._transport("POST", f"{self.api_url}{path}", headers, body)
+        status, raw, response_headers = unpack(self._transport("POST", f"{self.api_url}{path}", headers, body))
         if status >= 400:
-            raise GitLabError(status, "POST", path, raw.decode(errors="replace"))
+            raise GitLabError(status, "POST", path, raw.decode(errors="replace"), response_headers)
         return json.loads(raw) if raw else None
 
     def paged(self, path: str, params: dict | None = None, max_pages: int = 50) -> list:

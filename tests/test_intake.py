@@ -327,13 +327,119 @@ def test_an_outage_that_lasts_ends_the_wait_and_is_counted(side):
         side.post(httpd, event)
         time.sleep(0.2)
         now[0] += 601  # max_event_age_minutes
-        side.settle()
-        assert 'reason="access_unavailable"} 1' in side.svc.render_metrics()
+        time.sleep(0.15)
+        assert len(side.svc.state.intake_rows()) == 1
+        assert not side.said and side.svc.jobs.empty()
         up()
-        now[0] = NOW
-        assert side.post(httpd, event) == (202, "received")
+        side.settle()
+        [notice] = side.said
+        assert "didn't run" in notice["body"] and "Comment it again" in notice["body"]
+        assert side.svc.jobs.empty()
+        now[0] = NOW  # new fixture comments are stamped NOW
+        assert side.post(httpd, fresh_comment(side, "/ferry plan")) == (202, "received")
         side.settle()
     assert side.svc.jobs.qsize() == 1
+
+
+def fresh_comment(side, command):
+    event, raw = side.event(command)
+    body = json.loads(raw)
+    body["object_attributes" if side.gitlab else "comment"]["id"] = 999
+    return event, json.dumps(body).encode()
+
+
+@pytest.mark.parametrize("fault,delay", [
+    ("primary", 11), ("secondary", 7), ("forbidden", None), ("429", 60),
+    ("502", None), ("offline", None),
+])
+@pytest.mark.parametrize("old", [False, True])
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("event", ["/ferry plan", "opened", "closed"])
+def test_outage_table(side, monkeypatch, fault, delay, old, restart, event):
+    """The expectation is independent of the client's error classification."""
+    now = [NOW]
+    side.svc.clock = lambda: now[0]
+    original = side.client._transport
+    wait_started, resume = threading.Event(), threading.Event()
+    calls, waits = [], []
+    limit = 0 if fault in ("502", "offline") or (side.gitlab and fault != "429") else delay
+    denied = fault == "forbidden" or (side.gitlab and fault in ("primary", "secondary"))
+    available = False
+
+    def transport(*args):
+        calls.append(now[0])
+        if available:
+            return original(*args)
+        if fault == "offline":
+            raise ConnectionError("forge unavailable")
+        if fault == "primary":
+            return 403, b'{"message":"API rate limit exceeded"}', {
+                "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(NOW + 11)}
+        if fault == "secondary":
+            return 403, b'{"message":"You have exceeded a secondary rate limit"}', {"Retry-After": "7"}
+        if fault == "forbidden":
+            return 403, b'{"message":"Resource not accessible by integration"}'
+        return int(fault), b'{}'
+
+    def control_wait(svc):
+        wait = svc.stopping.wait
+
+        def paused(seconds=None):
+            waits.append(seconds)
+            wait_started.set()
+            while not resume.is_set():
+                if wait(0.01):
+                    return True
+            return svc.stopping.is_set()
+
+        monkeypatch.setattr(svc.stopping, "wait", paused)
+
+    side.client._transport = transport
+    control_wait(side.svc)
+    delivery = side.event(event)
+    if event == "closed":
+        side.accept(delivery)
+        now[0] += 601 if old else 1
+        if restart:
+            side.restart()
+            assert [j.action for j in side.svc._left] == ["unlock"]
+        else:
+            side.svc.inbox.start()
+            side.settle()
+            assert [j.action for j in side.svc.jobs.queue] == ["unlock"]
+        assert calls == [] and not side.said
+        return
+    with serving(side.svc) as httpd:
+        assert side.post(httpd, delivery) == (202, "received")
+        if denied:
+            side.settle()
+            assert not waits and side.svc.jobs.empty() and not side.said
+            return
+        assert wait_started.wait(2)
+        if limit:
+            assert waits == [limit] and calls == [NOW]
+        if restart:
+            stopped_at = time.monotonic()
+            side.svc.stopping.set()
+            side.svc.inbox.join()
+            assert time.monotonic() - stopped_at < 1
+            side.restart(recover=False)
+            control_wait(side.svc)
+            wait_started.clear()
+            if limit:
+                side.svc.inbox.recover()
+                assert wait_started.wait(2)
+                assert waits == [limit, limit] and calls == [NOW]
+        now[0] += 601 if old else (limit or 1)
+        available = True
+        resume.set()
+        if restart and not limit:
+            side.svc.inbox.recover()
+        side.settle()
+    assert side.svc.state.intake_rows() == []
+    assert side.svc.jobs.qsize() == (not old)
+    [note] = side.said
+    assert ("didn't run" in note["body"]) == old
 
 
 # ---- a full queue ---------------------------------------------------------------------------------
@@ -617,3 +723,90 @@ def test_the_state_file_holds_no_payload(side):
     side.accept(side.event("opened"))
     text = json.dumps(side.svc.state.intake_rows())
     assert "hunter2" not in text and "repository" not in text and "object_attributes" not in text
+
+
+def test_live_http_rate_limit_outlasts_event_age(side):
+    if side.gitlab:
+        pytest.skip("exercises GitHub's HTTP 403 rate-limit headers")
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    began = time.monotonic()
+    side.svc.clock = lambda: NOW + time.monotonic() - began
+    side.svc.settings.max_event_age_minutes = 0.0125
+    received = []
+    lifted = threading.Event()
+    client = side.client
+    normal_api, normal_transport = client.api_url, client._transport
+
+    class Forge(BaseHTTPRequestHandler):
+        def do_GET(self):
+            received.append(time.monotonic())
+            if lifted.is_set():
+                status, body = normal_transport(self.command, normal_api + self.path, self.headers, None)
+                self.send_response(status)
+            else:
+                body = b'{"message":"API rate limit exceeded"}'
+                self.send_response(403)
+                self.send_header("X-RateLimit-Remaining", "0")
+                self.send_header("Retry-After", "1")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            status, body = normal_transport(self.command, normal_api + self.path, self.headers, data)
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(body)
+
+    from ferry.vcs.github import urllib_transport
+    forge = ThreadingHTTPServer(("127.0.0.1", 0), Forge)
+    thread = threading.Thread(target=forge.serve_forever, args=(0.02,), daemon=True)
+    thread.start()
+    client.api_url = f"http://127.0.0.1:{forge.server_port}"
+    client._transport = urllib_transport
+    try:
+        with serving(side.svc) as httpd:
+            assert side.post(httpd, side.event("/ferry plan")) == (202, "received")
+            assert until(lambda: len(received) == 1)
+            time.sleep(0.8)
+            assert len(received) == 1 and side.svc.jobs.empty() and not side.said
+            assert side.svc.state.intake_rows()
+            lifted.set()
+            side.settle()
+            assert received[1] - received[0] >= 1
+            [note] = side.said
+            assert "didn't run" in note["body"] and "Comment it again" in note["body"]
+            assert side.svc.jobs.empty()
+            print("HTTP webhook 202; rate limit outlasted age; exactly one expiry notice and no job")
+            side.svc.clock = lambda: NOW
+            assert side.post(httpd, fresh_comment(side, "/ferry plan")) == (202, "received")
+            side.settle()
+            assert [j.action for j in side.svc.jobs.queue] == ["plan"]
+            print("Fresh comment: HTTP 202; exactly one plan")
+    finally:
+        forge.shutdown()
+        forge.server_close()
+        thread.join()
+
+
+def test_expiry_reply_survives_lost_response(side):
+    now = [NOW]
+    side.svc.clock = lambda: now[0]
+    side.accept(side.event("/ferry plan"))
+    now[0] += 601
+    real = side.client._transport
+
+    def after_post(*args):
+        reply = real(*args)
+        if args[0] == "POST":
+            side.client._transport = real
+            raise ConnectionError("response lost after posting")
+        return reply
+
+    side.client._transport = after_post
+    side.svc.inbox.start()
+    side.settle()
+    assert side.svc.jobs.empty() and side.svc.state.intake_rows() == []
+    [notice] = side.said
+    assert "didn't run" in notice["body"]

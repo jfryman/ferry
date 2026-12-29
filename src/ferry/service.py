@@ -59,7 +59,8 @@ from typing import Callable
 from . import config as config_mod
 from . import limits as limits_mod, render, tracing
 from .credentials import OpenBao, job_credentials
-from .intake import AccessUnavailable, Inbox
+from .intake import Inbox
+from .vcs.retry import AccessUnavailable, passing
 from .inventory_blocks import InventoryBlocks
 from .ssh import known_hosts, host_key_env
 from .engine import Engine, Outcome, matched_no_hosts, nothing_to_apply, unchanged
@@ -824,7 +825,7 @@ class Service:
 
     def _screen_command(self, number: int, user: str, text: str | None, cid, stamps: tuple, key: str,
                         head: str | None = None) -> tuple[int, str, list[dict]]:
-        text = (text or "").strip()
+        text = text or ""
         if classify_command(text) is None:  # only comments starting with /ferry are ferry's business
             return 202, "not a ferry command", []
         stale = self._stale(*stamps)
@@ -834,7 +835,7 @@ class Service:
             return 400, f"{'note' if self.vcs_kind == 'gitlab' else 'comment'} id missing or malformed", []
         # A comment triggers at most one job, whatever delivery id or bytes it arrives with (#37): a replay
         # re-encoded under a fresh delivery id gets past the delivery dedupe, not past `key`.
-        return 202, "", [{"do": "comment", "pr": number, "user": user, "line": text.splitlines()[0], "comment": cid,
+        return 202, "", [{"do": "comment", "pr": number, "user": user, "line": next(line for line in text.splitlines() if line.strip()), "comment": cid,
                           "said_at": parse_time(stamps[0]), "head": head, "key": key}]
 
     # ---- intake (its own thread: here the code host is asked) -------------------------------------
@@ -842,6 +843,14 @@ class Service:
     def _act(self, do: dict) -> tuple[int, str]:
         """Deal with one saved event: (status, what became of it). 5xx: not now, its row stays."""
         item = self._intake.item
+        if item.again and do.get("check_failure_reply"):
+            # A failed POST may have reached the forge. Decide the event again only if it didn't.
+            if self._is_on(do["pr"], do["say"], do["at"]):
+                return 202, "failure already reported"
+            clean = {k: v for k, v in do.items() if k not in ("say", "check_failure_reply")}
+            self.state.intake_set(item.id, clean)
+            do.pop("say")
+            do.pop("check_failure_reply")
         if item.again and do.get("say"):  # decided before the restart: only the reply may be missing
             self._reply(do["pr"], do["say"])
             return 202, "reply repeated"
@@ -849,11 +858,13 @@ class Service:
             return self._enqueue(Job("unlock", do["pr"], do["sha"], do["user"], delivery=do["delivery"]))
         if do["do"] == "approvals":
             return self._say_stale_approvals(do["pr"], do["sha"])
-        minutes = (item.since - do["at"]) / 60
-        if item.again and minutes > self.settings.max_event_age_minutes:
+        minutes = (self.clock() - do["at"]) / 60
+        if minutes > self.settings.max_event_age_minutes:
+            do["expired"] = True
             what, how = (("The command above didn't run", "Comment it again") if do["do"] == "comment" else
                          (f"The automatic plan of `{do['sha'][:12]}` didn't run", "Comment `/ferry plan`"))
-            self._reply(do["pr"], f"{what}: ferry was away for {minutes:.0f} minutes. {how} to run it.")
+            self._reply(do["pr"], f"{what}: ferry was away for {minutes:.0f} minutes. {how} to run it.\n\n"
+                        f"<!-- ferry-intake:{item.id}:{do['at']} -->")
             return 202, "too late after a restart"
         return self._on_change(do) if do["do"] == "plan" else self._on_command(do)
 
@@ -909,8 +920,9 @@ class Service:
 
     def _is_on(self, number: int, text: str, since: float) -> bool:
         """Whether ferry has said this on the change since then."""
-        return any(n.body.strip() == text.strip() and (parse_time(n.created_at) or since) >= since - 60
-                   for n in self._own_notes(number) or [])
+        bot = self.vcs.bot_username()
+        return any(n.author == bot and n.body.strip() == text.strip()
+                   and (parse_time(n.created_at) or since) >= since - 60 for n in self.vcs.list_notes(number))
 
     def _say_failed(self, do: dict, access: bool) -> Exception | None:
         """After the answer a comment is all that's left. The error if it can't be posted."""
@@ -925,11 +937,17 @@ class Service:
             text = "ferry refused: access check timed out or unavailable. Nothing queued; comment again later."
         else:
             text = "ferry could not confirm the request. Check job history before retrying."
+        item = self._intake.item
+        do["check_failure_reply"] = True
+        text += f"\n\n<!-- ferry-intake:{item.id}:{do['at']} -->"
         try:
             self._reply(do["pr"], text)
         except Exception as e:
             log.warning("couldn't tell #%s that its request didn't run (%s)", do["pr"], type(e).__name__)
-            do.pop("say", None)  # not decided: it may be tried again
+            if passing(e):
+                return e  # look for the saved reply on the next try, before doing anything else
+            do.pop("check_failure_reply", None)
+            do.pop("say", None)
             try:
                 self.state.intake_set(self._intake.item.id, do)
             except Exception:
@@ -1961,7 +1979,7 @@ class Service:
             self._say_once(job.pr, body, notes)
         except Exception as e:
             log.warning("couldn't tell #%s that job %s stopped (%s)", job.pr, job.id, type(e).__name__)
-            if not 400 <= (getattr(e, "status", None) or 0) < 500 or e.status in (408, 429):
+            if passing(e) or not 400 <= (getattr(e, "status", None) or 0) < 500:
                 raise  # not an answer to this comment: the row stays open, and it is said later
         self._page(job, "restarted", note)
 

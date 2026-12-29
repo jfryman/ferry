@@ -16,30 +16,17 @@ import threading
 from collections import deque
 from dataclasses import dataclass
 
+from .vcs.retry import AccessUnavailable, cause, passing, rate_limited, retry_delay
+
 log = logging.getLogger("ferry.intake")
 
 FULL = "queue full, try again later"
-
-
-class AccessUnavailable(Exception):
-    """The code host didn't say who may do this: nothing is queued."""
-
-
-def passing(error: BaseException | None) -> bool:
-    """An error of the moment (no connection, a timeout, a 5xx, a rate limit): the same call may work later."""
-    if isinstance(error, AccessUnavailable):
-        error = error.__cause__
-    status = getattr(error, "status", None)
-    if isinstance(status, int):
-        return status >= 500 or status in (408, 429)
-    return isinstance(error, OSError)
 
 
 @dataclass
 class Item:
     id: int  # its row in the state file
     row: dict  # what to do: `do` is plan | close | comment | approvals
-    since: float  # when this ferry took it (its row's `at`: when it came)
     received_ns: int = 0
     again: bool = False  # it was begun before: by a ferry that was stopped, or in a try that failed
     queued: bool = False  # its job is in the queue
@@ -77,7 +64,7 @@ class Inbox:
             ids = svc.state.intake_put(keys, comment, now, rows)
             if isinstance(ids, str):
                 return 200, f"duplicate {ids}"
-            items = [Item(i, row, now, getattr(svc._intake, "t", None) or 0) for i, row in zip(ids, rows)]
+            items = [Item(i, row, getattr(svc._intake, "t", None) or 0) for i, row in zip(ids, rows)]
             self._mine.update(ids)
             if background:
                 self._line_up(items)
@@ -118,7 +105,7 @@ class Inbox:
         """At startup: what the last ferry answered and didn't get to. Closes went to recover_unlocks()."""
         try:
             with self.lock:
-                left = [Item(i, row, self.svc.clock(), again=True) for i, row in self.svc.state.intake_rows()
+                left = [Item(i, row, again=True) for i, row in self.svc.state.intake_rows()
                         if i not in self._mine and row.get("do") != "close"]
                 self._mine.update(i.id for i in left)
                 self._unread = False
@@ -146,6 +133,10 @@ class Inbox:
                     self._wake.wait(0.5)
                     continue
                 item = self._items[0]
+            if item.row.get("retry_at"):
+                if stop.wait(max(0, item.row["retry_at"] - self.svc.clock())):
+                    return
+                item.row.pop("retry_at")
             if self.svc.jobs.full():  # answered is answered: it waits for its place
                 stop.wait(self.FULL_SECONDS)
                 continue
@@ -156,7 +147,9 @@ class Inbox:
                 pause, status, text = 0, 202, "intake failed"
             if pause:
                 item.again = True
-                stop.wait(pause)
+                if stop.wait(pause):
+                    return
+                item.row.pop("retry_at", None)
                 continue
             self.svc.count_reject(status, text)
             with self._wake:
@@ -186,17 +179,37 @@ class Inbox:
             self._drop(item.id, item.row["keys"])
             return 0, answer
         log.warning("intake failed for #%s (%s)", item.row["pr"], type(error).__name__)
+        if background and rate_limited(error):
+            return self._backoff(item, error), answer
+        if background and (item.row.get("expired") or item.row.get("say")):
+            status = getattr(cause(error), "status", None)
+            if passing(error) or not isinstance(status, int) or not 400 <= status < 500:
+                return self.RETRY_SECONDS, answer
+            self._drop(item.id)
+            return 0, answer
         local.item = item
         try:
             untold = svc._say_failed(item.row, isinstance(error, AccessUnavailable))
         finally:
             local.item = None
-        if (background and passing(error) and passing(untold)
-                and svc.clock() - item.since < svc.settings.max_event_age_minutes * 60):
+        if background and rate_limited(untold):
+            return self._backoff(item, untold), answer
+        if background and passing(untold):
             return self.RETRY_SECONDS, answer  # nobody can be told either: the code host is away
         self._drop(item.id, item.row["keys"])  # the same event may come again (#195)
         return 0, (202, "refused: access check timed out or unavailable" if isinstance(error, AccessUnavailable)
                    else "intake failed")
+
+    def _backoff(self, item: Item, error: Exception) -> float:
+        now = self.svc.clock()
+        attempts = item.row.get("limit_attempts", 0)
+        delay = retry_delay(error, now, attempts)
+        item.row.update(retry_at=now + delay, limit_attempts=attempts + 1)
+        try:
+            self.svc.state.intake_set(item.id, item.row)
+        except Exception:
+            log.exception("couldn't save the rate-limit deadline for #%s", item.row["pr"])
+        return delay
 
     def _drop(self, row_id: int, forget: list[str] = ()) -> None:
         if not row_id:
@@ -221,9 +234,6 @@ class Inbox:
         if item is None:
             return False
         if item.row.get("say") != text:
+            self.svc.state.intake_set(item.id, {**item.row, "say": text})
             item.row["say"] = text
-            try:
-                self.svc.state.intake_set(item.id, item.row)
-            except Exception:
-                log.exception("couldn't save the reply to #%s before posting it", item.row["pr"])
         return item.again and self.svc._is_on(item.row["pr"], text, item.row["at"])
