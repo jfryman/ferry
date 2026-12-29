@@ -19,26 +19,6 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   not invalidate its plans. Switching to or changing named-project configuration requires a new
   plan. Use `playbooks` or `playbook`, not both; entries in `playbooks` must be mappings rather
   than path strings.
-- **One link per plan and apply, from the first comment on** (#198): with audit pages on, the "queued"
-  comment already links a page that says how many jobs are ahead, then what ferry prepares, then shows
-  the run, and then how the job ended: the run's record, or what that doesn't say. It moves on by itself,
-  under one address. Several inventories get an overview that leads to each. A job that is refused, fails, has nothing to plan or is cut off by a restart ends there with
-  the reason its comment gives. The page is `<FERRY_AUDIT_URL>/runs/job/<id>`, behind the same login as
-  the records; a proxy that lets `/runs/` through needs no change. After a restart it says what the comment
-  says. While the change can't be read or told yet, the page says that its comment may be out of date.
-- **Commit statuses link that page** (#198), and the record of their inventory once there is one, on GitHub
-  and GitLab. Before, they had no link. An apply that couldn't be saved completely has a red status and a
-  green record: its status links the job's page, which says why.
-
-### Changed
-
-- **The "running" comment links the job instead of the run** (#198), and says since when each inventory runs.
-  Links to `/runs/<id>` in older comments keep working. If you read comments with a script, the
-  result comment's `🔒 Audit:` link is as before.
-- **An open page survives a restart behind a proxy** (#198): when the stream ends with an HTTP error, the page
-  asks again after 5 to 60 seconds. Before, it stopped until you reloaded it.
-- **Without audit storage, ferry says so once at startup** (#198), with `FERRY_AUDIT_DB` and
-  `FERRY_AUDIT_URL`, which turn on the pages and the live view. Comments and statuses are as before then.
 
 ### Fixed
 
@@ -77,12 +57,59 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   apply, and while a sibling has a current nonempty plan. Otherwise a no-host batch can release
   its change's unused lock. After an apply starts, the lock remains until the change closes,
   merges or explicitly unlocks.
-
 - **Named-project results survive a restart without completing missing siblings** (#191): signed
   batch metadata records the selected inventory/project pairs before credentials are fetched.
   Recovery preserves posted results, names projects without final results, and recomputes the
   inventory apply gate. An interrupted retry cannot reuse an older selected sibling's success;
   results marked `unsaved` keep the gate closed. Recovery never reruns Ansible.
+
+## [0.19.0] - 2026-12-28
+
+Follow a plan or apply from its first comment to its end, and restarts that say what really happened. No new
+setting, and plans made by 0.18.x stay valid. From 0.18.2, upgrade as usual: wait until `/jobs` shows
+`"active": []`, then replace the service and its executor together. From 0.18.1 or earlier, follow
+[the upgrade steps](docs/serve.md#upgrade-from-0180-or-0181) first. What you will notice:
+
+- **Comments and commit statuses link a page**, if audit pages are on. Its address is below `/runs/job/`. If
+  your proxy lists single paths instead of `/runs/`, let `/runs/job/<id>`, `/runs/job/<id>/<run>` and what is
+  below them through, behind the same login. The pages stream, like the live view of a run.
+- **After a restart, a comment, its statuses and `/jobs` say the same.** A result that was already posted
+  stays. If a script waits for "may have stopped part-way", it now sees that only when the result is missing.
+- **`/ferry unlock` right after a restart can be refused.** It waits until the executor is idle; comment again
+  then.
+- **Without an executor, the lock of a change that was closed before the restart can stay.** ferry can't tell
+  whether its last run is still going. The log names the change and the inventory:
+  [release it by hand](docs/operations.md#release-a-stuck-lock).
+- **A plan or apply doesn't start if the state file can't be written**, on a full disk for example.
+
+The package also contains a client for S3 storage (#206). Nothing uses it yet, and there is nothing to set.
+
+### Added
+
+- **One link per plan and apply, from the first comment on** (#198): with audit pages on, the "queued"
+  comment already links a page that says how many jobs are ahead, then what ferry prepares, then shows
+  the run, and then how the job ended: the run's record, or what that doesn't say. It moves on by itself,
+  under one address. Several inventories get an overview that leads to each. A job that is refused, fails, has nothing to plan or is cut off by a restart ends there with
+  the reason its comment gives. The page is `<FERRY_AUDIT_URL>/runs/job/<id>`, behind the same login as
+  the records; a proxy that lets `/runs/` through needs no change. After a restart it says what the comment
+  says. While the change can't be read or told yet, the page says that its comment may be out of date.
+- **Commit statuses link that page** (#198), and the record of their inventory once there is one, on GitHub
+  and GitLab. Before, they had no link. An apply that couldn't be saved completely has a red status and a
+  green record: its status links the job's page, which says why.
+
+### Changed
+
+- **The "running" comment links the job instead of the run** (#198), and says since when each inventory runs.
+  Links to `/runs/<id>` in older comments keep working. If you read comments with a script, the
+  result comment's `🔒 Audit:` link is as before.
+- **An open page survives a restart behind a proxy** (#198): when the stream ends with an HTTP error, the page
+  asks again after 5 to 60 seconds. Before, it stopped until you reloaded it.
+- **Without audit storage, ferry says so once at startup** (#198), with `FERRY_AUDIT_DB` and
+  `FERRY_AUDIT_URL`, which turn on the pages and the live view. Comments and statuses are as before then.
+
+### Fixed
+
+
 
 - **A webhook that failed can be redelivered** (#195). If the code host's API failed while ferry checked who
   may plan, for example, ferry still counted the delivery as seen: a redelivery got "duplicate delivery", and
@@ -934,7 +961,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.18.2...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/jfryman/ferry/compare/v0.18.2...v0.19.0
 [0.18.2]: https://github.com/jfryman/ferry/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/jfryman/ferry/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/jfryman/ferry/compare/v0.17.5...v0.18.0
