@@ -26,6 +26,7 @@ def test_run_is_killed_after_the_timeout(tmp_path):
     result = runner.run(RunRequest("site.yml", "inv"))
     assert time.monotonic() - t < 20
     assert not result.clean and "job timeout" in result.log_tail
+    assert result.timed_out is True
 
 
 def test_echo_is_redacted(tmp_path, capsys):

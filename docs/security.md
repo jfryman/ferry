@@ -208,6 +208,11 @@ When ferry cannot determine something, it refuses. This is a rule, and changes m
 | The switch directory | Counts as switched off |
 | The identity issuer's keys, with nothing cached within the hour | Run refused |
 | Whether an old drift run is gone after a restart, without an executor | The drift lock is kept |
+| Whether the state file took the note that a plan or apply runs | The job doesn't start |
+| Whether the state file took the hosts an apply leaves for catch-up | The apply status is a failure, and the next inventory doesn't start |
+| What a job had posted before a restart | Its comments and its unfinished record are left as they are, and read again later |
+| Whether a change that was closed before a restart is still closed | Its locks are kept, and ferry asks again |
+| Whether a run from before a restart is still going | An unlock waits until the executor is idle; without an executor, the lock of a change closed before the restart stays until someone frees it. A new plan or catch-up can still take over a closed change's lock |
 
 ## Secrets handling
 
@@ -253,7 +258,9 @@ semantics apply, and a writer can skip guard tasks. See [task selection](concept
 - **Audit pages trust a proxy header.** Anyone who can reach the audit listener without the proxy
   can set it. Use `FERRY_AUDIT_PORT` and let only the proxy reach that port. Someone with write
   access to the audit file can drop its triggers; the hash, the seal and the signed comment marker
-  make a change visible, they don't prevent it. See [audit pages](audit.md).
+  make a change visible, they don't prevent it. See [audit pages](audit.md). A job's page
+  (`/runs/job/<id>`) is behind the same check. It shows the reason that the change's comment gives, through
+  the same redaction, and of other jobs only their number.
 
 ## Repository-managed host trust
 

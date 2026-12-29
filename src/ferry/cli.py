@@ -73,7 +73,11 @@ def build_engine(args, need_vcs: bool = True) -> Engine:
         client = GitHubClient(token, api_url=args.api_url or _env("GITHUB_API_URL", GITHUB_API))
         vcs = GitHubBackend(client, repo_name, bot_login=_env("FERRY_GITHUB_BOT"),
                             own_checks=(_env("FERRY_GITHUB_OWN_CHECKS") or "").split(","))
-        locks = SQLiteLocks(lock_db)
+        owner = SQLiteState(lock_db, deferred=True)
+        if not owner.claim():
+            sys.exit("ferry: another ferry owns the state file")
+        locks = SQLiteLocks(lock_db, owner=owner)
+        locks.initialize()
     elif need_vcs:
         api = args.api_url or _env("CI_API_V4_URL")
         project = args.project or _env("CI_PROJECT_ID")
@@ -420,14 +424,19 @@ def _build_service(vcs: str | None = None):
     return Service(
         settings=settings,
         vcs=vcs,
-        locks=SQLiteLocks(required["FERRY_LOCK_DB"]),
-        state=SQLiteState(required["FERRY_LOCK_DB"], job_history=int(_env("FERRY_JOB_HISTORY", "200"))),
+        **_service_stores(required["FERRY_LOCK_DB"]),
         workspace=Workspace(workdir, f"{git_url}/{repo}.git", tokens, git_timeout=_git_timeout()),
         secret=secret().encode(),
         startup_secret_values=(secret(), key()),
         bao=_openbao(),
         **_runner_factory(),
     )
+
+
+def _service_stores(path):
+    """Construct handles only: serve claims ownership before opening either SQLite store."""
+    state = SQLiteState(path, job_history=int(_env("FERRY_JOB_HISTORY", "200")), deferred=True)
+    return {"state": state, "locks": SQLiteLocks(path, owner=state)}
 
 
 def _build_run_only_service(vcs=None):
@@ -495,8 +504,7 @@ def _build_run_only_service(vcs=None):
         sys.exit("ferry serve: run-only requires default-branch ferry.yaml")
     config.load(main / "ferry.yaml")
     return Service(settings=settings, vcs=None, secret=b"",
-        locks=SQLiteLocks(_env("FERRY_LOCK_DB")),
-        state=SQLiteState(_env("FERRY_LOCK_DB"), job_history=int(_env("FERRY_JOB_HISTORY", "200"))),
+        **_service_stores(_env("FERRY_LOCK_DB")),
         workspace=workspace, bao=_openbao())
 
 
@@ -517,8 +525,7 @@ def _build_gitlab_service(required: dict, secret: str, token, common: dict, work
     return GitLabService(
         settings=settings,
         vcs=vcs,
-        locks=SQLiteLocks(required["FERRY_LOCK_DB"]),
-        state=SQLiteState(required["FERRY_LOCK_DB"], job_history=int(_env("FERRY_JOB_HISTORY", "200"))),
+        **_service_stores(required["FERRY_LOCK_DB"]),
         workspace=Workspace(workdir, remote, token, change_ref="refs/merge-requests/{number}/head",
                             git_user="oauth2", git_timeout=_git_timeout()),
         secret=secret.encode(),
@@ -706,7 +713,10 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("policy")
     s = sub.add_parser("run", help="run locally with a service-owned lock and per-run credentials")
-    s.add_argument("playbook")
+    s.add_argument("playbook", nargs="?")
+    s.add_argument("--release", metavar="INVENTORY", help="run-only: release a cut-off apply block")
+    s.add_argument("--code", metavar="CODE", help="current eight-hex block code, from the refusal or /jobs")
+    s.add_argument("--unverified", action="store_true", help="release without executor idle confirmation")
     s.add_argument("-i", "--inventory")
     s.add_argument("--limit")
     s.add_argument("--apply", action="store_true")

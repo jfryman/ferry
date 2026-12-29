@@ -228,9 +228,16 @@ def _bounded(text: str, tail: str, max_chars: int) -> str:
 def apply_comment(inventory: str, sha: str, run: RunResult, meta: dict, red: Redactor, max_chars: int,
                   job_url: str = "", marker_key: bytes | None = None, trace_id: str | None = None,
                   rep: "report_mod.Report | None" = None, report_link: str = "", budget: int | None = None,
-                  scope: Scope | None = None, audit_link: str = "") -> str:
+                  scope: Scope | None = None, audit_link: str = "", inventory_block: str | None = None) -> str:
     ok = run.clean
-    head = f"### ferry apply: `{inventory}` @ `{sha[:8]}` {'✅ applied' if ok else '❌ apply had failures'}"
+    unsaved = meta.get("unsaved")  # hosts, or None: all was saved
+    word = ("❌ apply had failures" if not ok else "✅ applied" if unsaved is None else
+            UNSAVED_WORD)
+    head = f"### ferry apply: `{inventory}` @ `{sha[:8]}` {word}"
+    if inventory_block:
+        head += "\n\n⚠️ " + neutralize(red.text(inventory_block))
+    if unsaved is not None:
+        head += "\n\n⚠️ " + unsaved_text(inventory, unsaved, red)
     head += task_selection(meta, red)
     if isinstance(meta.get("user_limit"), str):
         head += f"\n\nLimited to {_limit_code(meta['user_limit'], red)}, as planned."
@@ -250,6 +257,18 @@ def apply_comment(inventory: str, sha: str, run: RunResult, meta: dict, red: Red
     limit_chars = min(budget or max_chars, max_chars)
     body = report_mod.comment(rep, head, "", limit_chars - len(tail), red, "", report_link, "apply", audit_link)
     return _bounded(body, tail, max_chars)
+
+
+UNSAVED_WORD = "⚠️ applied, but not all of it was saved"
+
+
+def unsaved_text(inventory: str, hosts: list[str], red: Redactor) -> str:
+    names = ", ".join(f"`{inline(red.text(h))}`" for h in hosts[:200])
+    names += f" and {len(hosts) - 200} more" if len(hosts) > 200 else ""
+    missed = f" After a merge it may not catch up {len(hosts)} host(s): {names}." if hosts else ""
+    return ("**Not saved.** Ansible ran, but ferry couldn't write to its state file what it needs to catch "
+            f"up deferred hosts.{missed} Before you merge: mend the file (the service log has the reason; a full "
+            f"disk, for example), then comment `/ferry apply {inventory}` again. That saves it.")
 
 
 def refusal_comment(action: str, inventory: str, sha: str, reasons: list[str], red: Redactor) -> str:
@@ -289,6 +308,15 @@ def ack_comment(action: str, inventory: str | None, sha: str, state: str, job_id
     return f"{_ACK_STATE.get(state, '')} {what} {state}{job}" + (f"\n\n{note}" if note else "")
 
 
+_ACK_RE = re.compile("(" + "|".join(_ACK_STATE.values()) + r") \*\*ferry [a-z]+\*\*")
+
+
+def ack_state(body: str) -> str | None:
+    """The state an ack comment shows (a key of _ACK_STATE), or None if the comment isn't an ack (any more)."""
+    m = _ACK_RE.match(body or "")
+    return next(s for s, icon in _ACK_STATE.items() if icon == m.group(1)) if m else None
+
+
 HELP = """### ferry commands
 
 - `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN] [--tags LIST] [--skip-tags LIST]`: check-mode run of this change (needs
@@ -299,6 +327,8 @@ HELP = """### ferry commands
   exactly that plan's limit, tags and skip-tags (to change selection, plan again).
 - `/ferry unlock [inventory]`: release the inventory lock this change holds, so another change can
   plan. The plan on this change can't be applied after that: plan it again first.
+- `/ferry release INVENTORY CODE REASON`: after checking remote tasks have ended, release a cut-off
+  apply's inventory block (human account with inventory apply access; recorded job limit must pass).
 - `/ferry help`: this list.
 
 Only comments that start with `/ferry` are read; the command is the first line."""
@@ -310,9 +340,10 @@ def help_comment(bad: str | None = None) -> str:
     return f"ferry didn't understand that command: {inline(bad[:80])}\n\n{HELP}"
 
 
-def unlock_comment(inventory: str, user: str, at: float, key: bytes | None = None) -> str:
+def unlock_comment(inventory: str, user: str, at: float, key: bytes | None = None, stamp: dict | None = None) -> str:
     # inventory and user are command-parsed names ([A-Za-z0-9_.-]) and a code-host login.
     body = (f"### ferry unlock: `{inventory}`\n\n@{inline(user)} released the lock on "
             f"`{inventory}`; another change can plan it now. The plan on this change no "
             f"longer applies: run `/ferry plan` again before `/ferry apply`.")
-    return body + "\n\n" + marker("unlock", {"v": 1, "inventory": inventory, "user": user, "at": at}, key)
+    return body + "\n\n" + marker("unlock", {"v": 1, "inventory": inventory, "user": user, "at": at,
+                                               **(stamp or {})}, key)

@@ -28,6 +28,10 @@ CREDS_DIR_ENV = "FERRY_CREDS_DIR"
 SERVICE_SECRET_ENV = ("FERRY_WEBHOOK_SECRET", "FERRY_GITLAB_TOKEN", "FERRY_GITHUB_TOKEN", "FERRY_GITHUB_APP_KEY")
 
 
+class RunNotStarted(RuntimeError):
+    """The runner can prove that no ansible-playbook process was started."""
+
+
 @dataclass
 class RunRequest:
     playbook: str
@@ -100,6 +104,48 @@ def feed_line(on_event: "Callable[[dict], None]", line: str) -> None:
         on_event(ev)
 
 
+class CompletionEvidence(EventTail):
+    """Keep task-start evidence even if the callback file is later lost or shortened."""
+
+    def __init__(self, path, on_line=None):
+        self.task_started = False
+        self.forward = on_line
+        super().__init__(path, self._line)
+        # An empty intact file distinguishes a pre-task parse error from a missing file.
+        self.path.write_bytes(b"")
+        self.initial_file = self._fingerprint()
+
+    def _fingerprint(self):
+        stat = self.path.stat()
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    def _line(self, line):
+        def remember(event):
+            if event.get("type") in ("task", "result"):
+                self.task_started = True
+        feed_line(remember, line)
+        if self.forward is not None:
+            self.forward(line)
+
+    def ended(self):
+        """Only callback completion, not evidence that remote hosts are quiet."""
+        try:
+            data = self.path.read_bytes()
+            unchanged = self._fingerprint() == self.initial_file
+            if data and not data.endswith(b"\n"):
+                return False
+            events = [json.loads(line) for line in data.splitlines() if line.strip()]
+        except (OSError, ValueError):
+            return False
+        if any(not isinstance(event, dict) for event in events):
+            return False
+        # An untouched empty file proves no callback wrote a task, even before the first tail poll.
+        # Once any evidence changed, only the final stats establish a complete callback stream.
+        if not events:
+            return unchanged and not self.task_started
+        return events[-1].get("type") == "stats"
+
+
 class Runner(Protocol):
     def run(self, req: RunRequest) -> RunResult: ...
 
@@ -164,6 +210,7 @@ class AnsibleRunner:
         """The job's own variables: credentials and request extras, without the runner-only ones."""
         env = {**self.env, **req.extra_env}
         env.pop(CREDS_DIR_ENV, None)
+        env.pop("FERRY_CERTIFICATE_EXPIRES_AT", None)  # controller diagnostics, not a playbook input
         return env
 
     # The whole output is kept for the audit record (#152); past this many characters the rest is
@@ -186,20 +233,29 @@ class AnsibleRunner:
                 tail.pop(0)
 
     def run(self, req: RunRequest) -> RunResult:
-        with tempfile.TemporaryDirectory(prefix="ferry-") as tmp:
-            events = Path(tmp) / "events.jsonl"
-            env = {k: v for k, v in os.environ.items() if k not in SERVICE_SECRET_ENV} if self.inherit_env else {}
-            env.update(ferry_ansible_env(env, str(events)))
-            env.update(self.job_env(req))
-            proc = subprocess.Popen(
-                self.command(req),
-                cwd=self.repo_dir,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                start_new_session=True,  # its own process group, so a timeout kills ssh children too
-            )
+        try:
+            temporary = tempfile.TemporaryDirectory(prefix="ferry-")
+        except OSError as error:
+            raise RunNotStarted(str(error)) from error
+        with temporary as tmp:
+            try:
+                events = Path(tmp) / "events.jsonl"
+                env = {k: v for k, v in os.environ.items() if k not in SERVICE_SECRET_ENV} if self.inherit_env else {}
+                env.update(ferry_ansible_env(env, str(events)))
+                env.update(self.job_env(req))
+                on_event = self.on_event
+                evidence = CompletionEvidence(events, lambda line: feed_line(on_event, line) if on_event else None)
+            except OSError as error:
+                # Every operation above precedes Popen; no task can have been dispatched.
+                raise RunNotStarted(str(error)) from error
+            try:
+                proc = subprocess.Popen(
+                    self.command(req), cwd=self.repo_dir, env=env, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True,
+                    start_new_session=True,  # its own group, so a timeout kills ssh children too
+                )
+            except OSError as e:
+                raise RunNotStarted(str(e)) from e
             timed_out = threading.Event()
 
             def kill():
@@ -216,8 +272,7 @@ class AnsibleRunner:
             tail: list[str] = []
             full: list[str] = []
             assert proc.stdout is not None
-            on_event = self.on_event
-            follow = EventTail(events, lambda line: feed_line(on_event, line)).start() if on_event else None
+            follow = evidence.start()
             try:
                 self._collect(proc.stdout, tail, full)
                 rc = proc.wait()
@@ -231,4 +286,7 @@ class AnsibleRunner:
                 full.append(tail[-1])
                 rc = rc if rc else -signal.SIGKILL
             with tracing.span("ferry.results.parse"):
-                return parse_file(events, self.busy_marker, rc=rc, log_tail="".join(tail), log="".join(full))
+                result = parse_file(events, self.busy_marker, rc=rc, log_tail="".join(tail), log="".join(full))
+                result.timed_out = timed_out.is_set()
+                result.ended = rc >= 0 and not result.timed_out and evidence.ended()
+                return result

@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import subprocess
@@ -16,7 +17,7 @@ import urllib.request
 from .ssh import host_key_env, MAX_KNOWN_HOSTS
 from .run_tags import validate_tags
 from . import limits
-from .runner import ferry_ansible_env, AnsibleRunner
+from .runner import ferry_ansible_env, AnsibleRunner, CompletionEvidence
 from .results import parse_file
 from .sanitize import Redactor
 from . import config
@@ -33,13 +34,19 @@ def refusal_reason(err):
     try:
         if 'application/json' not in (err.headers.get('Content-Type') or ''):
             return None
-        text = json.loads(err.read(4096)).get('error')
+        text = json.loads(err.read(65536)).get('error')
     except Exception:
         return None
     if not isinstance(text, str):
         return None
-    text = ' '.join(''.join(c if c.isprintable() else ' ' for c in text).split())[:300]
-    return text or None
+    text = ' '.join(''.join(c if c.isprintable() else ' ' for c in text).split())
+    commands = re.findall(r'`(ferry run --release [A-Za-z0-9_.-]{1,100} --code [0-9a-f]{8} --reason TEXT)`', text)
+    short = text[:300]
+    # Keep bounded context without cutting the command that makes recovery possible.
+    for command in dict.fromkeys(commands[:8]):
+        if command not in short:
+            short += ' Recovery: ' + command
+    return short or None
 
 
 def git(repo, *args):
@@ -75,15 +82,24 @@ def run(args):
         raise OperatorError('invalid service URL')
     if parsed.scheme != 'https' and parsed.hostname not in ('localhost', '127.0.0.1', '::1') and not args.insecure_http:
         raise OperatorError('HTTPS required (local lab: --insecure-http)')
+    releasing = getattr(args, 'release', None)
+    if releasing:
+        if (getattr(args, 'playbook', None) or getattr(args, 'apply', False)
+                or getattr(args, 'inventory', None) or getattr(args, 'limit', None)
+                or tags is not None or skip_tags is not None):
+            raise OperatorError('--release cannot be combined with a playbook or run selection')
+        if not isinstance(args.reason, str) or not args.reason.strip():
+            raise OperatorError('--release requires --reason')
+    elif getattr(args, 'unverified', False) or getattr(args, 'code', None):
+        raise OperatorError('--unverified and --code require --release')
     try:
-        contract = check_requirements('run', args)
-        key_type = ssh_key_type(contract)
+        if releasing:
+            contract = check_requirements('release', args)
+        else:
+            contract = check_requirements('run', args)
+            key_type = ssh_key_type(contract)
     except ContractError as error:
         raise OperatorError(str(error)) from None
-    sha = verified_sha(repo)
-    playbook = (repo / args.playbook).resolve()
-    if not playbook.is_relative_to(repo) or not playbook.is_file():
-        raise OperatorError('playbook must be inside the clean repository')
     command = shlex.split(args.token_command)
     if not command:
         raise OperatorError('empty token command')
@@ -114,21 +130,38 @@ def run(args):
         except Exception:
             raise OperatorError('service request failed') from None
 
+    if releasing:
+        request('/api/runs/release', dict(inventory=releasing, code=getattr(args, 'code', None), reason=args.reason,
+                                        unverified=getattr(args, 'unverified', False)))
+        print('ferry run: inventory block released', flush=True)
+        return 0
+    if not getattr(args, 'playbook', None):
+        raise OperatorError('a playbook is required unless --release is used')
+    sha = verified_sha(repo)
+    playbook = (repo / args.playbook).resolve()
+    if not playbook.is_relative_to(repo) or not playbook.is_file():
+        raise OperatorError('playbook must be inside the clean repository')
+
     stop = threading.Event()
     lease_failed = threading.Event()
     proc = None
     run_id = None
     renewer = None
     ok = False
+    ended = False
+    launched = False  # from right before Popen on: an interrupt inside Popen can leave a process nobody holds
+    killed = threading.Event()
     counts, changed = {}, []
     old_handlers = {}
     reader = None
+    evidence = None
 
     def interrupted(signum, frame):
         raise KeyboardInterrupt()
 
     def terminate():
         if proc is not None and proc.poll() is None:
+            killed.set()
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
                 proc.wait(timeout=3)
@@ -246,6 +279,7 @@ def run(args):
                     (tmp / '.ssh').mkdir(mode=0o700)
                     (tmp / '.ssh' / 'known_hosts').write_bytes(known.read_bytes())
                 events = tmp / 'events.jsonl'
+                evidence = CompletionEvidence(events)
                 env.update(ferry_ansible_env(env, str(events)))
                 inventory = result['inventory_path']
                 if not (repo / inventory).resolve().is_relative_to(repo):
@@ -268,12 +302,20 @@ def run(args):
                 # not a raw/truncated prefix which could contain an incomplete secret.
                 output = bytearray()
                 truncated = threading.Event()
-                proc = subprocess.Popen(cmd, cwd=repo, env=env, start_new_session=True,
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                output_ended = threading.Event()
+                launched = True
+                try:
+                    proc = subprocess.Popen(cmd, cwd=repo, env=env, start_new_session=True,
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                except OSError:
+                    launched = False  # no such program, not executable: nothing ran
+                    raise
+                evidence.start()
                 def drain():
                     while True:
                         chunk = proc.stdout.read(8192)
                         if not chunk:
+                            output_ended.set()
                             break
                         if not truncated.is_set():
                             if len(output) + len(chunk) > 1024 * 1024:
@@ -299,6 +341,15 @@ def run(args):
                         pass
                 rc = proc.wait()
                 reader.join(timeout=3)
+                # Before anything is printed: a closed pipe (`| head`) ends this function, not Ansible's result.
+                evidence.stop()
+                ended = (rc >= 0 and not killed.is_set() and output_ended.is_set()
+                         and not reader.is_alive() and not lease_failed.is_set() and evidence.ended())
+                ok = rc == 0 and not lease_failed.is_set()
+                if events.exists():
+                    summary = parse_file(events, 'FERRY_HOST_BUSY', rc)
+                    counts = summary.counts()
+                    changed = [name for name, h in summary.hosts.items() if h.state == 'changed']
                 if reader.is_alive():
                     print('ferry run: output truncated (descendant kept pipe open)', flush=True)
                 elif truncated.is_set():
@@ -306,14 +357,11 @@ def run(args):
                 else:
                     sys.stdout.write(red.text(output.decode('utf-8', errors='replace')))
                     sys.stdout.flush()
-                ok = rc == 0 and not lease_failed.is_set()
-                if events.exists():
-                    summary = parse_file(events, 'FERRY_HOST_BUSY', rc)
-                    counts = summary.counts()
-                    changed = [name for name, h in summary.hosts.items() if h.state == 'changed']
                 return rc if rc > 0 else (0 if ok else 1)
             finally:
                 terminate()
+                if evidence is not None and evidence._thread.ident is not None:
+                    evidence.stop()
                 if reader is not None:
                     reader.join(timeout=3)
                     if not reader.is_alive() and proc.stdout:
@@ -323,7 +371,10 @@ def run(args):
                     renewer.join(timeout=25)
                 if run_id:
                     try:
-                        request(f'/api/runs/{run_id}/finish', dict(ok=ok, counts=counts, changed_hosts=changed))
+                        finish = dict(ok=ok, counts=counts, changed_hosts=changed)
+                        if 'run.ended' in contract.info['features']:
+                            finish['ended'] = ended or not launched
+                        request(f'/api/runs/{run_id}/finish', finish)
                     except Exception:
                         print('ferry run: finish unavailable; service lease will expire', flush=True)
     except KeyboardInterrupt:

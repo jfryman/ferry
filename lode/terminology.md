@@ -10,6 +10,7 @@
 - **Driver**: what calls the engine: the CLI under GitLab CI, or `ferry serve` (webhook service).
 - **Backend**: a `VCSBackend` implementation (GitLab, GitHub).
 - **Audit record / audit page** (#152): one plan's or apply's immutable record (header, roll-up, every task result with its full diff, raw events + stdout), stored insert-only in `FERRY_AUDIT_DB` and served at `<FERRY_AUDIT_URL>/runs/<run id>`. Run id = a ULID. Integrity: sha256 over the canonical JSON (`record.json`), a seal (HMAC under a key from the webhook secret), and `audit: {id, sha256}` in the comment's signed marker.
+- **Job page** (#198): `/runs/job/<id>`, one plan's or apply's link from its first comment on: waiting, preparing, the reason it ended without a run, its run while it goes on, and how the job ended (which the run doesn't know). Not a record.
 - **Executor**: `ferry executor`, which runs the playbooks for `ferry serve` as another user or container.
 - **Plan rule**: plans run automatically only for authors and pushers with write access. Anyone else needs `/ferry plan`.
 - **Plan limit**: `/ferry plan --limit PATTERN` (#102). Ansible resolves the pattern; the marker keeps `user_limit` (the pattern) and `run_limit` (the exact `--limit` used). Apply uses `run_limit`, never a limit of its own. Hosts it leaves out are **excluded**, not unreachable.
@@ -20,3 +21,6 @@
 - **Expected**: the roles/hosts/groups the change's files touch (`Scope.roles/hosts/groups`), or the PR description's `ferry-expect:` line, which replaces each key it names and can narrow `classes`.
 - **Unexpected**: failed/unreachable/blocked; outside the expected classes; not from this change (drift, side effects); divergent (differs from the class majority); gap (missing on class peers). Ranked in that order.
 - **Cohort**: hosts of one class with identical plans (same changes, same variants, same state).
+
+Block code – public random eight-hex identifier for one current inventory block; required for human release, never authorization.
+Completion evidence – Ansible ending and final callback stats (or an untouched pre-task file), independent of playbook success or host quietness.
