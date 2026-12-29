@@ -263,6 +263,10 @@ time() - ansible_drift_last_run_timestamp_seconds > 172800
 
 ## A deferred host is overdue
 
+This catch-up runbook applies to legacy single-playbook deployments. Named-project applies report
+and skip deferred hosts but do not add them to automatic catch-up tracking; arrange a fresh plan
+and apply of that named project when its hosts are available. Drift checks only the first project.
+
 `ferry_deferred_hosts_overdue > 0`: a host an apply skipped (a guard deferred it) has not been caught
 up within `FERRY_CATCHUP_OVERDUE_HOURS`. Open the skipping apply's audit page (linked from the apply
 comment); its "Catch-up of deferred hosts" section says what happened at each re-check:

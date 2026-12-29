@@ -109,6 +109,22 @@ Notes:
 
 - The plan comment tells the reader to run the manual `ferry:apply` job, so keep that job name.
 - With several inventories, pass `--inventory NAME` to each command.
+- For named projects, `ferry plan -p NAME` / `--playbook NAME` explicitly selects a project even in
+  `push` and `merge_request_event` pipelines. Those automatic plans ignore the `FERRY_PLAYBOOK`
+  environment default, not an explicit command-line selection. Task-tag selectors are still
+  ignored in those pipelines.
+- Named-project planning continues after a project fails and exits nonzero if any project fails.
+  Apply stops on failure and reports later selected projects as not run. An inventory's apply
+  result stays incomplete while an affected sibling is missing or unapplied. An apply reporting
+  skipped or deferred hosts keeps that project/inventory incomplete across pushes and replans.
+  Clear it before merging with a full successful nondeferred apply, or a full nondeferred plan
+  qualifying as nothing to apply under the existing rules. Full means no user `--limit`, `--tags`
+  or `--skip-tags` on the plan or apply; change-derived scope still counts as full. If the plan
+  deferred hosts, make a new full plan once they are free, then apply it if needed. If they deferred
+  during apply, apply it again once they are free, or plan it again. Named projects have no catch-up.
+- No-host plan batches release only an unused inventory lock held by that change: an apply or
+  signed apply-start record, or a current nonempty sibling plan, keeps the lock held. Failed or
+  interrupted applies do not make it releasable.
 - `ferry unlock` releases the locks held by the merge requests that contained the merged commit.
   Until that pipeline runs, a merged merge request still holds its tag. The engine treats a merged
   holder as stale and takes the lock over, but
@@ -124,12 +140,14 @@ Notes:
 GitLab CI cannot start a job from a comment. The module `ferry.webhook` holds the pieces for a
 small listener that turns a `/ferry plan` or `/ferry apply` note into a pipeline trigger with
 `FERRY_ACTION`, `FERRY_MR_IID` and `FERRY_USER` (and `FERRY_INVENTORY` when one is named, and
-`FERRY_LIMIT` for `/ferry plan --limit`, and `FERRY_TAGS` / `FERRY_SKIP_TAGS` for task selection;
-an apply with any of these options is not triggered). The
+`FERRY_LIMIT` for `/ferry plan --limit`, `FERRY_TAGS` / `FERRY_SKIP_TAGS` for task selection, and
+`FERRY_PLAYBOOK` for `-p`/`--playbook NAME` on plan or apply;
+an apply with host/task selectors is not triggered). The
 triggered pipeline runs `ferry <action>`, and the engine checks every gate as usual. ferry trusts
 `FERRY_USER` only in pipelines whose source is `trigger`. Task selectors are ignored in
 `push` and `merge_request_event` pipelines so automatic plans always cover the whole playbook;
-use comment-triggered or manual plans to narrow tasks.
+use comment-triggered or manual plans to narrow tasks. In those automatic plan pipelines,
+`FERRY_PLAYBOOK` is also ignored, but an explicit command-line `-p`/`--playbook NAME` is honored.
 
 There is no CLI entry point for this listener. If you want comment commands, `ferry serve` is the
 supported way.

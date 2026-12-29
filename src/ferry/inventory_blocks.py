@@ -54,10 +54,12 @@ class InventoryBlocks:
         log.warning("inventory blocked: inventory=%s run=%s job=%s reason=%s hosts=%s",
                     row["inventory"], row["run_id"], row.get("job"), reason, row.get("hosts"))
 
-    def planned(self, inventory, sha, change, hosts):
+    def planned(self, inventory, sha, change, hosts, playbook=None):
         # Host evidence belongs in private state, not an unbounded signed comment marker.
-        self.svc.state.safety_put("plan_hosts", f"{inventory}:{change}",
-                                  dict(inventory=inventory, sha=sha, pr=change, hosts=hosts))
+        # A named project has its own row: another project's plan reaches other hosts.
+        self.svc.state.safety_put("plan_hosts", f"{inventory}:{change}" + (f":{playbook}" if playbook else ""),
+                                  dict(inventory=inventory, sha=sha, pr=change, hosts=hosts,
+                                       **({"playbook": playbook} if playbook else {})))
 
     def select_release(self, inventory, code):
         """Select exactly one current block; possession of a code is not authorization."""
@@ -291,6 +293,8 @@ class InventoryBlocks:
                         break
 
     def _merge_deferred(self, row, marker):
+        if marker.get("playbook"):
+            return  # catch-up runs one playbook per inventory; named projects have none (#191)
         inventory = row["inventory"]
         at = marker.get("at") or row.get("started") or self.svc.clock()
         deferred = marker.get("deferred") or {}
@@ -357,7 +361,7 @@ class InventoryBlocks:
                 + (f" Note: {certificate}." if certificate else ""))
 
     @contextmanager
-    def execution(self, inventory, sha, change, hosts, *, job=None, audit_id=None, certificate_expires_at=None):
+    def execution(self, inventory, sha, change, hosts, *, job=None, audit_id=None, certificate_expires_at=None, playbook=None):
         with self.mutex:
             why = self.refusal(inventory)
             if why:
@@ -366,13 +370,15 @@ class InventoryBlocks:
             limit = self.svc.settings.job_timeout_minutes * 60
             if not hosts:
                 for plan in self.svc.state.safety_rows("plan_hosts"):
-                    if plan["inventory"] == inventory and plan["sha"] == sha and plan["pr"] == change:
+                    if (plan["inventory"] == inventory and plan["sha"] == sha and plan["pr"] == change
+                            and plan.get("playbook") == playbook):
                         hosts = plan["hosts"]
                         break
             row = dict(run_id=uuid.uuid4().hex, inventory=inventory, sha=sha, pr=change,
                        job=job.id if job else None, hosts=hosts, started=now,
                        deadline=now + limit if limit > 0 else None, audit_id=audit_id,
-                       certificate_expires_at=certificate_expires_at)
+                       certificate_expires_at=certificate_expires_at,
+                       **({"playbook": playbook} if playbook else {}))
             # This save must succeed before the runner can dispatch even one task.
             self.svc.state.safety_put("running", row["run_id"], row)
             self.active.add(row["run_id"])

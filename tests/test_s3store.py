@@ -31,6 +31,10 @@ def server():
             self.close_connection = True
 
         def do_PUT(self):
+            with state["write_lock"]:
+                self.put_object()
+
+        def put_object(self):
             state["auth"].append(dict(self.headers))
             body = self.rfile.read(int(self.headers["Content-Length"]))
             state["put_requests"].append((body, self.headers.get("x-amz-meta-ferry-save-id"),
@@ -115,7 +119,10 @@ def server():
     state = dict(auth=[], objects={}, modes=[], ids=[], quoted=False, ignore_match=False,
                  ignore_create=False, conflict=412, get_fail=False, truncated=False, queries=[],
                  get_modes=[], get_calls=0, put_requests=[], late_ready=False)
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    state["write_lock"] = threading.Lock()
+    class TestServer(ThreadingHTTPServer):
+        request_queue_size = 64
+    httpd = TestServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     client = S3Store(f"http://127.0.0.1:{httpd.server_port}", "test", lambda: ("access", "secret", None),
@@ -162,6 +169,10 @@ def test_probe_rejects_unsafe_server(fault):
         with pytest.raises(StoreError, match="probe failed"):
             client.probe()
         assert client._quoted is None
+        # The race proof must not mask an incomplete sequential proof during
+        # a later form switch, which does not repeat the full probe.
+        with pytest.raises(StoreError):
+            client._prove_match(False)
 
 
 @pytest.mark.parametrize("mode", ["after", "own412", "5xx", "truncated"])
@@ -444,9 +455,12 @@ def test_expired_credentials_while_reconciling_preserve_uncertainty():
             client.create("k", b"one")
         state["get_modes"] = [403]
         before_get = state["get_calls"]
-        with pytest.raises(Undecided) as second:
+        with pytest.raises(AccessDenied) as second:
             client.retry(first.value.save)
+        # A typed read denial must retain the unresolved write's identity and
+        # must not silently repeat its PUT without a successful reconciliation.
         assert second.value.save is first.value.save
+        assert second.value.status == 403
         assert len(state["put_requests"]) == 1
         assert state["get_calls"] == before_get + 1
 
@@ -459,7 +473,7 @@ def test_conflict_requires_readback_proof(status, operation, observed, quoted):
     from ferry.s3store import Save
     with server() as (client, state, _):
         condition = ("if-none-match", "*") if operation == "create" else (
-            "if-match", '"initial"' if quoted else "initial")
+            "if-match", "initial")
         save = Save("k", b"next", condition, "this-save")
         if observed != "absent":
             state["objects"]["/test/k"] = (b"old", "initial" if observed == "unchanged" else "new",
@@ -467,13 +481,13 @@ def test_conflict_requires_readback_proof(status, operation, observed, quoted):
         state["modes"] = [status]
         if observed == "absent" or (observed == "unchanged" and operation == "replace"):
             with pytest.raises(Undecided) as error:
-                client._send(save)
+                client._send(save, quoted=quoted, switch=False)
             assert error.value.save is save
         elif observed == "own":
-            answer = client._send(save)
+            answer = client._send(save, quoted=quoted, switch=False)
             assert isinstance(answer, Written) and answer.etag == '"new"'
         else:
-            assert client._send(save) == LOST
+            assert client._send(save, quoted=quoted, switch=False) == LOST
         assert state["get_calls"] == 1
 
 
@@ -492,11 +506,11 @@ def test_probe_rejects_neither_form():
         with pytest.raises(StoreError, match="probe failed"):
             client.probe()
         assert client._quoted is None
-        assert [request[2] for request in state["put_requests"]][-2:] == [
+        assert [request[2] for request in state["put_requests"] if request[2] is not None] == [
             '"' + hashlib.md5(b"probe-1").hexdigest() + '"', hashlib.md5(b"probe-1").hexdigest()]
 
 
-@pytest.mark.parametrize("failure", [409, 400, 403, "before"])
+@pytest.mark.parametrize("failure", [400, 403, "before"])
 def test_probe_real_failure_does_not_fall_back(failure):
     with server() as (client, state, _):
         state["modes"] = ["normal", "normal", failure]
@@ -831,3 +845,89 @@ def test_probe_normalizes_bare_response_etags(monkeypatch):
         monkeypatch.setattr(client, "_request", bare_etag)
         client.probe()
         assert client._quoted is True
+
+
+def test_versions_exact_key_oldest_and_delete_marker(monkeypatch):
+    client = S3Store("http://example.com", "bucket", lambda: ("a", "b", None))
+    calls = []
+
+    def read(key, query=None):
+        calls.append((key, query))
+        if key:
+            version = query["versionId"]
+            return 200, {"ETag": version, "x-amz-meta-ferry-save-id": "save-" + version}, version.encode()
+        if "key-marker" not in query:
+            return 200, {}, b'''<ListVersionsResult><IsTruncated>true</IsTruncated>
+                <Version><Key>runs/a-extra</Key><VersionId>skip</VersionId></Version>
+                <DeleteMarker><Key>runs/a</Key><VersionId>delete</VersionId></DeleteMarker>
+                <Version><Key>runs/a</Key><VersionId>new</VersionId></Version>
+                <NextKeyMarker>runs/a</NextKeyMarker><NextVersionIdMarker>new</NextVersionIdMarker>
+                </ListVersionsResult>'''
+        return 200, {}, b'''<ListVersionsResult><IsTruncated>false</IsTruncated>
+            <Version><Key>runs/a</Key><VersionId>old</VersionId></Version></ListVersionsResult>'''
+
+    monkeypatch.setattr(client, "_read", read)
+    versions = client.versions("runs/a")
+    assert [version.version_id for version in versions] == ["old", "new", "delete"]
+    assert versions[0].body == b"old"
+    assert versions[0].save_id == "save-old"
+    assert versions[-1].delete_marker
+    assert all(query.get("versionId") != "skip" for _, query in calls)
+    assert calls[-2][1]["version-id-marker"] == "new"
+    assert "old" not in repr(versions[0])
+
+
+@pytest.mark.parametrize("status,body,expected", [
+    (404, b"", "unknown"),
+    (404, b"<Error><Code>ObjectLockConfigurationNotFoundError</Code></Error>", "none"),
+    (404, b"<Error><Code>NoSuchBucket</Code></Error>", "unknown"),
+    (200, b'<?xml version="1.0" encoding="private-encoding"?><ObjectLockConfiguration/>', "unknown"),
+    (403, b"private error", "unknown"),
+    (200, b"bad XML", "unknown"),
+    (200, b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>", "unlocked-retention"),
+    (200, b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>1</Days></DefaultRetention></Rule></ObjectLockConfiguration>", "retained"),
+    (200, b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Years>2</Years></DefaultRetention></Rule></ObjectLockConfiguration>", "retained"),
+    (200, b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>no</Days></DefaultRetention></Rule></ObjectLockConfiguration>", "unknown"),
+])
+def test_object_lock_classification(monkeypatch, status, body, expected):
+    client = S3Store("http://example.com", "bucket", lambda: ("a", "b", None))
+    monkeypatch.setattr(client, "_read", lambda *args, **kwargs: (status, {}, body))
+    assert client.object_lock() == expected
+
+
+def test_versions_encoding_is_sanitized(monkeypatch):
+    client = S3Store("http://example.com", "bucket", lambda: ("a", "b", None))
+    monkeypatch.setattr(client, "_read", lambda *args, **kwargs: (
+        200, {}, b'<?xml version="1.0" encoding="private-encoding"?><ListVersionsResult/>'))
+    with pytest.raises(StoreError) as error:
+        client.versions("run")
+    assert "private" not in str(error.value)
+
+
+@pytest.mark.parametrize("fault", [None, "before", "after"])
+def test_add_needs_no_probe_and_retains_conditional_save(fault):
+    with server() as (client, state, _):
+        client._quoted = None
+        if fault:
+            state["modes"] = [fault]
+        if fault == "before":
+            with pytest.raises(Undecided) as error:
+                client.add("runs/a", b"original")
+            saved = error.value.save
+            assert isinstance(client.retry(saved), Written)
+            assert state["put_requests"][0] == state["put_requests"][1]
+        else:
+            assert isinstance(client.add("runs/a", b"original"), Written)
+        assert client._quoted is None
+        assert state["put_requests"][0][2:] == (None, "*")
+        assert client.add("runs/a", b"other") == LOST
+        assert client.get("runs/a").body == b"original"
+
+
+def test_add_warns_caller_about_versioned_condition():
+    with server() as (client, state, _):
+        client._quoted = None
+        state["ignore_create"] = True  # Ceph with versions accepts both PUTs.
+        assert isinstance(client.add("runs/a", b"original"), Written)
+        assert isinstance(client.add("runs/a", b"shadow"), Written)
+        assert "oldest version" in client.add.__doc__

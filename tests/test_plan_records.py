@@ -213,3 +213,32 @@ def test_a_key_nobody_classified_is_a_need_that_nobody_knows():
     needs = render.plan_needs({"v": 1, "sha": SHA, "shard": "a"})
     assert needs == ["shard"]
     assert "`shard`" in render.plan_problem({"v": 1, "needs": needs, "shard": "a"})
+
+
+def test_every_written_plan_key_is_classified(repo):
+    from test_cut_off import CutRunner
+    from ferry.service import Job, Service
+
+    written = set()
+    for runs, kw in (([run()], {}), ([run()], {"tags": "dns"}),
+                     ([run()], {"skip_tags": "slow"}),
+                     ([resolve_run(["dns-1"], ["dns-1", "ntp-1"]), run()], {"limit": "dns-1"}),
+                     ([busy()], {}), ([], {})):
+        eng, vcs, _ = world(repo, *runs, files=[DNS, NTP])
+        if not runs:
+            eng.runner = CutRunner()
+        eng.plan(1, SHA, "pip", **kw)
+        written.update(record(vcs))
+
+    path = repo / "ferry.yaml"
+    path.write_text("playbooks: [{name: site, path: site.yml}]\n" + path.read_text())
+    eng, vcs, _ = world(repo, run(), files=[DNS, NTP])
+    pair = ("homelab", "site")
+    eng.stamp = Service._project_stamp(Job("plan", id=1), *pair, [pair], {},
+                                       {"projects": [{"inventory": pair[0], "playbook": pair[1]}],
+                                        "completed_projects": []})
+    assert eng.plan(1, SHA, "pip", playbook="site").ok
+    named = record(vcs)
+    assert named["playbook"] == "site" and named["end"] == "ok"
+    written.update(named)
+    assert not written.difference(render.PLAN_FACTS, *render.PLAN_FEATURES.values())

@@ -19,6 +19,7 @@ no host is out of scope. `everything` and `limit` stay static: apply re-checks t
 from __future__ import annotations
 
 import fnmatch
+import posixpath
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -140,16 +141,24 @@ class RepoGraph:
         self.roles_dir = roles_dir
         self.plays: list[Play] = []
         self.playbook_files: set[str] = set()
+        self.imports_resolved = True
         self._walk(PurePosixPath(playbook))
         self.role_deps = self._role_deps()
 
     def _walk(self, rel: PurePosixPath):
-        key = str(rel)
+        key = posixpath.normpath(str(rel))
+        path = self.repo / key
+        if ("{{" in key or "{%" in key or not path.is_file()
+                or not path.resolve().is_relative_to(self.repo.resolve())
+                or path.resolve() != self.repo.resolve() / key):
+            self.imports_resolved = False
         if key in self.playbook_files:
             return
         self.playbook_files.add(key)
-        data = _load_yaml(self.repo / rel)
-        if not isinstance(data, list):
+        rel = PurePosixPath(key)
+        data = _load_yaml(path)
+        if not isinstance(data, list) or not data:
+            self.imports_resolved = False
             return
         for play in data:
             if not isinstance(play, dict):
@@ -208,11 +217,23 @@ def compute(
     ignore: list[str],
     roles_dir: str = "roles",
     inert: dict[str, str] | None = None,
+    playbooks: list[str] | None = None,
 ) -> Scope:
     """`inert`: changed files known to change no host, with the reason (e.g. a ferry.yaml whose
     only change is display settings, #150); treated like ignored files."""
     repo = Path(repo)
     graph = RepoGraph(repo, playbook, roles_dir)
+    foreign = {}  # files of the other listed playbooks, only with fully resolved imports
+    for other in playbooks or []:
+        if not graph.imports_resolved:
+            break
+        if other != playbook:
+            other_graph = RepoGraph(repo, other, roles_dir)
+            if not other_graph.imports_resolved:
+                foreign.clear()
+                break
+            for name in other_graph.playbook_files:
+                foreign.setdefault(name, other)
     scope = Scope()
     inv = inventory_path.rstrip("/")
     inv_dir = inv if (repo / inv).is_dir() else str(PurePosixPath(inv).parent)
@@ -281,6 +302,9 @@ def compute(
                 else:
                     scope.patterns.update(p.hosts)
                     scope.reasons.append((f, f"playbook -> {', '.join(p.hosts)}"))
+            continue
+        if f in foreign:
+            scope.reasons.append((f, f"belongs to playbook {foreign[f]}"))
             continue
         everything("not a known host/group/role file", f)
 
