@@ -248,7 +248,7 @@ def test_r4_results_precede_state_and_survive_fencing():
         first.write_run("late", b"clean")
     store.away = False
     first.flush_results()
-    first.write_followup("late", 1, b"observed")
+    first.write_followup("late", "unique-followup", b"observed")
     assert second.read_run("late").body == b"clean"
     first.write_run("late", b"clean")
     with pytest.raises(InvalidState):
@@ -535,3 +535,21 @@ def test_state_probe_names_versioning():
     with pytest.raises(Away, match="versioning") as error:
         S3State(store, clock=Clock()).probe()
     assert "private" not in str(error.value)
+
+
+def test_followups_use_independent_ids_and_read_oldest_versions():
+    store = FakeS3()
+    store.versioned = True
+    first = S3State(store)
+    first.write_followup("run", "002", b"second")
+    first.write_followup("run", "001", b"first")
+    store.list = lambda prefix: [key for key in store.history if key.startswith(prefix)]
+    second = S3State(store)
+    assert second.read_followups("run") == [("001", b"first", 1, False), ("002", b"second", 1, False)]
+    with pytest.raises(InvalidState):
+        first.write_followup("run", 1, b"bad")
+    def unavailable(prefix):
+        raise StoreError("bucket missing")
+    store.list = unavailable
+    with pytest.raises(Away):
+        second.read_followups("run")

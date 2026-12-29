@@ -231,6 +231,9 @@ class Stored:
     mac: str
     hash_ok: bool        # sha256(data) == sha256
     mac_ok: bool | None  # seal matches under the service key (None: no key to check with)
+    versions: int = 1
+    delete_marker: bool = False
+    storage_status: str = "stored"
 
     @property
     def intact(self) -> bool:
@@ -807,6 +810,12 @@ def render_run(stored: Stored, base: str = "", followups: list[dict] | None = No
     else:
         integrity = ('<span class=ok>verified</span>: the stored record hashes to this value'
                      + ("" if stored.mac_ok is None else " and its seal matches"))
+    if stored.versions > 1 or stored.delete_marker:
+        integrity += '<br><span class=bad>Oldest available version shown; additional versions or a delete marker exist.</span>'
+    if stored.storage_status != "stored":
+        integrity += '<br><span class=bad>Audit record is not stored yet.</span>' if stored.storage_status == "pending" else '<br><span class=bad>Pending audit record was dropped after the spool limit.</span>'
+    if live and not rec.get("log") and (live.get("meta") or {}).get("output_notice"):
+        integrity += '<br><span class=bad>' + _e(live["meta"]["output_notice"]) + '</span>'
     res = rec.get("result") or {}
     change = rec.get("change")
     change_cell = _e(f"#{change}" if change is not None else "")
