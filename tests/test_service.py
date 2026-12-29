@@ -212,10 +212,11 @@ def test_comment_parsing(world):
     assert world.svc.jobs.get().inventory == "homelab"
 
 
-def test_apply_from_a_non_writer_is_refused_before_any_job(world):
+@pytest.mark.parametrize("prefix", ["/ferry", "ferry"])
+def test_apply_from_a_non_writer_is_refused_before_any_job(world, prefix):
     calls = []
     world.svc.runner_factory = lambda *a: calls.append(a)
-    assert world.deliver("issue_comment", world.comment_event("/ferry apply", user="mallory"))[1] == \
+    assert world.deliver("issue_comment", world.comment_event(f"{prefix} apply", user="mallory"))[1] == \
         "apply refused: no write access"
     assert world.svc.jobs.empty() and not calls  # no checkout, no credentials, no runner
     assert "needs write access" in world.comments[-1]["body"]
@@ -1390,10 +1391,11 @@ def test_unlock_by_a_writer_releases_the_lock_and_the_old_plan_no_longer_applies
     assert plan["ok"] and applied["ok"], (applied.get("inventories"), applied.get("error"))
 
 
-def test_unlock_by_a_non_writer_is_refused_and_the_lock_stays(world):
+@pytest.mark.parametrize("prefix", ["/ferry", "ferry"])
+def test_unlock_by_a_non_writer_is_refused_and_the_lock_stays(world, prefix):
     world.deliver("pull_request", world.pr_event())
     world.drain()
-    assert world.deliver("issue_comment", world.comment_event("/ferry unlock", user="mallory"))[1] == \
+    assert world.deliver("issue_comment", world.comment_event(f"{prefix} unlock", user="mallory"))[1] == \
         "unlock refused: no write access"
     assert world.svc.jobs.empty() and world.locks.get("homelab").holder == 1
     assert "`/ferry unlock` needs write access" in world.comments[-1]["body"]

@@ -826,7 +826,7 @@ class Service:
             return 202, "own comment"
         body = p["comment"].get("body") or ""
         parsed = classify_command(body)
-        if parsed is None:  # only comments starting with /ferry are ferry's business
+        if parsed is None:
             return 202, "not a ferry command"
         kind, m = parsed
         stale = self._stale(p["comment"].get("created_at"), p["comment"].get("updated_at"))
@@ -2197,6 +2197,8 @@ class Service:
         with tracing.span("ferry.checkout", {"ferry.checkout.ref": "default_branch"}):
             main_dir, _ = self.workspace.main(self.settings.default_branch)
         cfg = config_mod.load(main_dir / "ferry.yaml")  # from the default branch, never the PR
+        if job.inventory is not None and all(inv.name != job.inventory for inv in cfg.inventories):
+            raise NotHandled(f"unknown inventory {render.inline(job.inventory)}")
         host_env = host_key_env(known_hosts(cfg, main_dir)[0])
         self._redactor(cfg, {})  # the error report masks ferry.yaml's patterns from here on
         self._learn(cfg)

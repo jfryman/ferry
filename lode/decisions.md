@@ -859,3 +859,15 @@ which takes them before its queue. A stop (`tell_waiting`) leaves the row open f
 - **Twice is harmless:** if ferry dies between the release and closing the row, the next start checks again.
 - **Not covered:** a kill between saving the delivery and the row, a close event that arrives while ferry is
   down or stopping, and locks that were left before this version. A later plan takes those over, as before.
+
+### Comment command prefix (#218)
+
+Both prefixes share one command grammar, including leading blank lines and a no-break
+space or tab after the prefix. Quoted and indented code stays silent. Dispatch and
+permission checks are unchanged; CI retains its plan/apply-only contract.
+
+A malformed slash command always gets help. Without the slash, ordinary prose stays silent:
+a known verb (including one with trailing punctuation) gets help if it doesn't parse; a
+one-edit typo gets help if it stands alone or replacing it with the right verb makes the
+line parse. Punctuation stripping and typo correction never execute a command. An explicit
+inventory is never treated as a request for the default inventory.

@@ -217,9 +217,9 @@ class GitLabService(Service):
                 or "merge_request" not in p:
             return 202, "not a new MR comment"
         user = (p.get("user") or {}).get("username", "")
-        text = (note.get("note") or "").strip()
+        text = note.get("note") or ""
         parsed = classify_command(text)
-        if parsed is None:  # only notes starting with /ferry are ferry's business
+        if parsed is None:
             return 202, "not a ferry command"
         kind, m = parsed
         stale = self._stale(note.get("created_at"), note.get("updated_at"))
@@ -241,7 +241,7 @@ class GitLabService(Service):
                 return 202, "own comment"
             if kind in ("help", "bad"):
                 self._answer()
-                return self._on_other_command(iid, user, kind, m, text.splitlines()[0], delivery,
+                return self._on_other_command(iid, user, kind, m, text.strip().splitlines()[0], delivery,
                                               comment_id=note["id"])
             if not self._check(self.vcs.can_apply, user):
                 action = command_groups(m)[0] if kind == "run" else kind
