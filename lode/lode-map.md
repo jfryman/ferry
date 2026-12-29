@@ -32,3 +32,5 @@ prototype `docs/design/live-run-prototype/`.
 A job's own page (#198): `src/ferry/job_page.py` (`JobPage`, its pages), `LiveHub.open_job`/`job`/`job_stream`, table
 `live_jobs` in `audit.py`, service `_open_page`/`_page`/`_settle`/`_end_page`/`_find_page`/`_recover_pages`/`_status_link` and `_job_page` (HTTP);
 tests/test_job_page.py; docs/audit.md "From the first comment on".
+
+- [inventory-blocks.md](inventory-blocks.md): completion evidence, durable quarantine, exact-block codes and release gates

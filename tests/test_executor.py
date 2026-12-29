@@ -212,6 +212,7 @@ def test_timeout_is_enforced_by_the_executor(tmp_path):
         result = ExecutorRunner(sock, work, "BUSY", timeout=1).run(RunRequest("site.yml", "inv"))
         assert time.monotonic() - start < 20
         assert not result.clean and "job timeout" in result.log_tail
+        assert result.timed_out is True
     finally:
         stop.set()
         t.join(timeout=5)

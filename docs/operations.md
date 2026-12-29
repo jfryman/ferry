@@ -328,3 +328,104 @@ the code host to retry deliveries that arrive while it is down, and a manual red
 A job that is running gets to finish if the runtime's grace period is long enough, and the defaults
 usually are not: see [Stopping the service](serve.md#stopping-the-service). A job that was cut off does
 not resume.
+
+## Inventory blocked after a cut-off apply
+
+A killed-at-limit apply or an apply found unfinished after a restart may have left a task running
+on a remote host. ferry keeps a separate durable inventory block. Closing the change, `/ferry unlock`,
+restarting, or pruning job history does not remove it. Applies from comments, catch-up, and
+`ferry run --apply` refuse before credentials. Plans and scheduled drift remain available; check
+mode is not a sandbox. Losing storage access alone does not create a block or stop an existing apply.
+
+Before releasing, check the old controller/executor is stopped or has finished, and inspect the
+named hosts for child processes, active service operations, package-manager locks, and partial
+changes. Wait for the recorded job limit to pass; this waiting period alone is not proof that remote
+tasks ended. Then a human account with apply access for that inventory comments on **any open change**:
+
+```text
+/ferry release staging CODE verified controller stopped and all remote tasks ended
+```
+
+The reason is required and recorded with the account, time, and cut-off run. Inventory
+`apply.allowed_users` applies. Bot accounts are refused. ferry sees the account, not whether a
+person or an agent is using it: an agent using a person's login is indistinguishable. Agents must
+not use this command. A verified clean late result for exactly the run, job, inventory and full
+commit clears the block automatically; failed or killed-at-limit results never do.
+
+With no recorded job limit (including older unfinished jobs), the same command asks the executor's
+idle probe to confirm that its previous job and cleanup have ended. If no executor is configured,
+or it is busy or unreachable, the command refuses and says why. After checking the old execution
+and remote hosts yourself, a person can explicitly accept an **unverified** release:
+
+```text
+/ferry release staging CODE --unverified stopped the old controller and checked every remote task
+```
+
+The flag does not bypass a recorded job limit that has not passed, apply access, inventory
+permissions, the human-account check, or the required reason. It is recorded as unverified.
+Setting a new timeout does not bound an old run. Never delete the state file or edit the database
+to release a block.
+
+An operator apply whose renewable lease expires without a finish report also blocks its inventory.
+Its release deadline is the recorded job limit, not its certificate expiry. Where known, refusal
+and release answers also say **the run's certificate is valid until ...**. A frozen controller may
+resume while its certificate is still valid: check the old execution before releasing. Neither
+lease expiry nor certificate expiry recalls a remote task. An explicit finish report is a client assertion, not execution
+attestation. A pending operator request that never returned credentials does not set a block.
+
+`GET /jobs` includes `inventory_blocks`, with inventory, run id, job and time only (no hosts or
+free-text reason on this unauthenticated endpoint). `ferry_inventory_blocks` is an unlabelled gauge
+counting active blocks. Private logs and the refusal comment identify the run and known hosts;
+unknown hosts are reported as unknown. Release records live in the state database independently
+of job-history retention. With the audit store enabled, manual releases and clean-result clearing
+also append who, when, reason, and verified/unverified status to the cut-off run's audit page.
+A follow-up write failure leaves the release effective, logs a warning, and is retried; the state
+row is authoritative. Older/CLI runs without an execution page get a clearly labelled follow-up-only
+page, linked in the release answer, not an invented execution record.
+
+Completion evidence is retired only when no running row or block needs it. Host evidence and
+plan invalidations are retained while the change is open or blocked. Closed-change cleanup first
+posts a signed unlock marker, so reopening cannot revive an old plan. A failed marker write retains
+the evidence. The newest 200 releases already present in the audit store stay in state; unarchived
+releases are never pruned. Without an audit store all release records stay in state. Preserve this
+database in backups.
+
+These blocks belong to `ferry serve`'s state. The standalone GitLab CI driver uses code-host tag
+locks, not this database, and does not gain cross-driver quarantine. Do not mix independent CI
+applies with a service-managed inventory.
+
+### Completion evidence and known limits
+
+An apply blocks when Ansible is stopped or killed, including signals outside ferry and an operator
+client stopped by Ctrl-C, SIGTERM or lost lease renewal. After a task starts, ferry requires the
+callback's final `stats` event. A lost or truncated callback file blocks conservatively. A failed
+playbook that ended by itself does not block. Older clients reporting `ok=false` without optional
+finish `ended` block too; an older successful finish (`ok=true`) does not.
+
+Without an executor, no watchdog enforces the job limit after ferry itself receives SIGKILL; Ansible may continue past the limit; eventual broken-pipe failure is not a watchdog. Downgrading to a ferry version without inventory quarantine leaves saved blocks unenforced because that version ignores them. An unfinished catch-up apply from 0.18.2 cannot be recognized on upgrade because that version persisted no apply-execution record for it.
+
+Ansible ending by itself does not prove the hosts are quiet: a remote task may continue after a lost connection mid-task, the task's own `timeout:`, or `async` that nobody waits for. The quarantine scope for these three cases remains an open decision.
+
+
+### Releasing a block in run-only mode
+
+`ferry run --release INVENTORY --code CODE --reason "checked old execution and hosts"` authenticates with the
+same identity JWT and global/inventory `run_allowed` rules as an apply. It needs no local clean
+checkout, playbook or SSH key. The service records who, when, why and which cut-off run was released.
+The recorded job deadline must have passed; `--unverified` cannot bypass it. Without a recorded
+limit the executor must confirm idle, or explicitly add `--unverified` after checking the old
+execution and hosts yourself. Plans remain available while blocked. API 9 advertises `run.release_code`
+only in run-only mode. In webhook mode the open-change comment remains the only release route.
+The service sees the authenticated account, not whether a person or an agent uses it.
+
+### Releasing the exact block
+
+Every new block has its own public eight-hex code, even when the same run is blocked again.
+Copy the complete command from the refusal or `/jobs`: `/ferry release INVENTORY CODE REASON`,
+or in run-only mode `ferry run --release INVENTORY --code CODE --reason TEXT`. A release names
+only that block. Missing, wrong, and previously released codes cannot release another block.
+The first word after the inventory is the code: to give a reason beginning with eight hex
+characters, put the current code before that reason. Codes are not secrets or authorization;
+apply access, human-account checks, deadlines, idle confirmation, reasons and audit still apply.
+The audit keeps the code and cut-off run id. Startup assigns codes to old-format rows without
+changing their cut-off times. `/jobs` shows inventory, code, run and time; metric labels never do.

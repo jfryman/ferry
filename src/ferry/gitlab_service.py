@@ -244,13 +244,15 @@ class GitLabService(Service):
                 return self._on_other_command(iid, user, kind, m, text.splitlines()[0], delivery,
                                               comment_id=note["id"])
             if not self._check(self.vcs.can_apply, user):
-                action = command_groups(m)[0] if kind == "run" else "unlock"
+                action = command_groups(m)[0] if kind == "run" else kind
                 reason = f"{action} refused: no Developer access"
                 self._answer(reason)
                 self._say_refused(iid, f"`/ferry {action}` needs Developer access to this project; @{user} doesn't have it.")
                 return 202, reason
             if kind == "run":
                 return self._accept(iid, lambda: self._on_note_command(p, m, delivery))
+            if kind == "release":
+                return self._accept(iid, lambda: self._release_inventory(iid, user, m))
             return self._accept(iid, lambda: self._queue_unlock(iid, user, m, delivery, note["id"]))
 
         return self._once(self._comment_key("note", project, note["id"]), dispatch)

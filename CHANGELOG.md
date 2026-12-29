@@ -4,8 +4,36 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Security
+
+- **Releases name the exact current block** (#208): each block gets a fresh public eight-hex code.
+  Copy `/ferry release INVENTORY CODE REASON`, or `ferry run --release INVENTORY --code CODE --reason TEXT`.
+  Old comments and old codes cannot release a replacement block; existing authorization and recovery
+  checks still apply. `/jobs` includes the code; metrics do not. API 9 advertises `run.release_code`.
+
+- **Stopped operator applies and interrupted Ansible block their inventory** (#208): finish now
+  reports whether Ansible ended by itself, independently of task success (API 7, `run.ended`).
+  After a task starts, the callback's final stats must have been read. Failed older-client finishes
+  without `ended` block conservatively. Upgrade service, executor and CLI together.
+
+- **Cut-off applies quarantine their inventory**: service applies killed at the job limit or found
+  unfinished after restart now block further comment, catch-up and operator applies before credentials.
+  The block survives unlocks, change closure and history pruning. A human with inventory apply access
+  must check the hosts and use `/ferry release INVENTORY CODE REASON` after the recorded limit; an exact
+  signed clean late result may also clear it. Expired operator apply leases block too. Older unfinished
+  applies without a recorded limit require executor idle confirmation or an explicit human
+  `--unverified REASON` release. Failures proven to occur before Ansible starts do not block.
+  Releases are retried into the run's audit follow-ups, and retired safety evidence is bounded.
+  Upgrade the service and executor
+  together. See [the recovery runbook](docs/operations.md#inventory-blocked-after-a-cut-off-apply).
+
 ### Added
 
+- **Run-only services can release inventory blocks** (#208): use
+  `ferry run --release INVENTORY --code CODE --reason TEXT` (optionally `--unverified`). The authenticated
+  operator needs the inventory's run access; deadlines, idle checks and release audit are shared
+  with comment releases. API 9 advertises `run.release_code` only in run-only mode. Upgrade service first;
+  webhook services still require `/ferry release` on an open change.
 - **Named playbook projects with independent plans** (#191): configure `playbooks` as ordered
   `{name, path, inventory?, autoplan?}` mappings and select a project with `-p`/`--playbook NAME`
   on plan or apply. Bare/automatic plans cover affected automatic projects. Bare apply selects
@@ -22,6 +50,26 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **Local preparation failures do not quarantine an inventory** (#208): temporary-directory,
+  callback-file and job-environment OS errors carry explicit pre-dispatch proof before `Popen`.
+
+- **Recovery limits are explicit** (#208): the runbook covers the missing watchdog after a local
+  service kill, downgrades, 0.18.2 catch-up execution records, and the still-open remote-task scope.
+
+- **A cut-off apply names its block and recovery command** (#208): result comments, restart notices
+  and job pages say how to release the inventory instead of suggesting an immediate apply retry.
+
+- **A blocked catch-up waits before retrying** (#208): pending hosts get the same retry delay as
+  a locked inventory, rather than producing a failed history row on every scheduler tick.
+
+- **Releasing the same run twice keeps both explanations** (#208): a repeated block can be released
+  again, and each release has its own retryable audit record, including during an audit-store outage.
+
+- **A reporting outage no longer quarantines a finished apply** (#208): ferry saves Ansible's
+  ending before posting its result and retires running evidence only after that save succeeds.
+
+- **New applies are not mistaken for abandoned older jobs** (#208): their first running save
+  includes dispatch tracking, and legacy recovery runs only at startup. No operator action needed.
 - **Imported playbooks with `..` paths target their own plays' hosts** (#191): import paths are
   normalized before matching changed files, including in legacy single-playbook mode. This is an
   exception to unchanged legacy behavior: a changed imported playbook reached through `..` no
@@ -108,8 +156,6 @@ The package also contains a client for S3 storage (#206). Nothing uses it yet, a
   `FERRY_AUDIT_URL`, which turn on the pages and the live view. Comments and statuses are as before then.
 
 ### Fixed
-
-
 
 - **A webhook that failed can be redelivered** (#195). If the code host's API failed while ferry checked who
   may plan, for example, ferry still counted the delivery as seen: a redelivery got "duplicate delivery", and
