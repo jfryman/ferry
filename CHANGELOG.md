@@ -4,6 +4,11 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Added
+
+- **The image is signed.** GitHub attests which workflow and commit built it, and the SBOM hangs on the signed digest.
+  How to check it: [Container image](docs/serve.md#container-image). No key to manage.
+
 ## [0.23.0] - 2026-12-29
 
 ### Added

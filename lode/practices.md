@@ -40,7 +40,8 @@ Semver. A new feature or env var is a minor bump; fixes only are a patch.
    `ghcr.io/jfryman/ferry:vX.Y.Z`, `X.Y` and `latest`.
 4. `gh release create vX.Y.Z --title "ferry X.Y.Z" --notes-file <the changelog section>`.
 5. Verify the image: `docker manifest inspect ghcr.io/jfryman/ferry:vX.Y.Z` lists linux/amd64
-   and linux/arm64, and `docker pull` works anonymously.
+   and linux/arm64, and `docker pull` works anonymously. The signature: `gh attestation verify` as in
+   docs/serve.md "Container image", with this tag as `--source-ref`.
 6. The wheel: publishing the release (step 4) runs `release-assets`
    (`.github/workflows/release-assets.yml`). It builds the wheel and sdist from the tag, checks the
    version, and attaches them with `SHA256SUMS` to the release. Check that the release lists
@@ -59,6 +60,8 @@ Semver. A new feature or env var is a minor bump; fixes only are a patch.
 
 - buildx + QEMU, `linux/amd64,linux/arm64`, one multi-arch index, with SBOM and provenance
   attestations (`sbom: true`, `provenance: mode=max`).
+- **Signed** by the job `sign` after each push (`actions/attest`, GitHub's keyless attestation, also stored in the
+  registry). It signs the index digest; the SBOMs hang on it. A job of its own, so that a build step can't sign.
 - Tags: `vX.Y.Z`, `X.Y`, `latest` on release tags; `edge` and `sha-<short>` on `main`. PRs that
   touch the image inputs build without pushing.
 - OCI labels and annotations come from `docker/metadata-action`, and the `Dockerfile` carries
