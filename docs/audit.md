@@ -188,3 +188,41 @@ The comment still goes out, with "🔒 **Audit:** _not recorded (reason)_", and 
 
 The GitLab CI driver (`ferry plan|apply` in a pipeline) has no service to serve pages from and
 records nothing; the GitLab upload / GitHub check run full report still works there.
+
+## S3 audit adapter
+
+`S3Audit(state, persist, clock).bind(database=..., key=...)` uses the restored
+shared state database. `database` is a path or a function opening a fresh SQLite
+connection; `persist()` must save that database before returning. Calls before
+binding fail. This adapter is storage infrastructure; service wiring supplies
+its lifecycle and result-comment handling.
+
+`put(record)` returns `PutResult(id, sha256, stored)`. It can be unpacked as
+`id, sha256` for identity compatibility, but callers **must inspect `stored`**:
+false means the record is retained in shared state and the result comment must
+say that the audit record is not stored yet. Do not later edit that comment;
+the run page reports current storage status. `flush()` retries retained objects
+and persists each confirmed transition. A fenced owner uses `deliver(record)`
+to write only the sealed object, without changing or saving shared state.
+
+The state index retains the newest 2,000 runs. Older runs still open by their
+direct links, without being present in the index. Records are read from their
+oldest surviving S3 version and checked with the same SHA-256/HMAC rules as
+SQLite. Pages warn about multiple versions or a delete marker. Pending records
+are limited to the newest 50 entries and 5 MiB together, including pending
+follow-ups. Overflow drops the oldest pending entry, logs its run id, and leaves
+a loss notice on its page. Loss-notice metadata is currently retained without a
+cap; it contains identifiers, hashes and times, not record bodies.
+
+Follow-ups use independently unique time-sortable object IDs rather than a state
+counter, so old and new owners can deliver them without reusing a number. Their
+entry timestamps control display order. Pending and dropped follow-up notices
+appear on the parent run page.
+
+The local disposable audit lab checks Ceph 20.2.4 and 19.2.3. A versioned 19.2.3
+bucket accepts repeated create-only writes; the adapter uses the state module's
+oldest-version protection rather than treating a PUT success as immutability.
+
+Unfinished operation receipts retain hashes and result identities, not payload
+copies. Their metadata is also currently uncapped; a retention policy for these
+receipts and dropped-record notices is required before service activation.
