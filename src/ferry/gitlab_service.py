@@ -29,7 +29,7 @@ import hmac
 import json
 import logging
 
-from .service import Service
+from .service import Service, parse_time
 from .vcs.retry import passing
 
 log = logging.getLogger("ferry.gitlab_service")
@@ -112,7 +112,8 @@ class GitLabService(Service):
             return 202, "draft: not planned", after
         if mr.get("source_project_id") != mr.get("target_project_id"):
             return 202, "fork MRs are not planned", after
-        return 202, "", [{"do": "plan", "pr": iid, "sha": sha, "pusher": user if new_commits else ""}, *after]
+        return 202, "", [{"do": "plan", "pr": iid, "sha": sha, "pusher": user if new_commits else "",
+                          "event_at": parse_time(mr["updated_at"])}, *after]
 
     def _who(self, do: dict) -> tuple[str, str, str]:
         """The hook has only the author's id."""

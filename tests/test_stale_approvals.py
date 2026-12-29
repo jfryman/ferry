@@ -8,7 +8,7 @@ from test_gitlab_service import BOT as GL_BOT
 from test_gitlab_service import MR as GL_MR
 from test_intake import Change
 from test_restart import Killed
-from test_service import BOT, git
+from test_service import BOT, NOW_ISO, git
 
 MARK = "ferry:stale-approval"
 BEFORE, PUSHED, AFTER, PUSHED_AGAIN = (f"2027-01-15T07:{m}:00Z" for m in ("00", "30", "35", "40"))
@@ -229,3 +229,27 @@ def test_a_push_costs_one_call_where_nobody_approved(side):
     side.push()
     assert sum("/reviews" in url or "/approvals" in url for _, url in calls) == 1
     assert not any(method == "GET" and ("/comments" in url or "/notes" in url) for method, url in calls)
+
+
+@pytest.mark.parametrize("api", ["ahead", "behind"])
+def test_delayed_push_only_trusts_the_exact_previous_head(side, api):
+    if side.gitlab:
+        pytest.skip("only GitHub trusted its recorded head when the API disagreed")
+    old = side.w.sha
+    pushed = "a" * 40
+    side.w.sha = pushed
+    if api == "behind":
+        side.w.sha = old
+        side.approved()
+        side.w.sha = pushed
+    event, body = side.event("push", side.author, at=NOW_ISO)
+    side.accept((event, json.dumps({**json.loads(body), "before": old, "after": pushed}).encode()))
+    side.w.sha = "b" * 40 if api == "ahead" else old
+    if api == "ahead":
+        side.approved()
+    assert side.reviewer in side.svc.vcs.approvers(1)
+    side.restart()
+    assert side.reviewer in side.svc.vcs.approvers(1)
+    assert len(side.told) == (api == "behind")
+    side.restart()
+    assert len(side.told) == (api == "behind")

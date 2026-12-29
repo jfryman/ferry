@@ -245,7 +245,7 @@ Each entry in `inventories`:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FERRY_WEBHOOK_MAX_AGE_MINUTES` | `10` | Refuse events whose own timestamps are older |
+| `FERRY_WEBHOOK_MAX_AGE_MINUTES` | `10` | Refuse stale events on arrival. While accepted commands and automatic plans wait, age still counts from the oldest timestamp checked on arrival (from arrival for saved rows without that timestamp). Accepted closes and merges do not expire in the inbox. |
 | `FERRY_MAX_BODY_BYTES` | `1048576` | Larger request bodies get 413 |
 | `FERRY_DISABLE_STALE_APPROVAL_NOTE` | off | `1`: no comment after a push to people whose approval was for an [older commit](serve.md#webhook-intake) |
 

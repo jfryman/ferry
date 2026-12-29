@@ -802,7 +802,7 @@ class Service:
             self.state.saw_pusher(number, pusher, self.clock())
         if action == "closed":
             return 202, "", [{"do": "close", "pr": number, "sha": sha, "user": author}]
-        after = self._approvals_todo(number, sha) if action == "synchronize" else []
+        after = self._approvals_todo(number, sha, p.get("before")) if action == "synchronize" else []
         if action not in PLAN_ACTIONS:
             return 202, f"ignored pull_request.{action}", after
         if not self.switches()["autoplan"]:
@@ -813,7 +813,8 @@ class Service:
         if str((pr["head"].get("repo") or {}).get("full_name") or "").lower() != self.settings.repo.lower():
             return 202, "fork PRs are not planned", after
         return 202, "", [{"do": "plan", "pr": number, "sha": sha, "author": author, "pusher": pusher,
-                          "base": str((pr.get("base") or {}).get("ref") or "")}, *after]
+                          "base": str((pr.get("base") or {}).get("ref") or ""),
+                          "event_at": parse_time(pr["updated_at"])}, *after]
 
     def _screen_comment(self, p: dict) -> tuple[int, str, list[dict]]:
         if p.get("action") != "created" or "pull_request" not in p.get("issue", {}):
@@ -836,7 +837,8 @@ class Service:
         # A comment triggers at most one job, whatever delivery id or bytes it arrives with (#37): a replay
         # re-encoded under a fresh delivery id gets past the delivery dedupe, not past `key`.
         return 202, "", [{"do": "comment", "pr": number, "user": user, "line": next(line for line in text.splitlines() if line.strip()), "comment": cid,
-                          "said_at": parse_time(stamps[0]), "head": head, "key": key}]
+                          "said_at": parse_time(stamps[0]), "event_at": min(parse_time(s) for s in stamps),
+                          "head": head, "key": key}]
 
     # ---- intake (its own thread: here the code host is asked) -------------------------------------
 
@@ -870,7 +872,7 @@ class Service:
                 return 202, "unlock restored"
             return self._enqueue(Job("unlock", do["pr"], do["sha"], do["user"], delivery=do["delivery"]))
         if do["do"] == "approvals":
-            return self._say_stale_approvals(do["pr"], do["sha"])
+            return self._say_stale_approvals(do["pr"], do["sha"], do.get("before"))
         if self._expire_intake(item):
             return 202, "too late to run"
         return self._on_change(do) if do["do"] == "plan" else self._on_command(do)
@@ -879,13 +881,13 @@ class Service:
         do = item.row
         if do["do"] not in ("plan", "comment"):
             return False
-        minutes = (self.clock() - do["at"]) / 60
+        minutes = (self.clock() - do.get("event_at", do["at"])) / 60
         if minutes <= self.settings.max_event_age_minutes:
             return False
         do["expired"] = True
         what, how = (("The command above didn't run", "Comment it again") if do["do"] == "comment" else
                      (f"The automatic plan of `{do['sha'][:12]}` didn't run", "Comment `/ferry plan`"))
-        self._reply(do["pr"], f"{what}: ferry was away for {minutes:.0f} minutes. {how} to run it.\n\n"
+        self._reply(do["pr"], f"{what}: the event was {minutes:.0f} minutes old. {how} to run it.\n\n"
                     f"<!-- ferry-intake:{item.id}:{do['at']} -->")
         return True
 
@@ -1359,6 +1361,8 @@ class Service:
             with self._enqueue_mutex, self.inbox.lock:
                 seen = set()
                 for row_id, do in self.state.intake_rows():
+                    if "drop_forget" in do:
+                        continue
                     number = do.get("pr")
                     if number not in seen and do.get("do") == "close" and not self.inbox.took(row_id):
                         self._save_close(row_id, do)
@@ -2073,27 +2077,28 @@ class Service:
 
     # ---- approvals a push left behind (#87) --------------------------------------------------------
 
-    def _approvals_todo(self, number: int, sha: str) -> list[dict]:
+    def _approvals_todo(self, number: int, sha: str, before: str | None = None) -> list[dict]:
         if not self.settings.stale_approval_note or "apply" not in self.settings.allow_commands or not sha:
             return []
-        return [{"do": "approvals", "pr": number, "sha": sha}]
+        return [{"do": "approvals", "pr": number, "sha": sha, **({"before": before} if before else {})}]
 
-    def _say_stale_approvals(self, number: int, sha: str) -> tuple[int, str]:
+    def _say_stale_approvals(self, number: int, sha: str, before: str | None = None) -> tuple[int, str]:
         """After a push to `sha`: tell whoever approved an older commit, by name and once per head. Only words:
         what counts is decided at apply time, as ever. Best effort: nothing waits for it."""
         try:
-            return 202, self._tell_approvers(number, sha)
+            return 202, self._tell_approvers(number, sha, before)
         except Exception as e:
             log.warning("couldn't tell #%s about approvals of older commits (%s)", number, type(e).__name__)
             return 202, "approvals unreadable"
 
-    def _tell_approvers(self, number: int, sha: str) -> str:
+    def _tell_approvers(self, number: int, sha: str, before: str | None = None) -> str:
         stale = self.vcs.stale_approvers(number, sha)
         if not stale:  # as after most pushes: that was one call
             return "no older approval"
         cr = self.vcs.get_change_request(number)
-        # GitHub's API may still show the old head; then ferry's own record says whether `sha` is the newest.
-        newest = cr.head_sha == sha or (self.vcs_kind == "github" and self.state.head_since(number, sha) is not None)
+        # The API might be ahead, not behind. Only the head this GitHub push replaced
+        # is evidence that a different API head is still catching up.
+        newest = cr.head_sha == sha or (self.vcs_kind == "github" and before and cr.head_sha == before)
         if not cr.open or not newest:  # the next push has its own event
             return "head moved on"
         cfg = self._default_config("intake")

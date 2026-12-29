@@ -655,12 +655,12 @@ def test_an_older_reply_of_the_same_words_is_not_this_one(side):
 
 
 @pytest.mark.parametrize("what", ["/ferry apply", "opened"])
-def test_ferry_was_away_too_long(side, what):
+def test_saved_event_is_too_old(side, what):
     side.accept(side.event(what))
     side.svc.clock = lambda: NOW + 3600
     side.restart()
     [said] = side.said
-    assert side.svc.jobs.empty() and "didn't run: ferry was away for 60 minutes" in said["body"]
+    assert side.svc.jobs.empty() and "didn't run: the event was" in said["body"]
     assert ("`/ferry plan`" in said["body"]) == (what == "opened")
     side.restart()
     assert len(side.said) == 1
@@ -1111,3 +1111,76 @@ def test_hanging_retries_take_turns_without_reordering_one_change(side, monkeypa
     assert [(row["pr"], row["do"]) for _, row in svc.state.intake_rows()] == [
         (2, "comment"), (3, "comment"), (4, "comment"), (2, "close"),
     ]
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_failed_cleanup_forgets_delivery_on_retry(side, monkeypatch, restart):
+    event = side.event("/ferry plan")
+    headers = side.headers(event)
+    side.accept(event)
+    svc = side.svc
+    drop = svc.state.intake_drop
+    failed = []
+
+    def unavailable(*args):
+        raise RuntimeError("change lookup failed")
+
+    def fail_once(row_id, forget=()):
+        if not failed:
+            assert forget
+            failed.append(row_id)
+            if restart:
+                svc.stopping.set()
+            raise OSError("first cleanup failed")
+        drop(row_id, forget)
+
+    with monkeypatch.context() as m:
+        m.setattr(svc.vcs, "get_change_request", unavailable)
+        m.setattr(svc.state, "intake_drop", fail_once)
+        svc.inbox.start()
+        assert until(lambda: failed)
+        if restart:
+            svc.inbox.join()
+        else:
+            assert until(lambda: not svc.state.intake_rows())
+    if restart:
+        side.restart()
+        assert until(lambda: not side.svc.state.intake_rows())
+    assert side.svc.jobs.empty()
+    assert side.svc.receive(headers, event[1], background=True) == (202, "received")
+    side.settle()
+    assert side.svc.jobs.qsize() == 1
+    assert side.svc.receive(headers, event[1], background=True) == (200, "duplicate delivery")
+
+
+@pytest.mark.parametrize("what", ["/ferry plan", "opened", "closed"])
+@pytest.mark.parametrize("age,wait,legacy", [(9, 2, False), (1, 8, False), (9, 2, True)])
+def test_event_age_in_the_inbox(side, what, age, wait, legacy):
+    now = [NOW]
+    side.svc.clock = lambda: now[0]
+    stamp = datetime.fromtimestamp(NOW - age * 60, timezone.utc).isoformat()
+    args = {"at": stamp}
+    if what == "/ferry plan":
+        args["updated"] = NOW_ISO  # the oldest of the two comment stamps is the age
+    command = f"/ferry plan --sha {side.w.sha[:12]}" if what == "/ferry plan" else what
+    side.accept(side.event(command, **args))
+    if legacy:
+        [(row_id, row)] = side.svc.state.intake_rows()
+        row.pop("event_at", None)
+        side.svc.state.intake_set(row_id, row)
+    now[0] += wait * 60
+    side.at(datetime.fromtimestamp(now[0], timezone.utc).isoformat())
+    if what == "closed":
+        now[0] += 3600
+        side.restart()
+        assert len(side.svc._left) == 1 and side.svc._left[0].action == "unlock"
+    else:
+        side.restart()
+        if age + wait > 10 and not legacy:
+            assert side.svc.jobs.empty()
+            [notice] = side.bodies()
+            assert "didn't run: the event was 11 minutes old" in notice
+            side.restart()
+            assert side.bodies() == [notice]
+        else:
+            assert [action for action, _, _ in side.queued()] == ["plan"]

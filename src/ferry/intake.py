@@ -47,7 +47,7 @@ class Inbox:
         self.lock = threading.RLock()  # saving a row and lining it up are one step
         self._items: deque[Item] = deque()
         self._mine: set[int] = set()  # rows this process took: not left over from the last one
-        self._spent: set[int] = set()  # dealt with, but the row couldn't be dropped yet
+        self._spent: dict[int, list[str]] = {}  # dealt with, but the row couldn't be dropped yet
         self._wake = threading.Condition()
         self._thread: threading.Thread | None = None
         self._unread = False
@@ -111,9 +111,15 @@ class Inbox:
         """At startup: what the last ferry answered and didn't get to. Closes with no earlier event went to recover_unlocks()."""
         try:
             with self.lock:
-                left = [Item(i, row, again=True, restored=True) for i, row in self.svc.state.intake_rows()
-                        if i not in self._mine]
-                self._mine.update(i.id for i in left)
+                left = []
+                for i, row in self.svc.state.intake_rows():
+                    if i in self._mine:
+                        continue
+                    self._mine.add(i)
+                    if "drop_forget" in row:
+                        self._spent[i] = row["drop_forget"]
+                    else:
+                        left.append(Item(i, row, again=True, restored=True))
                 self._unread = False
                 with self._wake:
                     self._items.extendleft(reversed(left))  # they came before anything this ferry took
@@ -123,7 +129,7 @@ class Inbox:
             self._unread = True
         if left_over := len(self._items):
             log.info("%d webhook(s) from before the restart to deal with", left_over)
-        if left_over or self._unread:
+        if left_over or self._unread or self._spent:
             self.start()
 
     def _loop(self) -> None:
@@ -133,8 +139,9 @@ class Inbox:
                 return
             if self._unread:
                 self.recover()
-            for row_id in list(self._spent):
-                self._drop(row_id)
+            with self.lock:
+                for row_id, forget in list(self._spent.items()):
+                    self._drop(row_id, forget)
             with self._wake:
                 if stop.is_set():
                     return
@@ -241,14 +248,21 @@ class Inbox:
     def _drop(self, row_id: int, forget: list[str] = ()) -> None:
         if not row_id:
             return
-        try:
-            self.svc.state.intake_drop(row_id, forget)
-            self._spent.discard(row_id)
-            self._mine.discard(row_id)
-        except Exception:
-            self._spent.add(row_id)
-            log.exception("couldn't drop a webhook that was dealt with%s",
-                          "; sending it again will be a duplicate" if forget else "")
+        with self.lock:
+            try:
+                self.svc.state.intake_drop(row_id, forget)
+                self._spent.pop(row_id, None)
+                self._mine.discard(row_id)
+            except Exception:
+                self._spent[row_id] = list(forget)
+                log.exception("couldn't drop a webhook that was dealt with; retrying cleanup")
+                try:
+                    # This is no longer an event to run, even after a restart. An empty
+                    # list is meaningful: handled events keep their deduplication keys.
+                    self.svc.state.intake_set(row_id, {"drop_forget": self._spent[row_id]})
+                except Exception:
+                    log.exception("couldn't save the webhook cleanup for restart")
+                self.start()
 
     def spend(self, job) -> None:
         """A job that ended without a row of its own: its event is dealt with."""

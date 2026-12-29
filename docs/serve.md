@@ -385,12 +385,13 @@ that ferry has the event. Events that need nothing more get their reason in the 
 command`, `202 draft: not planned`).
 
 **After a kill or a restart**, ferry handles what it had answered and not dealt with, once: a job's first
-row in the state file and the end of its saved event are one write. If ferry was away for longer than
-`FERRY_WEBHOOK_MAX_AGE_MINUTES`, it runs nothing and says so on the change, except for a close or merge,
-whose locks it still frees.
+row in the state file and the end of its saved event are one write. A command or automatic plan that
+passes `FERRY_WEBHOOK_MAX_AGE_MINUTES` while waiting does not run; ferry says how old the event was on
+the change. Age is measured from the oldest event timestamp checked on arrival, or from arrival for
+saved rows without that timestamp. An accepted close or merge still frees its locks, however long it waits.
 
-**When the code host can't be reached**, ferry tries the event again every few seconds for up to
-`FERRY_WEBHOOK_MAX_AGE_MINUTES`. If the check fails but a comment can be posted, ferry says on the change that
+**When the code host can't be reached**, ferry tries the event again every few seconds, subject to
+the same age limit for commands and automatic plans. If the check fails but a comment can be posted, ferry says on the change that
 nothing was queued.
 
 **Authentication.** GitHub deliveries are verified by HMAC signature. GitLab deliveries carry the
