@@ -21,6 +21,8 @@ FINE = "tests/test_s3state_interleavings.py::"
 
 # Each replacement names one behavior, with an oracle exercising that behavior.
 MUTATIONS = [
+    ("renewal-proof-leaves-gate-open", [("and not self._lease_pending", "")],
+     "tests/test_s3store_forms.py::test_apply_stays_closed_through_alternate_proof[renew]"),
     ("takeover-old-result-race", [("if key == \"state\" and not self._loaded and value[\"epoch\"] < self.epoch:", "if False:")],
      FINE + "test_takeover_preserves_repeated_confirmed_old_owner_saves"),
     ("audit-closes-lease", [("if ownership:\n                    self._deadline = 0", "if True:\n                    self._deadline = 0")],

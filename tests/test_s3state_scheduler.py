@@ -15,7 +15,8 @@ import threading
 import pytest
 
 import ferry.s3state as module
-from test_s3state import Clock, FakeS3, S3State, add, database, values
+from test_s3state import Clock, S3State, add, database, values
+from s3_form_backend import FormS3
 
 
 class SimulatedCrash(BaseException):
@@ -81,10 +82,10 @@ def checkpoint(phase):
         pause(phase)
 
 
-class SteppedS3(FakeS3):
-    def _send(self, save):
+class SteppedS3(FormS3):
+    def _send(self, save, *args, **kwargs):
         checkpoint("send")
-        answer = super()._send(save)
+        answer = super()._send(save, *args, **kwargs)
         checkpoint("landed")
         checkpoint("answer")
         return answer
@@ -121,7 +122,7 @@ def scheduled(seed, steps=50, copies=3, order=None):
                 del saves[index]
     try:
         for step in range(steps if order is None else len(order)):
-            index, action = (rng.randrange(copies), rng.randrange(14)) if order is None else order[step]
+            index, action = (rng.randrange(copies), rng.randrange(15)) if order is None else order[step]
             node, local = nodes[index], databases[index]
             trace.append((index, action, round(world, 5)))
             harvest()
@@ -180,6 +181,8 @@ def scheduled(seed, steps=50, copies=3, order=None):
                     run = f"{seed}-{index}-{step}"
                     node.write_run(run, run.encode())
                     finished.add(run)
+                elif action == 14:
+                    store.form = not store.form
                 elif action == 13 and rng.randrange(10) == 0:
                     store.versioned = True
             except (module.Away, module.Fenced):
@@ -214,7 +217,7 @@ def split_snapshot(monkeypatch):
 def test_scheduler_random():
     seed = int(os.environ.get("FERRY_STEP_SEED", "28601228"))
     count = int(os.environ.get("FERRY_STEP_SCHEDULES", "100"))
-    print(f"Stepped S3 model seed={seed} schedules={count} steps=50 copies=2,3 rates=.9..1.1 pause<=10")
+    print(f"Stepped S3 model seed={seed} schedules={count} steps=50 copies=2,3 rates=.9..1.1 pause<=10 gateway-form=random")
     for offset in range(count):
         scheduled(seed + offset, copies=2 + offset % 2)
 

@@ -83,7 +83,7 @@ class Undecided(StoreError):
 
 @dataclass(frozen=True, repr=False)
 class Save:
-    """One immutable write, including its original condition and identity."""
+    """One immutable write: bare etag condition and identity, not wire form."""
     key: str
     body: bytes
     condition: tuple
@@ -253,9 +253,7 @@ class S3Store:
     def replace(self, key, body, etag):
         if self._quoted is None:
             raise StoreError("S3 conditional-write probe required")
-        bare = etag.strip('"')
-        match = f'"{bare}"' if self._quoted else bare
-        return self._save(key, body, ("if-match", match))
+        return self._save(key, body, ("if-match", etag.strip('"')))
 
     def _save(self, key, body, condition):
         save = Save(key, body, condition, uuid.uuid4().hex)
@@ -274,8 +272,14 @@ class S3Store:
             return Written(observed[0].etag)
         return self._send(save, resuming=True)
 
-    def _send(self, save, resuming=False):
-        headers = {save.condition[0]: save.condition[1], "x-amz-meta-ferry-save-id": save.save_id}
+    def _send(self, save, resuming=False, *, quoted=None, switch=True):
+        quoted = self._quoted if quoted is None else quoted
+        condition, value = save.condition
+        if condition == "if-match":
+            if quoted is None:
+                raise Undecided(save)
+            value = f'"{value}"' if quoted else value
+        headers = {condition: value, "x-amz-meta-ferry-save-id": save.save_id}
         status, code = None, None
         credential_failure = signing_failure = False
         try:
@@ -319,44 +323,50 @@ class S3Store:
                      and observed[0].etag.strip('"') == save.condition[1].strip('"'))
         if status in (409, 412) and observed and not unchanged:
             return LOST
-        # Absence or an unchanged version does not prove another writer won.
-        # Only an explicit 412 with unchanged content permits probe fallback.
-        raise Undecided(save, rejected_match=status == 412 and unchanged, status=status, code=code)
+        if status in (409, 412) and unchanged and switch:
+            try:
+                self._prove_match(not quoted)
+            except StoreError:
+                pass  # The alternate form is never used on a real key unproven.
+            else:
+                result = self._send(save, resuming=True, quoted=not quoted, switch=False)
+                if isinstance(result, Written):
+                    self._quoted = not quoted
+                return result
+        # An unchanged version proves neither refusal nor ownership.
+        raise Undecided(save, rejected_match=status in (409, 412) and unchanged, status=status, code=code)
+
+    def _prove_match(self, quoted, prefix=".ferry-probe/"):
+        key = prefix + uuid.uuid4().hex
+        first = self.add(key, b"probe-1")
+        if not isinstance(first, Written) or self.add(key, b"probe-2") != LOST:
+            raise StoreError("S3 probe: create condition not enforced")
+        trial_save = Save(key, b"probe-3", ("if-match", first.etag.strip('"')), uuid.uuid4().hex)
+        trial = self._send(trial_save, quoted=quoted, switch=False)
+        observed = self._get(key)
+        if not isinstance(trial, Written) or not observed or observed[1] != trial_save.save_id:
+            raise StoreError("S3 probe: save metadata missing")
+        wrong_save = Save(key, b"probe-4", ("if-match", "0" * 32), uuid.uuid4().hex)
+        if self._send(wrong_save, quoted=quoted, switch=False) != LOST:
+            raise StoreError("S3 probe: wrong etag not refused")
 
     def probe(self, prefix=".ferry-probe/"):
-        """Prove both conditions on throwaway keys; leave them for lifecycle expiry."""
+        """Prove both conditions on throwaway keys; publish only a proven form."""
         self._quoted = None
-        key = prefix + uuid.uuid4().hex
         try:
-            first = self._save(key, b"probe-1", ("if-none-match", "*"))
-            if not isinstance(first, Written) or self._save(key, b"probe-2", ("if-none-match", "*")) != LOST:
-                raise StoreError("S3 probe: create condition not enforced")
             for quoted in (True, False):
-                self._quoted = quoted
                 try:
-                    bare = first.etag.strip('"')
-                    match = f'"{bare}"' if quoted else bare
-                    trial_save = Save(key, b"probe-3", ("if-match", match), uuid.uuid4().hex)
-                    trial = self._send(trial_save)
+                    self._prove_match(quoted, prefix)
                 except Undecided as error:
                     if error._rejected_match:
                         continue
                     raise
-                if isinstance(trial, Written):
-                    observed = self._get(key)
-                    if not observed or observed[1] != trial_save.save_id:
-                        raise StoreError("S3 probe: save metadata missing")
-                    wrong = self.replace(key, b"probe-4", "0" * 32)
-                    if wrong != LOST:
-                        raise StoreError("S3 probe: wrong etag not refused")
-                    return
-                raise StoreError("S3 probe: version changed during probe")
-            raise StoreError("S3 probe: no supported If-Match form")
+                self._quoted = quoted
+                return
         except WriteRefused:
-            self._quoted = None
             raise
         except StoreError:
-            self._quoted = None
+            pass
         raise StoreError("S3 conditional-write probe failed")
 
     def list(self, prefix):
