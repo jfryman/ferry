@@ -46,8 +46,21 @@ def worker(args):
     inventory = repo / 'inventories/homelab'
     inventory.mkdir(parents=True)
     (inventory / 'hosts.yml').write_text('all: {hosts: {ntp-1: {ansible_connection: local}}}\n')
-    (repo / 'site.yml').write_text('- hosts: all\n  gather_facts: false\n  tasks:\n    - ansible.builtin.debug: {msg: s3-service-plan}\n')
+    if args.apply_lab:
+        import yaml
+        tasks = [dict(name='Write fixture target', **{'ansible.builtin.copy':
+                     dict(dest=str(root / 'target'), content='fixture\n', mode='0600')}),
+                 dict(name='Hold the real apply', **{'ansible.builtin.shell':
+                     'touch ' + str(root / 'ansible-running') + '; while ! test -f ' +
+                     str(root / 'release') + '; do sleep 0.2; done'},
+                     when='not ansible_check_mode', changed_when=False)]
+        (repo / 'site.yml').write_text(yaml.safe_dump([dict(hosts='all', gather_facts=False, tasks=tasks)]))
+    else:
+        (repo / 'site.yml').write_text('- hosts: all\n  gather_facts: false\n  tasks:\n    - ansible.builtin.debug: {msg: s3-service-plan}\n')
     world = World(repo, root / 'world')
+    world.reviews.append(dict(state='APPROVED', commit_id=world.sha, user={'login': 'reviewer-example'}))
+    world.gh.routes[('GET', f'{R}/pulls')] = lambda query, data: (200,
+        [world.pr_event()['pull_request']] if (root / 'open-change').exists() else [])
     original_post = world._post
     original_edit = world._edit
     def post(query, data):
@@ -62,15 +75,34 @@ def worker(args):
     world.gh.routes[('POST', f'{R}/issues/1/comments')] = post
     persistence = Persistence(remote(args.endpoint, args.bucket))
     def runner(checkout, marker, env):
-        return AnsibleRunner(checkout, marker, env=env,
-                             ansible_playbook=str(Path(sys.executable).parent / 'ansible-playbook'))
-    service = Service(settings=Settings(repo='acme/ansible', job_timeout_minutes=1,
+        actual = AnsibleRunner(checkout, marker, env=env,
+                               ansible_playbook=str(Path(sys.executable).parent / 'ansible-playbook'))
+        original = actual.run
+        def run(request):
+            if not request.check:
+                (root / 'apply-dispatched').touch()
+            result = original(request)
+            if not request.check:
+                (root / 'ansible-finished').touch()
+            return result
+        actual.run = run
+        return actual
+    started = time.monotonic()
+    service = Service(settings=Settings(repo='acme/ansible', job_timeout_minutes=5,
                                        galaxy='skip', catchup_interval_minutes=0),
                       vcs=world.svc.vcs, workspace=world.svc.workspace, secret=b'whsec',
                       state=persistence.state, locks=persistence.locks,
-                      runner_factory=runner, clock=world.svc.clock)
+                      runner_factory=runner, clock=lambda: world.svc.clock() + time.monotonic() - started)
     # No push event came before this comment, so it has to name the commit it is about. A comment id of its own
     # per process: the shared state would take the same id for a duplicate.
+    original_guard = service._start_guard
+    def guard(request, execution=None):
+        if not request.check and (root / 'hold-before-start').exists():
+            (root / 'before-start').touch()
+            while not (root / 'go').exists():
+                time.sleep(.05)
+        original_guard(request, execution)
+    service._start_guard = guard
     payload = json.dumps(world.comment_event(f'/ferry plan --sha {world.sha}', cid=1000 + args.port)).encode()
     (root / 'request.json').write_text(json.dumps({'body': payload.decode(), 'signature': sign(payload)}))
     serve(service, '127.0.0.1', args.port)
@@ -96,13 +128,16 @@ def port():
 
 
 class Child:
-    def __init__(self, root, endpoint, bucket):
+    def __init__(self, root, endpoint, bucket, *, apply_lab=False, hold_before_start=False):
         root.mkdir()
+        if hold_before_start:
+            (root / 'hold-before-start').touch()
         self.root = root
         self.port = port()
         self.log = (root / 'service.log').open('w')
         self.process = subprocess.Popen([sys.executable, __file__, '--worker', '--directory', str(root),
-                                         '--endpoint', endpoint, '--bucket', bucket, '--port', str(self.port)],
+                                         '--endpoint', endpoint, '--bucket', bucket, '--port', str(self.port),
+                                         *(['--apply-lab'] if apply_lab else [])],
                                         stdout=self.log, stderr=subprocess.STDOUT)
 
     def get(self, path):
@@ -110,7 +145,8 @@ class Child:
             return json.load(response)
 
     def active(self):
-        return not self.get('/healthz')['standby']
+        with urllib.request.urlopen(f'http://127.0.0.1:{self.port}/readyz', timeout=3) as response:
+            return response.status == 200
 
     def plan(self, expected):
         """Post one plan comment and wait until `expected` plans are finished (earlier owners' plans count)."""
@@ -205,6 +241,7 @@ def lab():
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--worker', action='store_true')
+    parser.add_argument('--apply-lab', action='store_true')
     parser.add_argument('--directory')
     parser.add_argument('--endpoint')
     parser.add_argument('--bucket')
