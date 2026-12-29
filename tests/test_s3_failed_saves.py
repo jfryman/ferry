@@ -626,11 +626,13 @@ def look():
     while not svc.stopping.is_set() and svc.standby and time.monotonic() < end:
         time.sleep(.05)
     (root / "seen").write_text(f"{svc.standby} {len(asked) > 1} {svc.stopping.is_set()}")
-threading.Thread(target=look, daemon=True).start()
+looking = threading.Thread(target=look, daemon=True)
+looking.start()
 try:
     ferry.service.serve(svc, "127.0.0.1", 0)
 except BaseException as error:
     (root / "error").write_text(str(error))
+    looking.join(10)  # a daemon thread dies with the process, perhaps before it has written what it saw
     raise
 """
 
