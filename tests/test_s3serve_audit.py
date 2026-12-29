@@ -272,3 +272,31 @@ def test_individual_publication_saves_dirty_page(repo, tmp_path, monkeypatch, ki
         assert observed and not failures
     finally:
         current.release()
+
+
+@pytest.mark.parametrize("kind", ["github", "gitlab"])
+def test_webhook_answer_follows_delivery_save(repo, tmp_path, kind):
+    from test_service import sign
+    world = (World if kind == "github" else GitLabWorld)(repo, tmp_path / "world")
+    store = AuditS3()
+    current = configure(world, store)
+    if kind == "github":
+        body = json.dumps({"repository": {"full_name": "acme/ansible"}}).encode()
+        headers = {"X-GitHub-Event": "ping", "X-GitHub-Delivery": "answer-proof",
+                   "X-Hub-Signature-256": sign(body)}
+    else:
+        body = json.dumps({"project": {"id": 9, "path_with_namespace": "acme/ansible"}}).encode()
+        headers = {"X-Gitlab-Event": "Push Hook", "X-Gitlab-Token": "glsecret",
+                   "X-Gitlab-Event-UUID": "answer-proof"}
+    observed = []
+    def respond(status, text):
+        with snapshot(store) as saved:
+            assert saved.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0] > 0
+        observed.append(status)
+    try:
+        result = world.svc.receive(headers, body, respond)
+        if not observed:
+            respond(*result)
+        assert observed == [200 if kind == "github" else 202]
+    finally:
+        current.release()
