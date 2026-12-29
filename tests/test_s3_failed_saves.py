@@ -35,7 +35,6 @@ def world(kind, repo, path):
     side.svc.settings.commit_status = True
     side.svc._inventories = ("homelab",)
     current.pause = lambda: None
-    current.START_WAIT = 0  # how long a start waits is test_s3_slow_store's subject
     side.planned("/ferry plan homelab")
     save = current.remote.save
 

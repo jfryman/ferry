@@ -22,7 +22,6 @@ def test_a_start_that_cannot_be_saved_leaves_nothing(repo, tmp_path_factory, mon
         w = api.__wrapped__(SimpleNamespace(param=service), fresh, path, monkeypatch, signer)
         store = AuditS3()
         current = configure(w, store)
-        current.START_WAIT = 0  # how long a start waits is test_s3_slow_store's subject
         svc, saves, save = w.svc, [0], current.remote.save
         svc.runs = Runs(svc, svc.runs.verifier)
         svc.runs.initialize()
