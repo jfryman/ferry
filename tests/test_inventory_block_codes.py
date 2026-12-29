@@ -90,7 +90,7 @@ def test_run_only_requires_current_code_before_release(api, code):
                hosts=[], job=None, pr=None, started=NOW - 120, deadline=NOW - 1,
                reason="cut-off", at=NOW)
     api.svc.state.block_put(row)
-    payload = dict(inventory="homelab", reason="checked hosts")
+    payload = dict(inventory="homelab", reason="checked hosts", unverified=True)
     if code is not None:
         payload["code"] = code
     status, answer = api.request("/api/runs/release", payload)

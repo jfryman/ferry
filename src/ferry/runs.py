@@ -116,10 +116,12 @@ class Runs:
         from .inventory_blocks import finished_block_reason
         reason = finished_block_reason(ended=run.get('ended', result == 'ok'))
         if reason and run['mode'] == 'apply' and run.get('state', 'active') == 'active':
+            # The remote CLI enforces its lease, not the service job timeout. Discard
+            # legacy job_deadline values too: elapsed configuration is not evidence.
             self.svc.inventory_blocks.put(
                 dict(run_id=run['run_id'], inventory=run['inventory'], sha=run['sha'],
                      hosts=run.get('limit_hosts') or [], job=None, pr=None, started=run['started'],
-                     deadline=run.get('job_deadline'), certificate_expires_at=run.get('certificate_expires_at')),
+                     deadline=None, certificate_expires_at=run.get('certificate_expires_at')),
                 'ferry ended while it ran' if result == 'error' else reason)
         self.svc.state.record_job({**run, 'action': 'apply' if run['mode'] == 'apply' else 'plan',
             'trigger': 'cli', 'user': run['subject'], 'result': result,
@@ -405,7 +407,6 @@ class Runs:
         run = dict(run_id=rid, holder=holder, subject=claims['sub'], display_name=name, inventory=inv.name,
                    limit=limit, limit_hosts=limit_hosts, limit_host_count=len(limit_hosts) if limit_hosts else None, tags=tags, skip_tags=skip_tags, mode=data['mode'], sha=data['sha'], playbook=playbook, reason=reason, state='pending', started=now,
                    certificate_serial=None, certificate_expires_at=now + svc.settings.run_lease_seconds,
-                   job_deadline=now + svc.settings.job_timeout_minutes * 60 if svc.settings.job_timeout_minutes > 0 else None,
                    lease_expires_at=now + svc.settings.run_lease_seconds)
         # Same table/transaction as PR locks. Persist the initial lease atomically with acquire:
         # a service crash between separate inserts must not leave an immortal operator holder.

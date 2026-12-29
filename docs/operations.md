@@ -372,7 +372,7 @@ person or an agent is using it: an agent using a person's login is indistinguish
 not use this command. A verified clean late result for exactly the run, job, inventory and full
 commit clears the block automatically; failed or killed-at-limit results never do.
 
-With no recorded job limit (including older unfinished jobs), the same command asks the executor's
+For service-dispatched jobs with no recorded job limit (including older unfinished jobs), the same command asks the executor's
 idle probe to confirm that its previous job and cleanup have ended. If no executor is configured,
 or it is busy or unreachable, the command refuses and says why. After checking the old execution
 and remote hosts yourself, a person can explicitly accept an **unverified** release:
@@ -387,7 +387,7 @@ Setting a new timeout does not bound an old run. Never delete the state file or 
 to release a block.
 
 An operator apply whose renewable lease expires without a finish report also blocks its inventory.
-Its release deadline is the recorded job limit, not its certificate expiry. Where known, refusal
+The remote operator CLI does not enforce the service job timeout, so release always requires `--unverified`, even for older rows with a service-derived deadline. A locally idle service executor cannot check that remote execution. Where known, refusal
 and release answers also say **the run's certificate is valid until ...**. A frozen controller may
 resume while its certificate is still valid: check the old execution before releasing. Neither
 lease expiry nor certificate expiry recalls a remote task. An explicit finish report is a client assertion, not execution
@@ -434,9 +434,10 @@ Ansible ending by itself does not prove the hosts are quiet: a remote task may c
 `ferry run --release INVENTORY --code CODE --reason "checked old execution and hosts"` authenticates with the
 same identity JWT and global/inventory `run_allowed` rules as an apply. It needs no local clean
 checkout, playbook or SSH key. The service records who, when, why and which cut-off run was released.
-The recorded job deadline must have passed; `--unverified` cannot bypass it. Without a recorded
-limit the executor must confirm idle, or explicitly add `--unverified` after checking the old
-execution and hosts yourself. Plans remain available while blocked. API 9 advertises `run.release_code`
+A recorded service-dispatch job deadline must have passed; `--unverified` cannot bypass it.
+A service-dispatched job without a limit needs executor-idle confirmation or `--unverified`.
+An operator run always needs `--unverified`: its remote execution has no enforced service job
+limit, and the local executor cannot check it. Inspect the old execution and hosts first. Plans remain available while blocked. API 9 advertises `run.release_code`
 only in run-only mode. In webhook mode the open-change comment remains the only release route.
 The service sees the authenticated account, not whether a person or an agent uses it.
 

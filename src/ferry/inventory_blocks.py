@@ -84,13 +84,22 @@ class InventoryBlocks:
         current = self.refusal(inventory)
         return [], why + (". " + current if current else ". The block is no longer current")
 
+    @staticmethod
+    def job_deadline(row):
+        """Only service dispatches have an enforced job limit.
+
+        Operator blocks have no change-request identity, including legacy rows with a
+        missing/null pr. Their old service-derived deadline never bounded the remote CLI.
+        """
+        return row.get("deadline") if row.get("pr") is not None else None
+
     def release_refusal(self, rows, *, unverified=False):
         """Caller holds mutex and has authorized a person/account for this inventory."""
         if not rows:
             return "inventory is not blocked"
-        if any(r.get("deadline") is not None and self.svc.clock() < r["deadline"] for r in rows):
+        if any(self.job_deadline(r) is not None and self.svc.clock() < self.job_deadline(r) for r in rows):
             return "the cut-off run's job limit has not passed yet"
-        if any(r.get("deadline") is None for r in rows) and not unverified:
+        if any(self.job_deadline(r) is None for r in rows) and not unverified:
             if any(r.get("pr") is None for r in rows):
                 return ("the operator run has no job limit; its executor ran elsewhere and cannot be checked by ferry; "
                         "use --unverified REASON only after checking the old execution and hosts")
@@ -110,6 +119,10 @@ class InventoryBlocks:
         return f"{evidence}; ferry does not know whether tasks are still running on hosts"
 
     def release(self, row, who, reason, *, verified=True, evidence=None):
+        # A legacy operator deadline is not execution evidence, even if a caller omits
+        # the verification flag. Explicit trusted late-result evidence remains separate.
+        if row.get("pr") is None and evidence is None:
+            verified = False
         audit_id = row.get("audit_id")
         if not audit_id and getattr(self.svc, "audit", None) is not None:
             from .audit import new_run_id
@@ -117,7 +130,7 @@ class InventoryBlocks:
         entry = {**row, "release_id": uuid.uuid4().hex, "who": who, "at": self.svc.clock(), "reason": reason,
                  "verified": verified, "audit_id": audit_id,
                  "evidence": evidence or ("not checked by ferry" if not verified else
-                              "job limit passed" if row.get("deadline") is not None else "executor idle")}
+                              "job limit passed" if self.job_deadline(row) is not None else "executor idle")}
         self.svc.state.block_release(row, entry)
         log.warning("inventory block released: inventory=%s run=%s who=%s evidence=%s reason=%s",
                     row["inventory"], row["run_id"], who, self.release_evidence(entry), reason)
@@ -423,12 +436,14 @@ class InventoryBlocks:
                 hosts += f" (+{len(names) - 6} more)"
             details.append(f"block {render.inline(row.get('code', 'CODE'))}, run {render.inline(row['run_id'])} (hosts: {hosts})")
         certificate = self.certificate_note(rows)
-        commands = [f"ferry run --release {inventory} --code {row.get('code', 'CODE')} --reason TEXT"
+        commands = [(f"ferry run --release {inventory} --code {row.get('code', 'CODE')} --reason TEXT"
+                     + (" --unverified" if row.get("pr") is None else ""))
                     if getattr(self.svc.settings, "mode", "webhook") == "run-only" else
-                    f"/ferry release {inventory} {row.get('code', 'CODE')} REASON" for row in rows]
+                    f"/ferry release {inventory} {row.get('code', 'CODE')} "
+                    + ("--unverified " if row.get("pr") is None else "") + "REASON" for row in rows]
         release = "uses " + " or ".join(f"`{command}`" for command in commands)
         return (f"inventory {render.inline(inventory)} is blocked after a cut-off apply: " + "; ".join(details)
-                + f". Tasks may still be running on hosts. Check the hosts, then a person with apply access {release} after the run's job limit."
+                + f". Tasks may still be running on hosts. Check the hosts, then a person with apply access {release} after any recorded service job limit has passed."
                 + (f" {extra} more blocks are listed in /jobs." if extra else "")
                 + (f" Note: {certificate}." if certificate else ""))
 

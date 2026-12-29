@@ -164,3 +164,19 @@ def test_batch_statuses_are_retried_before_the_job_closes(side, monkeypatch):
     assert not side.svc.state.unfinished_jobs()
     state, description = side.statuses("ferry/apply: homelab")[-1]
     assert state not in ("running", "success") and "users" in description
+
+
+def test_status_shows_each_project_while_it_runs(side):
+    """One job goes from project to project: "applying users" isn't a step back from the state after `site`."""
+    seen = []
+    run = side.runner.run
+
+    def watched(request):
+        seen.append(side.statuses("ferry/apply: homelab")[-1])
+        return run(request)
+
+    side.runner.run = watched
+    side.say("/ferry apply")
+    assert side.one()["ok"]
+    assert [description for _, description in seen] == ["running", "applying users"]
+    assert side.statuses("ferry/apply: homelab")[-1][0] == "success"

@@ -88,6 +88,16 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **Post-enqueue publication failures keep deduplication intact**: redelivering the same
+  command cannot dispatch another apply, including after an ownership handoff.
+- **Queued and running statuses cannot overwrite the same job's terminal status**:
+  durable status claims order phases within a job as well as newer job identities.
+- **Operator releases do not rely on an unenforced service timeout**: remote operator
+  runs require explicit `--unverified`, including older service-derived deadline rows.
+- **Legacy contextless jobs and pre-start save errors recover without changing local
+  status semantics**: rows without a change/commit do not require code-host lookup.
+
+
 - **Release replies name the evidence, not a host-safety guarantee**: job-limit expiry,
   executor-idle confirmation, or an explicit unchecked release. Interrupted and limited
   applies name the block and recovery command; tasks may still be running on the hosts.
