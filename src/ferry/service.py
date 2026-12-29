@@ -482,7 +482,7 @@ class Service:
         persistence = getattr(self.state, "persistence", None)
         if persistence:
             # A sidecar on this node cannot certify that a former node is idle. What a former owner had
-            # scheduled became a block at the takeover (InventoryBlocks._take_over), so nothing is left here.
+            # started became a block at the takeover (InventoryBlocks._take_over), so no lock has to wait.
             if not persistence.ready():
                 return
             self._drift_recovery_pending = False
@@ -1871,6 +1871,9 @@ class Service:
             instructions = [self.inventory_blocks.refusal(inv) for inv in sorted(blocked)]
             if any(instructions):
                 again = " ".join(text for text in instructions if text)
+        elif job.action == "plan":  # Ansible may have outlived the former ferry (S3)
+            left = sorted({r["inventory"] for r in self.state.blocks() if r.get("job") == job.id and r.get("left_running")})
+            again = " ".join([again, *filter(None, map(self.inventory_blocks.refusal, left))])
         self.state.safety_put("job_recovery", str(job.id),
                               dict(job=job.id, result=fields["result"], reason=again))
         if end:

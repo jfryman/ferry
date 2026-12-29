@@ -15,7 +15,7 @@ from .runner import RunNotStarted
 
 log = logging.getLogger(__name__)
 
-SCHEDULED_RUNS = {"drift": "drift run", "catchup": "catch-up"}  # who holds the lock: what a person reads
+LEFT_RUNNING = {"drift": "drift run", "catchup": "catch-up", "plan": "plan"}  # what a person reads
 
 
 def finished_block_reason(*, ended, timed_out=False):
@@ -87,15 +87,17 @@ class InventoryBlocks:
         return [], why + (". " + current if current else ". The block is no longer current")
 
     def _take_over(self):
-        """S3, before any work of this copy: what a former owner had scheduled may still run on its node.
+        """S3, before any work of this copy: what a former owner had started may still run on its node.
 
-        Its lock would stay for good. Time proves nothing (a direct runner's limit is a timer in the ferry that
-        is gone), so the lock becomes a block: a person looks, then releases it. Both in one save.
+        An apply has a row of its own (recover()). A drift run, a catch-up's check and a plan have none, and time
+        proves nothing: a direct runner's limit is a timer in the ferry that is gone. A lock doesn't keep applies
+        away either: a scheduled one would stay for good, and a change's own lock goes with the change. So each
+        becomes a block: a person looks, then releases it. All in one save.
         """
         with self.mutex, self.svc.state.persistence.mutation():
             blocked = {row["run_id"] for row in self.svc.state.blocks()}
             running = [row for row in self.svc.state.safety_rows("running") if row["run_id"] not in blocked]
-            for holder in SCHEDULED_RUNS:
+            for holder in ("drift", "catchup"):
                 for inventory in self.svc.locks.held(holder):
                     lock = self.svc.locks.get(inventory)
                     # Only a catch-up applies under such a lock, and then nothing else runs under it: recover()
@@ -105,10 +107,21 @@ class InventoryBlocks:
                         row["inventory"] == inventory and row.get("job") is None and row.get("sha") == lock.sha
                         and (row.get("started") or 0) >= lock.since for row in running)
                     if not applying:
-                        self._put(dict(run_id=f"{holder}-{uuid.uuid4().hex}", inventory=inventory, sha=lock.sha, pr=None,
-                                       job=None, hosts=[], started=lock.since, deadline=None, scheduled=holder),
-                                  "ferry ended while it ran")
+                        self._left_running(f"{holder}-{uuid.uuid4().hex}", holder, inventory, lock.sha, lock.since)
                     self.svc.locks.release(inventory, holder)
+            # Its id is the job's, so that a takeover before the job is closed, or after the release, adds nothing.
+            known = blocked | {row["run_id"] for row in self.svc.state.block_audit()}
+            for job in self.svc.state.unfinished_jobs():
+                if job["action"] != "plan" or job["result"] != "running" or not job.get("pr"):
+                    continue
+                for inventory in self.svc.locks.held(job["pr"]):  # Ansible starts only after the lock is taken
+                    run_id = f"plan-{job['id']}-{inventory}"
+                    if job.get("inventory") in (None, inventory) and run_id not in known:
+                        self._left_running(run_id, "plan", inventory, job["sha"], job["started"], job=job["id"])
+
+    def _left_running(self, run_id, kind, inventory, sha, started, job=None):
+        self._put(dict(run_id=run_id, inventory=inventory, sha=sha, pr=None, job=job, hosts=[], started=started,
+                       deadline=None, left_running=kind), "ferry ended while it ran")
 
     @staticmethod
     def job_deadline(row):
@@ -132,7 +145,7 @@ class InventoryBlocks:
             return "inventory is not blocked"
         if any(self.job_deadline(r) is not None and self.svc.clock() < self.job_deadline(r) for r in rows):
             return "the cut-off run's job limit has not passed yet"
-        if any(r.get("scheduled") for r in rows) and not unverified:
+        if any(r.get("left_running") for r in rows) and not unverified:
             return ("ferry can't tell whether that run still goes on, on the machine of the copy that started it; "
                     "use --unverified REASON only after checking there and on the hosts")
         if any(self.job_deadline(r) is None for r in rows) and not unverified:
@@ -487,7 +500,7 @@ class InventoryBlocks:
                     if getattr(self.svc.settings, "mode", "webhook") == "run-only" else
                     f"/ferry release {inventory} {row.get('code', 'CODE')} "
                     + ("--unverified " if row.get("pr") is None else "") + "REASON" for row in rows]
-        cut_off = " and a cut-off ".join(sorted({SCHEDULED_RUNS.get(row.get("scheduled"), "apply") for row in rows}))
+        cut_off = " and a cut-off ".join(sorted({LEFT_RUNNING.get(row.get("left_running"), "apply") for row in rows}))
         release = "uses " + " or ".join(f"`{command}`" for command in commands)
         return (f"inventory {render.inline(inventory)} is blocked after a cut-off {cut_off}: " + "; ".join(details)
                 + f". Tasks may still be running on hosts. Check the hosts, then a person with apply access {release} after any recorded service job limit has passed."

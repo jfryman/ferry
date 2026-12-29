@@ -257,11 +257,27 @@ class S3ServiceState(SQLiteState):
         self.persistence.release()
 
 
-@mutations('try_acquire', 'release', 'release_all')
+@mutations('release', 'release_all')
 class S3ServiceLocks(SQLiteLocks):
     def __init__(self, persistence, owner):
         self.persistence = persistence
         super().__init__(persistence.path, owner=owner)
+
+    def try_acquire(self, lock):
+        """A lock whose own save fails is taken back: the caller never got it, so nobody would release it."""
+        persistence, taken = self.persistence, False
+        with persistence._mutation_lock():
+            try:
+                with persistence.mutation():
+                    held = super().try_acquire(lock)
+                    taken = held is None
+                return held
+            except Away:
+                if taken:
+                    # Here only; the next save says so in S3. If S3 has the lock after all and this copy ends
+                    # now, the next one finds it, and takes a scheduled one for a run that may still go on.
+                    super().release(lock.key, lock.holder)
+                raise
 
 
 class Persistence:

@@ -228,7 +228,7 @@ def test_a_former_owners_scheduled_run_becomes_a_block(kind, repo, tmp_path_fact
             assert saved.execute("SELECT count(*) FROM locks").fetchone() == (0,)
         assert svc.locks.held(holder) == []
         [row] = svc.state.blocks()
-        assert row["scheduled"] == holder and row["inventory"] == "homelab"
+        assert row["left_running"] == holder and row["inventory"] == "homelab"
         now[0] += 7 * 86400
         svc.recover_drift()
         blocks.recover(startup=True)  # the next takeover
@@ -274,7 +274,7 @@ assert svc.locks.try_acquire(Lock("homelab", "drift", world.sha, "schedule", 1.0
 def look():  # as soon as this copy takes work
     while svc.standby or not current.ready():
         time.sleep(.01)
-    (root / "seen").write_text(f"{[r['scheduled'] for r in svc.state.blocks()]} {svc.locks.held('drift')}")
+    (root / "seen").write_text(f"{[r['left_running'] for r in svc.state.blocks()]} {svc.locks.held('drift')}")
     os.kill(os.getpid(), signal.SIGTERM)
 svc.standby = True
 threading.Thread(target=look, daemon=True).start()
@@ -350,8 +350,8 @@ def test_an_older_cut_off_apply_does_not_hide_a_scheduled_run(kind, repo, tmp_pa
         [older] = svc.state.blocks()
         assert svc.locks.try_acquire(Lock("homelab", holder, side.w.sha, "schedule", now - 50)) is None
         blocks.recover(startup=True)  # the third
-        [scheduled] = [row for row in svc.state.blocks() if row.get("scheduled")]
-        assert scheduled["scheduled"] == holder and len(svc.state.blocks()) == 2 and svc.locks.held(holder) == []
+        [scheduled] = [row for row in svc.state.blocks() if row.get("left_running")]
+        assert scheduled["left_running"] == holder and len(svc.state.blocks()) == 2 and svc.locks.held(holder) == []
         why = blocks.refusal("homelab")
         assert older["code"] in why and scheduled["code"] in why and "cut-off apply" in why
         side.say(f"/ferry release homelab {older['code']} looked at the first machine")
@@ -385,9 +385,117 @@ def test_only_the_apply_under_the_catch_ups_own_lock_stands_for_it(kind, repo, t
         if blocked:  # an owner in between has seen it already: then it's not of this lock
             svc.inventory_blocks.recover()
         svc.inventory_blocks.recover(startup=True)
-        scheduled = [r for r in svc.state.blocks() if r.get("scheduled")]
+        scheduled = [r for r in svc.state.blocks() if r.get("left_running")]
         assert len(scheduled) == (0 if alone else 1)
-        assert [r["run_id"] for r in svc.state.blocks() if not r.get("scheduled")] == ["cutoff"]
+        assert [r["run_id"] for r in svc.state.blocks() if not r.get("left_running")] == ["cutoff"]
+    finally:
+        current.release()
+
+
+@pytest.mark.parametrize("holder", ["drift", "catchup", 1, "run:0123 (someone)"])
+def test_a_lock_whose_save_fails_is_nobodys(kind, repo, tmp_path_factory, holder):  # noqa: F811
+    side, store, current = world(kind, repo, tmp_path_factory.mktemp("world"))
+    svc = side.svc
+    try:
+        svc.locks.release_all(1)
+        store.saves, store.first, store.times = 0, 1, 1
+        with pytest.raises(Away):
+            svc.locks.try_acquire(Lock("homelab", holder, side.w.sha, "schedule", svc.clock()))
+        store.first = None
+        assert svc.locks.get("homelab") is None
+        current.persist()
+        with snapshot(store) as saved:
+            assert saved.execute("SELECT count(*) FROM locks").fetchone() == (0,)
+        assert svc.locks.try_acquire(Lock("homelab", 2, side.w.sha, "someone", svc.clock())) is None
+        # Somebody else's lock stays theirs, whatever this copy can save.
+        store.saves, store.first = 0, 1
+        with pytest.raises(Away):
+            svc.locks.try_acquire(Lock("homelab", holder, side.w.sha, "schedule", svc.clock()))
+        store.saves = 0
+        with pytest.raises(Away):  # the holder asks again
+            svc.locks.try_acquire(Lock("homelab", 2, side.w.sha, "someone", svc.clock()))
+        assert svc.locks.held(2) == ["homelab"]
+    finally:
+        store.first = None
+        current.release()
+
+
+def test_a_drift_run_with_one_failed_save_leaves_the_inventory_free(kind, repo, tmp_path_factory):  # noqa: F811
+    """No crash, only one save that fails, at every step in turn: the next plan and apply go through."""
+    tmp_path, free = tmp_path_factory.mktemp("steps"), []
+
+    def drift(path, first):
+        side, store, current = world(kind, repo, path)
+        svc = side.svc
+        try:
+            svc.locks.release_all(1)
+            svc.settings.drift_write_report = False
+            svc.jobs.put(Job("drift"))
+            store.saves, store.first, store.times = 0, first, 1
+            [result] = side.w.drain()
+            saves, store.first = store.saves, None
+            current.persist()
+            where = f"save {first} of {saves}: {result}"
+            assert svc.locks.held("drift") == [] and svc.state.blocks() == [], where
+            assert svc.locks.try_acquire(Lock("homelab", 1, side.w.sha, "someone", svc.clock())) is None, where
+            free.append(first)
+            return saves
+        finally:
+            store.first = None
+            current.release()
+
+    steps = drift(tmp_path / "none", None)
+    assert steps >= 3
+    for step in range(1, steps + 1):
+        drift(tmp_path / str(step), step)
+    assert len(free) == steps + 1
+
+
+@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize("executor", [False, True])
+def test_a_plan_a_former_owner_left_running_blocks_applies(kind, repo, tmp_path_factory, closed, executor):  # noqa: F811
+    """No lock says so: a closed change loses its lock, and the same change can plan and apply again."""
+    side, store, current = world(kind, repo, tmp_path_factory.mktemp("world"))
+    svc, blocks = side.svc, side.svc.inventory_blocks
+    person(side)
+    svc.settings.executor_socket = "/nowhere" if executor else None
+    try:
+        assert svc.locks.held(1) == ["homelab"]
+        plan = svc.state.open_job(dict(action="plan", pr=1, sha=side.w.sha, inventory="homelab", started=svc.clock()))
+        svc.state.update_job(plan, {"result": "running"})
+        ended = svc.state.open_job(dict(action="plan", pr=1, sha=side.w.sha, inventory="homelab", started=svc.clock()))
+        svc.state.update_job(ended, {"result": "ok"})
+        queued = svc.state.open_job(dict(action="plan", pr=1, sha=side.w.sha, inventory="homelab", started=svc.clock()))
+        for _ in range(2):  # the second one before the first had closed the job
+            blocks.recover(startup=True)
+        [row] = svc.state.blocks()
+        assert (row["left_running"], row["job"], row["inventory"]) == ("plan", plan, "homelab") and queued != plan
+        svc.recover_acks()
+        assert any("is blocked after a cut-off plan" in body for body in side.bodies())
+        if closed:
+            svc._unlock(Job("unlock", 1, side.w.sha, "", still_open=False, restored=True))
+            assert svc.locks.held(1) == []
+        assert blocks.refusal("homelab")
+        side.say(f"/ferry release homelab {row['code']} looked at it")
+        assert svc.state.blocks() == [row]
+        side.say(f"/ferry release homelab {row['code']} --unverified looked at the old machine")
+        assert svc.state.blocks() == []
+        svc.state.update_job(plan, {"result": "running"})  # its change couldn't be read, so it was never closed
+        blocks.recover(startup=True)
+        assert svc.state.blocks() == []  # released is released
+    finally:
+        current.release()
+
+
+def test_a_plan_that_had_no_lock_yet_leaves_no_block(kind, repo, tmp_path_factory):  # noqa: F811
+    side, store, current = world(kind, repo, tmp_path_factory.mktemp("world"))
+    svc = side.svc
+    try:
+        svc.locks.release_all(1)
+        plan = svc.state.open_job(dict(action="plan", pr=1, sha=side.w.sha, started=svc.clock()))
+        svc.state.update_job(plan, {"result": "running"})
+        svc.inventory_blocks.recover(startup=True)
+        assert svc.state.blocks() == []
     finally:
         current.release()
 
