@@ -39,7 +39,9 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   switching, first wait until there are no jobs, locks or blocks, initialize empty state
   with `ferry s3-init`, and make fresh plans for open changes. The
   state bucket must never have had versioning enabled, and the endpoint must enforce conditional
-  writes (`If-Match` and `If-None-Match`). Set a finite positive
+  writes (`If-Match` and `If-None-Match`). Apply starts require a fresh state save and switch
+  read within the same three-second window; sustained high latency can also time out webhook
+  admission. See [S3 latency limits](docs/s3.md#observed-s3-latency). Set a finite positive
   `FERRY_JOB_TIMEOUT_MINUTES` and both S3 credentials: `FERRY_S3_ACCESS_KEY_ID` and
   `FERRY_S3_SECRET_KEY`, or the corresponding `_OPENBAO` sources.
   See [S3 setup and requirements](docs/s3.md) and [going back to state in files](docs/s3.md#going-back-to-state-in-files).
@@ -149,11 +151,6 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 - The service now requires `cryptography>=51.0.1` (#133); the artifact-upload action was updated (#132).
 
 ### Fixed
-
-- **Jobs start on S3 while a save or a lease renewal is under way**: before, a plan or an apply that met one was
-  refused ("S3 ownership unavailable"), now and then on a fast store and each time on a slow one. A save or renewal that
-  failed still refuses. The dispatch guard reports the reason it diagnosed. On ordinary restart,
-  queued jobs do not start, but all remaining parts of the active job can finish. See [when a start is refused](docs/s3.md#when-a-start-is-refused).
 
 - **An error no longer ends the worker**: it's logged and the next job runs. Before, ferry went on taking
   comments without running anything.
