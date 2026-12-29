@@ -33,6 +33,37 @@ RELEASE_RE = re.compile(r"^\s*/ferry\s+release\s+([A-Za-z0-9_.-]+)\s+(.+?)\s*$")
 FERRY_PREFIX_RE = re.compile(r"^/ferry(?:\s|$)")
 
 
+# Four spaces or a leading tab can mean an indented Markdown code block.
+_BARE_PREFIX_RE = re.compile(r"^ {0,3}(?i:ferry)[ \t]+")
+_VERBS = ("plan", "apply", "unlock", "release", "help")
+
+
+def _command_line(text: str) -> tuple[str, bool]:
+    """Normalize only the bare prefix. Leave legacy slash whitespace behavior alone."""
+    lines = (text or "").splitlines()
+    if lines and (prefix := _BARE_PREFIX_RE.match(lines[0])):
+        return "/ferry " + lines[0][prefix.end():].rstrip(), True
+    return next(iter((text or "").strip().splitlines()), ""), False
+
+
+def _near_verb(word: str) -> bool:
+    """A single insertion, deletion, substitution or adjacent transposition."""
+    for verb in _VERBS:
+        if len(word) == len(verb):
+            diffs = [i for i, (a, b) in enumerate(zip(word, verb)) if a != b]
+            if len(diffs) == 1:
+                return True
+            if len(diffs) == 2:
+                i, j = diffs
+                if j == i + 1 and word[i:j+1] == verb[i:j+1][::-1]:
+                    return True
+        elif abs(len(word) - len(verb)) == 1:
+            longer, shorter = sorted((word, verb), key=len, reverse=True)
+            if any(longer[:i] + longer[i+1:] == shorter for i in range(len(longer))):
+                return True
+    return False
+
+
 def command_options(m) -> dict:
     """Unquoted options; duplicate options are syntax errors, not last-value-wins."""
     from .limits import unquote
@@ -54,19 +85,22 @@ def valid_command_options(m) -> bool:
 
 
 def classify_command(text: str):
-    """What a comment asks ferry for, from its first line (#30): ("run", m) for plan/apply (the
-    COMMAND_RE match), ("unlock", m), ("help", None), ("bad", None) for a comment that starts with
-    `/ferry` but doesn't parse, or None for any other comment (ferry stays silent on those)."""
-    text = (text or "").strip()
-    if not FERRY_PREFIX_RE.match(text):
+    """Recognize service commands, malformed commands, or unrelated comments."""
+    first, bare = _command_line(text)
+    if not FERRY_PREFIX_RE.match(first):
         return None
-    first = text.splitlines()[0]
     for kind, rx in (("run", COMMAND_RE), ("unlock", UNLOCK_RE), ("release", RELEASE_RE), ("help", HELP_RE)):
         m = rx.match(first)
         if m:
             if kind == "run" and not valid_command_options(m):
                 return "bad", None
             return kind, (m if kind != "help" else None)
+    if bare:
+        words = first.split()[1:]
+        if not words or (words[0] not in (*_VERBS, "--help", "-h")
+                         and not (len(words) == 1 and words[0].isascii()
+                                  and words[0].isalpha() and _near_verb(words[0]))):
+            return None
     return "bad", None
 
 
@@ -91,10 +125,8 @@ def parse_note_event(payload: dict, bot_username: str) -> Command | None:
     user = (payload.get("user") or {}).get("username", "")
     if not user or user == bot_username:
         return None
-    first = (attrs.get("note") or "").strip().splitlines()[:1]
-    if not first:
-        return None
-    m = COMMAND_RE.match(first[0])
+    first, _ = _command_line(attrs.get("note") or "")
+    m = COMMAND_RE.match(first)
     if not m or not valid_command_options(m):
         return None
     mr = payload.get("merge_request") or {}

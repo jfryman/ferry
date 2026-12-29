@@ -796,3 +796,10 @@ which takes them before its queue. A stop (`tell_waiting`) leaves the row open f
 - **Twice is harmless:** if ferry dies between the release and closing the row, the next start checks again.
 - **Not covered:** a kill between saving the delivery and the row, a close event that arrives while ferry is
   down or stopping, and locks that were left before this version. A later plan takes those over, as before.
+
+### Comment command prefix (#218)
+
+Comment intake normalizes the bare prefix to the legacy grammar; dispatch and permission checks
+are unchanged. Without the slash, ordinary sentences are silent; malformed known verbs and
+single-word, one-edit typos get help, never execution. CI retains its plan/apply-only contract.
+An explicit inventory is never treated as a request for the default inventory.

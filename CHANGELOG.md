@@ -29,6 +29,8 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Added
 
+- **Comment commands no longer need a leading slash** (#218): both forms work; no script changes are needed.
+
 - **Run-only services can release inventory blocks** (#208): use
   `ferry run --release INVENTORY --code CODE --reason TEXT` (optionally `--unverified`). The authenticated
   operator needs the inventory's run access; deadlines, idle checks and release audit are shared

@@ -61,10 +61,11 @@ def test_blocks_survive_history_pruning_and_a_new_state(tmp_path, persistent):
     assert state.blocks() == [row]
 
 
-def test_release_is_inventory_authorized_and_audited_on_both_hosts(world):
+@pytest.mark.parametrize("prefix", ["/ferry", "ferry"])
+def test_release_is_inventory_authorized_and_audited_on_both_hosts(world, prefix):
     cutoff(world)
     world.svc.vcs.is_human = Mock(return_value=True)
-    world.command("/ferry release homelab b10c0001 checked the controller and remote tasks")
+    world.command(f"{prefix} release homelab b10c0001 checked the controller and remote tasks")
     world.drain()
     assert world.svc.state.blocks() == []
     [audit] = world.svc.state.block_audit()
@@ -75,13 +76,14 @@ def test_release_is_inventory_authorized_and_audited_on_both_hosts(world):
 
 
 @pytest.mark.parametrize("case", ["bot", "deadline", "no-limit", "reason", "permission"])
-def test_release_fails_closed_on_both_hosts(world, case):
+@pytest.mark.parametrize("prefix", ["/ferry", "ferry"])
+def test_release_fails_closed_on_both_hosts(world, prefix, case):
     cutoff(world, **({"deadline": NOW + 10} if case == "deadline" else
                      {"deadline": None} if case == "no-limit" else {}))
     world.svc.vcs.is_human = Mock(return_value=case != "bot")
     if case == "permission":
         world.svc.vcs.can_apply = Mock(return_value=False)
-    world.command("/ferry release homelab b10c0001" + ("" if case == "reason" else " inspected hosts"))
+    world.command(f"{prefix} release homelab b10c0001" + ("" if case == "reason" else " inspected hosts"))
     world.drain()
     assert len(world.svc.state.blocks()) == 1
     assert world.svc.state.block_audit() == []

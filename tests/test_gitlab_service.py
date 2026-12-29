@@ -217,10 +217,11 @@ def test_push_by_a_non_developer_waits(world):
         "plan queued"
 
 
-def test_apply_from_a_non_developer_is_refused_before_any_job(world):
+@pytest.mark.parametrize("prefix", ["/ferry", "ferry"])
+def test_apply_from_a_non_developer_is_refused_before_any_job(world, prefix):
     calls = []
     world.svc.runner_factory = lambda *a: calls.append(a)
-    assert world.deliver("Note Hook", world.note_event("/ferry apply", user="mallory"))[1] == \
+    assert world.deliver("Note Hook", world.note_event(f"{prefix} apply", user="mallory"))[1] == \
         "apply refused: no Developer access"
     assert world.svc.jobs.empty() and not calls  # no checkout, no credentials, no runner
     assert "needs Developer access" in world.notes[-1]["body"]
