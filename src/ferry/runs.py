@@ -12,7 +12,7 @@ from pathlib import Path
 from . import config, limits, sshkeys
 from .run_identity import IdentityVerifier, IdentityError
 from .run_tags import validate_tags
-from .why import Why, cause_of
+from .why import Why, cause_of, of_record
 from .workspace import Workspace
 
 
@@ -157,7 +157,7 @@ class Runs:
                 'ferry ended while it ran' if result == 'error' else reason)
         self.svc.state.record_job({**run, 'action': 'apply' if run['mode'] == 'apply' else 'plan',
             'trigger': 'cli', 'user': run['subject'], 'result': result,
-            'cause': {'ok': None, 'failed': 'playbook_failed'}.get(result, 'lease_expired'),
+            'cause': None if result == 'ok' else 'lease_expired' if result == 'error' else of_record(run),
             'seconds': max(0, now-run['started'])})
         audit_line(result if result != 'error' else 'expired', run, seconds=round(max(0, now-run['started']), 1),
                    counts=run.get('counts'))

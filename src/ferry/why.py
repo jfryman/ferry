@@ -11,44 +11,53 @@ from __future__ import annotations
 from contextlib import contextmanager, suppress
 
 OTHER = "other"
-CAUSES = {
-    # refused by the change's state or the code host's rules
-    "change_closed": "The change is closed or merged",
-    "head_moved": "The change, or for an operator run the default branch, has a newer commit",
-    "wrong_base": "The change targets a branch that ferry doesn't handle",
-    "not_mergeable": "The code host wouldn't merge the change now: a draft, conflicts, open discussions, "
-                     "or a required review or check",
-    "merge_rules_unreadable": "ferry couldn't read the code host's merge rules, or the change's reviews and checks",
-    "not_up_to_date": "The change is behind its base branch, or ferry couldn't tell",
-    "rebased": "ferry had the change rebased instead: plan and apply the new head",
-    # refused by ferry's own gates
-    "approval_missing": "Too few approvals that count",
-    "not_allowed": "That person may not do this here",
-    "plan_missing": "There is no plan to apply",
-    "plan_outdated": "The latest plan no longer fits the change, the config or the time limit",
-    "plan_not_clean": "The latest plan had failed, unreachable or blocked hosts",
-    "hosts_deferred": "A guard deferred every planned host",
-    "policy": "The policy check found something",
-    "inventory_locked": "Something else holds the inventory's lock, or ferry couldn't tell",
-    "inventory_blocked": "The inventory is blocked after a run that was cut off",
-    "switched_off": "Plans or applies are switched off",
-    "bad_request": "The command or the request can't be carried out as written",
-    "nothing_to_unlock": "The change holds no lock to release",
-    "earlier_run": "A run from before a restart may still be going",
-    # ferry couldn't do its part
-    "collections_failed": "The collections of `requirements.yml` couldn't be installed",
-    "credentials_failed": "ferry couldn't get the job's credentials",
-    "config_invalid": "The default branch's `ferry.yaml`, or a file that it names, can't be used",
-    "checkout_failed": "ferry couldn't check out the code",
-    "code_host_failed": "The code host didn't answer, or answered with an error",
-    "not_started": "Ansible could not be started",
-    "state_not_saved": "ferry couldn't save its state",
-    "restarted": "ferry stopped or restarted before the job was through",
-    "lease_expired": "The operator run's lease ran out",
-    # Ansible ran
-    "playbook_failed": "Ansible ran, and not cleanly",
-    "timed_out": "Ansible was stopped at the job's time limit",
-    OTHER: "Something else: see the change or the service log",
+# Who has to do something. "ferry" and "run" must never be mixed up: where ferry can't tell, it's "other".
+KINDS = {
+    "change": "Act on the change or the command",
+    "wait": "Wait, then try again",
+    "hosts": "Look at the hosts first",
+    "ferry": "Look at ferry, or at what it needs",
+    "run": "Look at the run's result",
+    "unknown": "See the change or the service log",
+}
+CAUSES = {  # value -> (kind, meaning)
+    "approval_missing": ("change", "Too few approvals that count, ferry's own rule or the code host's"),
+    "plan_missing": ("change", "There is no plan to apply"),
+    "plan_outdated": ("change", "The latest plan no longer fits the change or the config, or is too old"),
+    "plan_not_clean": ("change", "The latest plan had failed, unreachable or blocked hosts"),
+    "not_up_to_date": ("change", "The change is behind its base branch"),
+    "rebased": ("change", "ferry had the change rebased instead: plan and apply the new head"),
+    "not_mergeable": ("change", "The code host wouldn't merge the change now: a draft, conflicts, open discussions, "
+                                "requested changes or a required check"),
+    "head_moved": ("change", "The change, or for an operator run the default branch, has a newer commit"),
+    "change_closed": ("change", "The change is closed or merged"),
+    "wrong_base": ("change", "The change targets a branch that ferry doesn't handle"),
+    "policy": ("change", "The policy check found something"),
+    "not_allowed": ("change", "That person may not do this here"),
+    "bad_request": ("change", "The command or the request can't be carried out as written"),
+    "nothing_to_unlock": ("change", "The change holds no lock to release"),
+    "inventory_locked": ("wait", "Another change or run holds the inventory's lock"),
+    "hosts_deferred": ("wait", "A guard deferred every planned host"),
+    "earlier_run": ("wait", "A run from before a restart may still be going"),
+    "inventory_blocked": ("hosts", "The inventory is blocked after a run that was cut off"),
+    "cut_off": ("hosts", "This run was cut off: no proof that Ansible ended by itself. After an apply the inventory is "
+                         "blocked"),
+    "merge_rules_unreadable": ("ferry", "ferry couldn't read the code host's merge rules, or the change's reviews and "
+                                        "checks, for example without the permission"),
+    "collections_failed": ("ferry", "The collections of `requirements.yml` couldn't be installed"),
+    "credentials_failed": ("ferry", "ferry couldn't get the job's credentials"),
+    "config_invalid": ("ferry", "The default branch's `ferry.yaml`, or a file that it names, can't be used"),
+    "checkout_failed": ("ferry", "ferry couldn't check out the code"),
+    "code_host_failed": ("ferry", "The code host didn't answer, or answered with an error"),
+    "not_started": ("ferry", "Ansible could not be started"),
+    "state_not_saved": ("ferry", "ferry couldn't save its state"),
+    "switched_off": ("ferry", "Plans or applies are switched off"),
+    "restarted": ("ferry", "ferry stopped or restarted before the job was through. If an apply was running, "
+                           "`inventory_blocks` lists its inventory"),
+    "playbook_failed": ("run", "A task failed, or a host was unreachable or blocked by a guard"),
+    "timed_out": ("run", "Ansible was stopped at the job's time limit. After an apply the inventory is blocked"),
+    "lease_expired": ("run", "The operator run's lease ran out. After an apply the inventory is blocked"),
+    OTHER: ("unknown", "Something else, or ferry can't tell"),
 }
 
 
@@ -93,20 +102,44 @@ def because(cause: str):
         raise
 
 
+def ran(*, timed_out, ended, failed) -> str:
+    """How a run of Ansible went wrong. Without a host that failed, Ansible itself gave up: that can be the
+    change's playbook as well as something missing on ferry's side, so it's "other"."""
+    if timed_out:
+        return "timed_out"
+    if not ended:
+        return "cut_off"
+    return "playbook_failed" if failed else OTHER
+
+
+def of_run(run) -> str:
+    return ran(timed_out=run.timed_out, ended=run.ended_by_itself,
+               failed=any(h.state in ("failed", "unreachable", "blocked") for h in run.hosts.values()))
+
+
+def of_record(meta: dict) -> str:
+    """The same from a run's posted result, which only counts the failed tasks."""
+    return ran(timed_out=meta.get("killed_at_limit"), ended=meta.get("ended") is not False,
+               failed=(meta.get("counts") or {}).get("failed_tasks"))
+
+
+def of_reasons(reasons) -> str:
+    """The first one that ferry can name, in the order in which the change names them."""
+    return next((c for c in map(cause_of, reasons) if c != OTHER), OTHER)
+
+
 def of_outcome(out) -> str | None:
     """The value of an engine Outcome: why it was refused, or how Ansible ended; None if it's fine."""
     if out.ok:
         return None
     if out.reasons:
-        return cause_of(out.reasons[0])
-    if out.run is None:
-        return OTHER
-    return "timed_out" if out.run.timed_out else "playbook_failed"
+        return of_reasons(out.reasons)
+    return OTHER if out.run is None else of_run(out.run)
 
 
 def of_job(result: dict) -> str | None:
-    """The value of a finished job's result (service._run_job): of the first thing that stopped it, as the
-    change names it first. None for a job that is ok or was skipped."""
+    """The value of a finished job's result (service._run_job): of the first thing that stopped it. None for a
+    job that is ok or was skipped."""
     if result["result"] in ("ok", "skipped"):
         return None
     if result.get("cause"):
@@ -115,7 +148,7 @@ def of_job(result: dict) -> str | None:
     if any(o.get("unsaved") for o in outcomes):
         return "state_not_saved"
     for o in [*(o for o in outcomes if not o["ok"]), result]:
-        why = known(o.get("cause")) or cause_of((o.get("reasons") or [None])[0])
+        why = known(o.get("cause")) or of_reasons(o.get("reasons") or [])
         if why != OTHER:  # an inventory that wasn't run because of another one only says so
             return why
-    return "playbook_failed" if result.get("apply_failed") else OTHER
+    return OTHER

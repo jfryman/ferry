@@ -2064,8 +2064,8 @@ class Service:
             return "restarted"
         if any(m.get("unsaved") is not None for m in markers):
             return "state_not_saved"
-        ran = any(not m.get("reasons") for m in markers if not m.get("clean", m.get("ok")))
-        return "playbook_failed" if end == "failed" and ran else why_mod.OTHER
+        failed = [m for m in markers if not m.get("clean", m.get("ok")) and not m.get("reasons")]
+        return why_mod.of_record(failed[0]) if end == "failed" and failed else why_mod.OTHER
 
     def _ended(self, job: Job, markers: list[dict]) -> str | None:
         """How the job ended (one of RESULTS), if its last result is among these; else None."""
@@ -3546,6 +3546,7 @@ class Service:
             self._followup(group[0], "deferred", again, sha, run=apply_rid, mr_note=False)
         if failed:
             result["apply_failed"] += failed
+            result.setdefault("cause", why_mod.of_run(ap))
             self._followup(group[0], "apply_failed", failed, sha, run=apply_rid)
 
     def catchup_scheduler(self, stop: threading.Event, tick: float = 60.0) -> None:

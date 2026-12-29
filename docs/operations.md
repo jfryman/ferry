@@ -327,43 +327,48 @@ reasons. Those go on the change and into the service log.
 ### Why a job was refused or failed
 
 `cause` says why a job's `result` is `refused`, `failed` or `error`, as one of the values below. With
-several reasons it is the first one that the change names. It is null for `ok`, `skipped` and `issued`, and for jobs
-from before ferry had this field. `reason` is something else: an operator's own words, or ferry's note on an unlock.
+several reasons it is the first one, in the change's order, that ferry can name. It is null for `ok`, `skipped` and
+`issued`, and for jobs from before ferry had this field. `reason` is something else: an operator's own words, or
+ferry's note on an unlock.
 
-| `cause` | Meaning |
-|---|---|
-| `change_closed` | The change is closed or merged |
-| `head_moved` | The change, or for an operator run the default branch, has a newer commit |
-| `wrong_base` | The change targets a branch that ferry doesn't handle |
-| `not_mergeable` | The code host wouldn't merge the change now: a draft, conflicts, open discussions, or a required review or check |
-| `merge_rules_unreadable` | ferry couldn't read the code host's merge rules, or the change's reviews and checks |
-| `not_up_to_date` | The change is behind its base branch, or ferry couldn't tell |
-| `rebased` | ferry had the change rebased instead: plan and apply the new head |
-| `approval_missing` | Too few approvals that count |
-| `not_allowed` | That person may not do this here |
-| `plan_missing` | There is no plan to apply |
-| `plan_outdated` | The latest plan no longer fits the change, the config or the time limit |
-| `plan_not_clean` | The latest plan had failed, unreachable or blocked hosts |
-| `hosts_deferred` | A guard deferred every planned host |
-| `policy` | The policy check found something |
-| `inventory_locked` | Something else holds the inventory's lock, or ferry couldn't tell |
-| `inventory_blocked` | The inventory is blocked after a run that was cut off |
-| `switched_off` | Plans or applies are switched off |
-| `bad_request` | The command or the request can't be carried out as written |
-| `nothing_to_unlock` | The change holds no lock to release |
-| `earlier_run` | A run from before a restart may still be going |
-| `collections_failed` | The collections of `requirements.yml` couldn't be installed |
-| `credentials_failed` | ferry couldn't get the job's credentials |
-| `config_invalid` | The default branch's `ferry.yaml`, or a file that it names, can't be used |
-| `checkout_failed` | ferry couldn't check out the code |
-| `code_host_failed` | The code host didn't answer, or answered with an error |
-| `not_started` | Ansible could not be started |
-| `state_not_saved` | ferry couldn't save its state |
-| `restarted` | ferry stopped or restarted before the job was through |
-| `lease_expired` | The operator run's lease ran out |
-| `playbook_failed` | Ansible ran, and not cleanly |
-| `timed_out` | Ansible was stopped at the job's time limit |
-| `other` | Something else: see the change or the service log |
+| `cause` | What to do | Meaning |
+|---|---|---|
+| `approval_missing` | Act on the change or the command | Too few approvals that count, ferry's own rule or the code host's |
+| `plan_missing` | Act on the change or the command | There is no plan to apply |
+| `plan_outdated` | Act on the change or the command | The latest plan no longer fits the change or the config, or is too old |
+| `plan_not_clean` | Act on the change or the command | The latest plan had failed, unreachable or blocked hosts |
+| `not_up_to_date` | Act on the change or the command | The change is behind its base branch |
+| `rebased` | Act on the change or the command | ferry had the change rebased instead: plan and apply the new head |
+| `not_mergeable` | Act on the change or the command | The code host wouldn't merge the change now: a draft, conflicts, open discussions, requested changes or a required check |
+| `head_moved` | Act on the change or the command | The change, or for an operator run the default branch, has a newer commit |
+| `change_closed` | Act on the change or the command | The change is closed or merged |
+| `wrong_base` | Act on the change or the command | The change targets a branch that ferry doesn't handle |
+| `policy` | Act on the change or the command | The policy check found something |
+| `not_allowed` | Act on the change or the command | That person may not do this here |
+| `bad_request` | Act on the change or the command | The command or the request can't be carried out as written |
+| `nothing_to_unlock` | Act on the change or the command | The change holds no lock to release |
+| `inventory_locked` | Wait, then try again | Another change or run holds the inventory's lock |
+| `hosts_deferred` | Wait, then try again | A guard deferred every planned host |
+| `earlier_run` | Wait, then try again | A run from before a restart may still be going |
+| `inventory_blocked` | Look at the hosts first | The inventory is blocked after a run that was cut off |
+| `cut_off` | Look at the hosts first | This run was cut off: no proof that Ansible ended by itself. After an apply the inventory is blocked |
+| `merge_rules_unreadable` | Look at ferry, or at what it needs | ferry couldn't read the code host's merge rules, or the change's reviews and checks, for example without the permission |
+| `collections_failed` | Look at ferry, or at what it needs | The collections of `requirements.yml` couldn't be installed |
+| `credentials_failed` | Look at ferry, or at what it needs | ferry couldn't get the job's credentials |
+| `config_invalid` | Look at ferry, or at what it needs | The default branch's `ferry.yaml`, or a file that it names, can't be used |
+| `checkout_failed` | Look at ferry, or at what it needs | ferry couldn't check out the code |
+| `code_host_failed` | Look at ferry, or at what it needs | The code host didn't answer, or answered with an error |
+| `not_started` | Look at ferry, or at what it needs | Ansible could not be started |
+| `state_not_saved` | Look at ferry, or at what it needs | ferry couldn't save its state |
+| `switched_off` | Look at ferry, or at what it needs | Plans or applies are switched off |
+| `restarted` | Look at ferry, or at what it needs | ferry stopped or restarted before the job was through. If an apply was running, `inventory_blocks` lists its inventory |
+| `playbook_failed` | Look at the run's result | A task failed, or a host was unreachable or blocked by a guard |
+| `timed_out` | Look at the run's result | Ansible was stopped at the job's time limit. After an apply the inventory is blocked |
+| `lease_expired` | Look at the run's result | The operator run's lease ran out. After an apply the inventory is blocked |
+| `other` | See the change or the service log | Something else, or ferry can't tell |
+
+`playbook_failed` needs a task that failed or a host that was unreachable or blocked. If Ansible gave up by itself, for
+example on a module that isn't installed, ferry can't tell whose fault it is and says `other`.
 
 Later versions may add values: treat one you don't know like `other`.
 

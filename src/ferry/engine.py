@@ -22,9 +22,14 @@ from .results import RunResult
 from .runner import PLAYBOOK_DIR, RunNotStarted, RunRequest, Runner
 from .sanitize import Redactor
 from .vcs.base import VCSBackend, is_not_found
-from .why import Why
+from .why import OTHER, Why
 
 log = logging.getLogger(__name__)
+
+
+# The code hosts' merge states with a cause of their own (why.py); the last four say that it isn't worked out yet.
+MERGE_STATES = {"behind": "not_up_to_date", "need_rebase": "not_up_to_date",
+                "unknown": OTHER, "unchecked": OTHER, "checking": OTHER, "preparing": OTHER}
 
 
 @dataclass
@@ -319,7 +324,7 @@ class Engine:
             behind = self.vcs.behind_by(cr)
         except Exception as e:
             status = getattr(e, "status", None)
-            return None, Why("not_up_to_date",
+            return None, Why("code_host_failed",
                              f"ferry couldn't tell whether this MR is up to date with `{cr.target_branch}` "
                              f"({type(e).__name__}" + (f", HTTP {status}" if status else "") + "); try again")
         if behind > 0:
@@ -673,7 +678,7 @@ class Engine:
                                          None if sc.everything else sorted(sc.patterns), inv.name)
                 limit_span.set_attribute("ferry.limit.refused", bool(res.refusal))
             if res.refusal:
-                return self._refuse("plan", cr_id, inv.name, sha, [Why("bad_request", res.refusal)])
+                return self._refuse("plan", cr_id, inv.name, sha, [res.refusal])
             run_limit, excluded = res.run_limit, res.excluded
             meta["run_limit"] = run_limit
         live = self._live_begin("plan", cr_id, inv.name, sha, user, run_limit, self._expect_of(cr, sc))
@@ -753,7 +758,7 @@ class Engine:
         if not cr.discussions_resolved:
             reasons.append(Why("not_mergeable", "MR has unresolved blocking discussions"))
         for r in cr.blocked_reasons:
-            reasons.append(Why("not_mergeable", f"MR is not mergeable ({r})"))
+            reasons.append(Why(MERGE_STATES.get(r, "not_mergeable"), f"MR is not mergeable ({r})"))
         # The code host's own rules (GitHub branch protection / rulesets) on top of ferry's: ferry never
         # applies what the host would refuse to merge. Only for the head being applied; a stale run is
         # already refused above.
@@ -775,7 +780,7 @@ class Engine:
                 contributors = {c.lower() for c in self.vcs.contributors(cr) | set(self.pushers(cr_id))}
             except Exception as e:
                 status = getattr(e, "status", None)
-                reasons.append(Why("approval_missing", f"ferry couldn't tell who pushed to this MR ({type(e).__name__}"
+                reasons.append(Why("code_host_failed", f"ferry couldn't tell who pushed to this MR ({type(e).__name__}"
                                    + (f", HTTP {status}" if status else "") + "), so no approval counts; try again"))
                 contributors = None
         approvers, excluded = [], []

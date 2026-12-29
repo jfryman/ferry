@@ -603,7 +603,7 @@ def test_metrics_and_job_history(world, http):
                        "inventory": None, "result": "refused", "started": NOW, "seconds": 0.0,
                        "trigger": "webhook", "run_id": None, "subject": None, "limit": None,
                        "mode": None, "certificate_serial": None, "counts": None, "display_name": None, "playbook": None, "reason": None, "tags": None, "skip_tags": None, "limit_host_count": None, "trace_id": None,
-                       "cause": "not_mergeable"}
+                       "cause": "approval_missing"}
     world.svc.jobs.put(Job("unlock", 1, world.sha, "pip"))
     world.closed = True
     world.drain()

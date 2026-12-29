@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .runner import PLAYBOOK_DIR, RunRequest
+from .why import OTHER, Why
 
 MAX_LEN = 256
 # Ansible pattern syntax: names, groups, `:`/`,` separators, `!` and `&`, wildcards, `[a:b]` ranges
@@ -99,25 +100,25 @@ def resolve(runner, inventory_path: str, pattern: str, scope_patterns: list[str]
         Path(vars_file).unlink(missing_ok=True)
     value = run.values.get(RESOLVE_TASK)
     if run.rc != 0 or not isinstance(value, dict):
-        out.refusal = (f"ferry couldn't resolve the limit {code(pattern)} with Ansible (ansible-playbook "
-                       f"exited {run.rc}); see the service log")
+        out.refusal = Why(OTHER, f"ferry couldn't resolve the limit {code(pattern)} with Ansible (ansible-playbook "
+                                 f"exited {run.rc}); see the service log")
         return out
     matched = {str(h) for h in value.get("limit") or []}
     scope = {str(h) for h in value.get("scope") or []}
     if not matched:
-        out.refusal = (f"the limit {code(pattern)} matches no host in inventory `{inventory_name}` (or isn't "
-                       "a valid Ansible pattern): nothing was planned")
+        out.refusal = Why("bad_request", f"the limit {code(pattern)} matches no host in inventory `{inventory_name}` (or isn't "
+                                  "a valid Ansible pattern): nothing was planned")
         return out
     out.hosts = sorted(scope & matched)
     out.excluded = sorted(scope - matched)
     if not out.hosts:
-        out.refusal = (f"the limit {code(pattern)} matches none of the hosts this change affects in "
-                       f"`{inventory_name}`: nothing was planned")
+        out.refusal = Why("bad_request", f"the limit {code(pattern)} matches none of the hosts this change affects in "
+                                  f"`{inventory_name}`: nothing was planned")
         return out
     bad = [h for h in out.hosts + out.excluded if not _HOST.match(h)]
     if bad:
-        out.refusal = (f"ferry can't build a limit from host name(s) with unusual characters "
-                       f"({len(bad)}); plan without `--limit`")
+        out.refusal = Why("bad_request", f"ferry can't build a limit from host name(s) with unusual characters "
+                                  f"({len(bad)}); plan without `--limit`")
         return out
     out.run_limit = run_limit(scope_patterns, out.hosts, out.excluded)
     return out

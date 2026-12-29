@@ -115,7 +115,7 @@ def test_apply_happy_path(env):
     (lambda vcs, clock: setattr(vcs.crs[1], "draft", True), "draft", "not_mergeable"),
     (lambda vcs, clock: setattr(vcs.crs[1], "has_conflicts", True), "conflicts", "not_mergeable"),
     (lambda vcs, clock: setattr(vcs.crs[1], "discussions_resolved", False), "discussions", "not_mergeable"),
-    (lambda vcs, clock: setattr(vcs.crs[1], "blocked_reasons", ["need_rebase"]), "need_rebase", "not_mergeable"),
+    (lambda vcs, clock: setattr(vcs.crs[1], "blocked_reasons", ["need_rebase"]), "need_rebase", "not_up_to_date"),
     (lambda vcs, clock: setattr(vcs.crs[1], "state", "closed"), "MR is closed", "change_closed"),
     (lambda vcs, clock: vcs.rule_blockers.__setitem__(1, ["GitHub requires check `lint`"]), "`lint`", "other"),
     (lambda vcs, clock: setattr(clock, "t", NOW + 25 * 3600), "old", "plan_outdated"),

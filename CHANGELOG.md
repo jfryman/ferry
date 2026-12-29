@@ -7,8 +7,9 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 ### Added
 
 - **`GET /jobs` says why a job was refused or failed**, in the new field `cause`: one of a fixed set of values, for
-  example `merge_rules_unreadable`, `collections_failed` or `approval_missing`. The text of the reason stays on the change
-  and in the service log, because `/jobs` has no login. `reason` is unchanged. The state file gets one column, which
+  example `approval_missing`, `inventory_locked`, `collections_failed` or `playbook_failed`. They tell apart whether to act
+  on the change, wait, look at the hosts, look at ferry, or look at the run. The text of the reason stays on the change and
+  in the service log, because `/jobs` has no login. `reason` is unchanged. The state file gets one column, which
   0.21.0 ignores if you go back. See
   [why a job was refused or failed](docs/operations.md#why-a-job-was-refused-or-failed).
 

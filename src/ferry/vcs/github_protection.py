@@ -25,7 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable
 
-from ..why import Why
+from ..why import OTHER, Why
 
 # Rule types GitHub enforces at merge time that ferry doesn't evaluate itself. When one is active
 # and GitHub says BLOCKED, ferry can't tell whether it's the cause, so it refuses.
@@ -214,12 +214,13 @@ def evaluate(pr: dict, req: Requirements, is_own: Callable[[str, Context | None,
         if req.last_push_approval:
             need.append("approval of the most recent push by someone other than its pusher")
         stale = "; approvals of earlier commits were dismissed" if req.dismiss_stale else ""
-        reasons.append(f"GitHub ({', '.join(sorted(set(req.review_sources)))}) requires {' and '.join(need)}"
-                       f"{stale}; review decision is {decision or 'none'}")
+        reasons.append(Why("approval_missing",
+                           f"GitHub ({', '.join(sorted(set(req.review_sources)))}) requires {' and '.join(need)}"
+                           f"{stale}; review decision is {decision or 'none'}"))
         explained = True
     elif not req.reviews_required and decision in ("REVIEW_REQUIRED",):
         # GitHub requires reviews through something ferry couldn't read: trust GitHub.
-        reasons.append("GitHub requires more reviews (review decision REVIEW_REQUIRED)")
+        reasons.append(Why("approval_missing", "GitHub requires more reviews (review decision REVIEW_REQUIRED)"))
         explained = True
 
     # Required checks, other than ferry's own.
@@ -244,8 +245,8 @@ def evaluate(pr: dict, req: Requirements, is_own: Callable[[str, Context | None,
         explained = True
         if not candidates:
             if not complete:
-                reasons.append(f"GitHub ({source}) requires check `{name}`; the PR has more checks than ferry "
-                               "reads (100), so ferry can't confirm it")
+                reasons.append(Why("merge_rules_unreadable", f"GitHub ({source}) requires check `{name}`; the PR has more "
+                                   "checks than ferry reads (100), so ferry can't confirm it"))
             else:
                 reasons.append(f"GitHub ({source}) requires check `{name}`, which hasn't reported on the head commit")
         else:
@@ -261,15 +262,17 @@ def evaluate(pr: dict, req: Requirements, is_own: Callable[[str, Context | None,
                            f"{open_threads} unresolved")
             explained = True
         elif threads.get("totalCount", 0) > len(nodes):
-            reasons.append(f"GitHub ({req.conversation_resolution}) requires conversations to be resolved; the PR has "
-                           f"more than {len(nodes)} threads, so ferry can't confirm they are")
+            reasons.append(Why("merge_rules_unreadable", f"GitHub ({req.conversation_resolution}) requires conversations to "
+                               f"be resolved; the PR has more than {len(nodes)} threads, so ferry can't confirm they are"))
             explained = True
 
     # GitHub's overall verdict. BEHIND/DIRTY/DRAFT/UNKNOWN are reported from the REST mergeable_state.
     if pr.get("mergeStateStatus") == "BLOCKED" and not explained:
         if req.opaque:
-            reasons.append("GitHub reports the PR as blocked, and ferry can't check these rules: " + "; ".join(req.opaque))
+            reasons.append(Why("merge_rules_unreadable", "GitHub reports the PR as blocked, and ferry can't check these "
+                               "rules: " + "; ".join(req.opaque)))
         elif not own_pending:
-            reasons.append("GitHub reports the PR as blocked by a rule ferry can't identify; check the PR's merge box")
+            reasons.append(Why(OTHER, "GitHub reports the PR as blocked by a rule ferry can't identify; check the PR's "
+                               "merge box"))
         # else: the only thing ferry can see blocking the merge is ferry's own required check.
-    return [Why("not_mergeable", reason) for reason in reasons]
+    return [r if isinstance(r, Why) else Why("not_mergeable", r) for r in reasons]
