@@ -65,7 +65,7 @@ class Fenced(RuntimeError):
         super().__init__({"takeover": "S3 ownership lost permanently",
                           "self-conflict": "S3 own-writer conflict; instance stopped",
                           "versioning": "State bucket not confirmed never-versioned (s3:GetBucketVersioning required); stop all copies and recover trusted state into a new never-versioned bucket.",
-                          "setup": "S3 setup already has state; stop all copies, verify the setup source database, create a new never-versioned bucket and rerun s3-init there; never overwrite live state",
+                          "setup": "S3 setup already has state; stop all copies. Reinitialize from the verified source database into a new never-versioned bucket only if this installation was provably never owned; otherwise follow trusted-state recovery, reconciling audit and hosts, not the original setup database. Never overwrite live state",
                           "restore": "S3 restore failed; instance stopped"}[reason])
 
 
@@ -691,11 +691,16 @@ class S3State:
 
     def flush_results(self):
         failed = None
-        for key, body in list(self._records.items()):
-            try:
-                self._record(key, body)
-            except InvalidState as error:
-                failed = error
+        for key in list(self._records):
+            with self._lock(key):
+                # A forgetter may have won this key while earlier keys flushed.
+                # Never resurrect its stale body from a pre-lock snapshot.
+                if key not in self._records:
+                    continue
+                try:
+                    self._record(key, self._records[key])
+                except InvalidState as error:
+                    failed = error
         if failed:
             raise failed
 

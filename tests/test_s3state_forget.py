@@ -70,3 +70,41 @@ def test_forget_cannot_discard_ownership_or_invalid_keys(key):
     with pytest.raises(InvalidState):
         state.forget_record(key)
     assert state._ops == before
+
+
+def test_flush_cannot_resurrect_a_forgotten_record(monkeypatch):
+    import threading
+    from test_s3state_interleavings import Worker
+    store, clock, db, state = setup()
+    for run_id in ("a", "b"):
+        store.fault = "before"
+        with pytest.raises(Away):
+            state.write_run(run_id, run_id.encode())
+    entered, answer = threading.Event(), threading.Event()
+    original_versions, original_send = store.versions, store._send
+    calls = []
+    def versions(key):
+        if key == "runs/a":
+            entered.set()
+            assert answer.wait(5)
+        return original_versions(key)
+    def send(save):
+        calls.append(save.key)
+        if save.key == "runs/b":
+            raise Undecided(save)
+        return original_send(save)
+    monkeypatch.setattr(store, "versions", versions)
+    monkeypatch.setattr(store, "_send", send)
+    flushing = Worker(state.flush_results)
+    try:
+        assert entered.wait(5)
+        state.forget_record("runs/b")
+        assert "runs/b" not in state._records
+        assert "runs/b" not in state._ops
+    finally:
+        answer.set()
+        flushing.thread.join(5)
+    assert not flushing.thread.is_alive()
+    assert "runs/b" not in calls, "flush sent a record after forgetting won its lock"
+    assert "runs/b" not in state._records and "runs/b" not in state._ops
+    assert flushing.error is None

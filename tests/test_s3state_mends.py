@@ -253,3 +253,16 @@ def test_successful_release_is_permanently_fenced():
         with pytest.raises(Fenced):
             action()
     assert len(store.writes) == before
+
+
+def test_existing_owned_setup_never_recommends_unqualified_reinitialization():
+    store, clock, db, first = setup()
+    add(db, 42)
+    first.save(db)
+    before = dict(store.objects)
+    with pytest.raises(Fenced) as error:
+        S3State(store, clock=clock).initialize(database())
+    message = str(error.value)
+    assert "only if" in message and "never owned" in message
+    assert "otherwise" in message and "trusted-state recovery" in message
+    assert store.objects == before

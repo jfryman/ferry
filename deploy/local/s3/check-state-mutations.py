@@ -41,7 +41,7 @@ MUTATIONS = [
      "tests/test_s3state_versioning.py::test_enabled_bucket_refused_before_any_write"),
     ("live-versioning-gate-removed", [("and not self._versioning_blocked", "")],
      "tests/test_s3state_versioning.py::test_live_versioning_closes_permanently_without_blocking_renewal"),
-    ("off-answer-reopens-starts", [("if status != \"off\":\n            self._versioning_blocked = True", "self._versioning_blocked = status != \"off\"")],
+    ("off-answer-reopens-starts", [('if status != "off":\n            self._versioning_blocked = True\n        else:', 'self._versioning_blocked = status != "off"\n        if status == "off":')],
      "tests/test_s3state_versioning.py::test_live_versioning_closes_permanently_without_blocking_renewal"),
     ("renewal-proof-leaves-gate-open", [("and not self._lease_pending", "")],
      "tests/test_s3store_forms.py::test_apply_stays_closed_through_alternate_proof[renew]"),
