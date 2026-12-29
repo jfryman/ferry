@@ -385,3 +385,81 @@ def test_s3_switch_default_remains_explicitly_node_local(tmp_path, monkeypatch):
     monkeypatch.setenv('FERRY_LOCK_DB', str(tmp_path / 'state' / 'locks.db'))
     monkeypatch.delenv('FERRY_SWITCH_DIR', raising=False)
     assert _switch_dir() == str(tmp_path / 'state')
+
+
+def test_expired_owner_is_detected_without_waiting_for_gateway(monkeypatch):
+    from test_stop import until
+    clock, store = Clock(), FakeS3()
+    initialized(store)
+    current = owner(store, clock)
+    assert current.claim()
+    blocked = __import__('threading').Event()
+    release = __import__('threading').Event()
+    def hanging():
+        blocked.set()
+        release.wait(5)
+    monkeypatch.setattr(current.remote, 'renew', hanging)
+    clock.now = 11
+    try:
+        assert blocked.wait(2)
+        clock.now = 61
+        assert until(lambda: current.failure is not None, seconds=2)
+        assert 'maximum lifetime' in current.failure_note
+        assert not current.ready()
+    finally:
+        release.set()
+        current.release()
+
+
+def test_losing_standby_race_gets_a_fresh_remote_not_a_failure(monkeypatch):
+    store = FakeS3()
+    initialized(store)
+    current = owner(store)
+    old = current.remote
+    monkeypatch.setattr(old, 'acquire', lambda path: (_ for _ in ()).throw(Fenced()))
+    assert not current.claim()
+    assert current.remote is not old and current.remote.owner != old.owner
+    assert current.failure is None
+    assert current.claim()
+    current.release()
+
+
+def test_bucket_versioning_is_forwarded_without_object_prefix():
+    store = PrefixedStore(FakeS3(), 'fixture/prefix')
+    assert store.versioning() == 'off'
+
+
+def test_long_standby_then_uncertain_read_does_not_expire_fresh_owner(monkeypatch):
+    from test_stop import until
+    from ferry.s3state import Away
+    store, clock = FakeS3(), Clock()
+    initialized(store)
+    first = owner(store, clock)
+    assert first.claim()
+    candidate = owner(store, clock)
+    assert not candidate.claim()
+    clock.now = 60
+    assert candidate.claim()
+    assert candidate.remote.confirmed_at == 60
+    store.away = True
+    with pytest.raises(Away):
+        candidate.remote.renew()
+    assert candidate.remote.confirmed_at == 60
+    clock.now = 61
+    assert not candidate.remote.lease_over()
+    assert not until(lambda: candidate.failure is not None, seconds=.4)
+    store.away = False
+    candidate.release()
+    first.claimed = False
+    first.release()
+
+
+def test_s3_init_unsafe_bucket_is_one_line_without_local_fallback(monkeypatch, capsys):
+    from ferry import cli, s3serve
+    store = FakeS3()
+    store.versioning = lambda: 'enabled'
+    monkeypatch.setattr(s3serve, 'configured', lambda *args: S3State(store))
+    assert cli.main(['s3-init']) == 1
+    text = capsys.readouterr().err
+    assert len(text.splitlines()) == 1
+    assert 'never-versioned' in text and 'Traceback' not in text

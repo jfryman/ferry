@@ -7,16 +7,21 @@ Renewal uses a separate thread and never takes the mutation/snapshot mutex.
 from contextlib import contextmanager
 from functools import wraps
 import logging
+import math
 import json
 import time
 import sqlite3
 from pathlib import Path
 import tempfile
 import threading
+import uuid
+import queue
+
+from .s3store import StoreError, Undecided, Written
 
 from .runner import RunNotStarted
 from .locks import SQLiteLocks
-from .s3state import Away, Fenced, InvalidState, S3State
+from .s3state import Away, Fenced, InvalidState, S3State, UnsafeStateBucket
 from .s3store import S3Store
 from .state import SQLiteState
 
@@ -60,6 +65,9 @@ class PrefixedStore:
     def object_lock(self):
         return self.store.object_lock()
 
+    def versioning(self):
+        return self.store.versioning()
+
 
 def configured(env, secret):
     """Validate settings before constructing any local service stores."""
@@ -95,6 +103,51 @@ def configured(env, secret):
     return S3State(store(bucket), store(env('FERRY_S3_AUDIT_BUCKET', bucket)))
 
 
+def read_switches(store):
+    """Read the independent operator object; absence means both switches are on."""
+    obj = store.get('switches')
+    if obj is None:
+        return {name: {'on': True, 'reason': '', 'time': 0} for name in ('apply', 'autoplan')}, None
+    try:
+        value = json.loads(obj.body)
+        if type(value.get('version')) is not int or value['version'] != 1:
+            raise ValueError
+        result = {}
+        for name in ('apply', 'autoplan'):
+            item = value[name]
+            if (type(item['on']) is not bool or not isinstance(item['reason'], str)
+                    or type(item['time']) not in (int, float)
+                    or not math.isfinite(item['time'])):
+                raise ValueError
+            result[name] = item
+        return result, obj.etag
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        raise StoreError('S3 switches invalid') from None
+
+
+def write_switch(store, name, on, reason):
+    """CAS against other operators, retaining the exact identity of uncertain writes."""
+    for conflict in range(10):
+        switches, etag = read_switches(store)
+        switches[name] = {'on': on, 'reason': reason, 'time': time.time()}
+        body = json.dumps(dict(version=1, writer=uuid.uuid4().hex, **switches),
+                          sort_keys=True, separators=(',', ':')).encode()
+        try:
+            result = store.create('switches', body) if etag is None else store.replace('switches', body, etag)
+        except Undecided as error:
+            for retry in range(3):
+                try:
+                    result = store.retry(error.save)
+                    break
+                except Undecided as pending:
+                    error = pending
+            else:
+                raise StoreError('S3 switch save unconfirmed') from None
+        if isinstance(result, Written):
+            return
+    raise StoreError('S3 switches changed concurrently; retry the command')
+
+
 def durable(method):
     """Wrap one row-changing operation, including nested inherited mutations."""
     @wraps(method)
@@ -114,12 +167,27 @@ def mutations(*names):
 
 
 @mutations('safety_put', 'safety_drop', 'safety_drop_change', 'block_put', 'block_release',
-           'first_sight', 'forget', 'saw_head', 'saw_pusher', 'record_job', 'open_job', 'update_job',
+           'forget', 'saw_head', 'saw_pusher', 'record_job', 'open_job', 'update_job',
            'defer_put', 'defer_drop', 'applied_put')
 class S3ServiceState(SQLiteState):
     def __init__(self, persistence, history):
         self.persistence = persistence
         super().__init__(persistence.path, history, deferred=True)
+
+    def first_sight(self, keys, now):
+        persistence = self.persistence
+        with persistence._mutation_lock():
+            if not persistence.accepting():
+                raise Away()
+            first = SQLiteState.first_sight(self, keys, now)
+            if not first:
+                return False  # A duplicate changed no rows and owns no keys to undo.
+            try:
+                persistence.persist()
+            except (Away, Fenced):
+                persistence.forget_local(keys)
+                raise
+            return True
 
     def claim(self):
         return self.persistence.claim()
@@ -137,6 +205,7 @@ class S3ServiceLocks(SQLiteLocks):
 
 class Persistence:
     """One ordered mutation/save section; lease renewal is deliberately independent."""
+    SWITCH_POLL = 5
     def __init__(self, remote, *, history=200):
         self.remote = remote
         # Never under FERRY_WORKDIR: an executor may write there. mkdtemp is 0700.
@@ -147,8 +216,16 @@ class Persistence:
         self.stop = threading.Event()
         self.renewal = None
         self.recovery = None
+        self.switch_thread = None
+        self.lifetime = None
+        self.failure_note = None
+        self.switch_mutex = threading.Lock()
+        self.switch_values = None
         self.dirty = False
         self.audit_store = None
+        self.forgotten = queue.SimpleQueue()
+        self.rollback_lock = threading.Lock()
+        self.rollback_requested = self.rollback_applied = self.rollback_saved = 0
         self.unavailable = False
         self.scan_mutex = threading.Lock()
         self.scan_requested = 1
@@ -164,8 +241,63 @@ class Persistence:
         self.locks = S3ServiceLocks(self, self.state)
 
     @contextmanager
+    def intake(self):
+        """Code-host responses have an eight-second total storage-wait budget."""
+        previous = getattr(self.local, 'intake_deadline', None)
+        self.local.intake_deadline = time.monotonic() + 8
+        try:
+            yield
+        finally:
+            self.local.intake_deadline = previous
+
+    def _mutation_lock(self):
+        return self.wait_lock(self.mutex)
+
+    @contextmanager
+    def wait_lock(self, lock):
+        deadline = getattr(self.local, 'intake_deadline', None)
+        if deadline is None:
+            lock.acquire()
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not lock.acquire(timeout=max(0, remaining)):
+                self.away()
+                raise Away()
+        try:
+            yield
+        finally:
+            lock.release()
+
+    def _save(self):
+        deadline = getattr(self.local, 'intake_deadline', None)
+        if deadline is None:
+            return self.remote.save(self.path)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Away()
+        done = threading.Event()
+        result = {}
+        def save():
+            try:
+                result['receipt'] = self.remote.save(self.path)
+            except BaseException as error:
+                result['error'] = error
+                if isinstance(error, Fenced):
+                    self.failure = error
+            finally:
+                done.set()
+        # The module retains every unresolved Save identity. A timed-out caller
+        # never confirms it; recovery later flushes rollback keys and saves again.
+        threading.Thread(target=save, name='ferry-s3-intake-save', daemon=True).start()
+        if not done.wait(remaining):
+            raise Away()
+        if 'error' in result:
+            raise result['error']
+        return result['receipt']
+
+    @contextmanager
     def mutation(self):
-        with self.mutex:
+        with self._mutation_lock():
             if self.failure:
                 raise self.failure
             depth = getattr(self.local, 'depth', 0)
@@ -190,19 +322,25 @@ class Persistence:
             self.dirty = True
 
     def persist(self):
-        with self.mutex:
+        with self._mutation_lock():
             if self.failure:
                 raise self.failure
+            self._flush_forgotten()
+            ticket = self.rollback_applied
             self.dirty = True
             try:
-                self.receipt = self.remote.save(self.path)
+                self.receipt = self._save()
             except Away:
                 self.away()
                 raise
             except Fenced as error:
                 self.failure = error
                 raise
-            self.dirty = False
+            if self.failure:
+                raise self.failure
+            with self.rollback_lock:
+                self.rollback_saved = max(self.rollback_saved, ticket)
+                self.dirty = self.rollback_requested != self.rollback_saved
             return self.receipt
 
     def operator_connection(self):
@@ -238,22 +376,64 @@ class Persistence:
         if self.renewal is None:
             self.renewal = threading.Thread(target=self._renew, name='ferry-s3-renew', daemon=True)
             self.renewal.start()
+            self.lifetime = threading.Thread(target=self._lifetime, name='ferry-s3-lifetime', daemon=True)
+            self.lifetime.start()
             self.recovery = threading.Thread(target=self._recover, name="ferry-s3-recover", daemon=True)
             self.recovery.start()
         try:
             acquired = self.remote.acquire(self.path)
-        except InvalidState:
+        except Fenced as error:
+            if error.reason == 'takeover' and self.remote.confirmed_at is None and not self.claimed:
+                # Losing a conditional lease race is normal for a copy that never owned it.
+                old = self.remote
+                self.remote = S3State(old.store, old.run_store, clock=old.clock)
+                self.unavailable = False
+                log.info('another standby claimed S3 ownership; continuing to wait')
+                return False
+            self.failure = error
+            raise
+        except InvalidState as error:
+            self.failure = error
             raise ValueError('S3 state missing or invalid; for a new installation run ferry s3-init') from None
         if acquired:
             self.state._claim = True
             self.claimed = True
+            try:
+                self.refresh_switches()
+            except StoreError:
+                pass
+            self.switch_thread = threading.Thread(target=self._switch_poll, name='ferry-s3-switches', daemon=True)
+            self.switch_thread.start()
         return acquired
+
+    def refresh_switches(self):
+        with self.switch_mutex:
+            values, _ = read_switches(self.remote.store)
+            self.switch_values = values
+            return values
+
+    def _switch_poll(self):
+        while not self.stop.wait(self.SWITCH_POLL):
+            try:
+                self.refresh_switches()
+            except StoreError:
+                pass  # Cached values remain useful; every apply still requires a fresh read.
+
+    def _lifetime(self):
+        """A hanging gateway cannot hide expiry, including during claim recovery."""
+        while not self.stop.wait(.2):
+            if self.failure:
+                return
+            if self.remote.lease_over():
+                self.failure_note = 'lease maximum lifetime passed without a confirmed renewal'
+                self.failure = Fenced()
+                return
 
     def _renew(self):
         while not self.stop.wait(1):
             try:
                 # acquire may already hold the lease while restoring a slow snapshot.
-                if self.remote.renew_due():
+                if self.remote.confirmed_at is not None and self.remote.renew_due():
                     self.remote.renew()
             except Away:
                 self.away()
@@ -263,9 +443,11 @@ class Persistence:
                 return
 
     def away(self):
-        if not self.unavailable:
+        with self.rollback_lock:
+            changed = not self.unavailable
+            self.unavailable = True
+        if changed:
             log.warning("S3 unavailable: new work refused; completed results wait for storage")
-        self.unavailable = True
         self.observe_ready(False)
 
     def _recover(self):
@@ -277,14 +459,20 @@ class Persistence:
                 continue
             try:
                 if self.audit_store is not None:
-                    # No persistence/state mutex here: audit writers acquire it after their own.
+                    # Audit writers acquire persistence after their own lock.
                     self.audit_store.flush()
-                if self.dirty:
-                    self.persist()
-                if self.unavailable and not self.completing.is_set() and self.remote.may_start():
-                    self.unavailable = False
-                    self.request_scan()
-                    log.info("S3 available: durable state recovered; open-change scan pending")
+                with self.mutex:
+                    self._flush_forgotten()
+                    if self.dirty:
+                        self.persist()
+                    with self.rollback_lock:
+                        recovered = (self.unavailable and self.rollback_requested == self.rollback_saved
+                                     and not self.completing.is_set() and self.remote.may_start())
+                        if recovered:
+                            self.unavailable = False
+                    if recovered:
+                        self.request_scan()
+                        log.info("S3 available: durable state recovered; open-change scan pending")
                 self.ready()
             except Away:
                 continue
@@ -330,12 +518,26 @@ class Persistence:
         finally:
             self.completing.clear()
 
-    def forget_local(self, keys):
-        # Even an undecided seen-key PUT may arrive later. Resolve it before saving the
-        # key removal; the second delivery is harmless and the scan recovers lost pushes.
-        with self.mutex:
+    def _flush_forgotten(self):
+        while not self.forgotten.empty():
+            ticket, keys = self.forgotten.get_nowait()
             SQLiteState.forget(self.state, keys)
+            self.rollback_applied = ticket
             self.dirty = True
+
+    def forget_local(self, keys):
+        # Rollback must not wait behind the same hung snapshot that caused 503.
+        # Recovery flushes this queue before admission can reopen.
+        with self.rollback_lock:
+            self.rollback_requested += 1
+            self.forgotten.put((self.rollback_requested, keys))
+            self.unavailable = True
+            self.dirty = True
+        if self.mutex.acquire(blocking=False):
+            try:
+                self._flush_forgotten()
+            finally:
+                self.mutex.release()
 
     def recovered(self, service):
         """Remember old jobs before recovery; a different node's executor proves nothing."""
@@ -357,6 +559,8 @@ class Persistence:
             raise RunNotStarted("apply has no saved running evidence")
         receipt = execution["receipt"]
         for attempt in range(3):
+            if self.failure:
+                raise self.failure
             if self.remote.may_start_apply(receipt):
                 # The executor shares this machine's clock, not a remote wall clock.
                 request.latest_start = receipt.started + self.remote.START_WINDOW
@@ -401,8 +605,18 @@ class Persistence:
             self.was_ready = bool(ready)
         return ready
 
+    def accepting(self):
+        """Admission tolerates an in-flight save, but never an expired own lease."""
+        confirmed = self.remote.confirmed_at
+        with self.rollback_lock:
+            return bool(self.claimed and self.switch_values is not None and not self.failure
+                        and not self.unavailable and self.rollback_requested == self.rollback_saved
+                        and not self.remote.versioning_blocked and confirmed is not None
+                        and self.remote.clock() - confirmed < self.remote.VALID)
+
     def ready(self):
-        return self.observe_ready(self.claimed and not self.failure and not self.unavailable
+        return self.observe_ready(self.claimed and self.switch_values is not None
+                                  and not self.failure and not self.unavailable
                                   and self.remote.may_start())
 
     def release(self):
@@ -412,10 +626,10 @@ class Persistence:
                 self.remote.release()
         finally:
             self.stop.set()
-            if self.renewal:
-                self.renewal.join(timeout=15)
-            if self.recovery:
-                self.recovery.join(timeout=15)
+            timeout = .2 if self.failure else 15
+            for thread in (self.renewal, self.recovery, self.switch_thread, self.lifetime):
+                if thread:
+                    thread.join(timeout=timeout)
             self.state._claim = None
             self.directory.cleanup()
 

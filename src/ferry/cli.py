@@ -599,10 +599,31 @@ Writes or removes `disable-apply` / `disable-autoplan` in FERRY_SWITCH_DIR (defa
 of FERRY_LOCK_DB). Run it where the service's state volume is mounted, e.g.
 `kubectl exec deploy/ferry -c ferry -- ferry switch apply off --reason "incident"`. The service reads
 the files on every request and again before each queued job runs; the reason is shown on the PR.
+In S3 mode this command instead conditionally writes the shared `switches` object, using the same
+S3 settings. Both on and off are writes. Shared off or a local off file refuses applies; every
+apply and operator certificate issuance requires a fresh readable shared switch.
 """
 
 
 def run_switch(args) -> int:
+    if _env('FERRY_S3_ENDPOINT'):
+        from .s3serve import configured, read_switches, write_switch
+        from .s3store import StoreError
+        if args.what and args.state is None:
+            sys.exit("ferry switch: say on or off")
+        try:
+            remote = configured(_env, _service_secret)
+            if args.what:
+                remote.store.probe()
+                write_switch(remote.store, args.what, args.state == 'on', args.reason or '')
+                print(f"{args.what}: switched {args.state} (S3)")
+            else:
+                values, _ = read_switches(remote.store)
+                for name, value in values.items():
+                    print(f"{name}: {'on' if value['on'] else 'off'} ({value['reason']})")
+        except (StoreError, ValueError):
+            sys.exit("ferry switch: S3 switch could not be saved/read; no switch change confirmed")
+        return 0
     d = _switch_dir()
     if not d:
         sys.exit("ferry switch: set FERRY_SWITCH_DIR or FERRY_LOCK_DB")

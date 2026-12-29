@@ -474,7 +474,7 @@ class Service:
             if persistence.ready():
                 self._drift_recovery_pending = False
             return
-        with self._drift_recovery_mutex:
+        with self._intake_lock(self._drift_recovery_mutex):
             if not self._drift_recovery_pending or not self.state.claim():
                 return  # done, or another ferry still works on this state file: its drift may be running
             if not self.settings.executor_socket:
@@ -512,15 +512,24 @@ class Service:
             if persistence:
                 persistence.request_scan()
             return 503, STOPPING
-        if self.standby or (persistence and not persistence.ready()):
+        if self.standby or (persistence and not persistence.accepting()):
             if persistence:
                 persistence.request_scan()
             return 503, STANDBY
         return 200, "ready"
 
     def receive(self, headers, body: bytes, respond=None) -> tuple[int, str]:
+        persistence = getattr(self.state, "persistence", None)
+        if persistence:
+            with persistence.intake():
+                return self._receive(headers, body, respond)
+        return self._receive(headers, body, respond)
+
+    def _receive(self, headers, body: bytes, respond=None) -> tuple[int, str]:
         """The HTTP entry point: handle the delivery, and count it if it was refused."""
-        self._intake.respond = respond
+        # S3 acknowledgements must wait for the durable job/intake path. In
+        # particular GitLab's local-mode access-check early reply is not durable.
+        self._intake.respond = None if getattr(self.state, "persistence", None) else respond
         self._intake.t = tracing.now_ns()  # the job's trace starts here (#134)
         try:
             # Before the dedupe: a redelivery to the ferry that comes next must count.
@@ -566,8 +575,9 @@ class Service:
             note = ""
         return True, note or f"{path} exists"
 
-    def switches(self) -> dict:
+    def switches(self, *, fresh=False) -> dict:
         """What this ferry does right now: {"plan", "apply", "autoplan": bool, "why": {off: reason}}."""
+        from .s3store import StoreError
         st, why = self.settings, {}
         on = {c: c in st.allow_commands for c in COMMANDS}
         for c in COMMANDS:
@@ -585,11 +595,24 @@ class Service:
             off, reason = self._switch("disable-autoplan")
             if off:
                 auto, why["autoplan"] = False, reason
+        persistence = getattr(self.state, "persistence", None)
+        if persistence:
+            try:
+                shared = persistence.refresh_switches() if fresh else persistence.switch_values
+                if shared is None:
+                    raise ValueError
+                if not shared['apply']['on']:
+                    on['apply'], why['apply'] = False, shared['apply']['reason'] or 'operator switch'
+                if not shared['autoplan']['on']:
+                    auto, why['autoplan'] = False, shared['autoplan']['reason'] or 'operator switch'
+            except (StoreError, ValueError):
+                on['apply'], why['apply'] = False, 'S3 operator switches unreadable'
+                auto, why['autoplan'] = False, 'S3 operator switches unreadable'
         return {"apply": on["apply"], "autoplan": auto, "plan": on["plan"], "why": why}
 
-    def _disabled(self, action: str) -> str | None:
+    def _disabled(self, action: str, *, fresh=False) -> str | None:
         """Why `action` won't run on this ferry now, as the note says it; None if it may."""
-        sw = self.switches()
+        sw = self.switches(fresh=fresh)
         if action in COMMANDS and not sw[action]:
             why = sw["why"].get(action, "")
             if why.startswith(("FERRY_", "/", "can't check")) or why.endswith(" exists"):
@@ -732,7 +755,8 @@ class Service:
         live["ferry_standby"] = lambda: float(self.standby)
         persistence = getattr(self.state, "persistence", None)
         if persistence:
-            live["ferry_s3_unavailable"] = lambda: float(persistence.unavailable or not persistence.ready())
+            live["ferry_s3_unavailable"] = lambda: float(not persistence.accepting())
+            live["ferry_standby"] = lambda: float(self.standby or not persistence.accepting())
         live["ferry_inventory_blocks"] = lambda: float(len({r["inventory"] for r in self.state.blocks()}))
         if self.standby:
             live = {"ferry_standby": lambda: 1.0}
@@ -759,9 +783,8 @@ class Service:
         try:
             first = self.state.first_sight(keys, self.clock())
         except (Away, Fenced):
-            persistence = getattr(self.state, "persistence", None)
-            if persistence:
-                persistence.forget_local(keys)
+            # The state adapter rolls back only keys this invocation inserted.
+            # A timed-out duplicate or mutex waiter owns no old keys to remove.
             raise
         if not first:
             return 200, duplicate
@@ -776,13 +799,16 @@ class Service:
 
     def _forget(self, keys: list[str]) -> None:
         persistence = getattr(self.state, "persistence", None)
-        if persistence and not persistence.ready():
+        if persistence and not persistence.accepting():
             persistence.forget_local(keys)
             return
         if self._intake.queued:  # its job is in the queue, whatever failed after that
             return
         try:
             self.state.forget(keys)
+        except (Away, Fenced):
+            if persistence:
+                persistence.forget_local(keys)
         except Exception:
             log.exception("couldn't forget a delivery that failed: sending it again will be a duplicate")
 
@@ -1014,7 +1040,7 @@ class Service:
                     why = "not in apply.allowed_users for this inventory"
             except KeyError:
                 why = "unknown inventory"
-        with self.inventory_blocks.mutex:
+        with self._intake_lock(self.inventory_blocks.mutex):
             self.inventory_blocks.recover()
             rows = [r for r in self.state.blocks() if r["inventory"] == inventory]
             if why is None:
@@ -1206,8 +1232,12 @@ class Service:
                 self._report_not_run(ask, f"The plan that covered this request didn't run, and {why}. "
                                           "Comment again in a few minutes.")
 
+    def _intake_lock(self, lock):
+        persistence = getattr(self.state, "persistence", None)
+        return persistence.wait_lock(lock) if persistence else lock
+
     def _enqueue(self, job: Job, *, change_url: str = "") -> tuple[int, str]:
-        with self._enqueue_mutex:  # the only producer section: a job and its ack go in in the same order
+        with self._intake_lock(self._enqueue_mutex):  # the only producer section: a job and its ack go in in the same order
             if self.stopping.is_set():
                 return 503, STOPPING
             covering = self._covering(job)
@@ -1327,7 +1357,7 @@ class Service:
         """At startup: the unlocks after a close or merge that the last run of the service didn't get to."""
         self._left_unread = False
         try:
-            with self._enqueue_mutex:
+            with self._intake_lock(self._enqueue_mutex):
                 mine = {j.id for j in [*self._pending.values(), *self._left]} | set(self._unclosed)
                 for row in self.state.unfinished_jobs():
                     if row["reason"] != CLOSED or row["id"] in mine:
@@ -1373,7 +1403,7 @@ class Service:
                     if getattr(e, "status", None) is None:
                         break  # no answer at all: don't wait for each of the others too
                     continue
-            with self._enqueue_mutex:
+            with self._intake_lock(self._enqueue_mutex):
                 self._active = job
             self.run_job(job)
         self._left += left
@@ -1414,7 +1444,7 @@ class Service:
 
     def _tell_queue(self) -> None:
         """The waiting jobs' pages say how many are ahead of them."""
-        with self._enqueue_mutex:
+        with self._intake_lock(self._enqueue_mutex):
             jobs = list(self._pending.values())
         running, waiting = sum(j.running_at is not None for j in jobs), 0
         for j in jobs:
@@ -1501,7 +1531,7 @@ class Service:
         if self.live is None or self.audit is None:
             return
         try:
-            with self._enqueue_mutex:  # a page opens under it, and its job is pending from then on
+            with self._intake_lock(self._enqueue_mutex):  # a page opens under it, and its job is pending from then on
                 mine = {j.page.id for j in self._pending.values() if j.page is not None}
                 left = [p for p in self.audit.store.live_jobs_unended() if p["id"] not in mine]
             if not left:
@@ -1629,7 +1659,7 @@ class Service:
             self.inventory_blocks.maintain(closed=retire)
             if retire:
                 self._retire_at = self.clock() + self.RETIRE_SECONDS
-            with self._enqueue_mutex:  # this ferry's own jobs, taken while it waited for the last one, are fine
+            with self._intake_lock(self._enqueue_mutex):  # this ferry's own jobs, taken while it waited for the last one, are fine
                 mine = {j.id for j in self._pending.values()} | set(self._unclosed)
                 rows = [r for r in self.state.unfinished_jobs() if r["id"] not in mine and r["reason"] != CLOSED
                         and (only is None or r["id"] in only)]
@@ -1815,11 +1845,11 @@ class Service:
         inv, sha = m["inventory"], m["sha"]
         if job.action == "apply":
             out = Outcome(bool(m.get("ok")) and m.get("unsaved") is None, "apply", run=RunResult(0), extra=m)
-            with self._enqueue_mutex:
+            with self._intake_lock(self._enqueue_mutex):
                 if not self._newer(job, m, inv, notes):
                     self._apply_status(sha, inv, out, str(m.get("user")))
             for name in m.get("not_run") or []:
-                with self._enqueue_mutex:
+                with self._intake_lock(self._enqueue_mutex):
                     if not self._newer(job, m, name, notes):
                         self._status(sha, "apply", name, "canceled",
                                      f"not run: `{m['stopped_by']}` {self._stopped_why(m)}")
@@ -1829,7 +1859,7 @@ class Service:
             cfg = self._default_config()
             if cfg is not None and cfg.digest() == m.get("config") and inv in [i.name for i in cfg.inventories]:
                 rules = cfg.apply_for(inv)
-        with self._enqueue_mutex:
+        with self._intake_lock(self._enqueue_mutex):
             if not self._newer(job, m, inv, notes):
                 self._plan_status(sha, inv, Outcome(bool(m.get("clean")), "plan", run=RunResult(0), extra=m), rules,
                                   job.pr)
@@ -1864,7 +1894,7 @@ class Service:
             after = [n.body.splitlines()[:1] for n in notes[notes.index(note) + 1:]]
             if self._not_run_body(names, m["stopped_by"], self._stopped_why(m)).splitlines()[:1] in after:
                 continue
-            with self._enqueue_mutex:
+            with self._intake_lock(self._enqueue_mutex):
                 names = [name for name in names if not self._newer(job, m, name, notes)]
                 body = self._not_run_body(names, m["stopped_by"], self._stopped_why(m))
                 if names and body.splitlines()[:1] not in after:
@@ -1926,7 +1956,7 @@ class Service:
         after the running job and the restart. What this doesn't get to, or can't say, recover_acks() says
         later: only the row of a job whose ack took the news is closed. An unlock after a close has none, so
         its row stays open and the next start runs it (#196)."""
-        with self._enqueue_mutex:  # after it, the worker takes no new job
+        with self._intake_lock(self._enqueue_mutex):  # after it, the worker takes no new job
             waiting = [j for j in self._pending.values() if j is not self._active]
         for job in waiting:
             acked = bool(job.ack)
@@ -1941,7 +1971,7 @@ class Service:
             for inv in ([job.inventory] if job.inventory else self._inventories):
                 if acked and job.action in COMMANDS and inv in self._inventories:
                     self._post_status(job.sha, job.action, inv, "canceled", "ferry stopped before this ran", job)
-            with self._enqueue_mutex:
+            with self._intake_lock(self._enqueue_mutex):
                 self._pending.pop(job.seq, None)
             if job.id and told:
                 try:
@@ -1973,13 +2003,13 @@ class Service:
             if job.queued_ns:
                 tracing.timed("ferry.queue_wait", job.queued_ns, started_ns)
             try:
-                with self._enqueue_mutex:
+                with self._intake_lock(self._enqueue_mutex):
                     job.running_at = self.clock()
                 self._page(job, "queue", 0, 0)
                 self._tell_queue()
                 result = self._run_job(job)
             finally:
-                with self._enqueue_mutex:
+                with self._intake_lock(self._enqueue_mutex):
                     self._pending.pop(job.seq, None)
                 self._active = None
                 persistence = getattr(self.state, "persistence", None)
@@ -2015,7 +2045,7 @@ class Service:
             if self._acked(job):
                 with tracing.span("ferry.ack", {"ferry.ack.state": "running"}):
                     self._start_ack(job)
-            off = self._disabled(job.action) if job.action in COMMANDS else None
+            off = self._disabled(job.action, fresh=job.action == "apply") if job.action in COMMANDS else None
             if job.action == "plan" and not job.pinned and not self.switches()["autoplan"]:
                 result.update(error="autoplan disabled", skipped=True)  # switched off while queued
             elif off:  # switched off while the job waited in the queue: nothing runs
@@ -2294,6 +2324,10 @@ class Service:
         persistence = getattr(self.state, "persistence", None)
         end = self._certificate_end(env)
         if persistence:
+            off = self._disabled('apply', fresh=True)
+            if off:
+                from .runner import RunNotStarted
+                raise RunNotStarted(off)
             persistence.require_ready()
             if self.bao is not None and (end is None or end < self.clock() + self.settings.job_timeout_minutes * 60):
                 from .runner import RunNotStarted
@@ -2725,13 +2759,13 @@ class Service:
                 due.add(row["inventory"])
         queued = []
         for inv in sorted(due):
-            with self._catchup_mutex:
+            with self._intake_lock(self._catchup_mutex):
                 if inv in self._catchup_queued:
                     continue
                 self._catchup_queued.add(inv)
             code, _ = self._enqueue(Job("catchup", inventory=inv, user="ferry catch-up"))
             if code >= 300:
-                with self._catchup_mutex:
+                with self._intake_lock(self._catchup_mutex):
                     self._catchup_queued.discard(inv)
             else:
                 queued.append(inv)
@@ -2749,7 +2783,7 @@ class Service:
         try:
             return self._catchup_run(inv)
         finally:
-            with self._catchup_mutex:
+            with self._intake_lock(self._catchup_mutex):
                 self._catchup_queued.discard(inv)
 
     def _postpone_blocked_catchup(self, inv):
@@ -2959,7 +2993,7 @@ class Service:
                 job = self.jobs.get(timeout=1)
             except queue.Empty:
                 continue
-            with self._enqueue_mutex:
+            with self._intake_lock(self._enqueue_mutex):
                 if job is None or stop.is_set():
                     break
                 self._active = job
@@ -3230,8 +3264,10 @@ def make_handler(service: Service, max_body: int | None = None):
                 # No error text here: it can name internal hosts and paths, and /healthz is unauthenticated.
                 last = {k: service.last_job[k] for k in ("job", "pr", "ok", "seconds") if k in service.last_job}
                 sw = service.switches()
-                self._send(200, json.dumps({"ok": True, "standby": service.standby,
-                                            "queued": None if service.standby else service.jobs.qsize(), "last_job": last,
+                persistence = getattr(service.state, "persistence", None)
+                standby = service.standby or bool(persistence and not persistence.accepting())
+                self._send(200, json.dumps({"ok": True, "standby": standby,
+                                            "queued": None if standby else service.jobs.qsize(), "last_job": last,
                                             "switches": {k: sw[k] for k in ("plan", "apply", "autoplan")}}))
             elif path == "/metrics":
                 self._send(200, service.render_metrics().rstrip("\n"), "text/plain; version=0.0.4; charset=utf-8")
@@ -3411,6 +3447,12 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
     background = []  # started threads only: joining any other raises
     stopper: threading.Thread | None = None
     startup_errors = []
+    ownership_reported = threading.Event()
+    ownership_mutex = threading.Lock()
+    ownership_log_done = threading.Event()
+    ownership_log_done.set()
+    completed = threading.Event()
+    guardian = None
 
     def recover():
         service.open_stores()
@@ -3435,6 +3477,8 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
                         break
                 except OSError:
                     log.exception("cannot claim the state file; still refusing work")
+                except Exception as error:
+                    return give_up("cannot claim S3 ownership", error)
                 if stop.wait(1):
                     return
             if stop.is_set():
@@ -3472,12 +3516,89 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
 
     def give_up(what: str, error: Exception) -> None:
         """The worker can't work: stop, and let serve() raise."""
-        log.exception(what)
+        persistence = getattr(service.state, "persistence", None)
+        if persistence and persistence.failure and persistence.remote.confirmed_at is not None:
+            return ownership_failed(persistence)
+        from .s3state import UnsafeStateBucket
+        if not isinstance(error, UnsafeStateBucket):
+            log.exception(what)
         startup_errors.append(error)
         # Not terminate(): that starts a thread, and running out of threads may be why we are here.
         stop.set()
         if httpd is not None:
             httpd.stop()  # fine from the worker: only the serving thread can't call it
+
+    def ownership_failed(persistence):
+        with ownership_mutex:
+            first = not ownership_reported.is_set()
+            if first:
+                ownership_reported.set()
+                ownership_log_done.clear()
+                startup_errors.append(persistence.failure)
+        stop.set()
+        if not first:
+            return
+        def report():
+            try:
+                log.error('S3 owner stopped: %s', persistence.failure_note or str(persistence.failure))
+            finally:
+                ownership_log_done.set()
+        try:
+            threading.Thread(target=report, name='ferry-owner-error', daemon=True).start()
+        except RuntimeError:
+            ownership_log_done.set()
+        if httpd is not None:
+            try:
+                threading.Thread(target=httpd.stop, name='ferry-owner-http-stop', daemon=True).start()
+            except RuntimeError:
+                pass  # The independent terminal deadline remains armed.
+
+    def watch_ownership():
+        # Do not use the stopping event: a healthy SIGTERM can precede lease
+        # failure in claim, HTTP drain or release. Supervise until all cleanup
+        # ends, but never bound a dispatched job's result archival.
+        while not completed.wait(.2):
+            persistence = getattr(service.state, "persistence", None)
+            if not persistence.failure or getattr(service, '_active', None) is not None:
+                continue
+            ownership_failed(persistence)
+            if completed.wait(10):
+                return
+            servers = [server for server in (httpd, audit_httpd) if server is not None]
+            for server in servers:
+                with server._open_mutex:
+                    clients = list(server._open)
+                for client in clients:
+                    try:
+                        client.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    client.close()
+            try:
+                persistence.directory.cleanup()
+            finally:
+                # A blocked log sink must not defeat the terminal exit bound.
+                flushed = threading.Event()
+                def flush():
+                    try:
+                        logging.shutdown()
+                    finally:
+                        flushed.set()
+                try:
+                    threading.Thread(target=flush, name='ferry-terminal-log', daemon=True).start()
+                    flushed.wait(.5)
+                finally:
+                    os._exit(1)
+
+    def join_service_thread(thread):
+        persistence = getattr(service.state, "persistence", None)
+        if not persistence:
+            thread.join()
+            return
+        while thread.is_alive():
+            thread.join(timeout=.2)
+            if persistence.failure and getattr(service, '_active', None) is None:
+                return
 
     def finish():
         """The running job ends, however long the runtime lets it; the port stays open for operator
@@ -3485,7 +3606,7 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
         log.info("stopping: the running job ends first, queued ones don't start")
         if worker is not None:
             service.tell_waiting()
-            worker.join()
+            join_service_thread(worker)
         httpd.stop()
 
     def terminate(signum, frame):
@@ -3502,11 +3623,20 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
         previous = signal.signal(signal.SIGTERM, terminate)
     worker = None
     try:
-        mine = service.state.claim()
-        service.standby = not mine
-        if mine:
-            recover()
-            service.standby = False
+        persistence = getattr(service.state, "persistence", None)
+        if persistence:
+            # Claim and recovery can wait on network I/O. Keep liveness and the
+            # independent failure watcher available throughout that wait.
+            mine = False
+            service.standby = True
+            guardian = threading.Thread(target=watch_ownership, name='ferry-owner-watch', daemon=True)
+            guardian.start()
+        else:
+            mine = service.state.claim()
+            service.standby = not mine
+            if mine:
+                recover()
+                service.standby = False
         if webhook or not mine:
             thread = threading.Thread(target=work, daemon=True, name="ferry-worker")
             thread.start()
@@ -3514,12 +3644,6 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
         def expire_runs():
             while not stop.wait(1):
                 persistence = getattr(service.state, "persistence", None)
-                if persistence and persistence.failure and getattr(service, "_active", None) is None:
-                    startup_errors.append(persistence.failure)
-                    stop.set()
-                    if httpd is not None:
-                        httpd.stop()
-                    return
                 if service.standby or (persistence and not persistence.ready()):
                     continue
                 try:
@@ -3546,15 +3670,16 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
             httpd.serve_forever()
     finally:
         stop.set()
+        persistence = getattr(service.state, "persistence", None)
         if worker is not None:
-            worker.join()
+            join_service_thread(worker)
         if stopper is not None:
-            stopper.join()  # it may still close the queued jobs in the database
+            join_service_thread(stopper)
         servers = [server for server in (httpd, audit_httpd) if server is not None]
         for server in servers:
             server.stop()
         for thread in background:
-            thread.join()
+            join_service_thread(thread)
         for server in servers:
             server.finish_requests(STOP_REQUEST_SECONDS)
         if service.audit is not None:
@@ -3566,5 +3691,19 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
         tracing.shutdown()
+        if persistence and persistence.failure and persistence.remote.confirmed_at is not None:
+            ownership_failed(persistence)
+            # A blocked log sink is bounded by the still-armed guardian, not by
+            # synchronous emission or interpreter logging shutdown.
+            ownership_log_done.wait()
+        completed.set()
+        if guardian is not None:
+            guardian.join(timeout=1)
     if startup_errors:
+        from .s3state import UnsafeStateBucket
+        if isinstance(startup_errors[0], UnsafeStateBucket):
+            raise startup_errors[0] from None
+        persistence = getattr(service.state, "persistence", None)
+        if persistence and persistence.failure and persistence.remote.confirmed_at is not None:
+            raise SystemExit(1)
         raise RuntimeError("ferry couldn't start its work") from startup_errors[0]

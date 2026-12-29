@@ -6,6 +6,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Security
 
+- **Operator freezes survive S3 takeover**: `ferry switch` uses a separate conditional S3 object
+  in S3 mode. Applies, catch-up and operator credentials require a fresh readable switch;
+  local off files still take precedence. Grant read/write access to `switches`, without delete.
+
 - **S3 applies require fresh durable running evidence**: receipt checks precede dispatch,
   configured certificates must cover the job limit, and operator issuance checks ownership
   again before signing and returning credentials. Upgrade the executor with the service
@@ -100,6 +104,9 @@ The package also contains a client for S3 storage (#206). Nothing uses it yet, a
 
 ### Added
 
+- **Webhook readiness probe**: `/readyz` on the webhook port matches admission, including
+  stopping, standby and unavailable S3 ownership. Use it for load-balancer routing;
+  `/healthz` remains liveness and still answers on a standby.
 - **S3 callers can bound unsaved audit memory** (#210): `forget_record(key)`
   discards a run or follow-up's local retained write without deleting remote
   records. Already-sent unresolved writes may still land; they remain create-only.
@@ -132,6 +139,17 @@ The package also contains a client for S3 storage (#206). Nothing uses it yet, a
   `/healthz` remains liveness and still answers on a standby.
 
 ### Fixed
+
+- **Healthy S3 saves no longer remove the owner from readiness**: HTTP admission
+  uses confirmed lease freshness while execution and certificate checks remain strict.
+  Webhook storage waits are bounded to eight seconds; an unconfirmed write returns 503,
+  with its delivery keys rolled back before admission resumes. Never-owned standbys
+  no longer warn that S3 is unavailable; failed established owners exit once without
+  a misleading startup traceback.
+
+- **Expired idle S3 owners exit even behind a hanging gateway** with one error reason
+  and a nonzero status. Health no longer advertises an unusable copy as active;
+  losing a standby lease race instead retries with a fresh identity.
 
 - **S3 readiness pauses trigger catch-up scans**, including refused deliveries and recovery
   during an existing scan. Several pending requests share a scan without losing later requests.

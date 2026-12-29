@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -57,6 +58,11 @@ def worker(args):
         (repo / 'site.yml').write_text(yaml.safe_dump([dict(hosts='all', gather_facts=False, tasks=tasks)]))
     else:
         (repo / 'site.yml').write_text('- hosts: all\n  gather_facts: false\n  tasks:\n    - ansible.builtin.debug: {msg: s3-service-plan}\n')
+    if (root / 'operator-sign-hang').exists():
+        import yaml
+        config = yaml.safe_load((repo / 'ferry.yaml').read_text())
+        config['inventories'][0]['apply'] = {'run_allowed': ['fixture-operator']}
+        (repo / 'ferry.yaml').write_text(yaml.safe_dump(config, sort_keys=False))
     world = World(repo, root / 'world')
     world.reviews.append(dict(state='APPROVED', commit_id=world.sha, user={'login': 'reviewer-example'}))
     world.gh.routes[('GET', f'{R}/pulls')] = lambda query, data: (200,
@@ -75,6 +81,19 @@ def worker(args):
     world._edit = edit
     world.gh.routes[('POST', f'{R}/issues/1/comments')] = post
     persistence = Persistence(remote(args.endpoint, args.bucket))
+    if (root / 'claim-race').exists():
+        barrier = Path((root / 'claim-race').read_text())
+        original_write = persistence.remote._write
+        raced = False
+        def racing_write(key, body, etag=None):
+            nonlocal raced
+            if key == 'lease' and not raced:
+                raced = True
+                (barrier / str(os.getpid())).touch()
+                wait_for('both lease contenders read the released lease',
+                         lambda: len(list(barrier.iterdir())) == 2, seconds=15)
+            return original_write(key, body, etag)
+        persistence.remote._write = racing_write
     def runner(checkout, marker, env):
         actual = AnsibleRunner(checkout, marker, env=env,
                                ansible_playbook=str(Path(sys.executable).parent / 'ansible-playbook'))
@@ -94,6 +113,53 @@ def worker(args):
                       vcs=world.svc.vcs, workspace=world.svc.workspace, secret=b'whsec',
                       state=persistence.state, locks=persistence.locks,
                       runner_factory=runner, clock=lambda: world.svc.clock() + time.monotonic() - started)
+    if (root / 'operator-open').exists():
+        from ferry.runs import Runs
+        service.runs = Runs(service, verifier=object())
+    if (root / 'operator-sign-hang').exists():
+        from types import SimpleNamespace
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        from cryptography.hazmat.primitives import serialization
+        from ferry import sshkeys
+        from ferry.runs import Runs
+        service.settings.run_allowed_subjects = ('fixture-operator',)
+        service.runs = Runs(service, verifier=SimpleNamespace(verify=lambda token: {'sub': 'fixture-operator'}))
+        def sign_hangs(*args, **kwargs):
+            (root / 'signing').touch()
+            threading.Event().wait()
+        service.bao = SimpleNamespace(s=SimpleNamespace(ssh_key_types=sshkeys.parse_key_types(None),
+            vault_password_path=None), login=lambda: 'fixture-token', sign_ssh_key=sign_hangs,
+            revoke=lambda token: None)
+        public = ed25519.Ed25519PrivateKey.generate().public_key().public_bytes(
+            serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+        (root / 'operator-request.json').write_text(json.dumps(dict(playbook='site.yml', mode='check',
+            inventory='homelab', sha=world.sha, public_key=public)))
+        (root / 'private-path').write_text(str(persistence.path.parent))
+    if (root / 'hold-release').exists():
+        original_save = persistence.remote.save
+        def release_save(path):
+            if service.stopping.is_set():
+                (root / 'releasing').touch()
+                threading.Event().wait()
+            return original_save(path)
+        persistence.remote.save = release_save
+    original_open = service.open_stores
+    def open_stores():
+        original_open()
+        if (root / 'operator-open').exists():
+            # Seed through the real operator-store interface, without issuing a
+            # credential: this proof is about an open lease, not authentication.
+            service.runs.save(dict(run_id='fixture-open-operator', state='active',
+                mode='apply', inventory='homelab', sha=world.sha, holder='fixture operator',
+                subject='fixture', started=service.clock(), lease_expires_at=service.clock() + 600))
+            (root / 'operator-opened').touch()
+        if (root / 'hold-recovery').exists():
+            (root / 'recovering').touch()
+            while not persistence.failure and not (root / 'go').exists():
+                time.sleep(.05)
+            if persistence.failure:
+                raise persistence.failure
+    service.open_stores = open_stores
     # No push event came before this comment, so it has to name the commit it is about. A comment id of its own
     # per process: the shared state would take the same id for a duplicate.
     original_guard = service._start_guard
@@ -129,8 +195,19 @@ def port():
 
 
 class Child:
-    def __init__(self, root, endpoint, bucket, *, apply_lab=False, hold_before_start=False):
+    def __init__(self, root, endpoint, bucket, *, apply_lab=False, hold_before_start=False,
+                 hold_recovery=False, operator_open=False, claim_race=None, signing_hang=False, release_hang=False):
         root.mkdir()
+        if release_hang:
+            (root / 'hold-release').touch()
+        if signing_hang:
+            (root / 'operator-sign-hang').touch()
+        if hold_recovery:
+            (root / 'hold-recovery').touch()
+        if operator_open:
+            (root / 'operator-open').touch()
+        if claim_race is not None:
+            (root / 'claim-race').write_text(str(claim_race))
         if hold_before_start:
             (root / 'hold-before-start').touch()
         self.root = root

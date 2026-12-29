@@ -421,13 +421,19 @@ informational log. If a local file exists, startup refuses, naming the path:
 unset that setting or move the file away after preserving any needed state.
 It is not imported into S3. Startup refusals print one line and exit 1.
 
-`ferry switch` still uses files: `FERRY_SWITCH_DIR`, or the parent directory of
-`FERRY_LOCK_DB` (the image defaults to `/var/lib/ferry/state`). These switches
-are **node-local**, not S3 state. A switch on one node does not stop another
-node after takeover. For a multi-node maintenance freeze set the deployment's
-command controls consistently on every copy; do not rely on one node's file.
-Shared switches would need durable operator-owned state, cross-copy reads and
-an authenticated writer; this implementation does not create that interface.
+In S3 mode, `ferry switch` reads and conditionally writes the independent
+`switches` object in the state bucket under `FERRY_S3_PREFIX`. It works from a
+standby too; only the operator command writes this object, never the service.
+Both `off` and `on` are writes, so no delete permission is needed. A save that
+cannot be confirmed is reported as a failure, not a successful switch.
+
+The service combines this object with `FERRY_SWITCH_DIR` files: either can
+switch applies or automatic plans off. A shared `on` never overrides a local
+off file. A new owner reads the object before becoming ready, then polls it
+about every five seconds independently of lease renewal. Each apply, including
+catch-up, and operator certificate issuance also requires a fresh readable
+object. An unreadable or malformed fresh value refuses the apply. Local-only
+mode retains its existing file behavior.
 ### Releasing a block in run-only mode
 
 `ferry run --release INVENTORY --code CODE --reason "checked old execution and hosts"` authenticates with the
