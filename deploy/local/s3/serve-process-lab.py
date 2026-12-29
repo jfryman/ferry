@@ -64,6 +64,17 @@ def worker(args):
         config['inventories'][0]['apply'] = {'run_allowed': ['fixture-operator']}
         (repo / 'ferry.yaml').write_text(yaml.safe_dump(config, sort_keys=False))
     world = World(repo, root / 'world')
+    if (root / 'continues').exists():
+        # A second copy that works on the same pull request: same commit, comments and repository.
+        previous = Path((root / 'continues').read_text())
+        request = json.loads((previous / 'request.json').read_text())
+        world.sha = json.loads(request['body'])['comment']['body'].split('--sha ', 1)[1]
+        world.comments = json.loads((previous / 'comments.json').read_text())
+        world._comment_ids = max(row['id'] for row in world.comments)
+        for row in world.comments:
+            world.gh.routes[('PATCH', f"{R}/issues/comments/{row['id']}")] = lambda query, data, row=row: world._edit(row, data)
+        from ferry.workspace import Workspace
+        world.svc.workspace = Workspace(root / 'continued-work', 'file://' + str(previous / 'world/remote.git'))
     world.reviews.append(dict(state='APPROVED', commit_id=world.sha, user={'login': 'reviewer-example'}))
     world.gh.routes[('GET', f'{R}/pulls')] = lambda query, data: (200,
         [world.pr_event()['pull_request']] if (root / 'open-change').exists() else [])
@@ -202,8 +213,11 @@ def port():
 
 class Child:
     def __init__(self, root, endpoint, bucket, *, apply_lab=False, hold_before_start=False,
-                 hold_recovery=False, operator_open=False, claim_race=None, signing_hang=False, release_hang=False):
+                 hold_recovery=False, operator_open=False, claim_race=None, signing_hang=False, release_hang=False,
+                 continues=None):
         root.mkdir()
+        if continues is not None:
+            (root / 'continues').write_text(str(continues))
         if release_hang:
             (root / 'hold-release').touch()
         if signing_hang:

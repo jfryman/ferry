@@ -1824,6 +1824,12 @@ class Service:
                 cfg = self._default_config()
                 expected = {inv.name for inv in cfg.inventories} if cfg else None
             aggregate = {m["inventory"]: m for m in [*existing, *completions]}
+            if any("playbook" in m for m in aggregate.values()):
+                # Named projects: the job is complete with a result of every selected one, not of the inventory.
+                batch = self._project_batch(job, float(row["started"] or 0), notes, [(None, m) for m in existing])
+                aggregate = {(m["inventory"], m.get("playbook")): m for m in [*existing, *completions]}
+                expected = (set(self._project_pairs(batch)) - set(self._project_pairs(batch, "completed_projects"))
+                            if batch else None)
             complete = expected is not None and expected == set(aggregate)
             terminal = any(m.get("end") in RESULTS for m in existing)
             if complete and not completions and not terminal:

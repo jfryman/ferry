@@ -25,6 +25,8 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   After a task starts, the callback's final stats must have been read. Failed older-client finishes
   without `ended` block conservatively. Upgrade service, executor and CLI together.
 
+- **A plan made before a block was released isn't applied after it**, on any change for that
+  inventory: a task of the cut-off run may have changed hosts in between. Plan again.
 - **Cut-off applies quarantine their inventory**: service applies killed at the job limit or found
   unfinished after restart now block further comment, catch-up and operator applies before credentials.
   The block survives unlocks, change closure and history pruning. A human with inventory apply access

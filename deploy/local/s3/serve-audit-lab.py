@@ -43,8 +43,10 @@ def worker(arguments):
 
 
 class Child(BASE.Child):
-    def __init__(self, root, endpoint, bucket, *, timeout_minutes=5):
+    def __init__(self, root, endpoint, bucket, *, timeout_minutes=5, continues=None):
         root.mkdir()
+        if continues is not None:
+            (root / "continues").write_text(str(continues))
         self.root = root
         self.port = BASE.port()
         self.log = (root / "service.log").open("w")
@@ -141,7 +143,7 @@ def cutoff_case(root, endpoint, children):
     (first.root / "release").touch()
     first.process.terminate()
     assert first.process.wait(timeout=25) == 0
-    second = Child(root / "second", endpoint, bucket, timeout_minutes=0.1)
+    second = Child(root / "second", endpoint, bucket, timeout_minutes=0.1, continues=first.root)
     children.append(second)
     BASE.wait_for("takeover after cutoff", second.active)
     assert second.get("/jobs")["inventory_blocks"] == [block]
@@ -165,7 +167,7 @@ def late_case(root, endpoint, children):
     BASE.wait_for("old apply running", lambda: (first.root / "ansible-running").exists())
     pid = BASE.wait_for("old job link", lambda: page_id(first))
     first.process.send_signal(signal.SIGSTOP)
-    second = Child(root / "second", endpoint, bucket)
+    second = Child(root / "second", endpoint, bucket, continues=first.root)
     children.append(second)
     BASE.wait_for("new owner after suspend", second.active, seconds=100)
     assert second.get("/jobs")["inventory_blocks"]

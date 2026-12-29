@@ -147,8 +147,13 @@ def test_late_result_of_one_project_never_turns_the_inventory_green(side, monkey
     assert state != "success" and "not applied" in description
 
 
-def test_batch_statuses_are_retried_before_the_job_closes(side, monkeypatch):
-    killed_in_users(side, monkeypatch)
+@pytest.mark.parametrize("killed_in", ["site", "users"])
+def test_batch_statuses_are_retried_before_the_job_closes(side, monkeypatch, killed_in):
+    if killed_in == "users":
+        killed_in_users(side, monkeypatch)
+    else:  # no project has a result: only the batch itself can end the status
+        side.say("/ferry apply")
+        side.killed_at(monkeypatch, side.runner, "run")
     side.restart(recover=False)
 
     def refused(*args, **kwargs):
@@ -163,7 +168,7 @@ def test_batch_statuses_are_retried_before_the_job_closes(side, monkeypatch):
     side.svc.recover_acks(only=side.svc._unread)
     assert not side.svc.state.unfinished_jobs()
     state, description = side.statuses("ferry/apply: homelab")[-1]
-    assert state not in ("running", "success") and "users" in description
+    assert state not in ("running", "success") and killed_in in description
 
 
 def test_status_shows_each_project_while_it_runs(side):

@@ -393,6 +393,10 @@ resume while its certificate is still valid: check the old execution before rele
 lease expiry nor certificate expiry recalls a remote task. An explicit finish report is a client assertion, not execution
 attestation. A pending operator request that never returned credentials does not set a block.
 
+**Plan again after the release.** Plans keep running while the inventory is blocked, but a task of the
+cut-off run may change hosts after them. So `/ferry apply` takes only a plan that was started after the
+release, on every change for that inventory.
+
 `GET /jobs` includes `inventory_blocks`, with inventory, code, run id, job and time only (no hosts or
 free-text reason on this unauthenticated endpoint). `ferry_inventory_blocks` is an unlabelled gauge
 counting active blocks. Private logs and the refusal comment identify the run and known hosts;

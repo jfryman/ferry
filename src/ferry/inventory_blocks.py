@@ -131,6 +131,8 @@ class InventoryBlocks:
                  "verified": verified, "audit_id": audit_id,
                  "evidence": evidence or ("not checked by ferry" if not verified else
                               "job limit passed" if self.job_deadline(row) is not None else "executor idle")}
+        # Before the release: whatever happens in between, no plan from before it is applied after it.
+        self.svc.state.safety_put("released", row["inventory"], {"inventory": row["inventory"], "at": entry["at"]})
         self.svc.state.block_release(row, entry)
         log.warning("inventory block released: inventory=%s run=%s who=%s evidence=%s reason=%s",
                     row["inventory"], row["run_id"], who, self.release_evidence(entry), reason)
@@ -378,7 +380,7 @@ class InventoryBlocks:
                         break
 
     def _merge_deferred(self, row, marker):
-        if marker.get("playbook"):
+        if row.get("playbook") or marker.get("playbook"):
             return  # catch-up runs one playbook per inventory; named projects have none (#191)
         inventory = row["inventory"]
         at = marker.get("at") or row.get("started") or self.svc.clock()
@@ -418,6 +420,10 @@ class InventoryBlocks:
             elif plan.get("at", 0) > (row.get("started") or 0):
                 continue
             return "the plan predates a cut-off apply: re-run the plan"
+        for row in self.svc.state.safety_rows("released"):
+            # Made while the inventory was blocked: a task of the cut-off run may have changed hosts since.
+            if row["inventory"] == inventory and plan.get("at", 0) < row["at"]:
+                return "the plan was made before the inventory's block was released: re-run the plan"
         return None
 
     def refusal(self, inventory):
