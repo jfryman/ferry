@@ -390,3 +390,69 @@ def test_apply_ending_is_one_snapshot_before_publication(repo, tmp_path, monkeyp
         assert len(snapshots) == 1
     current.local.finished = False
     current.release()
+
+
+def test_readiness_pause_without_away_requests_scan(repo, tmp_path, monkeypatch):
+    world = World(repo, tmp_path / 'world')
+    current = attach(world, FakeS3())
+    assert current.ready()
+    current.scanned(current.scan_ticket())
+    monkeypatch.setattr(current.remote, 'may_start', lambda: False)
+    assert world.svc.receive({}, b'')[0] == 503
+    assert current.scan_pending and not current.unavailable
+    current.scanned(current.scan_ticket())
+    monkeypatch.setattr(current.remote, 'may_start', lambda: True)
+    assert current.ready()
+    assert current.scan_pending
+    current.release()
+
+
+def test_recovery_during_scan_requires_another_scan(repo, tmp_path, monkeypatch):
+    world = World(repo, tmp_path / 'world')
+    current = attach(world, FakeS3())
+    stop = threading.Event()
+    scans = []
+    def scan():
+        scans.append(1)
+        if len(scans) == 1:
+            current.observe_ready(False)
+            current.observe_ready(True)
+            current.request_scan()
+        else:
+            stop.set()
+        return True
+    monkeypatch.setattr(world.svc, 'scan_changes', scan)
+    world.svc.clock = __import__('time').time
+    thread = threading.Thread(target=world.svc.worker, args=(stop,))
+    thread.start()
+    thread.join(5)
+    stop.set()
+    thread.join(2)
+    assert len(scans) == 2
+    current.release()
+
+
+def test_readiness_probe_refusal_requests_survive_an_earlier_scan(repo, tmp_path, monkeypatch):
+    from ferry.service import make_handler
+    from http.server import ThreadingHTTPServer
+    import urllib.error
+    import urllib.request
+    world = World(repo, tmp_path / 'world')
+    current = attach(world, FakeS3())
+    assert current.ready()
+    ticket = current.scan_ticket()
+    monkeypatch.setattr(current.remote, 'may_start', lambda: False)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(world.svc))
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(f'http://127.0.0.1:{server.server_port}/readyz')
+        assert error.value.code == 503
+        current.scanned(ticket)
+        assert current.scan_pending
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+        current.release()

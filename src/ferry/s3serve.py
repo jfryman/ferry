@@ -150,7 +150,10 @@ class Persistence:
         self.dirty = False
         self.audit_store = None
         self.unavailable = False
-        self.scan_pending = True
+        self.scan_mutex = threading.Lock()
+        self.scan_requested = 1
+        self.scan_completed = 0
+        self.was_ready = False
         self.completing = threading.Event()
         self.pause = lambda: time.sleep(1)
         self.claimed = False
@@ -263,6 +266,7 @@ class Persistence:
         if not self.unavailable:
             log.warning("S3 unavailable: new work refused; completed results wait for storage")
         self.unavailable = True
+        self.observe_ready(False)
 
     def _recover(self):
         """Repair dirty snapshots off the renewal thread: a hanging PUT cannot delay renewal."""
@@ -279,8 +283,9 @@ class Persistence:
                     self.persist()
                 if self.unavailable and not self.completing.is_set() and self.remote.may_start():
                     self.unavailable = False
-                    self.scan_pending = True
+                    self.request_scan()
                     log.info("S3 available: durable state recovered; open-change scan pending")
+                self.ready()
             except Away:
                 continue
             except (Fenced, InvalidState) as error:
@@ -364,8 +369,41 @@ class Persistence:
                     break
         raise RunNotStarted("apply start receipt unavailable; nothing started")
 
+    def request_scan(self):
+        with self.scan_mutex:
+            self.scan_requested += 1
+
+    @property
+    def scan_pending(self):
+        with self.scan_mutex:
+            return self.scan_requested > self.scan_completed
+
+    @scan_pending.setter
+    def scan_pending(self, pending):
+        # Compatibility for callers explicitly resetting an idle coordinator.
+        if pending:
+            self.request_scan()
+        else:
+            self.scanned(self.scan_requested)
+
+    def scan_ticket(self):
+        with self.scan_mutex:
+            return self.scan_requested
+
+    def scanned(self, ticket):
+        with self.scan_mutex:
+            self.scan_completed = max(self.scan_completed, ticket)
+
+    def observe_ready(self, ready):
+        with self.scan_mutex:
+            if ready and not self.was_ready:
+                self.scan_requested += 1
+            self.was_ready = bool(ready)
+        return ready
+
     def ready(self):
-        return self.claimed and not self.failure and not self.unavailable and self.remote.may_start()
+        return self.observe_ready(self.claimed and not self.failure and not self.unavailable
+                                  and self.remote.may_start())
 
     def release(self):
         try:

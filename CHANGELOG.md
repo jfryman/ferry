@@ -66,6 +66,9 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **S3 readiness pauses trigger catch-up scans**, including refused deliveries and recovery
+  during an existing scan. Several pending requests share a scan without losing later requests.
+
 - **S3 recovery keeps completed work ahead of publication**: immutable dispatch evidence
   precedes completion state and result comments; outages retry without killing Ansible.
   Fenced copies archive their late result without updating state and exit nonzero.
