@@ -90,9 +90,9 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
-- **Applies start on an S3 store that is slow but healthy**: a start waits up to 15 seconds for a save or a lease
-  renewal under way. Before, it was refused ("S3 ownership unavailable"), on a slow store each time. A refusal now names
-  its reason. See [when a start waits](docs/s3.md#when-a-start-waits-and-when-it-is-refused).
+- **Jobs start on S3 while a save or a lease renewal is under way**: before, a plan or an apply that met one was
+  refused ("S3 ownership unavailable"), now and then on a fast store and each time on a slow one. A save or renewal that
+  failed still refuses. A refusal now names its reason. See [when a start is refused](docs/s3.md#when-a-start-is-refused).
 
 - **An error no longer ends the worker**: it's logged and the next job runs. Before, ferry went on taking
   comments without running anything.
