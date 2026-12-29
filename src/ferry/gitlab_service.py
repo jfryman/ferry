@@ -244,13 +244,15 @@ class GitLabService(Service):
                 return self._on_other_command(iid, user, kind, m, text.splitlines()[0], delivery,
                                               comment_id=note["id"])
             if not self._check(self.vcs.can_apply, user):
-                action = command_groups(m)[0] if kind == "run" else "unlock"
+                action = command_groups(m)[0] if kind == "run" else kind
                 reason = f"{action} refused: no Developer access"
                 self._answer(reason)
                 self._say_refused(iid, f"`/ferry {action}` needs Developer access to this project; @{user} doesn't have it.")
                 return 202, reason
             if kind == "run":
                 return self._accept(iid, lambda: self._on_note_command(p, m, delivery))
+            if kind == "release":
+                return self._accept(iid, lambda: self._release_inventory(iid, user, m))
             return self._accept(iid, lambda: self._queue_unlock(iid, user, m, delivery, note["id"]))
 
         return self._once(self._comment_key("note", project, note["id"]), dispatch)
@@ -266,6 +268,11 @@ class GitLabService(Service):
         if bad_tags:
             self._say_refused(iid, bad_tags)
             return 202, f"{action} refused: bad tags"
+        playbook = opts.get("playbook")
+        bad_playbook = self._playbook_refusal(action, playbook)
+        if bad_playbook:
+            self.vcs.post_note(iid, bad_playbook)
+            return 202, f"{action} refused: bad --playbook"
         bad_limit = self._limit_refusal(action, limit)
         if bad_limit:  # before anything else: costs nothing, and says why
             self._say_refused(iid, bad_limit)
@@ -283,7 +290,8 @@ class GitLabService(Service):
         if sha is None:
             return 202, f"{action} refused: the head isn't the one commented on"
         return self._enqueue(Job(action, iid, sha, user, inventory, delivery, pinned=True,
-                                 comment_id=note["id"], limit=limit, tags=tags, skip_tags=skip_tags),
+                                 comment_id=note["id"], limit=limit, tags=tags, skip_tags=skip_tags,
+                                 playbook=playbook),
                              change_url=cr.web_url)
 
     def _head_since(self, number: int, sha: str) -> float | None:

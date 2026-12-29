@@ -12,9 +12,9 @@ from .results import RunResult
 from .sanitize import Redactor
 from .scope import Scope
 
-MARKER_RE = re.compile(r"<!-- ferry:(plan|apply|lock|unlock) (\{.*?\}) -->", re.DOTALL)
+MARKER_RE = re.compile(r"<!-- ferry:(plan|apply|apply_start|project_batch|lock|unlock) (\{.*?\}) -->", re.DOTALL)
 # The one marker ferry trusts: the whole last line of a comment (#24).
-LAST_LINE_MARKER_RE = re.compile(r"\A<!-- ferry:(plan|apply|lock|unlock) (\{[^\n]*\}) -->\Z")
+LAST_LINE_MARKER_RE = re.compile(r"\A<!-- ferry:(plan|apply|apply_start|project_batch|lock|unlock) (\{[^\n]*\}) -->\Z")
 ICON = {"ok": "✅", "changed": "🟡", "failed": "❌", "unreachable": "📵", "blocked": "⏸️", "deferred": "⏳",
         "excluded": "⏭️"}
 
@@ -128,11 +128,16 @@ def _tags_code(value: str, red: Redactor) -> str:
 
 
 def task_selection(meta: dict, red: Redactor) -> str:
+    """The project identity and any partial task selection bound into this result."""
+    chosen = ""
+    if meta.get("playbook") is not None:
+        chosen = (f"\n\n**Playbook:** {inline(red.text(str(meta['playbook'])))}. This result covers only this playbook. "
+                  "The inventory gate covers all affected playbooks.")
     if not any(meta.get(k) is not None for k in ("tags", "skip_tags")):
-        return ""
+        return chosen
     tags = _tags_code(meta["tags"], red) if meta.get("tags") is not None else "all (default)"
     skip = _tags_code(meta["skip_tags"], red) if meta.get("skip_tags") is not None else "none"
-    return f"\n\n**Partial task selection:** tags: {tags}; skip-tags: {skip}. Apply uses exactly this selection."
+    return chosen + f"\n\n**Partial task selection:** tags: {tags}; skip-tags: {skip}. Apply uses exactly this selection."
 
 
 def _trace_line(trace_id: str | None) -> str:
@@ -228,12 +233,14 @@ def _bounded(text: str, tail: str, max_chars: int) -> str:
 def apply_comment(inventory: str, sha: str, run: RunResult, meta: dict, red: Redactor, max_chars: int,
                   job_url: str = "", marker_key: bytes | None = None, trace_id: str | None = None,
                   rep: "report_mod.Report | None" = None, report_link: str = "", budget: int | None = None,
-                  scope: Scope | None = None, audit_link: str = "") -> str:
+                  scope: Scope | None = None, audit_link: str = "", inventory_block: str | None = None) -> str:
     ok = run.clean
     unsaved = meta.get("unsaved")  # hosts, or None: all was saved
     word = ("❌ apply had failures" if not ok else "✅ applied" if unsaved is None else
             UNSAVED_WORD)
     head = f"### ferry apply: `{inventory}` @ `{sha[:8]}` {word}"
+    if inventory_block:
+        head += "\n\n⚠️ " + neutralize(red.text(inventory_block))
     if unsaved is not None:
         head += "\n\n⚠️ " + unsaved_text(inventory, unsaved, red)
     head += task_selection(meta, red)
@@ -244,6 +251,15 @@ def apply_comment(inventory: str, sha: str, run: RunResult, meta: dict, red: Red
         names = ", ".join(inline(red.text(h)) for h in skipped[:20])
         head += (f"\n\n⏳ Skipped {len(skipped)} host(s) the plan deferred: {names}. "
                  "Plan again once they're free to apply them.")
+    if meta.get("playbook") and (skipped or meta.get("deferred")):
+        deferred = sorted(set(skipped) | set(meta.get("deferred") or {}))
+        names = ", ".join(inline(red.text(host)) for host in deferred)
+        needs_plan = skipped or any(key in meta for key in ("user_limit", "tags", "skip_tags"))
+        recovery = ("make a new plan once they are free" if needs_plan else
+                    "apply it again once they're free, or plan it again")
+        head += (f"\n\nDeferred hosts for this project: {names}. The inventory gate stays closed; "
+                 f"{recovery}, without --limit, --tags or --skip-tags, before merging. "
+                 "Named projects have no catch-up.")
     tail = ""
     if job_url:
         tail += f"\n\n[apply job]({job_url})"
@@ -280,7 +296,7 @@ _NAME_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,100}\Z")
 
 def ack_comment(action: str, inventory: str | None, sha: str, state: str, job_id: int | None,
                 note: str = "", limit: str | None = None,
-                tags: str | None = None, skip_tags: str | None = None) -> str:
+                tags: str | None = None, skip_tags: str | None = None, playbook: str | None = None) -> str:
     """The comment ferry posts as soon as it queues a job and edits as the job goes (#89). It carries no
     marker: the result that replaces it does. `inventory` is a command-parsed name or None (all of
     them); `note` is ferry's own text."""
@@ -302,6 +318,8 @@ def ack_comment(action: str, inventory: str | None, sha: str, state: str, job_id
             except ValueError:
                 shown = inline(value)
             what += f" {flag} {shown}"
+    if playbook is not None:
+        what += f" --playbook {inline(playbook)}"
     job = f" (job {int(job_id)})" if job_id else ""
     return f"{_ACK_STATE.get(state, '')} {what} {state}{job}" + (f"\n\n{note}" if note else "")
 
@@ -317,14 +335,21 @@ def ack_state(body: str) -> str | None:
 
 HELP = """### ferry commands
 
-- `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN] [--tags LIST] [--skip-tags LIST]`: check-mode run of this change (needs
-  write access). `--limit` takes an Ansible host pattern, e.g. `--limit 'all:!HOST'` to leave out a
-  host that is down on purpose; the hosts it leaves out are listed as excluded.
+- `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN] [--tags LIST] [--skip-tags LIST] [-p NAME]`: check-mode run of this change (needs
+  write access). Without a project name, plan affected automatic projects.
+  `--limit` takes an Ansible host pattern, e.g. `--limit 'all:!HOST'` to leave out a host that is
+  down on purpose; the hosts it leaves out are listed as excluded.
   `--tags` selects tasks; `--skip-tags` skips tasks (comma-separated tag names).
-- `/ferry apply [inventory] [--sha COMMIT]`: apply the latest clean plan, once it's approved, with
-  exactly that plan's limit, tags and skip-tags (to change selection, plan again).
+- `/ferry apply [inventory] [--sha COMMIT] [-p NAME]`: apply reviewed plans once approved, with
+  exactly each plan's playbook, limit, tags and skip-tags (to change selection, plan again).
+  Without a project name, select all affected automatic projects and manual projects with trusted
+  current-head plans. Omitted manual projects keep the inventory apply gate closed.
+
+`-p` / `--playbook NAME` selects one configured project by name on plan or apply, never a path.
 - `/ferry unlock [inventory]`: release the inventory lock this change holds, so another change can
   plan. The plan on this change can't be applied after that: plan it again first.
+- `/ferry release INVENTORY CODE REASON`: after checking remote tasks have ended, release a cut-off
+  apply's inventory block (human account with inventory apply access; recorded job limit must pass).
 - `/ferry help`: this list.
 
 Only comments that start with `/ferry` are read; the command is the first line."""

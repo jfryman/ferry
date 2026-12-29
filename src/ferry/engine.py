@@ -6,10 +6,12 @@ Config, a VCSBackend, a LockStore and a Runner, then call one method.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import tempfile
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -72,6 +74,10 @@ class Engine:
         audit=None,
         live=None,
         stamp=None,
+        apply_guard=None,
+        apply_context=None,
+        plan_guard=None,
+        plan_observer=None,
     ):
         self.cfg = cfg
         self.repo = Path(repo_dir)
@@ -103,14 +109,20 @@ class Engine:
         # #194: `stamp(inventory, ok) -> dict`, what the driver adds to a result's signed marker to know
         # it again after a restart (the job it belongs to), or None.
         self.stamp = stamp
+        self.apply_guard = apply_guard
+        self.apply_context = apply_context
+        self.plan_guard = plan_guard
+        self.plan_observer = plan_observer
 
     # ---- helpers -------------------------------------------------------------------------------
 
-    def scope_for(self, files: list[str], inventory: str | None = None) -> scope_mod.Scope:
+    def scope_for(self, files: list[str], inventory: str | None = None,
+                  playbook: str | None = None) -> scope_mod.Scope:
+        """`playbook` is a project name; None selects the first project or legacy default."""
         inv = self.cfg.inventory(inventory)
         return scope_mod.compute(
-            self.repo, files, inv.path, self.cfg.playbook, self.cfg.scope.ignore, self.cfg.scope.roles_dir,
-            inert=self._inert_files(files),
+            self.repo, files, inv.path, self.cfg.playbook_path(playbook), self.cfg.scope.ignore, self.cfg.scope.roles_dir,
+            inert=self._inert_files(files), playbooks=[p.path for p in self.cfg.projects()],
         )
 
     CONFIG_FILE = "ferry.yaml"
@@ -182,6 +194,8 @@ class Engine:
     def _stamp(self, meta: dict, ok: bool) -> None:
         if self.stamp is not None:
             meta.update(self.stamp(meta["inventory"], ok))
+            if "end" in meta and meta.get("unsaved") is not None:
+                meta["end"] = "error"
 
     def _post(self, cr_id: int, body: str) -> None:
         if self.vcs is not None:
@@ -229,7 +243,7 @@ class Engine:
         page's run id, and the live page seals into it."""
         from . import __version__
         from . import audit as audit_mod
-        rid = live.id if live is not None else audit_mod.new_run_id(self.clock())
+        rid = meta.pop("_audit_id", None) or (live.id if live is not None else audit_mod.new_run_id(self.clock()))
         heading = f"ferry {action}: {inventory} @ {sha[:8]}"
         kind = "plan" if action.endswith("plan") else "apply"  # "catch-up plan" reads as a plan (#154)
         try:
@@ -242,7 +256,8 @@ class Engine:
                     rollup=report_mod.full(rep, heading, self.red, sc, plain=True, action=kind),
                     run=run, red=self.red, limit=meta.get("user_limit"),
                     run_limit=meta.get("run_limit") or meta.get("limit"),
-                    tags=meta.get("tags"), skip_tags=meta.get("skip_tags"), trace_id=tracing.trace_id(),
+                    tags=meta.get("tags"), skip_tags=meta.get("skip_tags"), playbook=meta.get("playbook"),
+                    trace_id=tracing.trace_id(),
                     version=__version__, job_url=self.job_url,
                     change_url=getattr(cr, "web_url", "") if cr is not None else "",
                     catchup_of=meta.get("catchup_of"))
@@ -336,13 +351,13 @@ class Engine:
         return f"inventory `{inventory}` is locked by !{held.holder} (since {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(held.since))}); merge or close it first"
 
     def reaches_hosts(self, cr_id: int, inventory: str,
-                      files: list[str] | None = None) -> tuple[bool, tuple | None]:
+                      files: list[str] | None = None, playbook: str | None = None) -> tuple[bool, tuple | None]:
         """#123: whether a plan of cr_id could reach a host in `inventory`, so needs its lock; and the
         resolution done to tell, as (patterns, hosts) for `plan(resolved=...)`. Uses `self.runner`
         only for play host patterns (#120). When it can't tell, it says yes: the lock is the safe side."""
         assert self.vcs is not None
         inv = self.cfg.inventory(inventory)
-        sc = self.scope_for(self.vcs.changed_files(cr_id) if files is None else files, inv.name)
+        sc = self.scope_for(self.vcs.changed_files(cr_id) if files is None else files, inv.name, playbook)
         if sc.empty:
             return False, None
         if sc.everything and sc.narrow:
@@ -350,13 +365,13 @@ class Engine:
             return hosts != [], (tuple(sc.narrow), hosts)
         return True, None
 
-    def latest_plan(self, cr_id: int, inventory: str) -> dict | None:
+    def latest_plan(self, cr_id: int, inventory: str, playbook: str | None = None) -> dict | None:
         """Newest plan marker posted by ferry's own account (markers from anyone else are ignored),
         or None if there is none, or a `/ferry unlock` came after it (#30)."""
-        kind, data = self._latest_plan_or_unlock(cr_id, inventory)
+        kind, data = self._latest_plan_or_unlock(cr_id, inventory, playbook)
         return data if kind == "plan" else None
 
-    def _latest_plan_or_unlock(self, cr_id: int, inventory: str) -> tuple[str | None, dict | None]:
+    def _latest_plan_or_unlock(self, cr_id: int, inventory: str, playbook: str | None = None) -> tuple[str | None, dict | None]:
         assert self.vcs is not None
         bot = self.vcs.bot_username()
         latest: tuple[str | None, dict | None] = (None, None)
@@ -365,8 +380,183 @@ class Engine:
                 continue
             found = render.trusted_marker(note.body, self.marker_key)
             if found and found[0] in ("plan", "unlock") and found[1].get("inventory") == inventory:
-                latest = found
+                if found[0] == "unlock" or self._plan_identity(found[1]) == self.cfg.select_playbook(playbook):
+                    latest = found
         return latest
+
+    def _plan_identity(self, plan: dict) -> str | None:
+        # Pre-project markers without an identity belong only to the default project.
+        return plan["playbook"] if "playbook" in plan else self.cfg.select_playbook(None)
+
+    @staticmethod
+    def _plan_digest(plan: dict) -> str:
+        payload = {key: value for key, value in plan.items() if key != "mac"}
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+    def _has_applied(self, cr_id: int, inventory: str) -> bool:
+        """Any attempted apply may have changed hosts; keep its inventory lock until close/unlock."""
+        bot = self.vcs.bot_username()
+        for note in self.vcs.list_notes(cr_id):
+            if note.author == bot:
+                marker = render.trusted_marker(note.body, self.marker_key)
+                if marker and marker[0] in ("apply", "apply_start") and marker[1].get("inventory") == inventory:
+                    return True
+        return False
+
+    def project_targets(self, cr_id: int, inventory: str, playbook: str | None = None,
+                        autoplan: bool = False, files: list[str] | None = None) -> list[str | None]:
+        if not self.cfg.playbooks:
+            return [self.cfg.select_playbook(playbook)]
+        projects = self.cfg.projects(inventory)
+        if playbook is not None:
+            identity = self.cfg.select_playbook(playbook)
+            if identity not in [p.name for p in projects]:
+                raise ValueError("that playbook does not run on this inventory")
+            return [identity]
+        files = self.vcs.changed_files(cr_id) if files is None else files
+        return [p.name for p in projects if (not autoplan or p.autoplan)
+                and not self.scope_for(files, inventory, p.name).empty]
+
+    def project_apply_targets(self, cr_id: int, sha: str, inventory: str,
+                              files: list[str] | None = None) -> list[str | None]:
+        """Automatic projects require plans; manual projects opt in with a trusted head plan.
+
+        Selection does not validate applicability: the batch prechecks still enforce configuration,
+        approval, scope, lock and plan freshness gates before any credentials or runs.
+        """
+        affected = self.project_targets(cr_id, inventory, files=files)
+        if not self.cfg.playbooks:
+            return affected
+        targets = []
+        for project in self.cfg.projects(inventory):
+            if project.name not in affected:
+                continue
+            plan = self.latest_plan(cr_id, inventory, project.name) if not project.autoplan else None
+            if project.autoplan or (plan and plan.get("sha") == sha):
+                targets.append(project.name)
+        return targets
+
+    def project_gate(self, cr_id: int, sha: str, inventory: str,
+                     files: list[str] | None = None) -> tuple[bool, list[str]]:
+        """Inventory success is the intersection of all affected projects, never the last result."""
+        missing = []
+        bot = self.vcs.bot_username()
+        markers = []
+        batches = set()
+        for note in self.vcs.list_notes(cr_id):
+            marker = render.trusted_marker(note.body, self.marker_key) if note.author == bot else None
+            if marker:
+                kind, meta = marker
+                job = meta.get("job")
+                if kind == "project_batch":
+                    batches.add(job)
+                elif kind == "apply" and meta.get("projects") and job and job not in batches:
+                    # A result repeats the selection so deletion of the separate batch comment
+                    # cannot revive an older sibling success. Insert its start only once, before
+                    # this batch's first remaining result, never before each sibling result.
+                    batches.add(job)
+                    markers.append(("project_batch", {**meta, "action": "apply"}))
+            if marker and (marker[1].get("inventory") == inventory or
+                           marker[0] == "project_batch" and any(
+                               item.get("inventory") == inventory for item in marker[1].get("projects", [])
+                               if isinstance(item, dict))):
+                markers.append(marker)
+        affected = self.project_targets(cr_id, inventory, files=files)
+        for project in self.cfg.projects(inventory):
+            identity = project.name
+            owed, plans = False, {}
+            for kind, data in markers:
+                if self._plan_identity(data) != identity:
+                    continue
+                if kind == "plan":
+                    plans[self._plan_digest(data)] = data
+                    # user_limit is an explicit selector; limit alone is change-derived scope.
+                    full = not any(key in data for key in ("user_limit", "tags", "skip_tags"))
+                    if (full and not data.get("deferred") and data.get("sha") and data.get("config")
+                            and nothing_to_apply(data, data["sha"], data["config"],
+                                                 self.cfg.apply_for(inventory).auto_pass_unchanged)):
+                        owed = False
+                elif kind == "apply":
+                    if data.get("skipped_deferred") or data.get("deferred"):
+                        owed = True
+                    else:
+                        applied_plan = plans.get(data.get("plan_digest"))
+                        if (data.get("ok") and data.get("unsaved") is None and applied_plan and not applied_plan.get("deferred")
+                                and data.get("sha") == applied_plan.get("sha")
+                                and data.get("config") == applied_plan.get("config")
+                                and not any(key in applied_plan for key in ("user_limit", "tags", "skip_tags"))):
+                            owed = False
+            if identity not in affected and not owed:
+                continue
+            plan = self.latest_plan(cr_id, inventory, identity)
+            done = nothing_to_apply(plan, sha, self.cfg.digest(),
+                                    self.cfg.apply_for(inventory).auto_pass_unchanged) and not (plan or {}).get("deferred")
+            if plan and plan.get("sha") == sha and plan.get("config") == self.cfg.digest():
+                for kind, data in markers:
+                    if kind == "unlock" or (kind == "apply_start" and self._plan_identity(data) == identity):
+                        done = False
+                    elif kind == "project_batch" and data.get("action") == "apply" and any(
+                            item == {"inventory": inventory, "playbook": identity}
+                            for item in data.get("projects", []) if item not in data.get("completed_projects", [])):
+                        done = False
+                    elif kind == "plan" and self._plan_identity(data) == identity:
+                        done = data == plan and nothing_to_apply(
+                            plan, sha, self.cfg.digest(), self.cfg.apply_for(inventory).auto_pass_unchanged
+                        ) and not plan.get("deferred")
+                    elif kind == "apply" and self._plan_identity(data) == identity:
+                        done = bool(data.get("sha") == sha and data.get("ok") and data.get("unsaved") is None
+                                    and data.get("plan_digest") == self._plan_digest(plan)
+                                    and data.get("config") == plan.get("config")
+                                    and not data.get("skipped_deferred") and not data.get("deferred"))
+            if owed:
+                missing.append(f"{identity}: hosts were skipped: plan and apply it without --limit or --tags")
+            elif not done:
+                missing.append(identity or self.cfg.playbook)
+        if self.vcs.get_change_request(cr_id).head_sha != sha:
+            return False, ["head changed; re-plan the newest head"]
+        return not missing, missing
+
+    def project_plan_gate(self, cr_id: int, sha: str, inventory: str,
+                          files: list[str] | None = None) -> tuple[bool, list[str]]:
+        """Automatic projects need clean current plans; a failed current manual plan also counts."""
+        missing = []
+        for identity in self.project_targets(cr_id, inventory, files=files):
+            project = next(p for p in self.cfg.projects(inventory) if p.name == identity)
+            plan = self.latest_plan(cr_id, inventory, identity)
+            if not project.autoplan and (not plan or plan.get("sha") != sha):
+                continue
+            if not (plan and plan.get("sha") == sha and plan.get("config") == self.cfg.digest()
+                    and plan.get("clean")):
+                missing.append(identity)
+        return not missing, missing
+
+    def project_notices(self, cr_id: int, inventory: str, files: list[str]) -> list[str]:
+        """Explain omissions without promoting change-side configuration into trusted projects."""
+        scopes = [self.scope_for(files, inventory, p.name) for p in self.cfg.projects(inventory)]
+        unused = [{name for name, reason in sc.reasons if "not used by any play" in reason} for sc in scopes]
+        notices = [f"Not planned on {render.inline(inventory)}: {render.inline(name)}; "
+                   "its role is not used by any listed project on this inventory."
+                   for name in sorted(set.intersection(*unused))] if unused else []
+        if self.config_from_default_branch:
+            from . import config as config_mod
+            try:
+                head = config_mod.load(self.repo / self.CONFIG_FILE)
+            except Exception:  # an invalid change-side config grants no project execution
+                return notices
+            trusted = {p.name for p in self.cfg.projects()}
+            for project in head.projects():
+                if project.name is not None and project.name not in trusted:
+                    notices.append(f"Project {render.inline(project.name)} is not planned: it is absent from "
+                                   "the default branch configuration. Merge its configuration before planning it.")
+        return notices
+
+    def release_unused_lock(self, cr_id: int, sha: str, inventory: str) -> None:
+        """A no-host plan gives back only this change's lock, never an apply's or a sibling's."""
+        if self.locks is None or self._has_applied(cr_id, inventory):
+            return
+        current = [self.latest_plan(cr_id, inventory, p.name) for p in self.cfg.projects(inventory)]
+        if not any(plan and plan.get("sha") == sha and not matched_no_hosts(plan) for plan in current):
+            self.locks.release(inventory, cr_id)
 
     # ---- commands ------------------------------------------------------------------------------
 
@@ -375,12 +565,19 @@ class Engine:
 
     def plan(self, cr_id: int, sha: str, user: str, inventory: str | None = None,
              limit: str | None = None, tags: str | None = None,
-             skip_tags: str | None = None, resolved: tuple | None = None) -> Outcome:
+             skip_tags: str | None = None, resolved: tuple | None = None, playbook: str | None = None) -> Outcome:
         """Check-mode run of the change's scope. `limit` (#102, `/ferry plan --limit`): an Ansible
         pattern that narrows it; the hosts it leaves out are listed as excluded, not run.
-        `resolved`: (patterns, hosts) from `reaches_hosts`, used when the patterns are still these."""
+        `resolved`: (patterns, hosts) from `reaches_hosts`, used when the patterns are still these.
+        `playbook` (`/ferry plan -p`): one named project, or the first/default project when omitted."""
         assert self.vcs is not None
         inv = self.cfg.inventory(inventory)
+        try:
+            playbook = self.cfg.select_playbook(playbook)
+            if self.cfg.playbooks and playbook not in [p.name for p in self.cfg.projects(inv.name)]:
+                raise ValueError("that playbook does not run on this inventory")
+        except ValueError as e:
+            return self._refuse("plan", cr_id, inv.name, sha, [str(e)])
         from .run_tags import validate_tags
         try:
             validate_tags(tags)
@@ -403,7 +600,10 @@ class Engine:
             return self._refuse("plan", cr_id, inv.name, sha, ["policy check failed:"] + violations)
         with tracing.span("ferry.scope", {"ferry.inventory": inv.name}) as scope_span:
             files = self.vcs.changed_files(cr_id)
-            sc = self.scope_for(files, inv.name)
+            if not self.cfg.playbooks and self.config_from_default_branch:
+                for notice in self.project_notices(cr_id, inv.name, files):
+                    self._post(cr_id, self.red.text(notice))
+            sc = self.scope_for(files, inv.name, playbook)
             behind, behind_why = self.divergence(cr)
             warnings = [behind_why + "; ferry will refuse to apply it until then"] if behind_why else []
             if sc.everything and sc.narrow:
@@ -430,7 +630,7 @@ class Engine:
             "config": self.cfg.digest(),
             "at": self.clock(),
         }
-        for key, value in (("tags", tags), ("skip_tags", skip_tags)):
+        for key, value in (("tags", tags), ("skip_tags", skip_tags), ("playbook", playbook)):
             if value is not None:
                 meta[key] = value
         if limit is not None:
@@ -464,7 +664,7 @@ class Engine:
 
     def _plan_run(self, cr_id, cr, inv, sha, user, sc, meta, warnings, run_limit, excluded, limit, tags, skip_tags,
                   live) -> Outcome:
-        run = self._run(RunRequest(self.cfg.playbook, inv.path, run_limit, check=True, diff=True,
+        run = self._run(RunRequest(self.cfg.playbook_path(meta.get("playbook")), inv.path, run_limit, check=True, diff=True,
                                    tags=tags, skip_tags=skip_tags), live)
         if (limit is None and not sc.everything and sc.patterns and not run.hosts
                 and NO_HOSTS_MARK in (run.log_tail or "")):
@@ -477,6 +677,9 @@ class Engine:
             return self._noop_plan(cr_id, inv.name, sha, sc, meta, warnings)
         meta["clean"] = run.clean
         meta["counts"] = run.counts()
+        if self.plan_observer:
+            self.plan_observer(inv.name, sha, cr_id, sorted(run.hosts),
+                               **({"playbook": meta["playbook"]} if meta.get("playbook") else {}))
         if run.deferred:
             # #154: hosts a guard deferred. The plan stays clean; apply runs on the plan's hosts minus
             # these (a comma-separated limit, so it composes with the scope or a --limit).
@@ -501,16 +704,17 @@ class Engine:
                                    warnings=warnings, marker_key=self.marker_key, trace_id=tracing.trace_id(),
                                    **self._apply_how())
         self._post(cr_id, body)
-        if self.locks is not None:
-            # #123: a plan that reaches no host here needs no lock. Give back one this MR holds
-            # (serve's, taken before scoping, or an earlier plan's), never anyone else's. A later
-            # push that reaches hosts plans again and takes the lock then.
-            self.locks.release(inventory, cr_id)
+        if not self.cfg.playbooks:
+            self.release_unused_lock(cr_id, sha, inventory)
         return Outcome(True, "plan", note_body=body, extra=meta)
 
-    def apply_checks(self, cr_id: int, sha: str, user: str, inventory: str) -> tuple[list[str], dict | None]:
+    def apply_checks(self, cr_id: int, sha: str, user: str, inventory: str, playbook: str | None = None) -> tuple[list[str], dict | None]:
         assert self.vcs is not None
         reasons: list[str] = []
+        if self.apply_guard:
+            blocked = self.apply_guard(inventory)
+            if blocked:
+                return [blocked], None
         rules = self.cfg.apply_for(inventory)  # top-level apply rules plus this inventory's overrides
         cr = self.vcs.get_change_request(cr_id)
         if not cr.open:
@@ -582,15 +786,19 @@ class Engine:
         if not self.vcs.can_apply(user):
             reasons.append(f"`{user}` may not apply here (needs Developer+ on GitLab, write on GitHub)")
 
-        kind, plan = self._latest_plan_or_unlock(cr_id, inventory)
+        kind, plan = self._latest_plan_or_unlock(cr_id, inventory, playbook)
         if kind == "unlock":
             who = (plan or {}).get("user")
             reasons.append(f"the lock was released with `/ferry unlock`{f' by `{who}`' if who else ''} after the "
                            "latest plan: re-run the plan")
             plan = None
         elif plan is None:
-            reasons.append("no ferry plan on this MR yet")
+            reasons.append("no ferry plan on this MR yet" + (f" for playbook `{playbook}`" if playbook else ""))
         else:
+            if self.plan_guard:
+                stale = self.plan_guard(cr_id, inventory, plan)
+                if stale:
+                    reasons.append(stale)
             if plan.get("sha") != cr.head_sha:
                 reasons.append(f"latest plan is for `{str(plan.get('sha'))[:8]}`, not the MR head `{cr.head_sha[:8]}`: re-run the plan")
             if plan.get("config") != self.cfg.digest():
@@ -611,21 +819,23 @@ class Engine:
                 validate_tags(plan.get("skip_tags"))
             except ValueError:
                 reasons.append("latest plan's tags can't be read: re-run the plan")
+            if "playbook" in plan and plan["playbook"] not in [p.name for p in self.cfg.projects()]:
+                reasons.append("latest plan's playbook isn't in ferry.yaml's `playbooks`: re-run the plan")
             age_h = (self.clock() - float(plan.get("at", 0))) / 3600
             if age_h > rules.max_plan_age_hours:
                 reasons.append(f"latest plan is {age_h:.1f}h old (max {rules.max_plan_age_hours}h): re-run the plan")
         return reasons, plan
 
-    def _apply_blockers(self, cr_id: int, sha: str, user: str, inventory: str) -> tuple[list[str], dict | None]:
+    def _apply_blockers(self, cr_id: int, sha: str, user: str, inventory: str, playbook: str | None = None) -> tuple[list[str], dict | None]:
         """Every reason not to apply (apply_checks, the policy, the plan's scope); no runner needed."""
         assert self.vcs is not None
         violations = self.policy_check()
-        reasons, plan = self.apply_checks(cr_id, sha, user, inventory)
+        reasons, plan = self.apply_checks(cr_id, sha, user, inventory, playbook)
         if violations:
             reasons += ["policy check failed:"] + violations
         if plan is not None and not reasons:
             # Recompute scope at this SHA: it must be exactly what was planned.
-            sc = self.scope_for(self.vcs.changed_files(cr_id), inventory)
+            sc = self.scope_for(self.vcs.changed_files(cr_id), inventory, plan.get("playbook"))
             # #120: a plan whose play patterns matched no host here is a noop for this same scope only
             bound = sc.narrow if sc.everything else (sorted(sc.patterns) or None)
             noop = sc.empty or (bool(plan.get("resolved_empty")) and bound is not None
@@ -641,27 +851,46 @@ class Engine:
             return f"name the inventory to apply (apply.require_inventory): one of {names}"
         return None
 
-    def apply_precheck(self, cr_id: int, sha: str, user: str, inventory: str | None = None) -> Outcome | None:
+    def apply_precheck(self, cr_id: int, sha: str, user: str, inventory: str | None = None, playbook: str | None = None) -> Outcome | None:
         """The apply gates alone, before anything is spent on the run (credentials, a certificate):
         the refusal (posted, as apply would) if any gate fails, else None. apply() checks again."""
         inv = self.cfg.inventory(inventory)
+        try:
+            playbook = self.cfg.select_playbook(playbook)
+            if self.cfg.playbooks and playbook not in [p.name for p in self.cfg.projects(inv.name)]:
+                raise ValueError("that playbook does not run on this inventory")
+        except ValueError as exc:
+            return self._refuse("apply", cr_id, inv.name, sha, [str(exc)])
         bare = self.bare_apply_reason(inventory)
         if bare:
             return self._refuse("apply", cr_id, inv.name, sha, [bare])
-        reasons, _ = self._apply_blockers(cr_id, sha, user, inv.name)
+        reasons, plan = self._apply_blockers(cr_id, sha, user, inv.name, playbook)
+        held = self.locks.get(inv.name) if self.locks is not None else None
+        if not reasons and held is not None and held.holder != cr_id and not (plan or {}).get("noop"):
+            # Reuse the fail-closed holder classification; it checks live state and only takes
+            # over a definitely stale lock. A live conflict refuses the whole batch preflight.
+            conflict = self._lock_conflict(inv.name, cr_id, sha, user)
+            if conflict:
+                reasons.append(conflict)
         return self._refuse("apply", cr_id, inv.name, sha, reasons) if reasons else None
 
     def apply(self, cr_id: int, sha: str, user: str, inventory: str | None = None,
-              expected_plan: dict | None = None, ran=None) -> Outcome:
+              expected_plan: dict | None = None, playbook: str | None = None, ran=None) -> Outcome:
         """`ran(outcome)`: called once Ansible has run, before the result is posted (#194), so what the
         driver keeps of an apply is saved by the time its comment says that it is done. It returns None, or
         the hosts it couldn't save: then the result says so, and the outcome isn't ok."""
         assert self.vcs is not None
         inv = self.cfg.inventory(inventory)
+        try:
+            playbook = self.cfg.select_playbook(playbook)
+            if self.cfg.playbooks and playbook not in [p.name for p in self.cfg.projects(inv.name)]:
+                raise ValueError("that playbook does not run on this inventory")
+        except ValueError as exc:
+            return self._refuse("apply", cr_id, inv.name, sha, [str(exc)])
         bare = self.bare_apply_reason(inventory)
         if bare:
             return self._refuse("apply", cr_id, inv.name, sha, [bare])
-        reasons, plan = self._apply_blockers(cr_id, sha, user, inv.name)
+        reasons, plan = self._apply_blockers(cr_id, sha, user, inv.name, playbook)
         if expected_plan is not None and plan != expected_plan:
             reasons.append("latest plan changed since the apply precheck: re-run apply after reviewing the new plan")
         if reasons:
@@ -681,7 +910,7 @@ class Engine:
             run_limit = plan["apply_limit"]  # #154: the plan minus the hosts a guard deferred
         try:
             cr0 = self.vcs.get_change_request(cr_id)
-            expect = self._expect_of(cr0, self.scope_for(self.vcs.changed_files(cr_id), inv.name))
+            expect = self._expect_of(cr0, self.scope_for(self.vcs.changed_files(cr_id), inv.name, plan.get("playbook")))
         except Exception:  # noqa: BLE001 - only the live page's "unexpected" needs it
             expect = None
         live = self._live_begin("apply", cr_id, inv.name, sha, user, run_limit, expect,
@@ -692,11 +921,36 @@ class Engine:
             self._live_close(live)
 
     def _apply_run(self, cr_id, inv, sha, user, plan, run_limit, live, ran=None) -> Outcome:
-        run = self._run(RunRequest(self.cfg.playbook, inv.path, run_limit, check=False, diff=True,
+        if self.cfg.playbooks:
+            # Persist uncertainty before the runner can mutate anything. An interrupted retry
+            # must invalidate an older success, even when no final result can be posted.
+            attempt = {"inventory": inv.name, "playbook": plan.get("playbook"), "sha": sha,
+                       "plan_digest": self._plan_digest(plan), "at": self.clock()}
+            text = (f"### ferry apply: {render.inline(inv.name)} / "
+                    f"{render.inline(str(plan.get('playbook')))} started\n\n"
+                    "The inventory gate stays closed until this attempt finishes cleanly.")
+            self._post(cr_id, self.red.text(text) + "\n\n" + render.marker("apply_start", attempt, self.marker_key))
+        # Only now the running record: a comment that couldn't be posted must not leave a block behind.
+        named = {"playbook": plan["playbook"]} if plan.get("playbook") else {}
+        context = (self.apply_context(inv.name, sha, cr_id, [], audit_id=self._execution_audit_id(live), **named)
+                   if self.apply_context else nullcontext({}))
+        with context as execution:
+            return self._apply_run_result(cr_id, inv, sha, user, plan, run_limit, live, ran, execution)
+
+    def _apply_run_result(self, cr_id, inv, sha, user, plan, run_limit, live, ran, execution):
+        run = self._run(RunRequest(self.cfg.playbook_path(plan.get("playbook")), inv.path, run_limit, check=False, diff=True,
                                    tags=plan.get("tags"), skip_tags=plan.get("skip_tags")), live)
+        execution.get("record_result", lambda result: None)(run)
+        execution["result"] = run
         meta = {"v": 1, "inventory": inv.name, "sha": sha, "limit": plan.get("limit"), "ok": run.clean,
-                "at": self.clock(), "user": user, "counts": run.counts()}
-        for key in ("tags", "skip_tags"):
+                "at": self.clock(), "user": user, "counts": run.counts(), "killed_at_limit": run.timed_out,
+                "ended": run.ended_by_itself,
+                "plan_at": plan.get("at"), "plan_digest": self._plan_digest(plan), "config": plan.get("config")}
+        if execution.get("run_id"):
+            meta["run_id"] = execution["run_id"]
+        if execution.get("audit_id"):
+            meta["_audit_id"] = execution["audit_id"]
+        for key in ("tags", "skip_tags", "playbook"):
             if key in plan:
                 meta[key] = plan[key]
         if "user_limit" in plan:
@@ -707,12 +961,13 @@ class Engine:
             meta["deferred"] = run.deferred
         try:
             cr = self.vcs.get_change_request(cr_id)
-            sc = self.scope_for(self.vcs.changed_files(cr_id), inv.name)
+            sc = self.scope_for(self.vcs.changed_files(cr_id), inv.name, plan.get("playbook"))
         except Exception:  # noqa: BLE001 - only the report's "expected" needs these; apply already ran
             cr, sc = None, None
         extra = (self._report("apply", cr, inv.name, sha, sc, run, user, meta, cr_id, live=live)
                  if cr is not None or self.audit is not None else {})
         rep = extra.get("rep")
+        inventory_block = self.apply_guard(inv.name) if not run.ended_by_itself and self.apply_guard else None
         out = Outcome(run.clean, "apply", run=run, extra=meta,
                       expect=report_mod.expect_dict(rep.expect) if rep is not None else None)
         unsaved = ran(out) if ran is not None else None
@@ -721,9 +976,16 @@ class Engine:
         self._stamp(meta, out.ok)
         out.note_body = render.apply_comment(
             inv.name, sha, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
-            marker_key=self.marker_key, trace_id=tracing.trace_id(), scope=sc, **extra)
+            marker_key=self.marker_key, trace_id=tracing.trace_id(), scope=sc,
+            inventory_block=inventory_block, **extra)
         self._post(cr_id, out.note_body)
         return out
+
+    def _execution_audit_id(self, live):
+        if self.audit is None:
+            return None
+        from .audit import new_run_id
+        return live.id if live is not None else new_run_id(self.clock())
 
     def catchup(self, sha: str, inventory: str, hosts: list[str], *, check: bool, change: int | None = None,
                 catchup_of: str | None = None, user: str = "ferry catch-up",
@@ -743,7 +1005,16 @@ class Engine:
             self._live_close(live)
 
     def _catchup_run(self, inv, inventory, sha, hosts, limit, check, change, catchup_of, user, exp, live):
+        context = (self.apply_context(inventory, sha, change, hosts, audit_id=self._execution_audit_id(live))
+                   if not check and self.apply_context else nullcontext({}))
+        with context as execution:
+            return self._catchup_result(inv, inventory, sha, hosts, limit, check, change, catchup_of,
+                                        user, exp, live, execution)
+
+    def _catchup_result(self, inv, inventory, sha, hosts, limit, check, change, catchup_of, user, exp, live, execution):
         run = self._run(RunRequest(self.cfg.playbook, inv.path, limit, check=check, diff=True), live)
+        execution.get("record_result", lambda result: None)(run)
+        execution["result"] = run
         rid = None
         if self.audit is not None:
             # #158: a catch-up applies the original run's approved change set, so what that run expected
@@ -751,7 +1022,8 @@ class Engine:
             # the change targeted, so they are what's expected.
             rep = report_mod.build(run, None, self.cfg.report.classes, self.red, exp or {"hosts": set(hosts)})
             rep.expect.source = f"catch-up of {catchup_of}" if catchup_of else "catch-up"
-            meta = {"run_limit": limit, "catchup_of": catchup_of, "at": self.clock()}
+            meta = {"run_limit": limit, "catchup_of": catchup_of, "at": self.clock(),
+                    "_audit_id": execution.get("audit_id")}
             self._audit("catch-up plan" if check else "catch-up apply", None, change, inventory, sha, None, run,
                         rep, user, meta, live)
             rid = (meta.get("audit") or {}).get("id")
@@ -820,7 +1092,7 @@ class Engine:
 
 def matched_no_hosts(plan: dict) -> bool:
     """A clean plan whose run matched no host at all (an empty inventory, or none in the scope),
-    or one with no host in scope (noop): applying it would run against nothing (#117)."""
+    or one with no host in scope (noop): applying this project's plan would run against nothing (#117)."""
     if not plan.get("clean"):
         return False
     if plan.get("noop"):

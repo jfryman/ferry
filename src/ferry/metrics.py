@@ -17,6 +17,7 @@ REJECT_REASONS = ("bad_auth", "duplicate", "stale", "future", "undated", "bad_js
 DURATION_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600)
 
 HELP = {
+    "ferry_inventory_blocks": ("gauge", "Inventories blocked after cut-off applies, awaiting verified release."),
     "ferry_jobs_by_trigger_total": ("counter", "Finished jobs by trigger (webhook, schedule, cli)."),
     "ferry_jobs_total": ("counter", "Jobs finished, by action and result (ok, failed, refused, skipped, error)."),
     "ferry_job_duration_seconds": ("histogram", "How long finished jobs took, by action."),

@@ -426,6 +426,14 @@ class GitLabBackend:
             self._bot = self.client.request("GET", "/user")["username"]
         return self._bot
 
+    def is_human(self, username: str) -> bool:
+        users = self.client.request("GET", "/users", {"username": username}) or []
+        if len(users) != 1 or not users[0].get("id"):
+            return False
+        account = self.client.request("GET", f"/users/{users[0]['id']}")
+        return (account.get("username") == username and account.get("bot") is False
+                and account.get("user_type", "human") == "human")
+
     def can_apply(self, username: str) -> bool:
         users = self.client.request("GET", "/users", {"username": username}) or []
         if not users:

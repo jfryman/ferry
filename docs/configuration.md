@@ -25,10 +25,14 @@ directory works. Run-only serve explicitly requires default-branch `ferry.yaml`.
 A fuller example:
 
 ```yaml
-playbook: site.yml
+playbooks:
+  - {name: site, path: site.yml}
+  - {name: users, path: users.yml}
+  - {name: database, path: database.yml, inventory: lab}
+  - {name: replica, path: replica.yml, autoplan: false}
 inventories:
-  - name: staging
-    path: inventories/staging
+  - name: lab
+    path: inventories/lab
   - name: production
     path: inventories/production
     apply:
@@ -50,11 +54,38 @@ redact:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `playbook` | `site.yml` | The playbook that plan, apply and drift run |
+| `playbook` | `site.yml` | Legacy single-playbook mode, unchanged when `playbooks` is absent. Mutually exclusive with `playbooks`. |
+| `playbooks` | absent | Nonempty ordered list of named projects; replaces `playbook`. See [Named projects](#named-projects). |
 | `inventories` | one inventory named `default` at `inventory` | See [Inventories](#inventories). At least one is required. |
 | `base_branches` | `[]` | Branches, besides the default branch, that changes may target. Changes into any other branch are never planned or applied. |
 | `max_comment_chars` | `60000` | Upper bound on the size of a comment ferry posts |
 | `apply`, `scope`, `drift`, `guard`, `policy`, `redact`, `ssh`, `report` | | Sections below |
+
+### Named projects
+
+Use `playbooks` **or** the legacy `playbook`, never both. Entries are mappings, not a list of
+paths. Include the former default as a named project when migrating; it is not added implicitly.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | required | Unique command/marker identity, 1–100 characters: starts with a letter, digit or underscore; the rest may also contain dots and hyphens. |
+| `path` | required | Repository-relative `.yml` or `.yaml` playbook path; absolute paths and traversal are refused. |
+| `inventory` | all inventories | Optional name of one configured inventory. |
+| `autoplan` | `true` | Include this project when affected in bare and automatic plans. `false` requires an explicit `-p NAME` plan; it does not remove the project from the inventory apply gate. |
+
+`/ferry plan -p users` and `/ferry apply --playbook users` select the **name**, not the path.
+Each project has its own scope and signed plan. Bare apply selects every affected `autoplan: true`
+project; a missing or stale plan still causes a precheck refusal. Affected `autoplan: false` projects
+are selected only with a trusted current-head plan. Omitted manual projects are listed with explicit
+plan commands and keep the aggregate inventory gate closed. All selected apply gates, including
+configuration, scope, age and applicability, are prechecked before execution. Projects then run in
+YAML order across inventories, visiting each project's inventories in inventory order. Every
+affected project must have applied or qualify as nothing to apply for the inventory gate to pass.
+See [Named playbook projects](concepts.md#named-playbook-projects) for scope rules and limits.
+
+The first project's path remains the drift default. Named projects are not added to deferred-host
+catch-up tracking, including the first project. Re-plan open changes after migration or upgrade:
+this schema changes the effective configuration digest. Omitting `playbooks` retains legacy behavior.
 
 ### `report`
 
@@ -120,8 +151,8 @@ Each entry in `inventories`:
 | `require_up_to_date` | `true` | Refuse to apply a change that is behind its base branch |
 | `require_inventory` | `false` | With several inventories, refuse a bare apply. Each inventory must be named. Not needed for an inventory whose plan matched no hosts: a bare apply skips it. |
 | `run_allowed` | `[]` | Subjects or groups that may use [`ferry run`](run.md#authorization) on an inventory. Empty refuses all. |
-| `auto_pass_unchanged` | `false` | A clean plan of the head that changes nothing sets `ferry/apply: <inventory>` to success by itself ("no changes, nothing to apply (auto)"), and a bare apply skips it. Only a whole-change plan (no `--limit`, `--tags` or `--skip-tags`) that reached at least one host, with 0 changed and 0 failed tasks and no [deferred](concepts.md#deferred-hosts) host, of a head that is still the head and not behind its base. See [Fewer round trips](concepts.md#fewer-round-trips). |
-| `auto_rebase` | `false` | GitLab: a change behind its base is rebased with GitLab's rebase API (no force-push) instead of being refused or planned stale; the new head is planned again by its push event. A conflicting rebase falls back to the usual refusal. Top level only. |
+| `auto_pass_unchanged` | `false` | A qualifying clean unchanged plan counts its project as nothing to apply ("no changes, nothing to apply (auto)"), and bare apply skips it. The inventory status succeeds only when every affected project is complete. Only a whole-project plan (no `--limit`, `--tags` or `--skip-tags`) that reached at least one host, with 0 changed and 0 failed tasks and no deferred hosts, of a head that is still the head and not behind its base. See [Fewer round trips](concepts.md#fewer-round-trips). |
+| `auto_rebase` | `false` | GitLab: a change behind its base is rebased with GitLab's rebase API instead of being refused or planned stale. This rewrites the branch's commits; ferry does not run a local force-push. The new head is planned again by its push event. A conflicting rebase falls back to the usual refusal. Top level only. |
 | `keep_approval_on_same_diff` | `false` | GitLab: an approval of an earlier head still counts when the change's diff is unchanged since (a pure rebase): GitLab's patch-id and ferry's verbatim diff fingerprint must both match. Any change to the diff needs a fresh approval. Top level only. |
 
 ### `scope`
@@ -313,6 +344,7 @@ Used by `ferry plan`, `apply`, `unlock`, `drift`, `scope` and `policy`.
 | `FERRY_USER` | The commenting user. Trusted only when `CI_PIPELINE_SOURCE` is `trigger`. |
 | `FERRY_TAGS` | `ferry plan` only: default for `--tags`, a validated comma-separated Ansible task selection. Apply uses the plan's; automatic push/MR pipelines ignore it, and drift does not inherit it. |
 | `FERRY_SKIP_TAGS` | `ferry plan` only: default for `--skip-tags`, the same tag-list validation. Apply uses the plan's; automatic push/MR pipelines ignore it, and drift does not inherit it. |
+| `FERRY_PLAYBOOK` | Default project name for `-p`/`--playbook` on `ferry plan` and `ferry apply`. Automatic push/MR plans ignore it; drift does not inherit it. |
 | `FERRY_LIMIT` | `ferry plan` only: the default for `--limit`, an Ansible host pattern that [narrows the plan](concepts.md#limiting-a-plan). `ferry apply` uses the plan's. |
 | `FERRY_GITHUB_TOKEN` | GitHub token (required for GitHub) |
 | `FERRY_GITHUB_REPO`, `GITHUB_REPOSITORY` | The repository as `OWNER/NAME` |
@@ -347,8 +379,8 @@ Commands:
 
 | Command | Flags |
 |---|---|
-| `ferry plan` | `--inventory NAME`, `--mr N`, `--sha SHA`, `--user NAME`, `--summary FILE` (write a JSON summary) |
-| `ferry apply` | The same as `plan` |
+| `ferry plan` | `--inventory NAME`, `--mr N`, `--sha SHA`, `--user NAME`, `-p`/`--playbook NAME`, `--limit PATTERN`, `--tags LIST`, `--skip-tags LIST`, `--summary FILE` (write a JSON summary) |
+| `ferry apply` | `--inventory NAME`, `--mr N`, `--sha SHA`, `--user NAME`, `-p`/`--playbook NAME`, `--summary FILE`. Host/task selections come from each project's plan. |
 | `ferry drift` | `--inventory NAME`, `--sha SHA`, `--no-report` (do not write textfiles on hosts), `--out DIR` (default `ferry-drift`) |
 | `ferry unlock` | `--inventory NAME`, `--commit SHA` (default `CI_COMMIT_SHA`) |
 | `ferry scope FILE...` | `--inventory NAME` |
@@ -389,3 +421,31 @@ GitLab token files retain their existing per-request reread behavior. Transport/
 use `FERRY_STARTUP_ATTEMPTS`; auth/permission and configuration failures are fatal.
 Memory-only values are included in service output/error redaction; upstream startup error bodies
 are withheld. Grant the workload role read access only to the required KV v2 data paths.
+
+### Cut-off inventory blocks
+
+The service records each apply's `FERRY_JOB_TIMEOUT_MINUTES` deadline before dispatch. A cut-off
+apply creates a durable block independent of `FERRY_JOB_HISTORY` and inventory locks. No new
+setting disables this gate. Without a recorded positive limit, release requires an executor idle
+confirmation or explicit `--unverified` acknowledgement; changing the setting later does not bound
+the earlier run. Operator applies use the recorded job limit, not certificate expiry, as the
+release deadline after a missing finish report.
+
+`GET /jobs` adds `inventory_blocks` (inventory, code, run id, job, time). `GET /metrics` adds the
+unlabelled `ferry_inventory_blocks` gauge. `/ferry release INVENTORY CODE REASON` requires an open
+change, a non-bot account with live apply access, and the trusted inventory's
+`apply.allowed_users`, when set. See [recovery](operations.md#inventory-blocked-after-a-cut-off-apply).
+
+### Releasing a block in run-only mode
+
+`ferry run --release INVENTORY --code CODE --reason "checked old execution and hosts"` authenticates with the
+same identity JWT and global/inventory `run_allowed` rules as an apply. It needs no local clean
+checkout, playbook or SSH key. The service records who, when, why and which cut-off run was released.
+The recorded job deadline must have passed; `--unverified` cannot bypass it. Without a recorded
+limit the executor must confirm idle, or explicitly add `--unverified` after checking the old
+execution and hosts yourself. Plans remain available while blocked. API 9 advertises `run.release_code`
+only in run-only mode. In webhook mode the open-change comment remains the only release route.
+The service sees the authenticated account, not whether a person or an agent uses it.
+
+The public eight-hex `CODE` names the exact current block, not an authorization credential. Copy it
+from the refusal or `/jobs`; a new block, including a reblocked run, requires a new code.
