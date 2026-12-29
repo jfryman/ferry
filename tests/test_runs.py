@@ -912,7 +912,7 @@ def test_s3_switch_is_fresh_before_signing_and_credential_return(api, when):
     def start(request, execution, *, refusal, **bounds):  # the real one asks this first, in each round
         if why := refusal():
             raise RunNotStarted(why)
-    persistence = SimpleNamespace(accepting=lambda: True, operator_connection=lambda: sqlite3.connect(
+    persistence = SimpleNamespace(ready=lambda: True, accepting=lambda: True, operator_connection=lambda: sqlite3.connect(
         api.locks.path, timeout=30, isolation_level=None), receipt=object(), require_ready=lambda **bounds: None,
         start=start, switch_values=on, refresh_switches=fresh)
     api.svc.state.persistence = persistence
