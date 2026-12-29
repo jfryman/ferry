@@ -266,3 +266,47 @@ def test_existing_owned_setup_never_recommends_unqualified_reinitialization():
     assert "only if" in message and "never owned" in message
     assert "otherwise" in message and "trusted-state recovery" in message
     assert store.objects == before
+
+def test_a_record_refused_for_good_does_not_hold_up_the_others(monkeypatch):
+    store, clock, db, first = setup()
+    first._records["runs/too-large"], first._records["runs/good"] = b"large", b"good"
+    record = first._record
+
+    def refused(key, body):
+        if key == "runs/too-large":
+            raise Away("refused")
+        return record(key, body)
+
+    monkeypatch.setattr(first, "_record", refused)
+    for _ in range(2):
+        with pytest.raises(Away):
+            first.flush_results()
+    assert first.read_run("good").body == b"good"
+    assert list(first._records) == ["runs/too-large"]  # kept, and tried again
+
+
+def test_wal_snapshot_needs_no_file(tmp_path, monkeypatch):
+    """The state never lies readable in a temp folder, and an unwritable one doesn't stop saves."""
+    source = tmp_path / "source.sqlite"
+    with closing(sqlite3.connect(source)) as connection:
+        connection.execute("pragma journal_mode=wal")
+        connection.execute("create table kept (value)")
+        connection.execute("insert into kept values (7)")
+        connection.commit()
+        store, clock, db, first = setup()
+
+        def unwritable(*args, **kwargs):
+            raise PermissionError("no temporary directory")
+
+        with monkeypatch.context() as patch:
+            patch.setattr("tempfile.mkdtemp", unwritable)
+            first.save(source)
+        assert connection.execute("pragma journal_mode").fetchone() == ("wal",)  # the live file is untouched
+    target = tmp_path / "restored.sqlite"
+    clock.now += 60
+    second = S3State(store, clock=clock)
+    assert not second.acquire(target)
+    clock.now += 60
+    assert second.acquire(target)
+    with closing(sqlite3.connect(target)) as connection:
+        assert connection.execute("select value from kept").fetchall() == [(7,)]

@@ -216,3 +216,42 @@ def test_hanging_versioning_read_expires_without_blocking_renewal():
         state._versioning_thread.join(2)
     assert not state.versioning_stale
     assert state.may_start_apply(state.save(db))
+
+
+def test_a_slow_answer_counts_from_its_question():
+    """An "off" that took 290 s says what the bucket was 290 s ago."""
+    store, clock = FakeS3(), Clock()
+    state = S3State(store, clock=clock)
+    db = database()
+    state.initialize(db)
+    assert state.acquire(db)
+
+    def slow():
+        clock.now += 290
+        return "off"
+
+    store.versioning = slow
+    asked = clock.now
+    state._look_versioning()
+    assert not state.versioning_stale
+    clock.now = asked + 300
+    assert state.versioning_stale
+
+
+def test_renewal_goes_on_when_no_thread_can_be_started(monkeypatch, caplog):
+    store, clock = FakeS3(), Clock()
+    state = S3State(store, clock=clock)
+    db = database()
+    state.initialize(db)
+    assert state.acquire(db)
+
+    def exhausted(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", exhausted)
+    before = state.confirmed_at
+    for _ in range(7):  # past the 60 s after which the setting is looked at again
+        clock.now += 10
+        state.renew()
+    assert state.confirmed_at == before + 70
+    assert "could not start" in caplog.text

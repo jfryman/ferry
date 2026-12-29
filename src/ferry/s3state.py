@@ -33,7 +33,6 @@ import logging
 from pathlib import Path
 import sqlite3
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -135,13 +134,8 @@ def _snapshot(database):
             source.backup(copy)
             raw = copy.serialize()
             if raw[18:20] == b"\x02\x02":
-                # WAL headers cannot be deserialized without sidecar files.
-                # Normalize a private backup, never the live source database.
-                with tempfile.TemporaryDirectory(prefix="ferry-snapshot-") as directory:
-                    with closing(sqlite3.connect(str(Path(directory) / "state.sqlite"))) as disk:
-                        source.backup(disk)
-                        disk.execute("pragma journal_mode=delete")
-                        raw = disk.serialize()
+                # The copy is complete; only its header asks for sidecar files.
+                raw = raw[:18] + b"\x01\x01" + raw[20:]
             return raw
     except Exception:
         raise InvalidState() from None
@@ -212,6 +206,7 @@ class S3State:
     def _check_state_bucket(self):
         if self._unsafe_bucket:
             raise UnsafeStateBucket(self._unsafe_bucket)
+        now = self.clock()  # The answer is never older than its question.
         try:
             status = self.store.versioning()
         except BucketMissing:
@@ -235,7 +230,6 @@ class S3State:
                 "copy lease/state/switches to a new never-versioned bucket, reconfigure and restart.")
         if self._unsafe_bucket:
             raise UnsafeStateBucket(self._unsafe_bucket)
-        now = self.clock()
         self._versioning_off_at = now
         self._refresh_versioning_age(now)
         self._versioning_at = now + 60
@@ -249,7 +243,10 @@ class S3State:
                 return
             self._versioning_at = now + 60
             self._versioning_thread = threading.Thread(target=self._look_versioning, daemon=True)
-            self._versioning_thread.start()
+            try:
+                self._versioning_thread.start()
+            except RuntimeError:  # No thread now: the last answer ages, renewals go on.
+                LOG.error("S3 state bucket versioning check could not start")
 
     def _confirm_state_bucket(self):
         # A pre-write answer alone cannot exclude a switch during acquisition.
@@ -261,6 +258,7 @@ class S3State:
             self._fence("versioning")
 
     def _look_versioning(self):
+        asked = self.clock()
         try:
             status = self.store.versioning()
             if status not in ("off", "suspended", "enabled"):
@@ -275,9 +273,8 @@ class S3State:
         if status != "off":
             self._versioning_blocked = True
         else:
-            now = self.clock()
-            self._versioning_off_at = now
-            self._refresh_versioning_age(now)
+            self._versioning_off_at = asked
+            self._refresh_versioning_age(self.clock())
         self._versioning_failed = False
         if previous != status:
             LOG.error("S3 state bucket versioning changed: %s", status)
@@ -708,6 +705,10 @@ class S3State:
                     self._record(key, self._records[key])
                 except InvalidState as error:
                     failed = error
+                except Away:
+                    # Unreachable, or a refusal for good (too large): the others go first next time.
+                    self._records[key] = self._records.pop(key)
+                    raise
         if failed:
             raise failed
 
