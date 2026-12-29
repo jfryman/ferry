@@ -42,6 +42,8 @@ CAUSES = {  # value -> (kind, meaning)
     "inventory_blocked": ("hosts", "The inventory is blocked after a run that was cut off"),
     "cut_off": ("hosts", "This run was cut off: no proof that Ansible ended by itself. After an apply the inventory is "
                          "blocked"),
+    "timed_out": ("hosts", "Ansible was stopped at the job's time limit. After an apply the inventory is blocked"),
+    "lease_expired": ("hosts", "The operator run's lease ran out. After an apply the inventory is blocked"),
     "merge_rules_unreadable": ("ferry", "ferry couldn't read the code host's merge rules, or the change's reviews and "
                                         "checks, for example without the permission"),
     "collections_failed": ("ferry", "The collections of `requirements.yml` couldn't be installed"),
@@ -55,8 +57,6 @@ CAUSES = {  # value -> (kind, meaning)
     "restarted": ("ferry", "ferry stopped or restarted before the job was through. If an apply was running, "
                            "`inventory_blocks` lists its inventory"),
     "playbook_failed": ("run", "A task failed, or a host was unreachable or blocked by a guard"),
-    "timed_out": ("run", "Ansible was stopped at the job's time limit. After an apply the inventory is blocked"),
-    "lease_expired": ("run", "The operator run's lease ran out. After an apply the inventory is blocked"),
     OTHER: ("unknown", "Something else, or ferry can't tell"),
 }
 

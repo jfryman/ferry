@@ -376,9 +376,9 @@ def test_every_kind_of_case_can_be_told_apart():
     kinds = {cause: kind for cause, (kind, _) in CAUSES.items()}
     for kind, causes in {
             "change": ["approval_missing", "plan_missing", "plan_outdated", "plan_not_clean", "not_up_to_date"],
-            "wait": ["inventory_locked"], "hosts": ["inventory_blocked"],
+            "wait": ["inventory_locked"], "hosts": ["inventory_blocked", "cut_off", "timed_out", "lease_expired"],
             "ferry": ["merge_rules_unreadable", "collections_failed", "credentials_failed"],
-            "run": ["playbook_failed", "timed_out"]}.items():
+            "run": ["playbook_failed"]}.items():
         assert {kinds[c] for c in causes} == {kind}
 
 

@@ -352,6 +352,8 @@ ferry's note on an unlock.
 | `earlier_run` | Wait, then try again | A run from before a restart may still be going |
 | `inventory_blocked` | Look at the hosts first | The inventory is blocked after a run that was cut off |
 | `cut_off` | Look at the hosts first | This run was cut off: no proof that Ansible ended by itself. After an apply the inventory is blocked |
+| `timed_out` | Look at the hosts first | Ansible was stopped at the job's time limit. After an apply the inventory is blocked |
+| `lease_expired` | Look at the hosts first | The operator run's lease ran out. After an apply the inventory is blocked |
 | `merge_rules_unreadable` | Look at ferry, or at what it needs | ferry couldn't read the code host's merge rules, or the change's reviews and checks, for example without the permission |
 | `collections_failed` | Look at ferry, or at what it needs | The collections of `requirements.yml` couldn't be installed |
 | `credentials_failed` | Look at ferry, or at what it needs | ferry couldn't get the job's credentials |
@@ -363,8 +365,6 @@ ferry's note on an unlock.
 | `switched_off` | Look at ferry, or at what it needs | Plans or applies are switched off |
 | `restarted` | Look at ferry, or at what it needs | ferry stopped or restarted before the job was through. If an apply was running, `inventory_blocks` lists its inventory |
 | `playbook_failed` | Look at the run's result | A task failed, or a host was unreachable or blocked by a guard |
-| `timed_out` | Look at the run's result | Ansible was stopped at the job's time limit. After an apply the inventory is blocked |
-| `lease_expired` | Look at the run's result | The operator run's lease ran out. After an apply the inventory is blocked |
 | `other` | See the change or the service log | Something else, or ferry can't tell |
 
 `playbook_failed` needs a task that failed or a host that was unreachable or blocked. If Ansible gave up by itself, for
