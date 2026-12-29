@@ -12,7 +12,9 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   this process's new-work gates on a non-off answer; running work is preserved
   as far as the store accepts it. Recovery requires stopping all copies and
   copying state to a new never-versioned bucket. Keep bucket administration separate from ferry's credentials: changes
-  may take about 60 seconds to detect, and failed reads retain the last answer.
+  may take about 60 seconds to detect. Five minutes without a readable off
+  answer temporarily closes new-work gates until off is readable again, without
+  delaying lease renewal; the permanent non-off latch remains separate.
   Separate audit buckets may still retain versions. Conditional-write probes now
   race eight writers as well as checking sequential conditions.
 

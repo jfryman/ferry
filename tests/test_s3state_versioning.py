@@ -157,3 +157,62 @@ def test_post_write_look_is_terminal_before_ownership(operation, answer):
         with pytest.raises(module.Fenced):
             action()
     assert len(store.writes) == before
+
+
+def test_stale_versioning_fails_closed_and_readable_off_reopens(caplog):
+    import logging
+    caplog.set_level(logging.INFO, logger=module.__name__)
+    store, clock, db, state = setup()
+    store.versioning = lambda: (_ for _ in ()).throw(StoreError("private body"))
+    clock.now = 299.99
+    state.renew()
+    state._versioning_thread.join(2)
+    receipt = state.save(db)
+    assert state.may_start() and state.may_start_apply(receipt)
+    assert not state.versioning_stale
+    clock.now = 300
+    assert not state.may_start()
+    assert not state.may_start_apply(receipt)
+    assert state.versioning_stale
+    assert not state.versioning_blocked
+    # Keep renewing: freshness, not lease age, must continue to refuse starts.
+    for now in (310, 360, 600):
+        clock.now = now
+        state.renew()
+        state._versioning_thread.join(2)
+        assert not state.may_start_apply(state.save(db))
+    closed = [r for r in caplog.records if "freshness expired" in r.message]
+    assert len(closed) == 1 and closed[0].levelname == "ERROR"
+    store.versioning = lambda: "off"
+    state._look_versioning()
+    assert not state.versioning_stale
+    assert not state.versioning_blocked
+    assert state.may_start_apply(state.save(db))
+    state._look_versioning()
+    opened = [r for r in caplog.records if "freshness restored" in r.message]
+    assert len(opened) == 1 and opened[0].levelname == "INFO"
+    assert "private body" not in caplog.text
+
+
+def test_hanging_versioning_read_expires_without_blocking_renewal():
+    store, clock, db, state = setup()
+    entered, answer = threading.Event(), threading.Event()
+    def hanging():
+        entered.set()
+        assert answer.wait(5)
+        return "off"
+    store.versioning = hanging
+    clock.now = 60
+    state.renew()
+    try:
+        assert entered.wait(2)
+        clock.now = 300
+        state.renew()
+        assert state._deadline == 340
+        assert state.versioning_stale
+        assert not state.may_start_apply(state.save(db))
+    finally:
+        answer.set()
+        state._versioning_thread.join(2)
+    assert not state.versioning_stale
+    assert state.may_start_apply(state.save(db))

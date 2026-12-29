@@ -48,12 +48,17 @@ renewal. The first enabled or suspended answer permanently closes both start
 gates for this process; later answers cannot reopen them. Existing work continues
 and is saved as far as the store accepts it.
 A failed check retains the last answer and logs once until a successful check.
+At five minutes without a readable off answer, both start gates close until
+a readable off answer returns. This freshness check does no configuration I/O;
+a hanging query cannot delay it. One error records closure and one info records
+freshness recovery.
 `versioning_status` exposes the latest answer and `versioning_blocked` the
-permanent runtime latch for service integration.
+permanent runtime latch for service integration; `versioning_stale` exposes
+the separate temporary freshness gate.
 
 **Known limit:** versioning enabled under a running ferry can remain unnoticed
-for about 60 seconds. If configuration reads keep failing, this exposure is
-**unbounded**: the last off status is retained without an age limit. The ferry credential
+for about 60 seconds. If configuration reads keep failing or hang, new starts close no later than
+five minutes after the last readable off answer, on the next guard check. The ferry credential
 must not be allowed to change bucket versioning or object lock. Before detection,
 simultaneous takeovers can create multiple apparent owners if admission relies
 only on a pre-write versioning answer. Sequential "running" saves are not a

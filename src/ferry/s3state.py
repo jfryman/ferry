@@ -176,6 +176,7 @@ class S3State:
     VALID = 40
     RENEW = 10
     START_WINDOW = 3
+    VERSIONING_MAX_AGE = 300
 
     def __init__(self, store, run_store=None, *, clock=None):
         self.store = store
@@ -203,6 +204,8 @@ class S3State:
         self._versioning_thread = None
         self._versioning_failed = False
         self._versioning_blocked = False
+        self._versioning_off_at = None
+        self._versioning_stale = False
         self._unsafe_bucket = None
 
     def _check_state_bucket(self):
@@ -231,7 +234,10 @@ class S3State:
                 "copy lease/state/switches to a new never-versioned bucket, reconfigure and restart.")
         if self._unsafe_bucket:
             raise UnsafeStateBucket(self._unsafe_bucket)
-        self._versioning_at = self.clock() + 60
+        now = self.clock()
+        self._versioning_off_at = now
+        self._refresh_versioning_age(now)
+        self._versioning_at = now + 60
 
     def _schedule_versioning_check(self, now=None):
         # Only the daemon waits for configuration IO, never the renewal caller.
@@ -267,6 +273,10 @@ class S3State:
         self.versioning_status = status
         if status != "off":
             self._versioning_blocked = True
+        else:
+            now = self.clock()
+            self._versioning_off_at = now
+            self._refresh_versioning_age(now)
         self._versioning_failed = False
         if previous != status:
             LOG.error("S3 state bucket versioning changed: %s", status)
@@ -293,6 +303,27 @@ class S3State:
         """Whether LENGTH has elapsed since our last confirmed claim/renewal."""
         confirmed = self._confirmed_at
         return confirmed is not None and self.clock() - confirmed >= self.LENGTH
+
+    def _refresh_versioning_age(self, now):
+        with self._condition:
+            stale = (self._versioning_off_at is not None
+                     and now - self._versioning_off_at >= self.VERSIONING_MAX_AGE)
+            if stale != self._versioning_stale:
+                self._versioning_stale = stale
+                if stale:
+                    LOG.error("S3 state bucket versioning freshness expired; new starts closed")
+                else:
+                    LOG.info("S3 state bucket versioning freshness restored")
+            return stale
+
+    @property
+    def versioning_stale(self):
+        """Temporary freshness gate; only a readable off answer clears it.
+
+        Independent of versioning_blocked, which remains a permanent latch.
+        Checking freshness never waits for configuration transport.
+        """
+        return self._refresh_versioning_age(self.clock())
 
     def _alive(self):
         if self._fenced:
@@ -488,9 +519,10 @@ class S3State:
                 return self.may_start()
 
     def _may_start(self, now):
+        stale = self._refresh_versioning_age(now)
         return (self._loaded and not self._fenced and not self._state_pending
                 and not self._lease_pending and not self._releasing and not self._versioning_blocked
-                and now < self._deadline)
+                and not stale and now < self._deadline)
 
     def may_start(self):
         now = self.clock()

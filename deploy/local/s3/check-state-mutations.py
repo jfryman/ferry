@@ -21,6 +21,8 @@ FINE = "tests/test_s3state_interleavings.py::"
 
 # Each replacement names one behavior, with an oracle exercising that behavior.
 MUTATIONS = [
+    ("versioning-age-check-removed", [("now - self._versioning_off_at >= self.VERSIONING_MAX_AGE", "False")],
+     "tests/test_s3state_versioning.py::test_stale_versioning_fails_closed_and_readable_off_reopens"),
     ("retained-save-acknowledges-new-body", [("if operation.body != body:", "if False:")],
      "tests/test_s3state_mends.py::test_retained_snapshot_is_not_a_receipt_for_new_changes"),
     ("waiter-acknowledged-one-sequence-early", [("self._confirmed >= sequence", "self._confirmed >= sequence - 1")],
