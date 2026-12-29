@@ -48,7 +48,7 @@ def server():
                 self.close_connection = True
                 return
             if mode == "timeout":
-                time.sleep(0.15)
+                time.sleep(1.5)  # longer than the client waits; that wait is long enough for a busy CI machine
                 self.close_connection = True
                 return
             if mode == "5xx-before":
@@ -126,7 +126,7 @@ def server():
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     client = S3Store(f"http://127.0.0.1:{httpd.server_port}", "test", lambda: ("access", "secret", None),
-                     read_timeout=0.05)
+                     read_timeout=1.0)
     client._quoted = False  # Transport fixtures bypass the separately tested public probe gate.
     try:
         yield client, state, httpd
