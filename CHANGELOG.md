@@ -6,6 +6,8 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Security
 
+- Restrict manual inventory-block releases with a default-branch `apply.release_allowed` roster (#223).
+
 - **Releases name the exact current block** (#208): each block gets a fresh public eight-hex code.
   Copy `/ferry release INVENTORY CODE REASON`, or `ferry run --release INVENTORY --code CODE --reason TEXT`.
   Old comments and old codes cannot release a replacement block; existing authorization and recovery

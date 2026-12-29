@@ -250,6 +250,8 @@ class Runs:
             log.exception("couldn't record a refused cli run")
 
     def release(self, claims, data):
+        from . import release_policy
+
         svc = self.svc
         if svc.settings.mode != 'run-only':
             raise RunError(404, 'release requires a comment in webhook mode')
@@ -278,6 +280,9 @@ class Runs:
             inv = cfg.inventory(data.get('inventory'))
         except KeyError:
             raise RunError(400, 'unknown inventory')
+        why = release_policy.refusal(cfg.apply.release_allowed, claims=claims)
+        if why is not None:
+            raise RunError(403, why)
         identities = {claims['sub'], *(g for g in claims.get('groups', []) if g)}
         if not identities.intersection(cfg.apply_for(inv.name).run_allowed):
             raise RunError(403, 'inventory not allowed')

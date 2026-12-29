@@ -6,7 +6,7 @@ import pytest
 
 from ferry.service import Service
 from ferry.state import MemoryState, SQLiteState
-from test_service import World as GitHubWorld, NOW, clean_run
+from test_service import World as GitHubWorld, NOW, clean_run, git
 from test_gitlab_service import World as GitLabWorld
 
 
@@ -445,3 +445,67 @@ def test_later_plan_can_follow_a_scheduled_cutoff_without_job_id(world):
     manager.put({**row, 'job': None, 'started': NOW}, 'ferry ended while it ran')
     assert manager.plan_refusal(1, 'homelab', {'job': 50, 'at': NOW-1})
     assert manager.plan_refusal(1, 'homelab', {'job': 51, 'at': NOW+1}) is None
+
+
+def test_release_list_only_changes_when_default_branch_changes(world, repo):
+    github = isinstance(world, GitHubWorld)
+    author = "james" if github else "alice"
+    bodies = world.comments if github else world.notes
+    world.author = author
+    world.svc.vcs.can_apply = Mock(return_value=True)  # even repository admins
+    world.svc.vcs.is_human = Mock(return_value=True)
+    bare = world.svc.workspace.remote.removeprefix("file://")
+
+    def set_list(entries):
+        path = repo / "ferry.yaml"
+        path.write_text(path.read_text() + f"  release_allowed: {entries}\n")
+        git(repo, "add", "ferry.yaml")
+        git(repo, "commit", "-qm", "release roster")
+        return git(repo, "rev-parse", "HEAD")
+
+    feature = set_list([author.upper()])
+    ref = "refs/pull/1/head" if github else "refs/merge-requests/1/head"
+    git(repo, "push", bare, f"{feature}:{ref}")
+    world.sha = feature
+    git(repo, "checkout", "main")
+    git(repo, "push", bare, f"{set_list(['trusted-example', f'sub:{author}'])}:refs/heads/main")
+    cutoff(world)
+    command = "/ferry release homelab b10c0001 inspected hosts"
+    world.command(command, user=author)
+    assert world.svc.state.blocks()
+    assert "trusted-example" in bodies[-1]["body"]
+    assert f"sub:{author}" not in bodies[-1]["body"]
+
+    # Publish the same roster the proposed change introduced.
+    (repo / "ferry.yaml").write_text(git(repo, "show", f"{feature}:ferry.yaml") + "\n")
+    git(repo, "add", "ferry.yaml")
+    git(repo, "commit", "-qm", "accept roster on default branch")
+    git(repo, "push", bare, "main")
+    world.command(command, user="renamed-example")
+    assert world.svc.state.blocks()
+    world.svc.vcs.is_human.return_value = False
+    world.command(command, user=author)
+    assert world.svc.state.blocks()
+    assert "bots are refused" in bodies[-1]["body"]
+    world.svc.vcs.is_human.return_value = True
+    world.command(command, user=author)
+    assert world.svc.state.blocks() == []
+
+
+def test_first_block_warns_once_about_legacy_release(world, caplog):
+    manager = world.svc.inventory_blocks
+    for n in range(2):
+        manager.put(dict(inventory="homelab", run_id=f"example-{n}"), "cut off")
+    assert caplog.text.count("every user account with apply access can release") == 1
+
+
+def test_empty_release_list_disables_comments_on_both_hosts(world, monkeypatch):
+    cfg = world.svc._default_config()
+    cfg.apply.release_allowed = []
+    monkeypatch.setattr(world.svc, "_default_config", lambda: cfg)
+    world.svc.vcs.is_human = Mock(return_value=True)
+    cutoff(world)
+    world.command("/ferry release homelab b10c0001 inspected hosts")
+    bodies = world.comments if isinstance(world, GitHubWorld) else world.notes
+    assert "nobody" in bodies[-1]["body"]
+    assert world.svc.state.blocks()

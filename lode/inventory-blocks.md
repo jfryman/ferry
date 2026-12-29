@@ -27,6 +27,9 @@ with apply access, human-account checks, inventory allowlist, reason, deadline a
 In run-only mode: `ferry run --release INVENTORY --code CODE --reason TEXT`, optionally
 `--unverified`; global and inventory operator identity checks apply. API 9 `run.release_code`
 negotiates code-bearing release. Webhook mode has no operator release route.
+A default-branch `apply.release_allowed` roster adds a gate to both paths without
+changing automatic reconciliation. Code-host logins and typed OIDC claims never match
+across channels. Omitted preserves legacy admission; an empty roster disables manual release.
 
 Only the selected current code is released. Missing/wrong codes show the current copyable
 command. A retained older released code identifies a gone block, not a replacement. The first

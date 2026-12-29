@@ -12,6 +12,13 @@ the issue behind each decision, so the reasoning can be checked.
 - [Secrets handling](#secrets-handling)
 - [Known limits](#known-limits)
 
+Manual inventory-block release can be limited by `apply.release_allowed` on the default
+branch ([configuration](configuration.md)). Code-host logins cannot match OIDC claims,
+and group selectors cannot match subjects (or vice versa). Only name accounts and groups
+controlled by people; service accounts or an agent using an authorized person's credentials
+cannot be distinguished from that person by the roster alone. Keep roster changes subject
+to review and keep issuer group membership under the same control.
+
 ## What is at stake
 
 ferry holds, or can mint, SSH access to every host in the inventory, usually as root. It also
