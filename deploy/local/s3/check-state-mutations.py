@@ -21,6 +21,12 @@ FINE = "tests/test_s3state_interleavings.py::"
 
 # Each replacement names one behavior, with an oracle exercising that behavior.
 MUTATIONS = [
+    ("retained-save-acknowledges-new-body", [("if operation.body != body:", "if False:")],
+     "tests/test_s3state_mends.py::test_retained_snapshot_is_not_a_receipt_for_new_changes"),
+    ("waiter-acknowledged-one-sequence-early", [("self._confirmed >= sequence", "self._confirmed >= sequence - 1")],
+     "tests/test_s3state_mends.py::test_waiting_save_requires_its_entire_sequence"),
+    ("release-not-permanently-fenced", [("            self._fenced = True\n\n    def _record", "            pass\n\n    def _record")],
+     "tests/test_s3state_mends.py::test_successful_release_is_permanently_fenced"),
     ("post-write-versioning-look-removed", [("self._confirm_state_bucket()", "pass")],
      "tests/test_s3state_versioning.py::test_post_write_look_is_terminal_before_ownership"),
     ("model-post-write-look-removed", [("self._confirm_state_bucket()", "pass")],
@@ -56,7 +62,9 @@ MUTATIONS = [
     ("rule5-stale-receipt", [("<= self.START_WINDOW", "<= self.LENGTH")],
      RULES + "test_r5_receipt_expires_and_cannot_cross_owners"),
     ("rule6-missing-state-accepted", [("if current is None:\n                    raise InvalidState()",
-      "if current is None:\n                    return False")], RULES + "test_r6_fail_closed[missing]"),
+      "if current is None:\n                    return False"),
+      ("if state is None:\n                            raise InvalidState()",
+       "if state is None:\n                            return False")], RULES + "test_r6_fail_closed[missing]"),
     ("review-clock-overlap", [("VALID = 40", "VALID = 60")], FINE + "test_known_clock_drift_check_and_spawn"),
     ("review-snapshot-before-queue", [("        with self._condition:\n            self._alive()\n            if not self._loaded:",
       "        raw = _snapshot(database)\n        with self._condition:\n            self._alive()\n            if not self._loaded:"),

@@ -30,8 +30,10 @@ from contextlib import closing
 from dataclasses import dataclass, field
 import json
 import logging
+from pathlib import Path
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -63,6 +65,7 @@ class Fenced(RuntimeError):
         super().__init__({"takeover": "S3 ownership lost permanently",
                           "self-conflict": "S3 own-writer conflict; instance stopped",
                           "versioning": "State bucket not confirmed never-versioned (s3:GetBucketVersioning required); stop all copies and recover trusted state into a new never-versioned bucket.",
+                          "setup": "S3 setup already has state; stop all copies, verify the setup source database, create a new never-versioned bucket and rerun s3-init there; never overwrite live state",
                           "restore": "S3 restore failed; instance stopped"}[reason])
 
 
@@ -116,17 +119,30 @@ def _encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 
 
-def _connection(database):
+def _connection(database, create=False):
     if isinstance(database, sqlite3.Connection):
         raise InvalidState()
-    return database() if callable(database) else sqlite3.connect(database)
+    if callable(database):
+        return database()
+    # Snapshot inputs must exist; only restoration may create a new file.
+    return sqlite3.connect(database) if create else sqlite3.connect(
+        Path(database).absolute().as_uri() + "?mode=rw", uri=True)
 
 
 def _snapshot(database):
     try:
         with closing(_connection(database)) as source, closing(sqlite3.connect(":memory:")) as copy:
             source.backup(copy)
-            return copy.serialize()
+            raw = copy.serialize()
+            if raw[18:20] == b"\x02\x02":
+                # WAL headers cannot be deserialized without sidecar files.
+                # Normalize a private backup, never the live source database.
+                with tempfile.TemporaryDirectory(prefix="ferry-snapshot-") as directory:
+                    with closing(sqlite3.connect(str(Path(directory) / "state.sqlite"))) as disk:
+                        source.backup(disk)
+                        disk.execute("pragma journal_mode=delete")
+                        raw = disk.serialize()
+            return raw
     except Exception:
         raise InvalidState() from None
 
@@ -181,6 +197,7 @@ class S3State:
         self._sequence = self._confirmed = 0
         self._receipt = None
         self._failure = False
+        self._releasing = False
         self.versioning_status = "unknown"
         self._versioning_at = 0
         self._versioning_thread = None
@@ -290,6 +307,8 @@ class S3State:
         # Lost can follow a successful, superseded write. Re-read; never infer
         # that its contents were absent. Keep this obligation across read errors.
         current = self._read(key)
+        if key not in self._lost:
+            return  # Another thread settled this lost write during the read.
         if current is None:
             self._fenced = True
             raise InvalidState()
@@ -389,7 +408,7 @@ class S3State:
                               ("lease", self._body(released=True))):
                 result, _ = self._write(key, body)
                 if isinstance(result, Lost):
-                    self._classify_lost(key)
+                    self._fence("setup")
             self._confirm_state_bucket()
 
     def acquire(self, database):
@@ -421,6 +440,10 @@ class S3State:
                             self._observed = (lease.etag, now)
                         if not value["released"] and now - self._observed[1] < self.LENGTH:
                             return False
+                        state = self._read("state")
+                        if state is None:
+                            raise InvalidState()
+                        _decode(state.body)  # Do not claim unreadable state.
                         self.epoch = value["epoch"] + 1
                     if self._lease_etag is None:
                         self._check_state_bucket()
@@ -449,7 +472,7 @@ class S3State:
                 self._classify_lost("state")
             self._state_etag = result.etag
             try:
-                with closing(sqlite3.connect(":memory:")) as source, closing(_connection(database)) as target:
+                with closing(sqlite3.connect(":memory:")) as source, closing(_connection(database, create=True)) as target:
                     source.deserialize(raw)
                     source.backup(target)
             except Exception:
@@ -466,7 +489,7 @@ class S3State:
 
     def _may_start(self, now):
         return (self._loaded and not self._fenced and not self._state_pending
-                and not self._lease_pending and not self._versioning_blocked
+                and not self._lease_pending and not self._releasing and not self._versioning_blocked
                 and now < self._deadline)
 
     def may_start(self):
@@ -481,7 +504,7 @@ class S3State:
         self._schedule_versioning_check()
         with self._lock("lease"):
             self._alive()
-            if self._lease_etag is None:
+            if self._lease_etag is None or self._releasing:
                 raise Away()
             result, operation = self._write("lease", self._body(), self._lease_etag)
             if isinstance(result, Lost):
@@ -529,8 +552,7 @@ class S3State:
                         self._receipt = Receipt(self, self.epoch, operation.started, target)
                         self._state_pending = False
                         self._condition.notify_all()
-                        if self._wanted[0] == target:
-                            return self._receipt
+                        return self._receipt  # A waiter writes the later queue.
         except BaseException:
             self._failure = True
             self._state_pending = True
@@ -553,7 +575,7 @@ class S3State:
         """Caller finishes jobs and confirms their saves before release."""
         with self._lock("lease"):
             self._alive()
-            self._deadline = 0
+            self._deadline, self._releasing = 0, True
             while True:
                 result, operation = self._write("lease", self._body(released=True), self._lease_etag)
                 if isinstance(result, Lost):
@@ -597,8 +619,14 @@ class S3State:
         self._record(f"followups/{self._id(run_id)}/{number}", body)
 
     def flush_results(self):
+        failed = None
         for key, body in list(self._records.items()):
-            self._record(key, body)
+            try:
+                self._record(key, body)
+            except InvalidState as error:
+                failed = error
+        if failed:
+            raise failed
 
     def _versions(self, key):
         try:

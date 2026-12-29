@@ -41,6 +41,12 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **S3 state refuses starts after an uncertain release** (#210): missing snapshot
+  inputs are no longer created, WAL snapshots restore without sidecars, and an
+  incompatible state is checked before claiming its lease. Confirmed save callers
+  return independently of later saves; refused audit records do not block the
+  remaining flush. Interrupted setup now explains safe recovery into a new bucket.
+
 - **A webhook that failed can be redelivered** (#195). If the code host's API failed while ferry checked who
   may plan, for example, ferry still counted the delivery as seen: a redelivery got "duplicate delivery", and
   nothing ran. Now it runs, on GitHub and GitLab. A delivery whose job was queued still runs only once. A

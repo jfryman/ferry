@@ -20,7 +20,7 @@ PYTHONPATH=src python deploy/local/s3/versioning-lab.py --ceph-version v19.2.3
 |---|---|---|
 | 19.2.3 | bare | broken |
 | 19.2.9 | bare and quoted | sequentially correct; simultaneous writers can all win |
-| 20.2.0 | bare | broken |
+| 20.2.0 | not measured | broken |
 | 20.2.4 | bare and quoted | sequentially correct; simultaneous writers can all win |
 | 20.2.6 | bare and quoted | sequentially correct; simultaneous writers can all win |
 
@@ -65,12 +65,12 @@ configuration reads and off-era writes remaining atomic across enablement;
 neither a probe nor read-back proves transport-request quiescence. Keep administration of
 the state bucket separate from ferry's credentials.
 
-**Post-check proof limits:** confirming a logical save id does not prove that
-every timed-out/retried HTTP request carrying it has been cancelled or drained.
-The transport does not currently expose request quiescence. A post-check alone
-must not be presented as proof of that stronger prerequisite. Off-era conditional
-serialization across a versioning change is also an assumption, not a measured
-server-internal guarantee.
+**Known late-duplicate limit:** a timed-out duplicate of our own request may
+still land after an administrator enables versioning, even after another
+request with the same save id was confirmed and the post-check said off.
+Ferry's key must not be able to change bucket versioning or object lock.
+Off-era conditional serialization across a versioning change remains an
+assumption, not a measured server-internal guarantee.
 
 **Measured two-gateway visibility (20.2.4):** across 14 fresh-bucket switches
 (10 normal; two each with the other gateway frozen through enable and held
@@ -126,3 +126,14 @@ a gateway outage, late results, retained oldest-version reads, and live
 versioning detection and stopped-copy migration to a new bucket, preserving rows,
 epoch progression and audit records. The client lab checks 24-writer races and lost replies.
 The deterministic models also change gateway forms at random scheduling steps.
+
+## Interrupted initial setup
+
+If `s3-init` wrote state but could not create the lease, a new instance refuses
+with recovery instructions rather than overwriting existing state. Stop every
+copy, verify the source database used for this never-owned installation, create
+a new never-versioned bucket and rerun `s3-init` there. Do not remove or overwrite
+objects to make setup pass; if the installation might ever have been owned, use
+the trusted-state recovery procedure above instead. Snapshot input paths must
+already exist; WAL databases are copied into a private rollback-journal snapshot
+without changing the live database or its journal mode.
