@@ -828,7 +828,7 @@ def test_expired_apply_blocks_inventory_before_next_credential(api):
     assert block['run_id'] == run['run_id']
     assert block['inventory'] == 'homelab'
     assert block['sha'] == api.sha
-    assert block['deadline'] == NOW + 120
+    assert block['deadline'] is None
     assert block['certificate_expires_at'] == NOW + 180
     api.bao.reset_mock()
     status, answer = api.request()

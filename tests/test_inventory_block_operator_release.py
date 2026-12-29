@@ -19,16 +19,18 @@ def release(api, **extra):
 
 def test_run_only_release_authorized_and_audited(api):
     block(api)
-    status, answer = release(api)
+    status, answer = release(api, unverified=True)
     if api.svc.settings.mode == "webhook":
         assert status == 404
         assert len(api.svc.state.blocks()) == 1
     else:
         assert status == 200
-        assert "job limit passed" in answer["evidence"]
+        assert "not checked by ferry" in answer["evidence"]
+        assert "job limit passed" not in answer["evidence"]
         assert "tasks are still running on hosts" in answer["evidence"]
         assert api.svc.state.blocks() == []
         [entry] = api.svc.state.block_audit()
+        assert entry["verified"] is False
         assert entry["who"] == SUBJECT
         assert entry["reason"] == "checked execution and hosts"
         assert entry["run_id"] == "cut-off-run"
@@ -63,10 +65,23 @@ def test_run_only_unverified_release_is_explicit_and_audited(api):
     assert entry["verified"] is False
 
 
-def test_run_only_unverified_cannot_skip_deadline(api):
+@pytest.mark.parametrize("deadline", [NOW - 1, NOW + 1, None])
+def test_run_only_unverified_ignores_legacy_operator_deadline(api, deadline):
     if api.svc.settings.mode != "run-only":
         pytest.skip("run-only API")
-    block(api, deadline=NOW+1)
+    block(api, deadline=deadline)
+    assert release(api)[0] == 409
+    status, answer = release(api, unverified=True)
+    assert status == 200
+    assert "not checked by ferry" in answer["evidence"]
+    assert api.svc.state.blocks() == []
+    assert api.svc.state.block_audit()[0]["verified"] is False
+
+
+def test_run_only_unverified_cannot_skip_actual_service_deadline(api):
+    if api.svc.settings.mode != "run-only":
+        pytest.skip("run-only API")
+    block(api, pr=1, job=23, deadline=NOW+1)
     assert release(api, unverified=True)[0] == 409
     assert len(api.svc.state.blocks()) == 1
 

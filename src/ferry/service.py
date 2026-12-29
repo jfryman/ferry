@@ -656,10 +656,13 @@ class Service:
                 claims = self.state.safety_rows("status_claim")
                 key = f"{job.pr}:{sha}:{kind}:{inv}"
                 previous = next((claim for claim in claims if claim.get("key") == key), None)
-                if previous and previous["job"] > job.id:
+                phase = 0 if description == "queued" else 1 if state == "running" else 2
+                if previous and (previous["job"] > job.id or
+                                 (previous["job"] == job.id and previous.get("phase", -1) > phase)):
                     return
                 self.state.safety_put("status_claim", key,
-                    dict(key=key, job=job.id, pr=job.pr, sha=sha, action=kind, inventory=inv))
+                    dict(key=key, job=job.id, pr=job.pr, sha=sha, action=kind, inventory=inv,
+                         phase=phase, state=state, description=description))
         except Exception:
             if getattr(self._status_recovery, "strict", False):
                 raise
@@ -826,11 +829,11 @@ class Service:
         return status, text
 
     def _forget(self, keys: list[str]) -> None:
+        if self._intake.queued:  # its durable job owns these keys even if later publication fails
+            return
         persistence = getattr(self.state, "persistence", None)
         if persistence and not persistence.accepting():
             persistence.forget_local(keys)
-            return
-        if self._intake.queued:  # its job is in the queue, whatever failed after that
             return
         try:
             self.state.forget(keys)
@@ -1736,7 +1739,7 @@ class Service:
         job = Job(row["action"] or "", int(row["pr"] or 0), str(row["sha"] or ""), row["user"] or "",
                   inventory=row["inventory"], id=row["id"], ack=int(row["ack"] or 0), limit=row["limit"],
                   tags=row["tags"], skip_tags=row["skip_tags"], opened=row["started"])
-        if len(job.sha) < 40:
+        if job.pr and job.sha and len(job.sha) < 40:
             candidates = {m.get("sha") for note in notes
                           for kind, m in [render.trusted_marker(note.body, self.marker_key()) or (None, {})]
                           if kind in COMMANDS and isinstance(m.get("sha"), str)
@@ -1901,7 +1904,7 @@ class Service:
 
     def _end_recovered_statuses(self, job, row, markers, notes):
         """End only the missing inventory statuses, never a newer job's status."""
-        if not self.settings.commit_status or job.action not in COMMANDS:
+        if not self.settings.commit_status or job.action not in COMMANDS or not job.pr or not job.sha:
             return
         covered = {m["inventory"] for m in markers}
         covered.update(inv for m in markers for inv in m.get("not_run") or [])
@@ -1923,7 +1926,13 @@ class Service:
         with self._retry_recovery_statuses(), self._intake_lock(self._enqueue_mutex):
             for inv in inventories:
                 if inv not in covered and not self._newer(job, {"at": row["started"] or 0}, inv, notes):
-                    self._status(job.sha, job.action, inv, state, description)
+                    claim = next((claim for claim in claims if claim["inventory"] == inv), {})
+                    # A saved explicit pre-start error is stronger than an unfinished queued row.
+                    not_run = (not ran and claim.get("state") == "error" and
+                               claim.get("description", "").startswith("not run:"))
+                    self._status(job.sha, job.action, inv,
+                                 "error" if not_run else state,
+                                 claim["description"] if not_run else description)
 
     def queue_late_status(self, row, marker):
         """Retain verified evidence before releasing its block, until host publication succeeds."""
