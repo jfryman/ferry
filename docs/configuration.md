@@ -135,7 +135,7 @@ Each entry in `inventories`:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `textfile_dir` | `/var/lib/prometheus/node-exporter` | The node_exporter textfile directory on the hosts |
+| `textfile_dir` | `/var/lib/prometheus/node-exporter` | The node_exporter textfile directory on the hosts. It may use the host's own variables, for hosts that keep it elsewhere: `"{{ textfile_dir \| default('/var/lib/prometheus/node-exporter') }}"`. ferry doesn't create it. |
 | `textfile_name` | `ansible_drift.prom` | The file ferry writes there |
 | `report_pre_role` | empty | A role run on each host before ferry writes the file, for example a busy-host guard. Empty disables it. |
 | `become` | `true` | Whether the report play uses `become` |

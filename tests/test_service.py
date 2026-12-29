@@ -289,6 +289,28 @@ def test_drift_runs_on_the_default_branch(world):
     assert world.runner.requests[-1].check is True and world.runner.requests[-1].limit is None
 
 
+def test_drift_time_and_the_limit_are_metrics(world):
+    text = world.svc.render_metrics()
+    assert "\nferry_job_timeout_seconds " not in text  # no limit, no series: a ratio to it must not ring
+    world.svc.settings.job_timeout_minutes = 15
+    times = iter(NOW + n * 100 for n in range(100))
+    world.svc.clock = lambda: next(times)
+    world.svc.jobs.put(Job("drift"))
+    world.drain()
+    lines = world.svc.render_metrics().splitlines()
+    assert "ferry_job_timeout_seconds 900" in lines
+    assert 'ferry_drift_run_seconds{inventory="homelab"} 100' in lines
+
+
+def test_a_cut_drift_run_is_a_failed_job(world, caplog):
+    world.runner.queue = [([ev_result("ntp-1", "Gathering Facts", "ok")], -9)]
+    world.svc.jobs.put(Job("drift"))
+    [result] = world.drain()
+    assert not result["ok"] and result["result"] == "failed"
+    assert 'ferry_jobs_total{action="drift",result="failed"} 1' in world.svc.render_metrics().splitlines()
+    assert "no result written for ntp-1 (the run did not finish)" in caplog.text
+
+
 # ---- HTTP ----------------------------------------------------------------------------------------
 
 

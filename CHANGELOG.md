@@ -37,6 +37,7 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **Drift reports distinguish interrupted runs from clean runs**, identify failed report writes, support non-root primary groups, and expose run duration and timeout metrics (#188).
 - **Local preparation failures do not quarantine an inventory** (#208): temporary-directory,
   callback-file and job-environment OS errors carry explicit pre-dispatch proof before `Popen`.
 

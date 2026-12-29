@@ -70,6 +70,12 @@ class RunResult:
     timeline: list[dict] = field(default_factory=list)
 
     @property
+    def finished(self) -> bool:
+        """Ansible got to its final stats. False when the run was killed (the job timeout) or died: then the
+        per-host counts are those of the tasks it got to, and `changed` (taken from the stats) is 0."""
+        return any(ev.get("type") == "stats" for ev in self.events)
+
+    @property
     def ended_by_itself(self) -> bool:
         """Ansible was not stopped or killed; this does not establish that hosts are quiet."""
         return self.rc >= 0 and not self.timed_out and self.ended is not False
