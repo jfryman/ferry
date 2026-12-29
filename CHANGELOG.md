@@ -4,6 +4,27 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Added
+
+- **`GET /jobs` says why a job was refused or failed**, in the new field `cause`: one of a fixed set of values, for
+  example `approval_missing`, `inventory_locked`, `collections_failed` or `playbook_failed`. They tell apart whether to act
+  on the change, wait, look at the hosts, look at ferry, or look at the run. The text of the reason stays on the change and
+  in the service log, because `/jobs` has no login. `reason` is unchanged. The state file gets one column, which
+  0.21.0 and 0.22.0 ignore if you go back. See
+  [why a job was refused or failed](docs/operations.md#why-a-job-was-refused-or-failed).
+
+### Changed
+
+- **GitHub: a refusal over a missing App permission names the second step.** Granting the permission to the App isn't
+  enough: its installation has to accept it too.
+
+### Documentation
+
+- How to install collections [from Git when Ansible Galaxy is down](docs/serve.md#without-ansible-galaxy).
+- Put `FERRY_EXECUTOR_COLLECTIONS` on [storage that outlives a restart](docs/serve.md#keep-the-cache-across-restarts):
+  the default is under `$TMPDIR`, so every restart needs the collections' source again.
+- GitHub: [a new App permission also has to be accepted](docs/backends.md#create-the-app) by the installation.
+
 ## [0.22.0] - 2026-12-29
 
 ### Changed

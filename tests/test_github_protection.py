@@ -259,6 +259,40 @@ def test_no_permission_for_classic_protection(gh):
     fake.routes[("GET", f"{R}/branches/main/protection")] = lambda q, d: NO_ACCESS
     [reason] = be.merge_rule_blockers(cr())
     assert "**Administration: read**" in reason and "403" in reason
+    # The App may have it already: then the installation hasn't accepted it.
+    assert "installation has to accept the new permission too" in reason
+    assert reason.cause == "merge_rules_unreadable"
+
+
+def ruleset_only(fake, protection, **kw):
+    """A protected branch whose classic protection the App may not read."""
+    merge_rules(fake, protected=True, rules=[ruleset("pull_request", required_approving_review_count=1)], **kw)
+    fake.routes[("GET", f"{R}/branches/main")] = {"name": "main", "protected": True, **protection}
+    fake.routes[("GET", f"{R}/branches/main/protection")] = lambda q, d: NO_ACCESS
+
+
+def test_ruleset_only_branch_needs_no_administration_permission(gh):
+    fake, be = gh
+    ruleset_only(fake, {"protection": {"enabled": False}}, pull=gql_pr(decision="APPROVED"))
+    assert be.merge_rule_blockers(cr()) == []
+    assert not any(p.endswith("/protection") for _, p, _, _ in fake.calls)
+
+
+def test_ruleset_only_branch_still_enforces_the_ruleset(gh):
+    fake, be = gh
+    ruleset_only(fake, {"protection": {"enabled": False}}, pull=gql_pr(decision="REVIEW_REQUIRED"))
+    [reason] = be.merge_rule_blockers(cr())
+    assert "approv" in reason and "Administration" not in reason
+
+
+@pytest.mark.parametrize("protection", [
+    {"protection": {"enabled": True}}, {}, {"protection": None}, {"protection": {}}, {"protection": {"enabled": None}},
+])
+def test_classic_protection_is_read_unless_github_says_there_is_none(gh, protection):
+    fake, be = gh
+    ruleset_only(fake, protection, pull=gql_pr(decision="APPROVED"))
+    [reason] = be.merge_rule_blockers(cr())
+    assert "**Administration: read**" in reason and "403" in reason
 
 
 def ruleset_only(fake, protection, **kw):
@@ -312,6 +346,7 @@ def test_graphql_forbidden_names_the_permission(gh, path, perm):
         {"type": "FORBIDDEN", "path": path, "message": "Resource not accessible by integration"}]})
     [reason] = be.merge_rule_blockers(cr())
     assert f"**{perm}**" in reason
+    assert "installation has to accept the new permission too" in reason
 
 
 def test_graphql_other_error_refuses(gh):

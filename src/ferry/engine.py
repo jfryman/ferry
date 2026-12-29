@@ -22,8 +22,14 @@ from .results import RunResult
 from .runner import PLAYBOOK_DIR, RunNotStarted, RunRequest, Runner
 from .sanitize import Redactor
 from .vcs.base import VCSBackend, is_not_found
+from .why import OTHER, Why
 
 log = logging.getLogger(__name__)
+
+
+# The code hosts' merge states with a cause of their own (why.py); the last four say that it isn't worked out yet.
+MERGE_STATES = {"behind": "not_up_to_date", "need_rebase": "not_up_to_date",
+                "unknown": OTHER, "unchecked": OTHER, "checking": OTHER, "preparing": OTHER}
 
 
 @dataclass
@@ -307,8 +313,8 @@ class Engine:
         if cr.target_branch in allowed:
             return None
         names = ", ".join(f"`{b}`" for b in allowed)
-        return (f"this MR targets `{cr.target_branch}`; ferry only handles MRs into {names} "
-                "(the default branch, plus `base_branches` in the default branch's ferry.yaml)")
+        return Why("wrong_base", f"this MR targets `{cr.target_branch}`; ferry only handles MRs into {names} "
+                   "(the default branch, plus `base_branches` in the default branch's ferry.yaml)")
 
     def divergence(self, cr) -> tuple[int | None, str | None]:
         """(commits behind the base, reason to refuse apply). Unknown counts refuse: fail closed."""
@@ -318,12 +324,14 @@ class Engine:
             behind = self.vcs.behind_by(cr)
         except Exception as e:
             status = getattr(e, "status", None)
-            return None, (f"ferry couldn't tell whether this MR is up to date with `{cr.target_branch}` "
-                          f"({type(e).__name__}" + (f", HTTP {status}" if status else "") + "); try again")
+            return None, Why("code_host_failed",
+                             f"ferry couldn't tell whether this MR is up to date with `{cr.target_branch}` "
+                             f"({type(e).__name__}" + (f", HTTP {status}" if status else "") + "); try again")
         if behind > 0:
-            return behind, (f"this MR is {behind} commit(s) behind `{cr.target_branch}`: rebase or merge "
-                            f"`{cr.target_branch}` into it, then re-run the plan (applying it would put back "
-                            "what those commits changed)")
+            return behind, Why("not_up_to_date",
+                               f"this MR is {behind} commit(s) behind `{cr.target_branch}`: rebase or merge "
+                               f"`{cr.target_branch}` into it, then re-run the plan (applying it would put back "
+                               "what those commits changed)")
         return 0, None
 
     def _lock_conflict(self, inventory: str, cr_id: int, sha: str, user: str) -> str | None:
@@ -333,7 +341,7 @@ class Engine:
         with tracing.span("ferry.lock", {"ferry.inventory": inventory}) as sp:
             reason = self._take_lock(inventory, cr_id, sha, user)
             sp.set_attribute("ferry.lock.conflict", reason is not None)
-            return reason
+            return None if reason is None else Why("inventory_locked", reason)
 
     def _take_lock(self, inventory: str, cr_id: int, sha: str, user: str) -> str | None:
         if self.locks is None:
@@ -595,27 +603,27 @@ class Engine:
             if self.cfg.playbooks and playbook not in [p.name for p in self.cfg.projects(inv.name)]:
                 raise ValueError("that playbook does not run on this inventory")
         except ValueError as e:
-            return self._refuse("plan", cr_id, inv.name, sha, [str(e)])
+            return self._refuse("plan", cr_id, inv.name, sha, [Why("bad_request", str(e))])
         from .run_tags import validate_tags
         try:
             validate_tags(tags)
             validate_tags(skip_tags)
         except ValueError as e:
-            return self._refuse("plan", cr_id, inv.name, sha, [str(e)])
+            return self._refuse("plan", cr_id, inv.name, sha, [Why("bad_request", str(e))])
         bad = limits_mod.problem(limit)
         if bad:
-            return self._refuse("plan", cr_id, inv.name, sha, [bad])
+            return self._refuse("plan", cr_id, inv.name, sha, [Why("bad_request", bad)])
         # A closed or merged MR never sends another close event, so a lock it took would never be
         # released, and nobody can merge what the plan is for: refuse, as for apply.
         cr = self.vcs.get_change_request(cr_id)
         if not cr.open:
-            return self._refuse("plan", cr_id, inv.name, sha, [f"MR is {cr.state}: ferry only plans open MRs"])
+            return self._refuse("plan", cr_id, inv.name, sha, [Why("change_closed", f"MR is {cr.state}: ferry only plans open MRs")])
         base = self.base_reason(cr)
         if base:
             return self._refuse("plan", cr_id, inv.name, sha, [base])
         violations = self.policy_check()
         if violations:
-            return self._refuse("plan", cr_id, inv.name, sha, ["policy check failed:"] + violations)
+            return self._refuse("plan", cr_id, inv.name, sha, [Why("policy", "policy check failed:")] + violations)
         with tracing.span("ferry.scope", {"ferry.inventory": inv.name}) as scope_span:
             files = self.vcs.changed_files(cr_id)
             if not self.cfg.playbooks and self.config_from_default_branch:
@@ -736,20 +744,21 @@ class Engine:
         rules = self.cfg.apply_for(inventory)  # top-level apply rules plus this inventory's overrides
         cr = self.vcs.get_change_request(cr_id)
         if not cr.open:
-            reasons.append(f"MR is {cr.state}")
+            reasons.append(Why("change_closed", f"MR is {cr.state}"))
         if cr.head_sha != sha:
-            reasons.append(f"this run is for `{sha[:8]}` but the MR head is `{cr.head_sha[:8]}`; re-run for the newest commit")
+            reasons.append(Why("head_moved", f"this run is for `{sha[:8]}` but the MR head is `{cr.head_sha[:8]}`; "
+                               "re-run for the newest commit"))
         base = self.base_reason(cr)  # live state: a PR retargeted after its plan is caught here
         if base:
             reasons.append(base)
         if cr.draft:
-            reasons.append("MR is a draft")
+            reasons.append(Why("not_mergeable", "MR is a draft"))
         if cr.has_conflicts:
-            reasons.append("MR has merge conflicts")
+            reasons.append(Why("not_mergeable", "MR has merge conflicts"))
         if not cr.discussions_resolved:
-            reasons.append("MR has unresolved blocking discussions")
+            reasons.append(Why("not_mergeable", "MR has unresolved blocking discussions"))
         for r in cr.blocked_reasons:
-            reasons.append(f"MR is not mergeable ({r})")
+            reasons.append(Why(MERGE_STATES.get(r, "not_mergeable"), f"MR is not mergeable ({r})"))
         # The code host's own rules (GitHub branch protection / rulesets) on top of ferry's: ferry never
         # applies what the host would refuse to merge. Only for the head being applied; a stale run is
         # already refused above.
@@ -771,8 +780,8 @@ class Engine:
                 contributors = {c.lower() for c in self.vcs.contributors(cr) | set(self.pushers(cr_id))}
             except Exception as e:
                 status = getattr(e, "status", None)
-                reasons.append(f"ferry couldn't tell who pushed to this MR ({type(e).__name__}"
-                               + (f", HTTP {status}" if status else "") + "), so no approval counts; try again")
+                reasons.append(Why("code_host_failed", f"ferry couldn't tell who pushed to this MR ({type(e).__name__}"
+                                   + (f", HTTP {status}" if status else "") + "), so no approval counts; try again"))
                 contributors = None
         approvers, excluded = [], []
         # apply.keep_approval_on_same_diff: an approval of an earlier head with the same diff (a pure
@@ -788,60 +797,65 @@ class Engine:
                 continue
             approvers.append(a)
         if len(approvers) < rules.min_approvals:
-            reasons.append(
-                f"needs {rules.min_approvals} approval(s)"
+            reasons.append(Why(
+                "approval_missing", f"needs {rules.min_approvals} approval(s)"
                 + ("" if solo else " from someone other than the author and anyone who pushed to it")
                 + " with write access (Developer+ on GitLab)"
                 + f", has {len(approvers)}"
-            )
+            ))
             for a in excluded:
-                reasons.append(f"the approval from `{a}` doesn't count: `{a}` pushed or authored commits in this MR")
+                reasons.append(Why("approval_missing", f"the approval from `{a}` doesn't count: `{a}` pushed or "
+                                   "authored commits in this MR"))
         allowed = rules.allowed_users
         if allowed and user not in allowed:
-            reasons.append(f"`{user}` is not in apply.allowed_users"
-                           + (f" for `{inventory}`" if self.cfg.inventory(inventory).apply.get("allowed_users") else ""))
+            reasons.append(Why("not_allowed", f"`{user}` is not in apply.allowed_users"
+                               + (f" for `{inventory}`" if self.cfg.inventory(inventory).apply.get("allowed_users") else "")))
         # Both checks: being listed doesn't outlive losing access to the repo.
         if not self.vcs.can_apply(user):
-            reasons.append(f"`{user}` may not apply here (needs Developer+ on GitLab, write on GitHub)")
+            reasons.append(Why("not_allowed", f"`{user}` may not apply here (needs Developer+ on GitLab, write on GitHub)"))
 
         kind, plan = self._latest_plan_or_unlock(cr_id, inventory, playbook)
         if kind == "unlock":
             who = (plan or {}).get("user")
-            reasons.append(f"the lock was released with `/ferry unlock`{f' by `{who}`' if who else ''} after the "
-                           "latest plan: re-run the plan")
+            reasons.append(Why("plan_missing", f"the lock was released with `/ferry unlock`{f' by `{who}`' if who else ''} "
+                               "after the latest plan: re-run the plan"))
             plan = None
         elif plan is None:
-            reasons.append("no ferry plan on this MR yet" + (f" for playbook `{playbook}`" if playbook else ""))
+            reasons.append(Why("plan_missing", "no ferry plan on this MR yet"
+                               + (f" for playbook `{playbook}`" if playbook else "")))
         else:
             if self.plan_guard:
                 stale = self.plan_guard(cr_id, inventory, plan)
                 if stale:
-                    reasons.append(stale)
+                    reasons.append(Why("plan_outdated", stale))
             if plan.get("sha") != cr.head_sha:
-                reasons.append(f"latest plan is for `{str(plan.get('sha'))[:8]}`, not the MR head `{cr.head_sha[:8]}`: re-run the plan")
+                reasons.append(Why("plan_outdated", f"latest plan is for `{str(plan.get('sha'))[:8]}`, not the MR head "
+                                   f"`{cr.head_sha[:8]}`: re-run the plan"))
             if plan.get("config") != self.cfg.digest():
-                reasons.append("effective config changed since the plan (ferry.yaml or upgrade defaults): re-run the plan")
+                reasons.append(Why("plan_outdated", "effective config changed since the plan (ferry.yaml or upgrade "
+                                   "defaults): re-run the plan"))
             deferred = plan.get("deferred") if isinstance(plan.get("deferred"), dict) else {}
             if deferred and len(deferred) >= int((plan.get("counts") or {}).get("hosts", 0) or 0):
                 # #154: nothing left to apply; ansible would refuse an empty limit anyway.
-                reasons.append(f"every planned host is deferred ({', '.join(f'`{h}`' for h in sorted(deferred))}): "
-                               "plan again once they're free")
+                reasons.append(Why("hosts_deferred", "every planned host is deferred "
+                                   f"({', '.join(f'`{h}`' for h in sorted(deferred))}): plan again once they're free"))
             if rules.require_clean_plan and not plan.get("clean"):
-                reasons.append("latest plan was not clean (failed, unreachable or blocked hosts); if a host "
-                               "is down on purpose, plan without it: `/ferry plan --limit 'all:!HOST'`")
+                reasons.append(Why("plan_not_clean", "latest plan was not clean (failed, unreachable or blocked hosts); "
+                                   "if a host is down on purpose, plan without it: `/ferry plan --limit 'all:!HOST'`"))
             if "user_limit" in plan and not plan.get("noop") and not isinstance(plan.get("run_limit"), str):
-                reasons.append("latest plan's limit can't be read: re-run the plan")
+                reasons.append(Why("plan_outdated", "latest plan's limit can't be read: re-run the plan"))
             from .run_tags import validate_tags
             try:
                 validate_tags(plan.get("tags"))
                 validate_tags(plan.get("skip_tags"))
             except ValueError:
-                reasons.append("latest plan's tags can't be read: re-run the plan")
+                reasons.append(Why("plan_outdated", "latest plan's tags can't be read: re-run the plan"))
             if "playbook" in plan and plan["playbook"] not in [p.name for p in self.cfg.projects()]:
-                reasons.append("latest plan's playbook isn't in ferry.yaml's `playbooks`: re-run the plan")
+                reasons.append(Why("plan_outdated", "latest plan's playbook isn't in ferry.yaml's `playbooks`: re-run the plan"))
             age_h = (self.clock() - float(plan.get("at", 0))) / 3600
             if age_h > rules.max_plan_age_hours:
-                reasons.append(f"latest plan is {age_h:.1f}h old (max {rules.max_plan_age_hours}h): re-run the plan")
+                reasons.append(Why("plan_outdated", f"latest plan is {age_h:.1f}h old (max {rules.max_plan_age_hours}h): "
+                                   "re-run the plan"))
         return reasons, plan
 
     def _apply_blockers(self, cr_id: int, sha: str, user: str, inventory: str, playbook: str | None = None) -> tuple[list[str], dict | None]:
@@ -850,7 +864,7 @@ class Engine:
         violations = self.policy_check()
         reasons, plan = self.apply_checks(cr_id, sha, user, inventory, playbook)
         if violations:
-            reasons += ["policy check failed:"] + violations
+            reasons += [Why("policy", "policy check failed:")] + violations
         if plan is not None and not reasons:
             # Recompute scope at this SHA: it must be exactly what was planned.
             sc = self.scope_for(self.vcs.changed_files(cr_id), inventory, plan.get("playbook"))
@@ -859,14 +873,14 @@ class Engine:
             noop = sc.empty or (bool(plan.get("resolved_empty")) and bound is not None
                                 and bound == plan.get("narrow"))
             if sc.limit != plan.get("limit") or noop != bool(plan.get("noop")):
-                reasons.append("scope differs from the plan's: re-run the plan")
+                reasons.append(Why("plan_outdated", "scope differs from the plan's: re-run the plan"))
         return reasons, plan
 
     def bare_apply_reason(self, inventory: str | None) -> str | None:
         """apply.require_inventory: with several inventories, each must be named (#27)."""
         if inventory is None and self.cfg.apply.require_inventory and len(self.cfg.inventories) > 1:
             names = ", ".join(f"`{i.name}`" for i in self.cfg.inventories)
-            return f"name the inventory to apply (apply.require_inventory): one of {names}"
+            return Why("bad_request", f"name the inventory to apply (apply.require_inventory): one of {names}")
         return None
 
     def apply_precheck(self, cr_id: int, sha: str, user: str, inventory: str | None = None, playbook: str | None = None) -> Outcome | None:
@@ -878,7 +892,7 @@ class Engine:
             if self.cfg.playbooks and playbook not in [p.name for p in self.cfg.projects(inv.name)]:
                 raise ValueError("that playbook does not run on this inventory")
         except ValueError as exc:
-            return self._refuse("apply", cr_id, inv.name, sha, [str(exc)])
+            return self._refuse("apply", cr_id, inv.name, sha, [Why("bad_request", str(exc))])
         bare = self.bare_apply_reason(inventory)
         if bare:
             return self._refuse("apply", cr_id, inv.name, sha, [bare])
@@ -904,13 +918,14 @@ class Engine:
             if self.cfg.playbooks and playbook not in [p.name for p in self.cfg.projects(inv.name)]:
                 raise ValueError("that playbook does not run on this inventory")
         except ValueError as exc:
-            return self._refuse("apply", cr_id, inv.name, sha, [str(exc)])
+            return self._refuse("apply", cr_id, inv.name, sha, [Why("bad_request", str(exc))])
         bare = self.bare_apply_reason(inventory)
         if bare:
             return self._refuse("apply", cr_id, inv.name, sha, [bare])
         reasons, plan = self._apply_blockers(cr_id, sha, user, inv.name, playbook)
         if expected_plan is not None and plan != expected_plan:
-            reasons.append("latest plan changed since the apply precheck: re-run apply after reviewing the new plan")
+            reasons.append(Why("plan_outdated", "latest plan changed since the apply precheck: re-run apply after reviewing "
+                               "the new plan"))
         if reasons:
             return self._refuse("apply", cr_id, inv.name, sha, reasons)
         assert plan is not None

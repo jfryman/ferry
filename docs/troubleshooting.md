@@ -178,6 +178,11 @@ The certificate expired. Keep `FERRY_JOB_TIMEOUT_MINUTES` below the certificate 
 **Collections fail to install**
 Check `FERRY_GALAXY_SERVER` (requirements naming another source are refused) and
 `FERRY_GALAXY_TIMEOUT_SECONDS`. For images that ship their collections, set `FERRY_GALAXY=skip`.
+If Galaxy itself is down, take the collections [from Git](serve.md#without-ansible-galaxy), and
+[keep the cache](serve.md#keep-the-cache-across-restarts) so that a restart doesn't need the source again.
+
+**An apply is refused with "the App needs ...", and the App has that permission**
+The App's installation hasn't accepted it yet. See [the App's permissions](backends.md#create-the-app).
 
 ## `ferry run` problems
 

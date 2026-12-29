@@ -373,6 +373,43 @@ play:
 or another `source:`. Cache entries unused for `FERRY_COLLECTIONS_MAX_AGE_DAYS` (14) are pruned.
 Git fetches have their own timeout (`FERRY_GIT_TIMEOUT_SECONDS`, default 300).
 
+### Keep the cache across restarts
+
+Set `FERRY_EXECUTOR_COLLECTIONS` to a directory on storage that outlives the executor's container,
+writable for its user. The default is under `$TMPDIR`, so it is usually gone after a restart. Then the
+first job installs everything again, and every plan and apply fails while the source is down.
+
+With a lasting directory, only the first job with a new `requirements.yml` needs the source. ferry keeps
+one entry for each exact content of the file and prunes it by last use, as above. Give each executor its own
+directory. Without an executor the cache is in `FERRY_WORKDIR`.
+
+Playbooks run as the same user, so a hostile plan could change cached collections, and they now outlive
+a restart too. If you suspect one, stop the executor and empty the directory.
+
+### Without Ansible Galaxy
+
+When Galaxy is down, or you don't want to depend on it, take the collections from Git:
+
+```yaml
+# requirements.yml
+collections:
+  - name: https://github.com/ansible-collections/community.docker.git
+    type: git
+    version: ade613b433b4511d918141ad926b88b5c623a207 # 5.4.2
+  # community.docker depends on this one
+  - name: https://github.com/ansible-collections/community.library_inventory_filtering.git
+    type: git
+    version: 5f70dd8678885157cb186e8b64382a30cab3e12f # 1.1.5
+```
+
+- **Pin the commit, not the tag.** A tag can be moved. `git ls-remote URL 'refs/tags/5.4.2*'` shows the
+  commit; for an annotated tag it is the line that ends in `^{}`.
+- **List every dependency too**, also those of dependencies. They are under `dependencies:` in the
+  collection's `galaxy.yml`. `ansible-galaxy` asks Galaxy for one that isn't listed, and fails if it is down.
+- **Leave `FERRY_GALAXY_SERVER` unset.** With it, ferry refuses Git sources.
+- The executor needs `git` and has to reach the Git host. ferry's image has `git`. Without an executor, the
+  same holds for the service.
+
 ## Webhook intake
 
 **GitLab timing.** The handler allows four seconds in total for access checks, including
@@ -502,7 +539,8 @@ The service has one listener, plus an optional second one for [audit pages](audi
 | `/runs?repo=&pr=` | GET | Forward-auth proxy header | Every recorded run of a change |
 
 **`/healthz`, `/metrics` and `/jobs` are unauthenticated.** They contain no secrets and no error
-text, but they are internal. Never route them publicly. Scrape them from inside the private
+text, but they are internal. For a refused or failed job, `/jobs` has a
+[`cause`](operations.md#why-a-job-was-refused-or-failed) from a fixed set. Never route them publicly. Scrape them from inside the private
 network.
 
 At the public edge, allow only:

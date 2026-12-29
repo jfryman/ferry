@@ -26,8 +26,9 @@ HEAD_TTL = 30 * 24 * 3600
 HEAD_MAX_ROWS = 20_000
 JOB_HISTORY = 200
 # What the job history keeps: no error text or refusal reasons (they can name internal hosts and
-# paths, and the history is served unauthenticated); those are on the PR and in the service log.
-JOB_FIELDS = ("id", "action", "pr", "sha", "user", "inventory", "result", "started", "seconds", "trigger", "run_id", "subject", "limit", "mode", "certificate_serial", "counts", "display_name", "playbook", "reason", "tags", "skip_tags", "limit_host_count", "trace_id", "apply_tracked")
+# paths, and the history is served unauthenticated); those are on the PR and in the service log. `cause` is
+# why it was refused or failed, one of why.CAUSES; `reason` is an operator's own words.
+JOB_FIELDS = ("id", "action", "pr", "sha", "user", "inventory", "result", "started", "seconds", "trigger", "run_id", "subject", "limit", "mode", "certificate_serial", "counts", "display_name", "playbook", "reason", "tags", "skip_tags", "limit_host_count", "trace_id", "apply_tracked", "cause")
 # A job opened when it was queued (#89) carries one of these results until it finishes. The jobs array lists
 # finished jobs only; the ack comment's id is stored with the row and never served.
 UNFINISHED = ("queued", "running")

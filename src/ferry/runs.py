@@ -12,6 +12,7 @@ from pathlib import Path
 from . import config, limits, sshkeys
 from .run_identity import IdentityVerifier, IdentityError
 from .run_tags import validate_tags
+from .why import Why, cause_of, of_record
 from .workspace import Workspace
 
 
@@ -54,9 +55,16 @@ def audit_line(event, run, **extra):
     log.info("cli run %s: %s", event, ' '.join(f'{k}={json.dumps(v)}' for k, v in fields.items() if v is not None))
 
 
+CLI_OFF = Why('switched_off', 'CLI runs disabled while applies are disabled: check/apply is client-chosen')
+
+
 class RunError(ValueError):
+    # The job record's `cause` where `text` doesn't name one itself (why.Why).
+    CAUSES = {400: 'bad_request', 403: 'not_allowed', 413: 'bad_request'}
+
     def __init__(self, status, text):
         self.status, self.text = status, text
+        self.cause = text.cause if isinstance(text, Why) else self.CAUSES.get(status, 'other')
 
 
 class Runs:
@@ -82,9 +90,9 @@ class Runs:
         def still():
             off = self.svc.halted()
             if off:
-                raise RunError(503, f"{off}; nothing started")
+                raise RunError(503, Why('not_started', f"{off}; nothing started"))
             if self.svc.clock() >= run['lease_expires_at']:
-                raise RunError(503, 'initial lease expired')
+                raise RunError(503, Why('lease_expired', 'initial lease expired'))
         still()
         persistence = getattr(self.svc.state, "persistence", None)
         if not persistence:
@@ -100,7 +108,7 @@ class Runs:
                     raise RunError(503, off)
                 persistence.require_ready()
         except RunNotStarted as error:
-            raise RunError(503, str(error)) from None
+            raise RunError(503, Why(cause_of(error), str(error))) from None
         still()
 
     def db(self):
@@ -149,6 +157,7 @@ class Runs:
                 'ferry ended while it ran' if result == 'error' else reason)
         self.svc.state.record_job({**run, 'action': 'apply' if run['mode'] == 'apply' else 'plan',
             'trigger': 'cli', 'user': run['subject'], 'result': result,
+            'cause': None if result == 'ok' else 'lease_expired' if result == 'error' else of_record(run),
             'seconds': max(0, now-run['started'])})
         audit_line(result if result != 'error' else 'expired', run, seconds=round(max(0, now-run['started']), 1),
                    counts=run.get('counts'))
@@ -163,7 +172,7 @@ class Runs:
         try:
             persistence = getattr(self.svc.state, 'persistence', None)
             if self.svc.standby or (persistence and not persistence.accepting()):
-                raise RunError(503, "another ferry owns the state file, try again later")
+                raise RunError(503, Why('not_started', "another ferry owns the state file, try again later"))
             if len(body) > self.svc.settings.max_body_bytes:
                 raise RunError(413, 'body too large')
             auth = headers.get('Authorization', '')
@@ -202,9 +211,9 @@ class Runs:
             self.expire()
             if path == '/api/runs':
                 if self.svc.standby or (persistence and not persistence.accepting()):
-                    raise RunError(503, "another ferry owns the state file, try again later")
+                    raise RunError(503, Why('not_started', "another ferry owns the state file, try again later"))
                 if self.svc.stopping.is_set():  # leases and results of runs under way still count
-                    raise RunError(503, 'ferry is stopping, try again later')
+                    raise RunError(503, Why('not_started', 'ferry is stopping, try again later'))
                 return 201, self.start(claims, data)
             with self.mutex:
                 m = re.fullmatch(r'/api/runs/([a-f0-9]{32})/(lease|finish)', path)
@@ -290,7 +299,7 @@ class Runs:
             return
         try:
             self.svc.state.record_job({**run, 'action': 'apply' if mode == 'apply' else 'plan', 'trigger': 'cli',
-                'user': claims['sub'], 'result': 'refused', 'started': self.svc.clock(), 'seconds': 0})
+                'user': claims['sub'], 'result': 'refused', 'cause': err.cause, 'started': self.svc.clock(), 'seconds': 0})
         except Exception:
             log.exception("couldn't record a refused cli run")
 
@@ -317,7 +326,7 @@ class Runs:
         with self.config_mutex:
             main, _ = ws.main(svc.settings.default_branch)
             if not (main / 'ferry.yaml').is_file():
-                raise RunError(503, 'trusted config unavailable')
+                raise RunError(503, Why('config_invalid', 'trusted config unavailable'))
             cfg = config.load(main / 'ferry.yaml')
         try:
             inv = cfg.inventory(data.get('inventory'))
@@ -383,9 +392,9 @@ class Runs:
             raise RunError(400, f'invalid public key: {error}')
         off = svc._disabled('apply')
         if off:
-            raise RunError(403, 'CLI runs disabled while applies are disabled: check/apply is client-chosen')
+            raise RunError(403, CLI_OFF)
         if svc.bao is None:
-            raise RunError(503, 'credentials not configured')
+            raise RunError(503, Why('credentials_failed', 'credentials not configured'))
         # Separate main checkout from the webhook worker: it may be reading its own main directory.
         ws = Workspace(svc.workspace.root / 'operator-config', svc.workspace.remote,
                        svc.workspace._token, git_user=svc.workspace.git_user,
@@ -394,24 +403,24 @@ class Runs:
         with self.config_mutex:
             main, head = ws.main(svc.settings.default_branch)
             if svc.settings.mode == 'run-only' and not (main / 'ferry.yaml').is_file():
-                raise RunError(503, 'trusted config unavailable')
+                raise RunError(503, Why('config_invalid', 'trusted config unavailable'))
             cfg = config.load(main / 'ferry.yaml')
             from .ssh import known_hosts
             try:
                 _, host_keys = known_hosts(cfg, main)
             except ValueError as error:
-                raise RunError(503, str(error)) from None
+                raise RunError(503, Why('config_invalid', str(error))) from None
         # An apply runs only the reviewed default-branch head (the CLI analogue of refusing a stale
         # PR plan). Check mode may name any published SHA. The SHA is still a client assertion.
         if data['mode'] == 'apply' and data['sha'] != head:
-            raise RunError(409, f"apply requires the {svc.settings.default_branch} head ({head[:12]}): "
-                                "merge and pull, then retry")
+            raise RunError(409, Why('head_moved', f"apply requires the {svc.settings.default_branch} head ({head[:12]}): "
+                                                  "merge and pull, then retry"))
         try:
             inv = cfg.inventory(data.get('inventory'))
         except KeyError:
             raise RunError(400, 'unknown inventory')
         if limit_hosts is not None and data.get('limit_inventory_path') != inv.path:
-            raise RunError(409, 'checked limit inventory does not match trusted config')
+            raise RunError(409, Why('bad_request', 'checked limit inventory does not match trusted config'))
         allowed = cfg.apply_for(inv.name).run_allowed
         identities = {claims['sub'], *(g for g in claims.get('groups', []) if g)}
         if not identities.intersection(allowed):
@@ -420,7 +429,7 @@ class Runs:
         if blocked:
             raise RunError(409, blocked)
         if svc._disabled('apply'):
-            raise RunError(403, 'CLI runs disabled while applies are disabled: check/apply is client-chosen')
+            raise RunError(403, CLI_OFF)
         now = svc.clock()
         rid = uuid.uuid4().hex
         name = claims.get(svc.settings.run_name_claim)
@@ -446,7 +455,7 @@ class Runs:
                 try:
                     held = db.execute('SELECT holder FROM locks WHERE key = ?', (inv.name,)).fetchone()
                     if held:
-                        raise RunError(409, 'inventory locked')
+                        raise RunError(409, Why('inventory_locked', 'inventory locked'))
                     db.execute('INSERT INTO locks (key, holder, sha, user, since) VALUES (?, ?, ?, ?, ?)',
                                (inv.name, holder, data['sha'], claims['sub'], now))
                     db.execute('INSERT INTO runs VALUES (?, ?)', (rid, json.dumps(run)))
@@ -457,7 +466,7 @@ class Runs:
                     raise
             token = svc.bao.login()
             if svc._disabled('apply'):
-                raise RunError(403, 'CLI runs disabled while applies are disabled: check/apply is client-chosen')
+                raise RunError(403, CLI_OFF)
             # CLI certificates leave the service: ask for a short TTL (#53), and refuse one that
             # came back longer than asked (a role default or misconfiguration), 60 s for skew.
             ttl = svc.settings.run_cert_ttl
@@ -483,14 +492,14 @@ class Runs:
                 if blocked:
                     raise RunError(409, blocked)
                 if svc.clock() >= run['lease_expires_at'] or svc.clock() >= expires:
-                    raise RunError(503, 'initial lease expired')
+                    raise RunError(503, Why('lease_expired', 'initial lease expired'))
                 with closing(self.db()) as db:
                     persisted = db.execute('SELECT data FROM runs WHERE id = ?', (rid,)).fetchone()
                     held = db.execute('SELECT holder FROM locks WHERE key = ?', (inv.name,)).fetchone()
                 if not persisted or json.loads(persisted[0]).get('state') != 'pending' or not held or held[0] != holder:
-                    raise RunError(409, 'run or lock lost during start')
+                    raise RunError(409, Why('inventory_locked', 'run or lock lost during start'))
                 if svc._disabled('apply'):
-                    raise RunError(403, 'CLI runs disabled while applies are disabled: check/apply is client-chosen')
+                    raise RunError(403, CLI_OFF)
                 run.update(state='active', certificate_serial=serial, certificate_expires_at=expires,
                            lease_expires_at=min(svc.clock() + svc.settings.run_lease_seconds, expires))
                 self.save(run)

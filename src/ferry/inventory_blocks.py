@@ -12,6 +12,7 @@ import uuid
 
 from . import render
 from .runner import RunNotStarted
+from .why import Why
 
 log = logging.getLogger(__name__)
 
@@ -514,12 +515,13 @@ class InventoryBlocks:
                 f"{why}. The apply may have left hosts half changed, and its tasks may still be running there. "
                 "Check the hosts, then")
         release = "uses " + " or ".join(f"`{command}`" for command in commands)
-        return (f"inventory {render.inline(inventory)} is blocked after a cut-off {cut_off}: " + "; ".join(details)
-                + f". {advice} a person with apply access {release} after any recorded service job limit has passed."
-                + (f" {extra} more blocks are listed in /jobs." if extra else "")
-                + (" ferry ended before that run did, and without an executor nothing else enforces the job limit: check"
-                   " the machine it ran on for ansible-playbook too." if any(self.unwatched(r) for r in rows) else "")
-                + (f" Note: {certificate}." if certificate else ""))
+        return Why("inventory_blocked",
+                   f"inventory {render.inline(inventory)} is blocked after a cut-off {cut_off}: " + "; ".join(details)
+                   + f". {advice} a person with apply access {release} after any recorded service job limit has passed."
+                   + (f" {extra} more blocks are listed in /jobs." if extra else "")
+                   + (" ferry ended before that run did, and without an executor nothing else enforces the job limit: check"
+                      " the machine it ran on for ansible-playbook too." if any(self.unwatched(r) for r in rows) else "")
+                   + (f" Note: {certificate}." if certificate else ""))
 
     @contextmanager
     def execution(self, inventory, sha, change, hosts, *, job=None, audit_id=None, certificate_expires_at=None, playbook=None):
@@ -553,7 +555,7 @@ class InventoryBlocks:
                 # was cut off. If S3 has it after all and this copy dies now, the next one blocks, to be safe.
                 persistence.local.refused_start = True
                 self.svc.state.safety_drop("running", row["run_id"])
-                raise RunNotStarted("ferry couldn't save its state") from error
+                raise RunNotStarted(Why("state_not_saved", "ferry couldn't save its state")) from error
             self.active.add(row["run_id"])
         def record_result(result):
             if outcome.get("recorded"):

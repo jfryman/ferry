@@ -5,6 +5,7 @@ from ferry import config, render
 from ferry.engine import Engine
 from ferry.locks import MemoryLocks, new_lock
 from ferry.sanitize import Redactor
+from ferry.why import of_outcome
 
 SHA = "c0ffee" + "0" * 34
 SHA2 = "beef00" + "0" * 34
@@ -107,20 +108,20 @@ def test_apply_happy_path(env):
     assert locks.get("homelab").holder == 1  # held until merge
 
 
-@pytest.mark.parametrize("mutate, expect", [
-    (lambda vcs, clock: setattr(vcs.crs[1], "head_sha", SHA2), "MR head"),
-    (lambda vcs, clock: vcs.approvals.__setitem__(1, []), "needs 1 approval"),
-    (lambda vcs, clock: vcs.approvals.__setitem__(1, ["pip"]), "other than the author"),
-    (lambda vcs, clock: setattr(vcs.crs[1], "draft", True), "draft"),
-    (lambda vcs, clock: setattr(vcs.crs[1], "has_conflicts", True), "conflicts"),
-    (lambda vcs, clock: setattr(vcs.crs[1], "discussions_resolved", False), "discussions"),
-    (lambda vcs, clock: setattr(vcs.crs[1], "blocked_reasons", ["need_rebase"]), "need_rebase"),
-    (lambda vcs, clock: setattr(vcs.crs[1], "state", "closed"), "MR is closed"),
-    (lambda vcs, clock: vcs.rule_blockers.__setitem__(1, ["GitHub requires check `lint`"]), "`lint`"),
-    (lambda vcs, clock: setattr(clock, "t", NOW + 25 * 3600), "old"),
-    (lambda vcs, clock: vcs.files.__setitem__(1, ["inventories/homelab/host_vars/ntp-1.yml"]), "scope differs"),
+@pytest.mark.parametrize("mutate, expect, cause", [
+    (lambda vcs, clock: setattr(vcs.crs[1], "head_sha", SHA2), "MR head", "head_moved"),
+    (lambda vcs, clock: vcs.approvals.__setitem__(1, []), "needs 1 approval", "approval_missing"),
+    (lambda vcs, clock: vcs.approvals.__setitem__(1, ["pip"]), "other than the author", "approval_missing"),
+    (lambda vcs, clock: setattr(vcs.crs[1], "draft", True), "draft", "not_mergeable"),
+    (lambda vcs, clock: setattr(vcs.crs[1], "has_conflicts", True), "conflicts", "not_mergeable"),
+    (lambda vcs, clock: setattr(vcs.crs[1], "discussions_resolved", False), "discussions", "not_mergeable"),
+    (lambda vcs, clock: setattr(vcs.crs[1], "blocked_reasons", ["need_rebase"]), "need_rebase", "not_up_to_date"),
+    (lambda vcs, clock: setattr(vcs.crs[1], "state", "closed"), "MR is closed", "change_closed"),
+    (lambda vcs, clock: vcs.rule_blockers.__setitem__(1, ["GitHub requires check `lint`"]), "`lint`", "other"),
+    (lambda vcs, clock: setattr(clock, "t", NOW + 25 * 3600), "old", "plan_outdated"),
+    (lambda vcs, clock: vcs.files.__setitem__(1, ["inventories/homelab/host_vars/ntp-1.yml"]), "scope differs", "plan_outdated"),
 ])
-def test_apply_refusals(env, mutate, expect):
+def test_apply_refusals(env, mutate, expect, cause):
     cfg, vcs, locks, clock, make = env
     planned(env)
     mutate(vcs, clock)
@@ -130,6 +131,7 @@ def test_apply_refusals(env, mutate, expect):
     assert not out.ok
     assert runner.requests == []  # nothing ran
     assert any(expect in r for r in out.reasons), out.reasons
+    assert of_outcome(out) == cause  # /jobs; the fake code host's own reason has none
     assert "refused" in vcs.notes[1][-1].body
 
 

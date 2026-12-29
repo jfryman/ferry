@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from typing import Callable
 
 from .base import ChangeRequest, Note
+from ..why import because
 
 log = logging.getLogger("ferry.gitlab")
 
@@ -62,6 +63,8 @@ Token = str | Callable[[], str]
 
 
 class GitLabError(RuntimeError):
+    cause = "code_host_failed"
+
     def __init__(self, status: int, method: str, path: str, body: str):
         super().__init__(f"GitLab {method} {path} -> {status}: {body[:300]}")
         self.status = status
@@ -92,7 +95,8 @@ class GitLabClient:
         if data is not None:
             body = json.dumps(data).encode()
             headers["Content-Type"] = "application/json"
-        status, raw = self._transport(method, url, headers, body)
+        with because("code_host_failed"):  # it can't be reached
+            status, raw = self._transport(method, url, headers, body)
         if status >= 400:
             raise GitLabError(status, method, path, raw.decode(errors="replace"))
         return json.loads(raw) if raw else None

@@ -32,6 +32,13 @@ as the App and fetches code with short-lived installation tokens.
 | Checks: write | Publish the full plan/apply report as a check run ([the report](concepts.md#the-report)). Without it the comment keeps the details and says the report wasn't published. |
 | Administration: read | Only if the target branch uses classic branch protection. ferry refuses to apply until it can read the rules. Not needed when the branch has rulesets only. |
 
+**A new permission takes two steps.** Granting it in the App's settings only asks for it. The App's
+installation on your repository keeps its old permissions until an owner of that account accepts the
+new ones; GitHub notifies them ([GitHub's
+page](https://docs.github.com/en/apps/using-github-apps/approving-updated-permissions-for-a-github-app)).
+Until then GitHub answers as before, so ferry refuses the apply again with the same message. After
+that, comment `/ferry apply` again; ferry doesn't need a restart.
+
 Do not give the App a bypass on the branch's rulesets. It does not need one, and GitHub computes
 the merge state for the viewer, so an App with bypass would see every pull request as mergeable.
 

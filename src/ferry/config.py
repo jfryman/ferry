@@ -16,6 +16,7 @@ from pathlib import Path, PurePosixPath
 import yaml
 
 from .sshkeys import sensitive_globs
+from .why import Why
 
 
 # What an inventory may override from the top-level `apply` (#27): who may apply it, how many approvals.
@@ -192,7 +193,7 @@ class Config:
         for inv in self.inventories:
             if inv.name == name:
                 return inv
-        raise KeyError(f"unknown inventory {name!r}; known: {[i.name for i in self.inventories]}")
+        raise KeyError(Why("bad_request", f"unknown inventory {name!r}; known: {[i.name for i in self.inventories]}"))
 
     def projects(self, inventory: str | None = None) -> list[PlaybookConfig]:
         """Configured projects, optionally restricted to one inventory's name."""

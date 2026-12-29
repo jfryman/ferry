@@ -35,7 +35,7 @@ MARK = ".installed"
 
 
 class GalaxyError(RuntimeError):
-    pass
+    cause = "collections_failed"
 
 
 def minimal_env(home: str, environ: dict | None = None, server: str | None = None) -> dict[str, str]:

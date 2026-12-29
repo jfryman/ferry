@@ -124,7 +124,7 @@ from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook ser
   when each PR head arrived (pins comments to the head they were about), and the job history.
 - Intake hardening: stale-event window, replay dedupe, a 1 MiB body cap and socket timeouts. Apply
   gates run before credentials.
-- Observability: `/metrics` (Prometheus, fixed label sets), `/jobs` (bounded history, `trace_id`), `/healthz`,
+- Observability: `/metrics` (Prometheus, fixed label sets), `/jobs` (bounded history, `trace_id`, `cause` from `why.py`), `/healthz`,
   and OpenTelemetry job traces when `OTEL_EXPORTER_OTLP_ENDPOINT` is set (`tracing.py`, #134; see
   decisions.md and docs/operations.md#traces).
 - Distribution: wheel on tags (GitLab CI, project PyPI registry); container image
