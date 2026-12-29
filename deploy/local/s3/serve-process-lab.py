@@ -69,7 +69,9 @@ def worker(args):
                       vcs=world.svc.vcs, workspace=world.svc.workspace, secret=b'whsec',
                       state=persistence.state, locks=persistence.locks,
                       runner_factory=runner, clock=world.svc.clock)
-    payload = json.dumps(world.comment_event('/ferry plan')).encode()
+    # No push event came before this comment, so it has to name the commit it is about. A comment id of its own
+    # per process: the shared state would take the same id for a duplicate.
+    payload = json.dumps(world.comment_event(f'/ferry plan --sha {world.sha}', cid=1000 + args.port)).encode()
     (root / 'request.json').write_text(json.dumps({'body': payload.decode(), 'signature': sign(payload)}))
     serve(service, '127.0.0.1', args.port)
 
@@ -110,7 +112,8 @@ class Child:
     def active(self):
         return not self.get('/healthz')['standby']
 
-    def plan(self):
+    def plan(self, expected):
+        """Post one plan comment and wait until `expected` plans are finished (earlier owners' plans count)."""
         request = json.loads((self.root / 'request.json').read_text())
         headers = {'X-GitHub-Event': 'issue_comment', 'X-GitHub-Delivery': uuid.uuid4().hex,
                    'X-Hub-Signature-256': request['signature']}
@@ -122,7 +125,7 @@ class Child:
             jobs = self.get('/jobs')['jobs']
             terminal = [row for row in jobs if row['result'] not in ('queued', 'running')]
             assert all(row['result'] == 'ok' for row in terminal), terminal
-            return terminal if len(terminal) == len(jobs) and terminal else None
+            return terminal if len(terminal) == len(jobs) == expected else None
         return wait_for('real Ansible plan completion', completed)
 
     def stop(self):
@@ -155,7 +158,7 @@ def lab():
             first = Child(root / 'first', endpoint, bucket)
             children.append(first)
             wait_for('first active service', first.active)
-            assert len(first.plan()) == 1
+            first.plan(1)
             second = Child(root / 'second', endpoint, bucket)
             children.append(second)
             wait_for('second standby health', lambda: second.get('/healthz')['standby'])
@@ -169,7 +172,7 @@ def lab():
             assert first.process.wait(timeout=25) == 0
             wait_for('graceful handover', second.active, seconds=20)
             assert len(second.get('/jobs')['jobs']) == 1
-            assert len(second.plan()) == 2
+            second.plan(2)
             print('PASS: normal stop saved/released lease; successor retained first plan and ran its own', flush=True)
             third = Child(root / 'third', endpoint, bucket)
             children.append(third)
@@ -181,7 +184,7 @@ def lab():
             elapsed = time.monotonic() - started
             assert elapsed >= 55, elapsed
             assert len(third.get('/jobs')['jobs']) == 2
-            assert len(third.plan()) == 3
+            third.plan(3)
             print(f'PASS: SIGKILL takeover after {elapsed:.1f}s retained both confirmed plans; third real plan passed', flush=True)
         except BaseException:
             for child in children:

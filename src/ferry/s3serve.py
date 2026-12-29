@@ -35,8 +35,15 @@ class PrefixedStore:
     def create(self, key, body):
         return self.store.create(self.key(key), body)
 
+    def add(self, key, body):
+        return self.store.add(self.key(key), body)
+
     def replace(self, key, body, etag):
         return self.store.replace(self.key(key), body, etag)
+
+    def list(self, prefix):
+        start = len(self.key(''))
+        return [key[start:] for key in self.store.list(self.key(prefix))]
 
     def versions(self, key):
         return self.store.versions(self.key(key))

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from ferry.locks import new_lock
-from ferry.s3serve import Persistence, configured
+from ferry.s3serve import Persistence, PrefixedStore, configured
 from ferry.s3state import Away, Fenced, InvalidState, S3State
 from test_s3state import Clock, FakeS3
 
@@ -343,3 +343,15 @@ def test_private_directory_ignores_executor_controlled_tempdir(tmp_path, monkeyp
     assert not current.path.resolve().is_relative_to(tmp_path.resolve())
     assert os.stat(current.path.parent).st_mode & 0o777 == 0o700
     current.release()
+
+
+@pytest.mark.parametrize('prefix, start', [('', ''), ('ferry/one', 'ferry/one/')])
+def test_prefix_is_added_to_every_key_and_taken_off_listed_ones(prefix, start):
+    remote = FakeS3()
+    remote.list = lambda wanted: sorted(key for key in remote.objects if key.startswith(wanted))
+    store = PrefixedStore(remote, prefix)
+    store.add('followups/run/1', b'first')
+    store.create('lease', b'owner')
+    assert set(remote.objects) == {start + 'followups/run/1', start + 'lease'}
+    assert store.list('followups/run/') == ['followups/run/1']
+    assert store.get('followups/run/1').body == b'first'
