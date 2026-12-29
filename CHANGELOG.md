@@ -15,11 +15,18 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Changed
 
+- **A change without a diff now says what would happen.** Many modules (downloads, mounts, services, package
+  repositories) report "changed" and no diff. The comment, the full report and the audit page then name what the task
+  was asked to do, from a fixed list of arguments per module. Commands show an ordinary program's name only. See
+  [secrets handling](docs/security.md#secrets-handling).
+
 - **GitHub: a refusal over a missing App permission names the second step.** Granting the permission to the App isn't
   enough: its installation has to accept it too.
 
 ### Fixed
 
+- **A failed collection install shows its reason.** When the server answered with an HTTP error, the
+  message now starts with it. Long warnings used to push it out.
 - **GitHub: a branch protected only by rulesets no longer needs "Administration: read".** GitHub calls such a
   branch protected too, so ferry asked for its classic protection, got a 403 and refused every apply. It now
   asks only when GitHub doesn't say that classic protection is off. With classic protection, or when GitHub's answer

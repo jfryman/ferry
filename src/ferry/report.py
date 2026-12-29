@@ -28,6 +28,7 @@ import difflib
 import hashlib
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -175,6 +176,7 @@ class Variant:
     text: str  # rendered (redacted, host name masked) diff or message; "" = no diff reported
     hosts: list[str] = field(default_factory=list)
     note: str = ""  # e.g. "no_log task: changed, details hidden."
+    more: str = ""  # without a diff: what the task was asked to do (markdown)
 
     @property
     def lines(self) -> int:
@@ -207,6 +209,7 @@ class Item:
     detail: str = ""  # one line, ferry's own words (escaped already)
     text: str = ""  # drill-down diff/message (host-derived: fenced)
     note: str = ""  # ferry's own words when there is no text (markdown-safe)
+    more: str = ""  # below the note, see Variant.more
 
 
 @dataclass
@@ -259,13 +262,33 @@ def _diff_text(c: TaskChange, red: Redactor) -> tuple[str, str]:
                 parts.append(red.text(text))
         if not parts:
             where = f" ({code(red.text(c.target))})" if c.target else ""
-            return "", f"changed, no diff reported by the module{where}"
+            return "", f"changed; no diff from this module{where}"
         return "\n".join(parts), ""
     if c.status == "blocked":
         return red.text(c.msg or ""), "host refused changes"
     if c.no_log:
         return "", f"{c.status}, details hidden (no_log)"
     return red.text(str(c.msg or "")), c.status
+
+
+def _more(changes: list[TaskChange], red: Redactor) -> str:
+    """What stands in for a missing diff: what the task was asked to do. Not part of the fingerprint. The module's
+    own message isn't shown: it can hold any value, and the audit page has it."""
+    single = len(changes) == 1
+    asked = Counter("\n".join(red.text(a) if single else _mask_host(red.text(a), c.host) for a in c.asked)
+                    for c in changes if not c.no_log)
+    lines = [a for a in asked if a]
+    if not lines:
+        return ""
+    first = min(lines, key=lambda a: (-asked[a], a))
+    out = [f"- {code(line)}" for line in first.split("\n")]
+    if len(asked) > 1:
+        out.append("- _(differs by host; the most common one is shown)_")
+    return "\n".join(out)
+
+
+def _noted(note: str, more: str) -> str:
+    return f"_{note}_" + (f"\n\n{more}" if more else "")
 
 
 def classify(run: RunResult, classes: list[str]) -> dict[str, str]:
@@ -308,7 +331,7 @@ def build(run: RunResult, scope: Scope | None, classes: list[str], red: Redactor
         members.setdefault(c, []).append(h)
 
     changes: dict[tuple, Change] = {}
-    # Per change: raw fingerprint -> [raw text, masked text, note, hosts]. Hosts with the very same
+    # Per change: raw fingerprint -> [raw text, masked text, note, hosts, its results]. Hosts with the very same
     # diff share a variant; hosts whose diffs differ only by their own names are merged after.
     raw: dict[tuple, dict[str, list]] = {}
     by_host: dict[str, list[tuple[str, TaskChange]]] = {}
@@ -323,25 +346,31 @@ def build(run: RunResult, scope: Scope | None, classes: list[str], red: Redactor
             raw[key] = {}
         text, note = _diff_text(c, red)
         fp = hashlib.sha256(f"{note}\0{text}".encode()).hexdigest()[:12]
-        entry = raw[key].setdefault(fp, [text, _mask_host(text, host), note, []])
+        entry = raw[key].setdefault(fp, [text, _mask_host(text, host), note, [], []])
         if c.host not in entry[3]:
             entry[3].append(c.host)
+        entry[4].append(c)
         by_host.setdefault(c.host, []).append((changes[key].id, c))
     out = []
     for key, ch in changes.items():
         merged: dict[str, Variant] = {}
-        for fp, (text, masked, note, hosts) in raw[key].items():
+        results: dict[int, list[TaskChange]] = {}  # of each variant
+        for fp, (text, masked, note, hosts, own) in raw[key].items():
             if masked != text and len(hosts) == 1:  # host-specific: compare without the host's name
                 mfp = "m" + hashlib.sha256(f"{note}\0{masked}".encode()).hexdigest()[:11]
                 v = merged.setdefault(mfp, Variant(mfp, masked, note=note))
             else:
                 v = merged.setdefault(fp, Variant(fp, text, note=note))
             v.hosts.extend(h for h in hosts if h not in v.hosts)
+            results.setdefault(id(v), []).extend(own)
         # A masked variant that ended up with one host shows that host's own text.
         for mfp, v in list(merged.items()):
             if mfp.startswith("m") and len(v.hosts) == 1:
                 fp0 = next(f for f, e in raw[key].items() if e[3] == v.hosts)
                 v.text, v.fp = raw[key][fp0][0], fp0
+        for v in merged.values():
+            if not v.text and ch.status == "changed":
+                v.more = _more(results[id(v)], red)
         ch.variants = sorted(merged.values(), key=lambda v: (-len(v.hosts), v.fp))
         out.append(ch)
 
@@ -386,7 +415,7 @@ def build(run: RunResult, scope: Scope | None, classes: list[str], red: Redactor
             reached = [h for h in peers if run.hosts[h].state in ("ok", "changed")]
             missing = [h for h in reached if h not in ch.hosts]
             if missing and covered >= 2 and len(missing) < covered:
-                items.append(Item("gap", ch, missing, f"{c}: {covered}/{len(peers)} get it", main.text, main.note))
+                items.append(Item("gap", ch, missing, f"{c}: {covered}/{len(peers)} get it", main.text, main.note, main.more))
     items.sort(key=lambda i: (_RANK[i.kind], i.change.id))
 
     sigs: dict[str, dict[tuple, list[str]]] = {}
@@ -399,13 +428,14 @@ def build(run: RunResult, scope: Scope | None, classes: list[str], red: Redactor
     return Report(run, cls, members, out, items, cohorts, exp, by_host)
 
 
-def _variant_text(ch: Change, hosts: list[str]) -> tuple[str, str, str]:
-    """(detail, text, note) of the variants these hosts got."""
+def _variant_text(ch: Change, hosts: list[str]) -> tuple[str, str, str, str]:
+    """(detail, text, note, more) of the variants these hosts got."""
     vs = [v for v in ch.variants if set(v.hosts) & set(hosts)]
     detail = f"{len(vs)} variants" if len(vs) > 1 else ""
     text = "\n\n".join(v.text for v in vs if v.text)
     note = "; ".join(dict.fromkeys(v.note for v in vs if v.note and not v.text))
-    return detail, text, note
+    more = "\n".join(dict.fromkeys(v.more for v in vs if v.more and not v.text))
+    return detail, text, note, more
 
 
 # ---- rendering -----------------------------------------------------------------------------------
@@ -518,22 +548,37 @@ class _Block:
     line: str  # always shown
     body: str  # optional drill-down (shown when the budget allows)
     order: int
+    extra: str = ""  # below the body, once every body that fits is in
 
 
-def _fit(blocks: list[_Block], budget: int, summary_of) -> tuple[list[str], int]:
-    """Every block's line is kept; drill-downs are added smallest first while the budget allows.
-    Returns the rendered blocks in their order and how many drill-downs were left out."""
+_LEFT_OUT = "_What some tasks without a diff were asked to do is only in the full report._"
+
+
+def _fit(blocks: list[_Block], budget: int, summary_of, extra: int = 0) -> tuple[list[str], int, int, list[str]]:
+    """Every block's line is kept; drill-downs are added smallest first while the budget allows. The blocks' extras
+    never compete with those: they are added the same way within `extra` characters of their own.
+    Returns the rendered blocks in their order, how many drill-downs were left out, the characters that extras took,
+    and the extras that were left out."""
     used = sum(len(b.line) + 2 for b in blocks)
-    with_body = set()
+    bodies = {}
     for b in sorted((b for b in blocks if b.body), key=lambda b: len(b.body)):
         cost = len(_details(summary_of(b), b.body)) - len(b.line)
         if used + cost <= budget:
             used += cost
-            with_body.add(b.order)
-    out = []
-    for b in blocks:
-        out.append(_details(summary_of(b), b.body) if b.order in with_body else b.line)
-    return out, sum(1 for b in blocks if b.body and b.order not in with_body)
+            bodies[b.order] = b.body
+    left = sum(1 for b in blocks if b.body and b.order not in bodies)
+    grew, missing = 0, []
+    for b in sorted((b for b in blocks if b.extra), key=lambda b: len(b.extra)):
+        shown = bodies.get(b.order, "")
+        full = "\n\n".join(x for x in (shown, b.extra) if x)
+        cost = len(_details(summary_of(b), full)) - len(_details(summary_of(b), shown) if shown else b.line)
+        if grew + cost <= extra:
+            grew += cost
+            bodies[b.order] = full
+        else:
+            missing.append(b.extra)
+    out = [_details(summary_of(b), bodies[b.order]) if b.order in bodies else b.line for b in blocks]
+    return out, left, grew, missing
 
 
 def _strip_md_line(line: str) -> str:
@@ -558,7 +603,19 @@ def _change_line(ch: Change, report: Report, red: Redactor) -> tuple[str, str]:
 def comment(report: Report, head: str, tail: str, budget: int, red: Redactor, scope_md: str,
             report_link: str = "", action: str = "plan", audit_link: str = "") -> str:
     """The short comment: verdict, Unexpected first, the deduped expected changes (collapsed),
-    cohorts, scope, the link to the full report. Within `budget` characters, tail included."""
+    cohorts, scope, the link to the full report. Within `budget` characters, tail included.
+
+    What tasks without a diff were asked to do comes last: it only gets the room that the rest leaves."""
+    rest = (report, head, tail, budget, red, scope_md, report_link, action, audit_link)
+    text = _comment(*rest)
+    spare = budget - len(text)
+    return _comment(*rest, extra=spare) if spare > 0 and any(v.more for ch in report.changes for v in ch.variants) else text
+
+
+def _comment(report: Report, head: str, tail: str, budget: int, red: Redactor, scope_md: str,
+             report_link: str, action: str, audit_link: str, extra: int = 0) -> str:
+    extra -= len(_LEFT_OUT) + 2
+    left_out: list[str] = []
     top = [head, verdict(report, action)]
     cl = _class_line(report)
     if cl:
@@ -582,10 +639,11 @@ def comment(report: Report, head: str, tail: str, budget: int, red: Redactor, sc
             if item.text and len(item.text.splitlines()) <= COMMENT_DIFF_LINES * 2:
                 body = _drill(item.text) if item.kind not in _RANK or _RANK[item.kind] else fence(item.text)
             else:
-                body = f"_{item.note}_" if item.note and not item.text else ""
-            blocks.append(_Block("- " + _item_line(item, report, red), body, i))
-        rendered, left = _fit(blocks, room // 2 if len(report.changes) > len(report.items) else room,
-                              lambda b: _strip_md_line(b.line))
+                body = _noted(item.note, "") if item.note and not item.text else ""
+            blocks.append(_Block("- " + _item_line(item, report, red), body, i, "" if item.text else item.more))
+        rendered, left, grew, missing = _fit(blocks, room // 2 if len(report.changes) > len(report.items) else room,
+                                             lambda b: _strip_md_line(b.line), extra)
+        extra, left_out, room = extra - grew, left_out + missing, room + grew  # the diffs below keep their room
         unexpected = "#### ⚠️ Unexpected\n\n" + "\n\n".join(rendered)
         if left:
             unexpected += f"\n\n_{left} diff(s) only in the full report._"
@@ -605,10 +663,12 @@ def comment(report: Report, head: str, tail: str, budget: int, red: Redactor, sc
             lines_by_role.append((role, len(blocks), len(chs)))
             for ch in chs:
                 line, body = _change_line(ch, report, red)
-                blocks.append(_Block(line, body, n))
+                main = ch.variants[0]
+                blocks.append(_Block(line, body, n, "" if main.text else main.more))
                 n += 1
         overhead = 200 + sum(len(f"**{code(r or 'tasks')}** ({k})\n\n") + 2 * k for r, _, k in lines_by_role)
-        rendered, left = _fit(blocks, max(room - overhead, 0), lambda b: _strip_md_line(b.line))
+        rendered, left, _, missing = _fit(blocks, max(room - overhead, 0), lambda b: _strip_md_line(b.line), extra)
+        left_out += missing
         parts = []
         for role, start, k in lines_by_role:
             parts.append(f"**{code(role or 'tasks')}** ({k})\n\n" + "\n\n".join(rendered[start:start + k]))
@@ -617,6 +677,8 @@ def comment(report: Report, head: str, tail: str, budget: int, red: Redactor, sc
         if left:
             body += f"\n\n_{left} diff(s) only in the full report._"
         sections.append(_details(f"✔ As expected: {len(expected)} distinct changes, {total} task results", body))
+    if extra > 0 and any(more not in "\n\n".join(sections) for more in left_out):
+        sections.append(_LEFT_OUT)
 
     text = "\n\n".join(top) + "\n\n" + "\n\n".join(sections)
     text += "\n\n" + "\n\n".join(x for x in (cohorts, scope_md, link) if x)
@@ -682,7 +744,7 @@ def full(report: Report, title: str, red: Redactor, scope: Scope | None = None, 
         if item.text:
             out.append(fence(item.text, "diff" if _RANK[item.kind] else ""))
         elif item.note:
-            out.append(f"_{item.note}_")
+            out.append(_noted(item.note, item.more))
     out.append("## Changes")
     for ch in report.changes:
         out.append(f"### {ch.id} {ICON.get(ch.status, '')} {esc(ch.label)}")
@@ -690,7 +752,7 @@ def full(report: Report, title: str, red: Redactor, scope: Scope | None = None, 
         for i, v in enumerate(ch.variants):
             tag = f"variant {i + 1}: " if len(ch.variants) > 1 else ""
             out.append(f"{tag}{len(v.hosts)} host(s): " + ", ".join(esc(red.text(h)) for h in sorted(v.hosts)))
-            out.append(fence(v.text, "diff") if v.text else f"_{v.note or 'no diff'}_")
+            out.append(fence(v.text, "diff") if v.text else _noted(v.note or "no diff", v.more))
     out.append("## Cohorts")
     out.append("| class | cohort | hosts | changes |\n|---|---|---|---|")
     count = {h: len(v) for h, v in report.by_host.items()}

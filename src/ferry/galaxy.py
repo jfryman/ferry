@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import signal
 import subprocess
 import tempfile
 import time
+from http import HTTPStatus
 from pathlib import Path
 
 import yaml
@@ -80,6 +82,17 @@ def _kill_group(proc: subprocess.Popen) -> None:
         pass
 
 
+def _reason(out: str | None) -> str:
+    """The end of ansible-galaxy's output, with the server's HTTP status first when there is one: long warnings can
+    push it out of the end. Only a known status code is taken from there; its words are Python's own."""
+    text = (out or "").strip()
+    code = re.search(r"\(HTTP Code: (\d{3}),", text)
+    status = next((s for s in HTTPStatus if code and s.value == int(code[1])), None)
+    first = f"the server answered HTTP {status.value} {status.phrase}. End of its output: " if status else ""
+    return first + text[-500:]
+
+
+
 def install(requirements: Path, cache_root: Path, galaxy: str = "ansible-galaxy", timeout: float = DEFAULT_TIMEOUT,
             server: str | None = None, max_age_days: float = DEFAULT_MAX_AGE_DAYS,
             environ: dict | None = None) -> Path:
@@ -115,7 +128,7 @@ def install(requirements: Path, cache_root: Path, galaxy: str = "ansible-galaxy"
             _kill_group(proc)  # anything it left behind
     if proc.returncode != 0:
         shutil.rmtree(dest, ignore_errors=True)
-        raise GalaxyError(f"ansible-galaxy failed (exit {proc.returncode}): {(out or '').strip()[-500:]}")
+        raise GalaxyError(f"ansible-galaxy failed (exit {proc.returncode}): {_reason(out)}")
     (dest / MARK).touch()
     prune(cache_root, max_age_days, keep={dest})
     return dest

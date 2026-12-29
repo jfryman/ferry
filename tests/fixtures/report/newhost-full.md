@@ -33,7 +33,7 @@ Hosts: daq-01, daq-02, daq-03, pi-02, pi-03, pi-04
 
 Hosts: build-02
 
-_changed, no diff reported by the module_
+_changed; no diff from this module_
 
 ## Changes
 
@@ -352,7 +352,7 @@ changed on pi 1/4
 
 1 host(s): pi-01
 
-_changed, no diff reported by the module_
+_changed; no diff from this module_
 
 ### C16 🟡 ssh&#95;user&#95;ca&#58; Reload ssh service &#40;user CA&#41;
 
@@ -360,7 +360,7 @@ changed on pi 1/4
 
 1 host(s): pi-01
 
-_changed, no diff reported by the module_
+_changed; no diff from this module_
 
 ### C17 🟡 syslog&#95;forward&#58; Rsyslog package
 
@@ -424,7 +424,7 @@ changed on pi 1/4
 
 1 host(s): pi-01
 
-_changed, no diff reported by the module_
+_changed; no diff from this module_
 
 ### C21 🟡 nebula&#95;sync&#58; Release directory
 
@@ -1554,7 +1554,7 @@ changed on pi 1/4
 
 1 host(s): pi-01
 
-_changed, no diff reported by the module_
+_changed; no diff from this module_
 
 ### C36 🟡 ssh&#95;host&#95;cert&#58; State directory of ssh-host-cert-renew
 
@@ -1691,7 +1691,7 @@ changed on pi 1/4
 
 1 host(s): pi-01
 
-_changed, no diff reported by the module_
+_changed; no diff from this module_
 
 ### C41 🟡 node&#95;exporter&#58; Host checks timer running
 
@@ -1699,7 +1699,7 @@ changed on pi 1/4
 
 1 host(s): pi-01
 
-_changed, no diff reported by the module_
+_changed; no diff from this module_
 
 ### C42 🟡 syslog&#95;forward&#58; Forward config
 
@@ -1744,7 +1744,7 @@ changed on pi 1/4
 
 1 host(s): pi-01
 
-_changed, no diff reported by the module_
+_changed; no diff from this module_
 
 ### C44 🟡 nebula&#95;sync&#58; Timer
 
@@ -1752,7 +1752,7 @@ changed on pi 1/4
 
 1 host(s): pi-01
 
-_changed, no diff reported by the module_
+_changed; no diff from this module_
 
 ### C45 🟡 pihole&#95;install&#58; Set the web password
 
@@ -1900,7 +1900,7 @@ changed on pi 1/4
 
 1 host(s): pi-01
 
-_changed, no diff reported by the module_
+_changed; no diff from this module_
 
 ### C50 🟡 macos&#95;base&#58; Pending base changes &#40;check mode&#41;
 
@@ -1908,7 +1908,7 @@ changed on build 1/2 (unexpected)
 
 1 host(s): build-02
 
-_changed, no diff reported by the module_
+_changed; no diff from this module_
 
 ## Cohorts
 

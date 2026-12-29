@@ -116,7 +116,7 @@ def test_newhost_cheap_fixes():
     # Ignored files are counted, not listed, in "why".
     assert "docs/dns.md" not in body and "2 ignored file(s)" in body
     # A no-diff change still names its task.
-    assert "Pending base changes" in body and "no diff reported by the module" in body
+    assert "Pending base changes" in body and "no diff from this module" in body
 
 
 # ---- synthetic fleets ------------------------------------------------------------------------------
@@ -194,7 +194,7 @@ def test_fleet_outliers_first():
     assert "<b>failed:</b>" in body and "<b>not from this change:</b>" in body
     assert "<b>missing on class peers:</b>" in body and "<b>differs from its class peers:</b>" in body
     # The no-diff change still says what it is.
-    assert "Refresh the apt cache" in body and "no diff reported by the module" in body
+    assert "Refresh the apt cache" in body and "no diff from this module" in body
     # Cohorts: compute A (01-03: drop-in, reload, apt) / B (04-05) / C (06, no reload).
     assert "**Cohorts:** `compute` A=3 (3 changes) B=2 (2 changes) C=1 (1 change)" in body
 

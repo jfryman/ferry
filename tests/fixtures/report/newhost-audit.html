@@ -35,8 +35,8 @@ pre.wrap{white-space:pre-wrap;word-break:break-word}
 table:not(.hdr){display:block;max-width:100%;overflow-x:auto}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
 </style></head><body><main id=main data-run="01KCRB5Q7E0000000000000000" data-base="" data-sealed=1>
-<div id=bar class=bar data-state=sealed><div class=l1><strong class=st><strong>✅ plan is clean</strong></strong> · ferry plan: lab @ 89a8601a</div><div class=l2>🔒 sha256 <code>3efce4e584d4…ed8d36</code> <span class=ok>verified</span></div><div class=wrong>Nothing needs attention.</div></div>
-<details id=details><summary>Run details</summary><table class=hdr><tr><td>Run</td><td><code>01KCRB5Q7E0000000000000000</code> · <a href="/runs?repo=example%2Fansible&amp;change=101">all runs for this change</a></td></tr><tr><td>Action</td><td>plan</td></tr><tr><td>Repository</td><td>example/ansible</td></tr><tr><td>Change</td><td><a href="https://code.example.invalid/example/ansible/-/merge_requests/101">#101</a></td></tr><tr><td>Commit</td><td><code>89a8601a00000000000000000000000000000000</code></td></tr><tr><td>Inventory</td><td>lab</td></tr><tr><td>Limit</td><td>none</td></tr><tr><td>Tags</td><td>all</td></tr><tr><td>Triggered by</td><td>alice</td></tr><tr><td>When</td><td>2026-12-16 21:53:20 UTC</td></tr><tr><td>Result</td><td><strong>✅ plan is clean</strong> · 8/9 hosts change · 50 distinct changes (56 task results) · ⚠️ 2 unexpected (ansible rc 0)</td></tr><tr><td>Trace</td><td><code>00000000000000000000000000000001</code></td></tr><tr><td>ferry</td><td>0.15.0</td></tr><tr><td>sha256</td><td><code>3efce4e584d40b60d9d8fcaef9e7eba8f5c2acd81b9f7f447f409de635ed8d36</code><br><span class=ok>verified</span>: the stored record hashes to this value and its seal matches</td></tr></table></details>
+<div id=bar class=bar data-state=sealed><div class=l1><strong class=st><strong>✅ plan is clean</strong></strong> · ferry plan: lab @ 89a8601a</div><div class=l2>🔒 sha256 <code>a61b637c8f48…e85691</code> <span class=ok>verified</span></div><div class=wrong>Nothing needs attention.</div></div>
+<details id=details><summary>Run details</summary><table class=hdr><tr><td>Run</td><td><code>01KCRB5Q7E0000000000000000</code> · <a href="/runs?repo=example%2Fansible&amp;change=101">all runs for this change</a></td></tr><tr><td>Action</td><td>plan</td></tr><tr><td>Repository</td><td>example/ansible</td></tr><tr><td>Change</td><td><a href="https://code.example.invalid/example/ansible/-/merge_requests/101">#101</a></td></tr><tr><td>Commit</td><td><code>89a8601a00000000000000000000000000000000</code></td></tr><tr><td>Inventory</td><td>lab</td></tr><tr><td>Limit</td><td>none</td></tr><tr><td>Tags</td><td>all</td></tr><tr><td>Triggered by</td><td>alice</td></tr><tr><td>When</td><td>2026-12-16 21:53:20 UTC</td></tr><tr><td>Result</td><td><strong>✅ plan is clean</strong> · 8/9 hosts change · 50 distinct changes (56 task results) · ⚠️ 2 unexpected (ansible rc 0)</td></tr><tr><td>Trace</td><td><code>00000000000000000000000000000001</code></td></tr><tr><td>ferry</td><td>0.15.0</td></tr><tr><td>sha256</td><td><code>a61b637c8f48fd57fc16c4fcba8481936debc1eaebbdb8e5a5e068b0cbe85691</code><br><span class=ok>verified</span>: the stored record hashes to this value and its seal matches</td></tr></table></details>
 <p>Downloads: <a href="/runs/01KCRB5Q7E0000000000000000/record.json">record.json</a> (the bytes the sha256 is of) · <a href="/runs/01KCRB5Q7E0000000000000000/events.jsonl">events.jsonl</a> · <a href="/runs/01KCRB5Q7E0000000000000000/output.txt">output.txt</a></p>
 <h2 id=rollup>Roll-up</h2>
 
@@ -58,7 +58,7 @@ table:not(.hdr){display:block;max-width:100%;overflow-x:auto}}
  # 192.0.2.20:22 SSH-2.0-OpenSSH_8.4p1 (daq-03; verified 2026-11-24 against ssh-keygen -lf over pi@: SHA256:EXAMPLEFINGERPRINT)
  daq-03,192.0.2.20 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY09123EE0E7
  pi-04,192.0.2.21 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY10D58517B6</pre></details><details id="ux-2" class="ux k-unexpected" open><summary>not from this change: macos_base: Pending base changes (check mode) (C50)</summary><p>Hosts: build-02</p>
-<p><em>changed, no diff reported by the module</em></p></details></div>
+<p><em>changed; no diff from this module</em></p></details></div>
 <h3 id=changes-h>Changes</h3>
 <div class=tools><button type=button data-act=expand>Expand all</button></div>
 <div id=changes><details id="ch-C1" class=chg><summary>C1 🟡 sshd: Hardening drop-in</summary><p>changed on pi 1/4</p>
@@ -260,9 +260,9 @@ The following NEW packages will be installed:
 <span class="add">+[Install]</span>
 <span class="add">+WantedBy=timers.target</span></pre></details><details id="ch-C15" class=chg><summary>C15 🟡 sshd: Reload ssh service</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>changed, no diff reported by the module</em></p></details><details id="ch-C16" class=chg><summary>C16 🟡 ssh_user_ca: Reload ssh service (user CA)</summary><p>changed on pi 1/4</p>
+<p><em>changed; no diff from this module</em></p></details><details id="ch-C16" class=chg><summary>C16 🟡 ssh_user_ca: Reload ssh service (user CA)</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>changed, no diff reported by the module</em></p></details><details id="ch-C17" class=chg><summary>C17 🟡 syslog_forward: Rsyslog package</summary><p>changed on pi 1/4</p>
+<p><em>changed; no diff from this module</em></p></details><details id="ch-C17" class=chg><summary>C17 🟡 syslog_forward: Rsyslog package</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>The following additional packages will be installed:
   libestr0 libfastjson4 liblognorm5
@@ -296,7 +296,7 @@ The following NEW packages will be installed:
 <span class="add">+[webserver]</span>
 <span class="add">+  port = &quot;8080o,443os,[::]:8080o,[::]:443os&quot;</span></pre></details><details id="ch-C20" class=chg><summary>C20 🟡 pihole_install: Pinned installer</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>changed, no diff reported by the module</em></p></details><details id="ch-C21" class=chg><summary>C21 🟡 nebula_sync: Release directory</summary><p>changed on pi 1/4</p>
+<p><em>changed; no diff from this module</em></p></details><details id="ch-C21" class=chg><summary>C21 🟡 nebula_sync: Release directory</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ after
@@ -1310,7 +1310,7 @@ The following NEW packages will be installed:
 <span class="add">+[Install]</span>
 <span class="add">+WantedBy=timers.target</span></pre></details><details id="ch-C35" class=chg><summary>C35 🟡 bao_agent: Report the seed (check mode): host-pi-01</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>changed, no diff reported by the module</em></p></details><details id="ch-C36" class=chg><summary>C36 🟡 ssh_host_cert: State directory of ssh-host-cert-renew</summary><p>changed on pi 1/4</p>
+<p><em>changed; no diff from this module</em></p></details><details id="ch-C36" class=chg><summary>C36 🟡 ssh_host_cert: State directory of ssh-host-cert-renew</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- before
 +++ after
@@ -1409,9 +1409,9 @@ The following NEW packages will be installed:
 <span class="del">-# Include configuration files found in /etc/chrony/conf.d.</span>
 <span class="del">-confdir /etc/chrony/conf.d</span></pre></details><details id="ch-C40" class=chg><summary>C40 🟡 chrony: Restart chrony</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>changed, no diff reported by the module</em></p></details><details id="ch-C41" class=chg><summary>C41 🟡 node_exporter: Host checks timer running</summary><p>changed on pi 1/4</p>
+<p><em>changed; no diff from this module</em></p></details><details id="ch-C41" class=chg><summary>C41 🟡 node_exporter: Host checks timer running</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>changed, no diff reported by the module</em></p></details><details id="ch-C42" class=chg><summary>C42 🟡 syslog_forward: Forward config</summary><p>changed on pi 1/4</p>
+<p><em>changed; no diff from this module</em></p></details><details id="ch-C42" class=chg><summary>C42 🟡 syslog_forward: Forward config</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <pre>--- /etc/rsyslog.d/60-loki-forward.conf
 +++ /etc/rsyslog.d/60-loki-forward.conf
@@ -1442,9 +1442,9 @@ The following NEW packages will be installed:
 <span class="add">+  call loki_forward</span>
 <span class="add">+}</span></pre></details><details id="ch-C43" class=chg><summary>C43 🟡 syslog_forward: Restart rsyslog</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>changed, no diff reported by the module</em></p></details><details id="ch-C44" class=chg><summary>C44 🟡 nebula_sync: Timer</summary><p>changed on pi 1/4</p>
+<p><em>changed; no diff from this module</em></p></details><details id="ch-C44" class=chg><summary>C44 🟡 nebula_sync: Timer</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>changed, no diff reported by the module</em></p></details><details id="ch-C45" class=chg><summary>C45 🟡 pihole_install: Set the web password</summary><p>changed on pi 1/4</p>
+<p><em>changed; no diff from this module</em></p></details><details id="ch-C45" class=chg><summary>C45 🟡 pihole_install: Set the web password</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
 <p><em>no_log task: changed, details hidden.</em></p></details><details id="ch-C46" class=chg><summary>C46 🟡 ssh_host_cert: Units of ssh-host-cert-renew</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
@@ -1552,9 +1552,9 @@ The following NEW packages will be installed:
   sssd-krb5-common sssd-tools
 0 upgraded, 37 newly installed, 0 to remove and 0 not upgraded.</pre></details><details id="ch-C49" class=chg><summary>C49 🟡 access_guard: Access is intact</summary><p>changed on pi 1/4</p>
 <p>1 host(s): pi-01</p>
-<p><em>changed, no diff reported by the module</em></p></details><details id="ch-C50" class=chg><summary>C50 🟡 macos_base: Pending base changes (check mode)</summary><p>changed on build 1/2 (unexpected)</p>
+<p><em>changed; no diff from this module</em></p></details><details id="ch-C50" class=chg><summary>C50 🟡 macos_base: Pending base changes (check mode)</summary><p>changed on build 1/2 (unexpected)</p>
 <p>1 host(s): build-02</p>
-<p><em>changed, no diff reported by the module</em></p></details></div>
+<p><em>changed; no diff from this module</em></p></details></div>
 <h3>Cohorts</h3>
 <table><tr><th>class</th><th>cohort</th><th>hosts</th><th>changes</th></tr><tr><td>build</td><td>A</td><td>build-01</td><td>0</td></tr><tr><td>build</td><td>B</td><td>build-02</td><td>1</td></tr><tr><td>daq</td><td>A</td><td>daq-01, daq-02, daq-03</td><td>1</td></tr><tr><td>pi</td><td>A</td><td>pi-02, pi-03, pi-04</td><td>1</td></tr><tr><td>pi</td><td>B</td><td>pi-01</td><td>49</td></tr></table>
 <h3>Hosts</h3>
