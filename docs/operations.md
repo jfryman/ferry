@@ -398,9 +398,10 @@ callback's final `stats` event. A lost or truncated callback file blocks conserv
 playbook that ended by itself does not block. Older clients reporting `ok=false` without optional
 finish `ended` block too; an older successful finish (`ok=true`) does not.
 
-Ansible ending by itself does **not** prove the hosts are quiet. A task may continue after its
-connection was lost mid-task, after its own `timeout:`, or with `async` that nobody waits for.
-These cases are not covered by this quarantine; the scope decision remains open.
+Without an executor, no watchdog enforces the job limit after ferry itself receives SIGKILL; Ansible may continue past the limit; eventual broken-pipe failure is not a watchdog. Downgrading to a ferry version without inventory quarantine leaves saved blocks unenforced because that version ignores them. An unfinished catch-up apply from 0.18.2 cannot be recognized on upgrade because that version persisted no apply-execution record for it.
+
+Ansible ending by itself does not prove the hosts are quiet: a remote task may continue after a lost connection mid-task, the task's own `timeout:`, or `async` that nobody waits for. The quarantine scope for these three cases remains an open decision.
+
 
 ### Releasing a block in run-only mode
 

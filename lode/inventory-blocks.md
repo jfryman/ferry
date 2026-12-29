@@ -59,3 +59,10 @@ A blocked due catch-up moves pending hosts' `next_check` by the configured retry
 Cut-off result comments and restart notices include the current code-bearing release command.
 A blocked inventory stays on the job overview with its recovery reason and record link, rather
 than redirecting to a record that omits the job's recovery state.
+
+## Known limits
+
+Without an executor, ferry's in-process watchdog dies with ferry; Ansible can outlive the job limit.
+Versions without this feature ignore saved blocks on downgrade. A catch-up apply left unfinished
+by 0.18.2 has no persisted dispatch record and is not recognized on upgrade. The runbook names
+lost connections, task-level `timeout:` and unawaited `async` as open scope, not as safe endings.

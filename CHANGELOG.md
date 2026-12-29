@@ -57,6 +57,9 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **Recovery limits are explicit** (#208): the runbook covers the missing watchdog after a local
+  service kill, downgrades, pre-0.19 catch-up execution records, and the still-open remote-task scope.
+
 - **A cut-off apply names its block and recovery command** (#208): result comments, restart notices
   and job pages say how to release the inventory instead of suggesting an immediate apply retry.
 
