@@ -9,6 +9,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+def asked_lines(ev: dict) -> list[str]:
+    """The event's `asked` within the callback's own bounds: the events file can hold anything."""
+    asked = ev.get("asked")
+    if ev.get("no_log") or not isinstance(asked, list):
+        return []
+    return [a[:300] for a in asked[:21] if isinstance(a, str)]
+
+
+def bound_asked(ev: dict) -> None:
+    """Keep `asked` only where the callback writes it, and within its bounds."""
+    if "asked" in ev:
+        asked = asked_lines(ev) if ev.get("type") == "result" else []
+        ev.pop("asked")
+        if asked:
+            ev["asked"] = asked
+
+
 @dataclass
 class TaskChange:
     host: str
@@ -19,6 +36,7 @@ class TaskChange:
     msg: str | None = None
     no_log: bool = False
     target: str | None = None  # the file the task manages (its dest/path), when it names one (#146)
+    asked: list[str] = field(default_factory=list)  # what a changed task was asked to do, a line per item
 
 
 @dataclass
@@ -152,6 +170,7 @@ def parse_events(lines, busy_marker: str, rc: int = 0, log_tail: str = "", log: 
             continue
         ev = json.loads(line)
         if isinstance(ev, dict):
+            bound_asked(ev)
             run.events.append(ev)
         kind = ev.get("type")
         if kind in ("play", "task"):
@@ -217,6 +236,7 @@ def parse_events(lines, busy_marker: str, rc: int = 0, log_tail: str = "", log: 
                     diffs=ev.get("diff") or [],
                     no_log=ev.get("no_log", False),
                     target=target,
+                    asked=asked_lines(ev),
                 )
             )
     return run
