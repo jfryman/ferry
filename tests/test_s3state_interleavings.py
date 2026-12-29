@@ -429,7 +429,7 @@ def test_audit_add_never_uses_strict_create_or_probe(monkeypatch, separate):
     monkeypatch.setattr(audit, "create", forbidden)
     monkeypatch.setattr(audit, "probe", forbidden)
     first.write_run("add-only", b"finished add-only")
-    first.write_followup("add-only", 0, b"followup add-only")
+    first.write_followup("add-only", "independent-followup", b"followup add-only")
     assert first.read_run("add-only").body == b"finished add-only"
 
 

@@ -246,16 +246,31 @@ block. A timeout flag being false alone is not sufficient completion evidence.
 
 The shared database uses #204's `live_jobs` shape and method names:
 `live_job_begin`, `live_job_save`, `live_job_get`, `live_jobs_of`, and
-`live_jobs_unended`. Every change is persisted before return. All open job pages
+`live_jobs_unended`. Page changes use `persist_later` (default: `persist`),
+a non-raising change notification; production wiring must make it return at once
+and save within about a second or with the next real save. These calls do not
+confirm durability to a reader. The first comment containing a page link must
+follow a real state save, so that snapshot contains the page. All open job pages
 remain; only the newest 500 ended pages remain. Job numbers may be reused, so
 `live_jobs_of` returns every matching page in newest-first order. On takeover,
 load open pages and close each with the same words posted to the change; the
 adapter never invents an outcome or posts on an earlier owner's behalf.
 
-Live-run metadata also survives takeover. Event output is local to the process,
-not part of shared state, and is lost with the node. Job notes and run metadata
-carry that explicit notice. Existing SQLite behavior is unchanged.
+Live-run metadata also survives takeover. Event output lives in a separate
+SQLite file beside the private state database, with matching file permissions.
+Only the main state database is snapshotted; the `.live.sqlite3` working copy
+must never be uploaded or restored with it. Event rows reject UPDATE but allow
+DELETE for retention. A restored run without local output gets the notice
+"The live output of this run isn't available: ferry was restarted on another
+machine while it ran." Healthy local runs and finished records with their log
+show no loss notice. Existing SQLite behavior is unchanged.
 
 Completed live-stream replay expires with the corresponding metadata (newest
 500 completed runs); open streams remain available. This avoids retaining every
-completed run's output for the lifetime of the process.
+completed run's output in memory or in the local working copy indefinitely.
+
+Audit writers serialize with the audit write lock before calling persistence
+or state transport. Persistence and state callbacks must not call audit writers
+while holding their own locks. Page reads, page updates and local output I/O
+never acquire the audit write lock; transactions commit before any persistence
+callback. The deferred callback must only mark a snapshot pending.

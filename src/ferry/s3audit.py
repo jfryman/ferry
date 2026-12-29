@@ -1,7 +1,9 @@
 """Audit records on S3, with an index and bounded pending spool in shared state.
 
 Bind only after takeover restores SQLite. persist() must synchronously save that
-same database. A pending result is explicit: callers must inspect result.stored
+same database. persist_later() is a non-raising, immediate dirty notification
+for page metadata; production wiring supplies it and saves within about a second.
+A pending result is explicit: callers must inspect result.stored
 and say the audit record is not stored yet. Never edit that comment afterwards.
 """
 from contextlib import closing
@@ -10,6 +12,9 @@ from dataclasses import dataclass
 import hmac
 import json
 import logging
+import os
+from pathlib import Path
+import stat
 import sqlite3
 import threading
 
@@ -35,14 +40,16 @@ class S3Audit:
     PENDING_LIMIT = 50
     PENDING_BYTES = 5 * 1024 * 1024
 
-    def __init__(self, state, persist, clock):
+    def __init__(self, state, persist, clock, persist_later=None):
         self.state, self.persist, self.clock = state, persist, clock
+        self.persist_later = persist if persist_later is None else persist_later
         self._database = None
+        # Lock order: audit write lock -> persistence/state; state and persistence must never call back into audit writers.
         self._lock = threading.RLock()
         self.key = None
         self._dirty = False
         self._followups = OrderedDict()
-        self._events = {}
+        self._local_database = None
 
     def bind(self, *, database, key):
         if self._database is not None:
@@ -68,6 +75,27 @@ class S3Audit:
                     id TEXT PRIMARY KEY, repo TEXT, change INTEGER, action TEXT, inventory TEXT,
                     scope TEXT, started REAL NOT NULL, ended REAL, outcome TEXT, meta TEXT NOT NULL DEFAULT '{}');
             """)
+            main_path = db.execute("PRAGMA database_list").fetchone()[2]
+        if not main_path:
+            raise ValueError("S3 audit requires a file-backed database")
+        self._local_database = Path(main_path).with_name(Path(main_path).name + ".live.sqlite3")
+        mode = stat.S_IMODE(os.stat(main_path).st_mode)
+        descriptor = os.open(self._local_database, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, mode)
+        try:
+            os.fchmod(descriptor, mode)
+        finally:
+            os.close(descriptor)
+        with self._local_connection() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS local_runs (id TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS live_events (
+                    run_id TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL,
+                    PRIMARY KEY (run_id, seq));
+                CREATE TRIGGER IF NOT EXISTS live_events_no_update BEFORE UPDATE ON live_events
+                    BEGIN SELECT RAISE(ABORT, 'live event logs are append-only'); END;
+            """)
+            # No DELETE trigger: this node-local working copy is not an audit
+            # record; its rows expire when the corresponding metadata expires.
         return self
 
     def _connection(self):
@@ -76,6 +104,19 @@ class S3Audit:
         connection = self._database() if callable(self._database) else sqlite3.connect(self._database)
         connection.row_factory = sqlite3.Row
         return closing(connection)
+
+    def _local_connection(self):
+        self._bound()
+        connection = sqlite3.connect(self._local_database)
+        connection.row_factory = sqlite3.Row
+        return closing(connection)
+
+    def _defer(self):
+        # This only marks a pending snapshot; a real save precedes publication.
+        try:
+            self.persist_later()
+        except Exception:
+            log.exception("audit page persistence notification failed")
 
     def _id(self, rid):
         if self._database is None:
@@ -358,38 +399,30 @@ class S3Audit:
                     db.commit()
                 self._persist()
 
-    OUTPUT_NOTICE = "Live Ansible output stays local and is lost with the node."
+    OUTPUT_NOTICE = ("The live output of this run isn't available: ferry was restarted "
+                     "on another machine while it ran.")
 
     def _bound(self):
         if self._database is None:
             raise RuntimeError("S3 audit bind required")
 
-    def _job_state(self, state):
-        state = dict(state)
-        note = state.get("note") or ""
-        if self.OUTPUT_NOTICE not in note:
-            state["note"] = (note + "\n\n" + self.OUTPUT_NOTICE).strip()
-        return state
-
     def live_job_begin(self, pid, state):
         self._id(pid)
-        state = self._job_state(state)
-        with self._lock, self._connection() as db:
+        with self._connection() as db:
             db.execute("INSERT INTO live_jobs (id,job,opened,state) VALUES (?,?,?,?)",
                        (pid, state.get("job"), state["opened"], json.dumps(state, sort_keys=True)))
             db.commit()
-            self._persist()
+        self._defer()
 
     def live_job_save(self, pid, state):
         self._id(pid)
-        state = self._job_state(state)
-        with self._lock, self._connection() as db:
+        with self._connection() as db:
             db.execute("UPDATE live_jobs SET job=?,ended=?,state=? WHERE id=?",
                        (state.get("job"), state.get("ended"), json.dumps(state, sort_keys=True), pid))
             db.execute("DELETE FROM live_jobs WHERE ended IS NOT NULL AND id NOT IN"
                        " (SELECT id FROM live_jobs WHERE ended IS NOT NULL ORDER BY ended DESC,rowid DESC LIMIT 500)")
             db.commit()
-            self._persist()
+        self._defer()
 
     def live_job_get(self, pid):
         self._bound()
@@ -415,39 +448,52 @@ class S3Audit:
 
     def live_begin(self, rid, *, repo, change, action, inventory, scope, started, meta=None):
         self._id(rid)
-        meta = {**(meta or {}), "output_notice": self.OUTPUT_NOTICE}
-        with self._lock, self._connection() as db:
+        meta = dict(meta or {})
+        meta.pop("output_notice", None)
+        with self._connection() as db:
             db.execute("INSERT INTO live_runs (id,repo,change,action,inventory,scope,started,meta) VALUES (?,?,?,?,?,?,?,?)",
                        (rid, repo, change, action, inventory, scope, started, json.dumps(meta, sort_keys=True)))
             db.commit()
-            self._persist()
+        with self._local_connection() as local:
+            local.execute("INSERT OR IGNORE INTO local_runs VALUES (?)", (rid,))
+            local.commit()
+        self._defer()
 
     def live_end(self, rid, ended, outcome, meta=None):
         self._id(rid)
-        with self._lock, self._connection() as db:
+        with self._connection() as db:
             if meta is None:
                 db.execute("UPDATE live_runs SET ended=?,outcome=? WHERE id=? AND ended IS NULL", (ended, outcome, rid))
             else:
-                meta = {**meta, "output_notice": self.OUTPUT_NOTICE}
+                meta = dict(meta)
+                meta.pop("output_notice", None)
                 db.execute("UPDATE live_runs SET ended=?,outcome=?,meta=? WHERE id=? AND ended IS NULL",
                            (ended, outcome, json.dumps(meta, sort_keys=True), rid))
-            db.execute("DELETE FROM live_runs WHERE ended IS NOT NULL AND id NOT IN"
-                       " (SELECT id FROM live_runs WHERE ended IS NOT NULL ORDER BY ended DESC,rowid DESC LIMIT 500)")
-            # Keep replay for retained completed runs, never streams whose
-            # metadata has expired. Open streams remain available to subscribers.
-            retained = {row[0] for row in db.execute("SELECT id FROM live_runs")}
-            for expired in self._events.keys() - retained:
-                del self._events[expired]
+            # Capture exact expired IDs while the shared write transaction is
+            # held: a later begin must never be removed by local cleanup.
+            expired = [row[0] for row in db.execute(
+                "SELECT id FROM live_runs WHERE ended IS NOT NULL ORDER BY ended DESC,rowid DESC LIMIT -1 OFFSET 500")]
+            db.executemany("DELETE FROM live_runs WHERE id=?", [(identifier,) for identifier in expired])
             db.commit()
-            self._persist()
+        with self._local_connection() as local:
+            for expired_id in expired:
+                # Events can exist even if local registration previously failed.
+                local.execute("DELETE FROM live_events WHERE run_id=?", (expired_id,))
+                local.execute("DELETE FROM local_runs WHERE id=?", (expired_id,))
+            local.commit()
+        self._defer()
 
-    @staticmethod
-    def _live_row(row):
+    def _live_row(self, row):
         value = dict(row)
         try:
             value["meta"] = json.loads(value["meta"] or "{}")
         except ValueError:
             value["meta"] = {}
+        value["meta"].pop("output_notice", None)
+        with self._local_connection() as local:
+            present = local.execute("SELECT 1 FROM local_runs WHERE id=?", (value["id"],)).fetchone()
+        if not present:
+            value["meta"]["output_notice"] = self.OUTPUT_NOTICE
         return value
 
     def live_get(self, rid):
@@ -472,13 +518,19 @@ class S3Audit:
 
     def live_append(self, rid, rows):
         self._id(rid)
-        with self._lock:
-            self._events.setdefault(rid, []).extend(rows)
+        if not rows:
+            return
+        with self._local_connection() as local:
+            local.executemany("INSERT INTO live_events (run_id,seq,body) VALUES (?,?,?)",
+                              [(rid, seq, body) for seq, body in rows])
+            local.commit()
 
     def live_events(self, rid, after=0, limit=100000):
         self._id(rid)
-        with self._lock:
-            return [row for row in self._events.get(rid, []) if row[0] > after][:limit]
+        with self._local_connection() as local:
+            return [tuple(row) for row in local.execute(
+                "SELECT seq,body FROM live_events WHERE run_id=? AND seq>? ORDER BY seq LIMIT ?",
+                (rid, after, limit))]
 
     def close(self):
         if self._database is None:
