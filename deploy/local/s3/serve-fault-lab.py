@@ -115,7 +115,7 @@ def operator_switch(endpoint, bucket, state):
     """Use the real CLI with only disposable fixture credentials in its environment."""
     env = {'PATH': os.environ.get('PATH', ''), 'PYTHONPATH': str(BASE.ROOT / 'src'),
            'FERRY_S3_ENDPOINT': endpoint, 'FERRY_S3_STATE_BUCKET': bucket,
-           'FERRY_S3_ACCESS_KEY': 'testkey', 'FERRY_S3_SECRET_KEY': 'testsecret',
+           'FERRY_S3_ACCESS_KEY_ID': 'testkey', 'FERRY_S3_SECRET_KEY': 'testsecret',
            'FERRY_JOB_TIMEOUT_MINUTES': '5'}
     subprocess.run([sys.executable, '-c',
                     'from ferry.cli import main; raise SystemExit(main())',

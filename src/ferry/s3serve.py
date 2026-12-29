@@ -80,10 +80,10 @@ class S3Credentials:
         self.values = self.load()
 
     def load(self):
-        access = self.secret('_FERRY_UNUSED_S3_ACCESS_FILE', 'FERRY_S3_ACCESS_KEY', 'FERRY_S3_ACCESS_KEY_OPENBAO')
+        access = self.secret('_FERRY_UNUSED_S3_ACCESS_FILE', 'FERRY_S3_ACCESS_KEY_ID', 'FERRY_S3_ACCESS_KEY_ID_OPENBAO')
         key = self.secret('_FERRY_UNUSED_S3_SECRET_FILE', 'FERRY_S3_SECRET_KEY', 'FERRY_S3_SECRET_KEY_OPENBAO')
         if not access or not key:
-            raise ValueError('S3 mode requires FERRY_S3_ACCESS_KEY and FERRY_S3_SECRET_KEY (or _OPENBAO)')
+            raise ValueError('S3 mode requires FERRY_S3_ACCESS_KEY_ID and FERRY_S3_SECRET_KEY (or _OPENBAO)')
         return access(), key(), None
 
     def __call__(self):
@@ -132,6 +132,10 @@ class RefreshingS3Store(S3Store):
 
 def configured(env, secret):
     """Validate settings before constructing any local service stores."""
+    for old, new in (('FERRY_S3_ACCESS_KEY', 'FERRY_S3_ACCESS_KEY_ID'),
+                     ('FERRY_S3_ACCESS_KEY_OPENBAO', 'FERRY_S3_ACCESS_KEY_ID_OPENBAO')):
+        if env(old) is not None:
+            raise ValueError(f'{old} is not supported; use {new}')
     if not env('FERRY_S3_ENDPOINT'):
         return None
     for name in ('FERRY_LOCK_DB', 'FERRY_AUDIT_DB'):

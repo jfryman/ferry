@@ -147,7 +147,7 @@ def lab():
             environment.update(FERRY_S3_ENDPOINT=endpoint, FERRY_S3_STATE_BUCKET=bucket,
                 FERRY_JOB_TIMEOUT_MINUTES='5', FERRY_OPENBAO_ADDR=bao_endpoint,
                 FERRY_OPENBAO_JWT_FILE=str(jwt), FERRY_OPENBAO_AUTH_MOUNT='jwt', FERRY_OPENBAO_AUTH_ROLE='ferry',
-                FERRY_S3_ACCESS_KEY_OPENBAO='secret/data/s3#access',
+                FERRY_S3_ACCESS_KEY_ID_OPENBAO='secret/data/s3#access',
                 FERRY_S3_SECRET_KEY_OPENBAO='secret/data/s3#secret')
             child = Child(root / 'owner', endpoint, bucket, environment)
             BASE.wait_for('owner using real OpenBao sources', child.active)
