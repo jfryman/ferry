@@ -10,12 +10,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   Copy `/ferry release INVENTORY CODE REASON`, or `ferry run --release INVENTORY --code CODE --reason TEXT`.
   Old comments and old codes cannot release a replacement block; existing authorization and recovery
   checks still apply. `/jobs` includes the code; metrics do not. API 9 advertises `run.release_code`.
-
 - **Stopped operator applies and interrupted Ansible block their inventory** (#208): finish now
   reports whether Ansible ended by itself, independently of task success (API 7, `run.ended`).
   After a task starts, the callback's final stats must have been read. Failed older-client finishes
   without `ended` block conservatively. Upgrade service, executor and CLI together.
-
 - **Cut-off applies quarantine their inventory**: service applies killed at the job limit or found
   unfinished after restart now block further comment, catch-up and operator applies before credentials.
   The block survives unlocks, change closure and history pruning. A human with inventory apply access
@@ -26,6 +24,17 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   Releases are retried into the run's audit follow-ups, and retired safety evidence is bounded.
   Upgrade the service and executor
   together. See [the recovery runbook](docs/operations.md#inventory-blocked-after-a-cut-off-apply).
+- **S3 state requires a never-versioned bucket** (#210):
+  state ownership requires `s3:GetBucketVersioning`; enabled and suspended
+  versioning, including object lock, are refused. Live checks permanently close
+  this process's new-work gates on a non-off answer; running work is preserved
+  as far as the store accepts it. Recovery requires stopping all copies and
+  copying state to a new never-versioned bucket. Keep bucket administration separate from ferry's credentials: changes
+  may take about 60 seconds to detect. Five minutes without a readable off
+  answer temporarily closes new-work gates until off is readable again, without
+  delaying lease renewal; the permanent non-off latch remains separate.
+  Separate audit buckets may still retain versions. Conditional-write probes now
+  race eight writers as well as checking sequential conditions.
 
 ### Added
 
@@ -47,27 +56,24 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   not invalidate its plans. Switching to or changing named-project configuration requires a new
   plan. Use `playbooks` or `playbook`, not both; entries in `playbooks` must be mappings rather
   than path strings.
+- **S3 callers can bound unsaved audit memory** (#210): `forget_record(key)`
+  discards a run or follow-up's local retained write without deleting remote
+  records. Already-sent unresolved writes may still land; they remain create-only.
 
 ### Fixed
 
 - **Local preparation failures do not quarantine an inventory** (#208): temporary-directory,
   callback-file and job-environment OS errors carry explicit pre-dispatch proof before `Popen`.
-
 - **Recovery limits are explicit** (#208): the runbook covers the missing watchdog after a local
   service kill, downgrades, 0.18.2 catch-up execution records, and the still-open remote-task scope.
-
 - **A cut-off apply names its block and recovery command** (#208): result comments, restart notices
   and job pages say how to release the inventory instead of suggesting an immediate apply retry.
-
 - **A blocked catch-up waits before retrying** (#208): pending hosts get the same retry delay as
   a locked inventory, rather than producing a failed history row on every scheduler tick.
-
 - **Releasing the same run twice keeps both explanations** (#208): a repeated block can be released
   again, and each release has its own retryable audit record, including during an audit-store outage.
-
 - **A reporting outage no longer quarantines a finished apply** (#208): ferry saves Ansible's
   ending before posting its result and retires running evidence only after that save succeeds.
-
 - **New applies are not mistaken for abandoned older jobs** (#208): their first running save
   includes dispatch tracking, and legacy recovery runs only at startup. No operator action needed.
 - **Imported playbooks with `..` paths target their own plays' hosts** (#191): import paths are
@@ -110,6 +116,11 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   Recovery preserves posted results, names projects without final results, and recomputes the
   inventory apply gate. An interrupted retry cannot reuse an older selected sibling's success;
   results marked `unsaved` keep the gate closed. Recovery never reruns Ansible.
+- **S3 state refuses starts after an uncertain release** (#210): missing snapshot
+  inputs are no longer created, WAL snapshots restore without sidecars, and an
+  incompatible state is checked before claiming its lease. Confirmed save callers
+  return independently of later saves; refused audit records do not block the
+  remaining flush. Interrupted setup now explains safe recovery into a new bucket.
 
 ## [0.19.0] - 2026-12-28
 
