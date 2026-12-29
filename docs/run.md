@@ -409,18 +409,21 @@ If an active operator apply's lease expires without a finish report, the service
 inventory block before releasing the ordinary lock. New `ferry run --apply`, comment applies and
 catch-up refuse before credentials; check-mode requests remain available. A failed explicit finish
 report is not a missing report and does not itself create a block. Release requires host checks and
-a human's `/ferry release INVENTORY REASON` comment, after the recorded job limit. Certificate
+a human's `/ferry release INVENTORY CODE REASON` comment, after the recorded job limit. Certificate
 expiry is shown as a warning, not a release gate. Without a recorded limit, release requires an
 executor idle confirmation or an explicit human `--unverified REASON` override;
 see [the recovery runbook](operations.md#inventory-blocked-after-a-cut-off-apply).
 
 ### Releasing a block in run-only mode
 
-`ferry run --release INVENTORY --reason "checked old execution and hosts"` authenticates with the
+`ferry run --release INVENTORY --code CODE --reason "checked old execution and hosts"` authenticates with the
 same identity JWT and global/inventory `run_allowed` rules as an apply. It needs no local clean
 checkout, playbook or SSH key. The service records who, when, why and which cut-off run was released.
 The recorded job deadline must have passed; `--unverified` cannot bypass it. Without a recorded
 limit the executor must confirm idle, or explicitly add `--unverified` after checking the old
-execution and hosts yourself. Plans remain available while blocked. API 8 advertises `run.release`
+execution and hosts yourself. Plans remain available while blocked. API 9 advertises `run.release_code`
 only in run-only mode. In webhook mode the open-change comment remains the only release route.
 The service sees the authenticated account, not whether a person or an agent uses it.
+
+The public eight-hex `CODE` names the exact current block, not an authorization credential. Copy it
+from the refusal or `/jobs`; a new block, including a reblocked run, requires a new code.

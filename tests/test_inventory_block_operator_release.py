@@ -7,14 +7,14 @@ from test_runs import api, signer, NOW, SUBJECT, OTHER
 def block(api, **extra):
     row = dict(run_id="cut-off-run", inventory="homelab", sha=api.sha, hosts=[],
                job=None, pr=None, started=NOW - 120, deadline=NOW - 1,
-               reason="ferry ended while it ran", at=NOW)
+               reason="ferry ended while it ran", at=NOW, code="b10c0001")
     row.update(extra)
     api.svc.state.block_put(row)
     return row
 
 
 def release(api, **extra):
-    return api.request("/api/runs/release", {"inventory": "homelab", "reason": "checked execution and hosts", **extra})
+    return api.request("/api/runs/release", {"inventory": "homelab", "code": "b10c0001", "reason": "checked execution and hosts", **extra})
 
 
 def test_run_only_release_authorized_and_audited(api):
@@ -74,7 +74,7 @@ def test_run_only_group_authorization_and_idle_confirmation(api, monkeypatch):
     api.svc.settings.executor_socket = "/example/executor.sock"
     calls = []
     monkeypatch.setattr("ferry.executor.idle_barrier", lambda socket: calls.append(socket) or True)
-    status, _ = api.request("/api/runs/release", dict(inventory="homelab", reason="checked"),
+    status, _ = api.request("/api/runs/release", dict(inventory="homelab", code="b10c0001", reason="checked"),
                             token=api.token({"sub": OTHER, "groups": ["operators-example"]}))
     assert status == 200
     assert calls == ["/example/executor.sock"]
@@ -92,7 +92,7 @@ def test_release_cli_does_not_need_checkout_or_key(monkeypatch, capsys):
     class Opener:
         def open(self, request, **kwargs):
             if request.get_method() == "GET":
-                return closing(BytesIO(b'{"api":8,"version":"0.18.2","features":["run.release"]}'))
+                return closing(BytesIO(b'{"api":8,"version":"0.18.2","features":["run.release","run.release_code"]}'))
             calls.append((request.full_url, json.loads(request.data)))
             return closing(BytesIO(b'{"ok":true}'))
     monkeypatch.setattr(operator.urllib.request, "build_opener", lambda *args: Opener())
@@ -101,10 +101,10 @@ def test_release_cli_does_not_need_checkout_or_key(monkeypatch, capsys):
         assert args == ["printf", "identity"]
         return SimpleNamespace(returncode=0, stdout="identity")
     monkeypatch.setattr(operator.subprocess, "run", command)
-    assert cli.main(["run", "--release", "homelab", "--reason", "checked", "--unverified",
+    assert cli.main(["run", "--release", "homelab", "--code", "b10c0001", "--reason", "checked", "--unverified",
                      "--service", "http://localhost", "--token-command", "printf identity"]) == 0
     assert calls == [("http://localhost/api/runs/release",
-                      dict(inventory="homelab", reason="checked", unverified=True))]
+                      dict(inventory="homelab", code="b10c0001", reason="checked", unverified=True))]
     assert "released" in capsys.readouterr().out
 
 

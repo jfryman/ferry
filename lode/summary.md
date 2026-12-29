@@ -137,3 +137,5 @@ flowchart LR
 ```
 
 See [decisions.md](decisions.md) for why it's built this way, and [docs/](../docs/concepts.md) for user-facing behavior.
+
+Inventory quarantine and exact-block recovery: [inventory-blocks.md](inventory-blocks.md).

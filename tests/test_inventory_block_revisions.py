@@ -96,7 +96,7 @@ def test_no_limit_release_uses_idle_or_explicit_unverified(world, monkeypatch, i
     world.svc.settings.executor_socket = "/example/executor.sock"
     probe = Mock(return_value=idle)
     monkeypatch.setattr("ferry.executor.idle_barrier", probe)
-    world.command("/ferry release homelab " + ("--unverified " if override else "") + "checked hosts")
+    world.command("/ferry release homelab b10c0001 " + ("--unverified " if override else "") + "checked hosts")
     world.drain()
     assert bool(world.svc.state.blocks()) == (not idle and not override)
     if idle or override:
@@ -108,10 +108,10 @@ def test_no_limit_release_uses_idle_or_explicit_unverified(world, monkeypatch, i
 def test_no_executor_can_only_release_unverified(world):
     cutoff(world, deadline=None)
     world.svc.vcs.is_human = Mock(return_value=True)
-    world.command("/ferry release homelab checked hosts")
+    world.command("/ferry release homelab b10c0001 checked hosts")
     world.drain()
     assert world.svc.state.blocks()
-    world.command("/ferry release homelab --unverified checked the old controller",
+    world.command("/ferry release homelab b10c0001 --unverified checked the old controller",
                   **({"cid": 901} if world.svc.vcs_kind == "github" else {"nid": 901}))
     world.drain()
     assert world.svc.state.blocks() == []
@@ -121,7 +121,7 @@ def test_no_executor_can_only_release_unverified(world):
 def test_certificate_end_is_warning_not_release_gate(world):
     cutoff(world, deadline=NOW-1, certificate_expires_at=NOW+600)
     world.svc.vcs.is_human = Mock(return_value=True)
-    world.command("/ferry release homelab inspected all hosts")
+    world.command("/ferry release homelab b10c0001 inspected all hosts")
     world.drain()
     assert world.svc.state.blocks() == []
     bodies = world.comments if hasattr(world, "comments") else world.notes
@@ -136,7 +136,7 @@ def test_audit_followup_failure_keeps_release_and_retries(world, tmp_path, monke
     world.svc.vcs.is_human = Mock(return_value=True)
     original = store.add_followup
     monkeypatch.setattr(store, "add_followup", Mock(side_effect=OSError("temporarily unavailable")))
-    world.command("/ferry release homelab inspected hosts")
+    world.command("/ferry release homelab b10c0001 inspected hosts")
     world.drain()
     assert world.svc.state.blocks() == []
     assert not world.svc.state.block_audit()[0].get("audit_saved")

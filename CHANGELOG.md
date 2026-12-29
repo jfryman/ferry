@@ -6,6 +6,11 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Security
 
+- **Releases name the exact current block** (#208): each block gets a fresh public eight-hex code.
+  Copy `/ferry release INVENTORY CODE REASON`, or `ferry run --release INVENTORY --code CODE --reason TEXT`.
+  Old comments and old codes cannot release a replacement block; existing authorization and recovery
+  checks still apply. `/jobs` includes the code; metrics do not. API 9 advertises `run.release_code`.
+
 - **Stopped operator applies and interrupted Ansible block their inventory** (#208): finish now
   reports whether Ansible ended by itself, independently of task success (API 7, `run.ended`).
   After a task starts, the callback's final stats must have been read. Failed older-client finishes
@@ -14,7 +19,7 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 - **Cut-off applies quarantine their inventory**: service applies killed at the job limit or found
   unfinished after restart now block further comment, catch-up and operator applies before credentials.
   The block survives unlocks, change closure and history pruning. A human with inventory apply access
-  must check the hosts and use `/ferry release INVENTORY REASON` after the recorded limit; an exact
+  must check the hosts and use `/ferry release INVENTORY CODE REASON` after the recorded limit; an exact
   signed clean late result may also clear it. Expired operator apply leases block too. Older unfinished
   applies without a recorded limit require executor idle confirmation or an explicit human
   `--unverified REASON` release. Failures proven to occur before Ansible starts do not block.
@@ -24,7 +29,7 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 ### Added
 
 - **Run-only services can release inventory blocks** (#208): use
-  `ferry run --release INVENTORY --reason TEXT` (optionally `--unverified`). The authenticated
+  `ferry run --release INVENTORY --code CODE --reason TEXT` (optionally `--unverified`). The authenticated
   operator needs the inventory's run access; deadlines, idle checks and release audit are shared
   with comment releases. API 8 advertises `run.release` only in run-only mode. Upgrade service first;
   webhook services still require `/ferry release` on an open change.

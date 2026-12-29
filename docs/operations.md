@@ -339,7 +339,7 @@ changes. Wait for the recorded job limit to pass; this waiting period alone is n
 tasks ended. Then a human account with apply access for that inventory comments on **any open change**:
 
 ```text
-/ferry release staging verified controller stopped and all remote tasks ended
+/ferry release staging CODE verified controller stopped and all remote tasks ended
 ```
 
 The reason is required and recorded with the account, time, and cut-off run. Inventory
@@ -354,7 +354,7 @@ or it is busy or unreachable, the command refuses and says why. After checking t
 and remote hosts yourself, a person can explicitly accept an **unverified** release:
 
 ```text
-/ferry release staging --unverified stopped the old controller and checked every remote task
+/ferry release staging CODE --unverified stopped the old controller and checked every remote task
 ```
 
 The flag does not bypass a recorded job limit that has not passed, apply access, inventory
@@ -404,11 +404,23 @@ These cases are not covered by this quarantine; the scope decision remains open.
 
 ### Releasing a block in run-only mode
 
-`ferry run --release INVENTORY --reason "checked old execution and hosts"` authenticates with the
+`ferry run --release INVENTORY --code CODE --reason "checked old execution and hosts"` authenticates with the
 same identity JWT and global/inventory `run_allowed` rules as an apply. It needs no local clean
 checkout, playbook or SSH key. The service records who, when, why and which cut-off run was released.
 The recorded job deadline must have passed; `--unverified` cannot bypass it. Without a recorded
 limit the executor must confirm idle, or explicitly add `--unverified` after checking the old
-execution and hosts yourself. Plans remain available while blocked. API 8 advertises `run.release`
+execution and hosts yourself. Plans remain available while blocked. API 9 advertises `run.release_code`
 only in run-only mode. In webhook mode the open-change comment remains the only release route.
 The service sees the authenticated account, not whether a person or an agent uses it.
+
+### Releasing the exact block
+
+Every new block has its own public eight-hex code, even when the same run is blocked again.
+Copy the complete command from the refusal or `/jobs`: `/ferry release INVENTORY CODE REASON`,
+or in run-only mode `ferry run --release INVENTORY --code CODE --reason TEXT`. A release names
+only that block. Missing, wrong, and previously released codes cannot release another block.
+The first word after the inventory is the code: to give a reason beginning with eight hex
+characters, put the current code before that reason. Codes are not secrets or authorization;
+apply access, human-account checks, deadlines, idle confirmation, reasons and audit still apply.
+The audit keeps the code and cut-off run id. Startup assigns codes to old-format rows without
+changing their cut-off times. `/jobs` shows inventory, code, run and time; metric labels never do.

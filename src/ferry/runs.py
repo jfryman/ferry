@@ -139,7 +139,7 @@ class Runs:
             except ValueError:
                 raise RunError(400, 'bad json')
             fields = {
-                '/api/runs/release': {'inventory', 'reason', 'unverified'},
+                '/api/runs/release': {'inventory', 'code', 'reason', 'unverified'},
                 '/api/runs': {'inventory', 'limit', 'mode', 'sha', 'reason', 'playbook', 'public_key', 'tags', 'skip_tags', 'limit_hosts', 'limit_inventory_path'},
             }
             route = re.fullmatch(r'/api/runs/([a-f0-9]{32})/(lease|finish)', path)
@@ -284,8 +284,9 @@ class Runs:
         with self.mutex, svc.inventory_blocks.mutex:
             self.expire()
             svc.inventory_blocks.recover()
-            rows = [row for row in svc.state.blocks() if row['inventory'] == inv.name]
-            why = svc.inventory_blocks.release_refusal(rows, unverified=unverified)
+            rows, why = svc.inventory_blocks.select_release(inv.name, data.get('code'))
+            if why is None:
+                why = svc.inventory_blocks.release_refusal(rows, unverified=unverified)
             if why:
                 raise RunError(409, why)
             for row in rows:

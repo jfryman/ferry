@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import subprocess
@@ -33,13 +34,19 @@ def refusal_reason(err):
     try:
         if 'application/json' not in (err.headers.get('Content-Type') or ''):
             return None
-        text = json.loads(err.read(4096)).get('error')
+        text = json.loads(err.read(65536)).get('error')
     except Exception:
         return None
     if not isinstance(text, str):
         return None
-    text = ' '.join(''.join(c if c.isprintable() else ' ' for c in text).split())[:300]
-    return text or None
+    text = ' '.join(''.join(c if c.isprintable() else ' ' for c in text).split())
+    commands = re.findall(r'`(ferry run --release [A-Za-z0-9_.-]{1,100} --code [0-9a-f]{8} --reason TEXT)`', text)
+    short = text[:300]
+    # Keep bounded context without cutting the command that makes recovery possible.
+    for command in dict.fromkeys(commands[:8]):
+        if command not in short:
+            short += ' Recovery: ' + command
+    return short or None
 
 
 def git(repo, *args):
@@ -83,8 +90,8 @@ def run(args):
             raise OperatorError('--release cannot be combined with a playbook or run selection')
         if not isinstance(args.reason, str) or not args.reason.strip():
             raise OperatorError('--release requires --reason')
-    elif getattr(args, 'unverified', False):
-        raise OperatorError('--unverified requires --release')
+    elif getattr(args, 'unverified', False) or getattr(args, 'code', None):
+        raise OperatorError('--unverified and --code require --release')
     try:
         if releasing:
             contract = check_requirements('release', args)
@@ -124,7 +131,7 @@ def run(args):
             raise OperatorError('service request failed') from None
 
     if releasing:
-        request('/api/runs/release', dict(inventory=releasing, reason=args.reason,
+        request('/api/runs/release', dict(inventory=releasing, code=getattr(args, 'code', None), reason=args.reason,
                                         unverified=getattr(args, 'unverified', False)))
         print('ferry run: inventory block released', flush=True)
         return 0

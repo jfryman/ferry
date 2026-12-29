@@ -325,7 +325,7 @@ HELP = """### ferry commands
   exactly that plan's limit, tags and skip-tags (to change selection, plan again).
 - `/ferry unlock [inventory]`: release the inventory lock this change holds, so another change can
   plan. The plan on this change can't be applied after that: plan it again first.
-- `/ferry release INVENTORY REASON`: after checking remote tasks have ended, release a cut-off
+- `/ferry release INVENTORY CODE REASON`: after checking remote tasks have ended, release a cut-off
   apply's inventory block (human account with inventory apply access; recorded job limit must pass).
 - `/ferry help`: this list.
 

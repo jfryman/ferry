@@ -22,7 +22,7 @@ def world(request, repo, tmp_path):
 def cutoff(w, **extra):
     row = dict(run_id="cut-off-run", job=23, pr=1, inventory="homelab", sha=w.sha,
                hosts=["example-host"], started=NOW - 120, deadline=NOW - 1,
-               reason="ferry ended while it ran", at=NOW)
+               reason="ferry ended while it ran", at=NOW, code="b10c0001")
     row.update(extra)
     w.svc.state.block_put(row)
     return row
@@ -45,7 +45,7 @@ def test_apply_block_refuses_before_credentials_on_both_hosts(world, monkeypatch
     assert world.runner.requests == []
     bodies = world.comments if isinstance(world, GitHubWorld) else world.notes
     assert any("cut-off-run" in n["body"] and "example-host" in n["body"] and
-               "/ferry release homelab REASON" in n["body"] for n in bodies)
+               "/ferry release homelab b10c0001 REASON" in n["body"] for n in bodies)
 
 
 @pytest.mark.parametrize("persistent", [False, True])
@@ -64,7 +64,7 @@ def test_blocks_survive_history_pruning_and_a_new_state(tmp_path, persistent):
 def test_release_is_inventory_authorized_and_audited_on_both_hosts(world):
     cutoff(world)
     world.svc.vcs.is_human = Mock(return_value=True)
-    world.command("/ferry release homelab checked the controller and remote tasks")
+    world.command("/ferry release homelab b10c0001 checked the controller and remote tasks")
     world.drain()
     assert world.svc.state.blocks() == []
     [audit] = world.svc.state.block_audit()
@@ -81,7 +81,7 @@ def test_release_fails_closed_on_both_hosts(world, case):
     world.svc.vcs.is_human = Mock(return_value=case != "bot")
     if case == "permission":
         world.svc.vcs.can_apply = Mock(return_value=False)
-    world.command("/ferry release homelab" + ("" if case == "reason" else " inspected hosts"))
+    world.command("/ferry release homelab b10c0001" + ("" if case == "reason" else " inspected hosts"))
     world.drain()
     assert len(world.svc.state.blocks()) == 1
     assert world.svc.state.block_audit() == []
@@ -295,7 +295,8 @@ def assert_operator_refused_without_credentials(world, tmp_path, monkeypatch):
         runs.start({'sub': 'example-operator'}, dict(mode='apply', sha=world.sha,
             inventory='homelab', playbook='site.yml', public_key=pub))
     assert refused.value.status == 409
-    assert '/ferry release homelab REASON' in refused.value.text
+    code = next(row['code'] for row in world.svc.state.blocks() if row['inventory'] == 'homelab')
+    assert f'/ferry release homelab {code} REASON' in refused.value.text
     assert bao.mock_calls == []
 
 
@@ -379,7 +380,7 @@ def test_release_checks_inventory_allowed_users(world, monkeypatch):
     cfg = world.svc._default_config()
     monkeypatch.setattr(cfg, 'apply_for', lambda inv: SimpleNamespace(allowed_users=['other-example-user']))
     monkeypatch.setattr(world.svc, '_default_config', lambda: cfg)
-    world.command('/ferry release homelab inspected all remote tasks')
+    world.command('/ferry release homelab b10c0001 inspected all remote tasks')
     assert len(world.svc.state.blocks()) == 1
     assert world.svc.state.block_audit() == []
 
