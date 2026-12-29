@@ -227,7 +227,8 @@ Each entry in `inventories`:
 
 ### Audit pages
 
-Every plan and apply recorded as a permanent page, linked from the comment. See [audit pages](audit.md).
+Every plan and apply recorded as a permanent page, and followed live from its first comment on; linked from
+the comments and commit statuses. See [audit pages](audit.md).
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -238,7 +239,7 @@ Every plan and apply recorded as a permanent page, linked from the comment. See 
 | `FERRY_AUDIT_USER_HEADER` | `x-authentik-username` | The proxy's user header (oauth2-proxy: `x-forwarded-user`) |
 | `FERRY_AUDIT_GROUPS_HEADER` | `x-authentik-groups` | The proxy's groups header (oauth2-proxy: `x-forwarded-groups`) |
 | `FERRY_AUDIT_GROUPS` | none | Comma-separated; the groups header must name one |
-| `FERRY_LIVE_MAX_PER_RUN` | `100` | Live run view (#156): most viewers streaming one run; past it, 503 |
+| `FERRY_LIVE_MAX_PER_RUN` | `100` | Live run view (#156): most viewers streaming one run or one job's page; past it, 503 |
 | `FERRY_LIVE_MAX_VIEWERS` | `400` | Most live streams in all; streams don't count against `FERRY_MAX_CONNECTIONS` |
 
 ### OpenBao
@@ -393,9 +394,10 @@ are withheld. Grant the workload role read access only to the required KV v2 dat
 
 The service records each apply's `FERRY_JOB_TIMEOUT_MINUTES` deadline before dispatch. A cut-off
 apply creates a durable block independent of `FERRY_JOB_HISTORY` and inventory locks. No new
-setting disables this gate. Without a recorded positive limit, comment release is refused;
-changing the setting later does not bound the earlier run. Operator applies use their recorded
-certificate expiry as the conservative release deadline after a missing finish report.
+setting disables this gate. Without a recorded positive limit, release requires an executor idle
+confirmation or explicit `--unverified` acknowledgement; changing the setting later does not bound
+the earlier run. Operator applies use the recorded job limit, not certificate expiry, as the
+release deadline after a missing finish report.
 
 `GET /jobs` adds `inventory_blocks` (inventory, run id, job, time). `GET /metrics` adds the
 unlabelled `ferry_inventory_blocks` gauge. `/ferry release INVENTORY REASON` requires an open
@@ -426,3 +428,13 @@ node after takeover. For a multi-node maintenance freeze set the deployment's
 command controls consistently on every copy; do not rely on one node's file.
 Shared switches would need durable operator-owned state, cross-copy reads and
 an authenticated writer; this implementation does not create that interface.
+### Releasing a block in run-only mode
+
+`ferry run --release INVENTORY --reason "checked old execution and hosts"` authenticates with the
+same identity JWT and global/inventory `run_allowed` rules as an apply. It needs no local clean
+checkout, playbook or SSH key. The service records who, when, why and which cut-off run was released.
+The recorded job deadline must have passed; `--unverified` cannot bypass it. Without a recorded
+limit the executor must confirm idle, or explicitly add `--unverified` after checking the old
+execution and hosts yourself. Plans remain available while blocked. API 8 advertises `run.release`
+only in run-only mode. In webhook mode the open-change comment remains the only release route.
+The service sees the authenticated account, not whether a person or an agent uses it.

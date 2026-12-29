@@ -1,7 +1,7 @@
 """Inventory quarantine after an apply whose remote effects may still be running."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import logging
 import re
@@ -12,6 +12,16 @@ from . import render
 from .runner import RunNotStarted
 
 log = logging.getLogger(__name__)
+
+
+def finished_block_reason(*, ended, timed_out=False):
+    """Decide quarantine from Ansible's ending, not whether its tasks succeeded.
+
+    This does not cover remote tasks surviving lost connections, task timeouts or unawaited async.
+    """
+    if ended:
+        return None
+    return "killed at the job limit" if timed_out else "Ansible was stopped or killed"
 
 
 class InventoryBlocks:
@@ -39,6 +49,22 @@ class InventoryBlocks:
         # Host evidence belongs in private state, not an unbounded signed comment marker.
         self.svc.state.safety_put("plan_hosts", f"{inventory}:{change}",
                                   dict(inventory=inventory, sha=sha, pr=change, hosts=hosts))
+
+    def release_refusal(self, rows, *, unverified=False):
+        """Caller holds mutex and has authorized a person/account for this inventory."""
+        if not rows:
+            return "inventory is not blocked"
+        if any(r.get("deadline") is not None and self.svc.clock() < r["deadline"] for r in rows):
+            return "the cut-off run's job limit has not passed yet"
+        if any(r.get("deadline") is None for r in rows) and not unverified:
+            from .executor import idle_barrier
+            if not self.svc.settings.executor_socket:
+                return ("the cut-off run has no job limit and no executor is configured to verify idle; "
+                        "use --unverified REASON only after checking the old execution and hosts")
+            if not idle_barrier(self.svc.settings.executor_socket):
+                return ("the cut-off run has no job limit and the executor idle check did not confirm idle "
+                        "(busy or unreachable); use --unverified REASON only after checking it yourself")
+        return None
 
     def release(self, row, who, reason, *, verified=True):
         audit_id = row.get("audit_id")
@@ -156,22 +182,22 @@ class InventoryBlocks:
             notes.append(f"the run's certificate is valid until {until}")
         return "; ".join(dict.fromkeys(notes))
 
-    def recover(self):
-        """Called before admission, including operator-only service startup."""
+    def recover(self, *, startup=False):
+        """Recover dispatch evidence at admission; scan pre-tracking jobs only at startup."""
         with self.mutex:
             results = {r["run_id"]: r for r in self.svc.state.safety_rows("result")}
             for row in self.svc.state.safety_rows("running"):
                 if row["run_id"] not in self.active:
                     result = results.get(row["run_id"], {})
                     if (all(result.get(k) == row.get(k) for k in ("run_id", "inventory", "sha", "job"))
-                            and isinstance(result.get("ok"), bool)):
+                            and isinstance(result.get("ok"), bool) and result.get("ended", not result.get("killed_at_limit", True)) is True):
                         self.svc.state.safety_drop("running", row["run_id"])
                         continue
                     if not any(b["run_id"] == row["run_id"] for b in self.svc.state.blocks()):
                         self.put(row, "ferry ended while it ran")
             # Old state predates per-dispatch records. A bare running apply could have reached any
             # configured inventory; inability to read that set must keep admission closed.
-            for job in self.svc.state.unfinished_jobs():
+            for job in self.svc.state.unfinished_jobs() if startup else ():
                 if job["action"] != "apply" or job["result"] != "running" or job.get("apply_tracked"):
                     continue
                 inventories = [job["inventory"]] if job["inventory"] else None
@@ -219,7 +245,7 @@ class InventoryBlocks:
                     if not matches:
                         continue
                     self._merge_deferred(row, marker)
-                    if (marker.get("ok") is True and marker.get("killed_at_limit") is False
+                    if (marker.get("ok") is True and marker.get("ended", marker.get("killed_at_limit") is False) is True
                             and marker.get("unsaved") is None):
                         if (marker.get("audit") or {}).get("id") and not row.get("audit_id"):
                             row = {**row, "audit_id": marker["audit"]["id"]}
@@ -281,9 +307,11 @@ class InventoryBlocks:
             hosts = ", ".join(render.inline(h) for h in row.get("hosts", [])) or "unknown"
             details.append(f"run {render.inline(row['run_id'])} (hosts: {hosts})")
         certificate = self.certificate_note(rows)
+        release = (f"runs `ferry run --release {inventory} --reason TEXT`"
+                   if getattr(self.svc.settings, "mode", "webhook") == "run-only" else
+                   f"comments `/ferry release {inventory} REASON` on an open change")
         return (f"inventory {render.inline(inventory)} is blocked after a cut-off apply: " + "; ".join(details)
-                + f". Check the hosts, then a person with apply access comments "
-                  f"`/ferry release {inventory} REASON` on an open change after the run's job limit."
+                + f". Check the hosts, then a person with apply access {release} after the run's job limit."
                 + (f" Note: {certificate}." if certificate else ""))
 
     @contextmanager
@@ -303,16 +331,27 @@ class InventoryBlocks:
                        job=job.id if job else None, hosts=hosts, started=now,
                        deadline=now + limit if limit > 0 else None, audit_id=audit_id,
                        certificate_expires_at=certificate_expires_at)
-            if job and job.id:
-                self.svc.state.update_job(job.id, {"apply_tracked": True})
             # This save must succeed before the runner can dispatch even one task.
             self.svc.state.safety_put("running", row["run_id"], row)
             self.active.add(row["run_id"])
         def record_result(result):
+            if outcome.get("recorded"):
+                return
             outcome["result"] = result
-            if result.timed_out:
-                self.put({**row, "hosts": sorted(result.hosts) or hosts}, "killed at the job limit")
-                outcome["blocked"] = True
+            persistence = getattr(self.svc.state, "persistence", None)
+            # One S3 snapshot contains the block, ending and running-row retirement.
+            transaction = persistence.mutation() if persistence else nullcontext()
+            with transaction:
+                reason = finished_block_reason(ended=result.ended_by_itself, timed_out=result.timed_out)
+                if reason:
+                    self.put({**row, "hosts": sorted(result.hosts) or hosts}, reason)
+                    outcome["blocked"] = True
+                self.svc.state.safety_put("result", row["run_id"],
+                    {**row, "ok": result.clean, "killed_at_limit": result.timed_out,
+                     "ended": result.ended_by_itself, "deferred": result.deferred,
+                     "finished": self.svc.clock()})
+                self.svc.state.safety_drop("running", row["run_id"])
+            outcome["recorded"] = True
 
         outcome = {"run_id": row["run_id"], "record_result": record_result, "audit_id": audit_id}
         try:
@@ -327,15 +366,9 @@ class InventoryBlocks:
                     self.put(row, "ferry ended while it ran")
                 raise
             else:
-                result = outcome["result"]
-                if result.timed_out and not outcome.get("blocked"):
-                    self.put({**row, "hosts": sorted(result.hosts) or hosts}, "killed at the job limit")
-                # Keep authoritative completion evidence before retiring running evidence. This is
-                # also the result source for catch-up, which need not have a code-host comment.
-                self.svc.state.safety_put("result", row["run_id"],
-                    {**row, "ok": result.clean, "killed_at_limit": result.timed_out,
-                     "deferred": result.deferred, "finished": self.svc.clock()})
-                self.svc.state.safety_drop("running", row["run_id"])
+                if not outcome.get("recorded"):
+                    # Compatibility with callers that populate the context's result directly.
+                    record_result(outcome["result"])
         finally:
             with self.mutex:
                 self.active.discard(row["run_id"])

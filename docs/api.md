@@ -2,9 +2,9 @@
 
 [Operator runs](run.md) · [Configuration](configuration.md)
 
-`GET /api/version` is unauthenticated and returns `{"api": 6, "version": "0.13.0",
+`GET /api/version` is unauthenticated and returns `{"api": 8, "version": "0.13.0",
 "features": ["run.known_hosts", "run.limit_checked", "run.skip_tags", "run.ssh_key_types", "run.tags"],
-"ssh_key_types": ["ecdsa-p384", "ed25519"]}`. Every `/api/` response, including errors, carries `Ferry-API: 6`.
+"ssh_key_types": ["ecdsa-p384", "ed25519"]}`. Every `/api/` response, including errors, carries `Ferry-API: 8`.
 `ssh_key_types` is present only with `run.ssh_key_types` (a service with OpenBao configured): the
 SSH key types its CA signs, preferred first (`FERRY_OPENBAO_SSH_KEY_TYPES`). `ferry run` generates
 the first one it knows; without the feature it generates ed25519, the only type older services accept.
@@ -19,6 +19,16 @@ The package version (a PEP 440 string, e.g. `0.6.0`, `0.6.0rc1`, `0.6.0.dev3`) a
 | 4 | 0.8.0+ | API 3 features plus `run.limit_checked` | capability-aware CLI; checked limits require `run.limit_checked` |
 | 5 | 0.9.0+ | API 4 features plus `run.known_hosts` | New CLI requires `run.known_hosts` for every operator run; upgrade service first |
 | 6 | 0.13.0+ | API 5 features plus `run.ssh_key_types` (and the `ssh_key_types` field) | Any API 5 CLI; a CLI from 0.13.0 generates the advertised key type, older ones ed25519 |
+| 7 | unreleased | API 6 features plus `run.ended` | Older clients accepted; failed finishes without `ended` quarantine the inventory |
+| 8 | unreleased | API 7 plus `run.release` in run-only mode | Release CLI requires `run.release`; existing run clients remain accepted |
+
+`run.ended` adds optional boolean `ended` to finish: true asserts Ansible was not stopped or killed
+and its output was read to the end; after a task starts the callback final `stats` must be read.
+False quarantines an apply, regardless of `ok`. Without it,
+`ok=false` quarantines because completion is unknown; `ok=true` does not. The CLI sends it only
+when advertised. An older executor without an explicit flag needs intact final stats; missing or
+empty callback data is ambiguous and blocks. Upgrade service, executor and CLI together for accurate
+stopped-run reporting.
 
 Bump the API integer on **any request or response contract change**. New optional
 capabilities also add a stable feature name to the single `ferry.api.FEATURES` registry.
@@ -53,7 +63,7 @@ identity verification. Existing field validation and authorization still apply.
 | --- | --- |
 | `POST /api/runs` | `inventory`, `limit`, `mode`, `sha`, `reason`, `playbook`, `public_key`, `tags`, `skip_tags`, `limit_hosts`, `limit_inventory_path` |
 | `POST /api/runs/<id>/lease` | none (`{}`); this is the heartbeat |
-| `POST /api/runs/<id>/finish` | `ok`, `counts`, `changed_hosts` |
+| `POST /api/runs/<id>/finish` | `ok`, `ended`, `counts`, `changed_hosts` |
 | `GET /api/version` | no query fields |
 
 `changed_hosts` remains accepted for existing CLI compatibility; it is not execution
@@ -83,3 +93,7 @@ all runs, not just an optional flag: it cannot know whether the service has pins
 before negotiation. Missing/malformed confirmation never launches Ansible. This is a response
 contract change (not merely a config addition), so it bumps the API integer. Older CLIs may
 ignore the field and do not enforce repository pins; upgrade both service and CLI to use it.
+
+`POST /api/runs/release` accepts `inventory`, `reason` and optional boolean `unverified`.
+It is authenticated with the same global and inventory identity rules as an operator apply,
+returns `{"ok": true}`, and is unavailable in webhook mode. It never mints execution credentials.

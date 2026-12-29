@@ -217,7 +217,7 @@ def test_timed_out_apply_blocks_before_its_result_comment(world, monkeypatch):
     assert len(world.svc.state.blocks()) == 1
 
 
-def test_crash_after_runner_before_report_retains_running_evidence(world):
+def test_crash_after_runner_before_report_keeps_completion_evidence(world):
     from ferry.results import RunResult
     manager = world.svc.inventory_blocks
     with pytest.raises(OSError):
@@ -225,10 +225,9 @@ def test_crash_after_runner_before_report_retains_running_evidence(world):
             execution['record_result'](RunResult(0))
             raise OSError('result publication unavailable')
     assert world.svc.state.blocks() == []  # storage/reporting loss alone is not an execution cut-off
-    [running] = world.svc.state.safety_rows('running')
-    assert running['run_id'] == execution['run_id']
+    assert world.svc.state.safety_rows('running') == []
     manager.recover()
-    assert world.svc.state.blocks()[0]['run_id'] == execution['run_id']
+    assert world.svc.state.blocks() == []
 
 
 def test_result_saved_before_running_evidence_is_retired(world, monkeypatch):

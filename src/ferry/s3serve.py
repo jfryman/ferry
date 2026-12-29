@@ -310,8 +310,9 @@ class Persistence:
             if self.failure:
                 raise self.failure
             if before_state:
-                before_state()
-            self.retry(lambda: self.state.safety_put("result", row["run_id"], row), waiting=waiting)
+                self.retry(before_state, waiting=waiting)
+            else:
+                self.retry(lambda: self.state.safety_put("result", row["run_id"], row), waiting=waiting)
         finally:
             self.completing.clear()
 

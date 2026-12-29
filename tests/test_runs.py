@@ -834,7 +834,9 @@ def test_expired_apply_blocks_inventory_before_next_credential(api):
     status, answer = api.request()
     assert status == 409
     assert run['run_id'] in answer['error']
-    assert '/ferry release homelab REASON' in answer['error']
+    release = ('ferry run --release homelab --reason TEXT' if api.svc.settings.mode == 'run-only'
+               else '/ferry release homelab REASON')
+    assert release in answer['error']
     assert api.bao.mock_calls == []
     assert api.locks.count() == 0
 
@@ -850,7 +852,7 @@ def test_expired_check_does_not_block_inventory(api):
 def test_finished_apply_never_sets_cutoff_block(api):
     status, run = api.request()
     assert status == 201
-    assert api.request(f"/api/runs/{run['run_id']}/finish", data={'ok': False})[0] == 200
+    assert api.request(f"/api/runs/{run['run_id']}/finish", data={'ok': False, 'ended': True})[0] == 200
     assert api.svc.state.blocks() == []
 
 

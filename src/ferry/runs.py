@@ -109,12 +109,14 @@ class Runs:
     def complete(self, run, result):
         # Record before releasing the lock; a failed audit write fails closed.
         now = self.svc.clock()
-        if result == 'error' and run['mode'] == 'apply' and run.get('state', 'active') == 'active':
+        from .inventory_blocks import finished_block_reason
+        reason = finished_block_reason(ended=run.get('ended', result == 'ok'))
+        if reason and run['mode'] == 'apply' and run.get('state', 'active') == 'active':
             self.svc.inventory_blocks.put(
                 dict(run_id=run['run_id'], inventory=run['inventory'], sha=run['sha'],
                      hosts=run.get('limit_hosts') or [], job=None, pr=None, started=run['started'],
                      deadline=run.get('job_deadline'), certificate_expires_at=run.get('certificate_expires_at')),
-                'ferry ended while it ran')
+                'ferry ended while it ran' if result == 'error' else reason)
         self.svc.state.record_job({**run, 'action': 'apply' if run['mode'] == 'apply' else 'plan',
             'trigger': 'cli', 'user': run['subject'], 'result': result,
             'seconds': max(0, now-run['started'])})
@@ -152,17 +154,20 @@ class Runs:
             except ValueError:
                 raise RunError(400, 'bad json')
             fields = {
+                '/api/runs/release': {'inventory', 'reason', 'unverified'},
                 '/api/runs': {'inventory', 'limit', 'mode', 'sha', 'reason', 'playbook', 'public_key', 'tags', 'skip_tags', 'limit_hosts', 'limit_inventory_path'},
             }
             route = re.fullmatch(r'/api/runs/([a-f0-9]{32})/(lease|finish)', path)
             allowed = fields.get(path)
             if route:
-                allowed = set() if route[2] == 'lease' else {'ok', 'counts', 'changed_hosts'}
+                allowed = set() if route[2] == 'lease' else {'ok', 'ended', 'counts', 'changed_hosts'}
             if allowed is None:
                 raise RunError(404, 'unknown run')
             unknown = data.keys() - allowed
-            if unknown and path == '/api/runs':
+            if unknown and path in ('/api/runs', '/api/runs/release'):
                 raise RunError(400, 'unknown field: ' + sorted(unknown)[0])
+            if path == '/api/runs/release':
+                return self.release(claims, data)
             self.svc.recover_drift()
             self.expire()
             if path == '/api/runs':
@@ -200,6 +205,9 @@ class Runs:
                         not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= 10**9
                         for k, v in counts.items()):
                     raise RunError(400, 'invalid counts')
+                if 'ended' in data and type(data['ended']) is not bool:
+                    raise RunError(400, 'ended must be boolean')
+                run['ended'] = data.get('ended', data['ok'])
                 run['counts'] = counts
                 self.complete(run, 'ok' if data['ok'] else 'failed')
                 return 200, {'ok': True}
@@ -255,6 +263,49 @@ class Runs:
                 'user': claims['sub'], 'result': 'refused', 'started': self.svc.clock(), 'seconds': 0})
         except Exception:
             log.exception("couldn't record a refused cli run")
+
+    def release(self, claims, data):
+        svc = self.svc
+        if svc.settings.mode != 'run-only':
+            raise RunError(404, 'release requires a comment in webhook mode')
+        if not isinstance(data.get('inventory'), str) or not data['inventory']:
+            raise RunError(400, 'inventory is required')
+        reason = data.get('reason')
+        if not isinstance(reason, str) or len(reason) > 1024:
+            raise RunError(400, 'a reason is required (max 1024 chars)')
+        reason = clean_text(reason, 1024, spaces=True)
+        if not reason:
+            raise RunError(400, 'a reason is required')
+        unverified = data.get('unverified', False)
+        if type(unverified) is not bool:
+            raise RunError(400, 'unverified must be boolean')
+        # Exactly the default-branch identity/inventory boundary used for operator applies;
+        # release neither checks out a client revision nor requests an execution credential.
+        ws = Workspace(svc.workspace.root / 'operator-config', svc.workspace.remote,
+                       svc.workspace._token, git_user=svc.workspace.git_user,
+                       git_timeout=svc.workspace.git_timeout)
+        with self.config_mutex:
+            main, _ = ws.main(svc.settings.default_branch)
+            if not (main / 'ferry.yaml').is_file():
+                raise RunError(503, 'trusted config unavailable')
+            cfg = config.load(main / 'ferry.yaml')
+        try:
+            inv = cfg.inventory(data.get('inventory'))
+        except KeyError:
+            raise RunError(400, 'unknown inventory')
+        identities = {claims['sub'], *(g for g in claims.get('groups', []) if g)}
+        if not identities.intersection(cfg.apply_for(inv.name).run_allowed):
+            raise RunError(403, 'inventory not allowed')
+        with self.mutex, svc.inventory_blocks.mutex:
+            self.expire()
+            svc.inventory_blocks.recover()
+            rows = [row for row in svc.state.blocks() if row['inventory'] == inv.name]
+            why = svc.inventory_blocks.release_refusal(rows, unverified=unverified)
+            if why:
+                raise RunError(409, why)
+            for row in rows:
+                svc.inventory_blocks.release(row, claims['sub'], reason, verified=not unverified)
+        return 200, {'ok': True}
 
     def start(self, claims, data):
         svc, now = self.svc, self.svc.clock()

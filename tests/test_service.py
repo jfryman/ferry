@@ -1917,6 +1917,7 @@ def test_jobs_active_and_restart(world, http, monkeypatch, tmp_path):
     old = svc.state.open_job({"action": "apply", "pr": 1})
     svc.state.update_job(old, {"result": "running"})
     svc.state = SQLiteState(path)
+    svc.inventory_blocks.recover(startup=True)
     svc.recover_acks()
 
     def snapshot():

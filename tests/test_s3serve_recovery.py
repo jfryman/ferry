@@ -360,3 +360,33 @@ def test_change_checkpoints_keep_open_and_only_newest_five_hundred_closed(repo, 
     assert any(row['number'] == 9999 for row in rows)
     assert not any(row['number'] in (0, 1, 2) for row in rows)
     current.release()
+
+
+@pytest.mark.parametrize("ended", [True, False])
+def test_apply_ending_is_one_snapshot_before_publication(repo, tmp_path, monkeypatch, ended):
+    world = World(repo, tmp_path / "world")
+    store = FakeS3()
+    current = attach(world, store)
+    result = clean_result()
+    result.ended = ended
+    snapshots = []
+    original = current.remote.save
+    def save(database):
+        snapshots.append((list(current.state.blocks()),
+                          current.state.safety_rows("result"),
+                          current.state.safety_rows("running")))
+        return original(database)
+    with world.svc._execution("homelab", world.sha, 1, [], env={}) as execution:
+        monkeypatch.setattr(current.remote, "save", save)
+        world.svc._finish_guard(RunRequest("", "", check=False), result, execution)
+        assert len(snapshots) == 1
+        blocks, results, running = snapshots[0]
+        assert bool(blocks) is (not ended)
+        assert results[0]["ended"] is ended
+        assert running == []
+        evidence = json.loads(current.remote.read_run(execution["run_id"]).body)
+        assert evidence["ended"] is ended
+        execution["record_result"](result)
+        assert len(snapshots) == 1
+    current.local.finished = False
+    current.release()

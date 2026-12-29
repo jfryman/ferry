@@ -51,7 +51,8 @@ from typing import Iterator
 from . import galaxy as galaxy_mod
 from . import tracing
 from .results import RunResult, parse_file
-from .runner import CREDS_DIR_ENV, AnsibleRunner, EventTail, RunNotStarted, RunRequest, feed_line, ferry_ansible_env, check_latest_start
+from .runner import (CREDS_DIR_ENV, AnsibleRunner, CompletionEvidence, EventTail, RunNotStarted,
+                     RunRequest, feed_line, ferry_ansible_env, check_latest_start)
 
 log = logging.getLogger("ferry.executor")
 
@@ -154,11 +155,23 @@ class ExecutorRunner(AnsibleRunner):
             full.append(tail[-1])
         with tempfile.TemporaryDirectory(prefix="ferry-") as tmp:
             events = Path(tmp) / "events.jsonl"
-            events.write_bytes(base64.b64decode(final.get("events") or ""))
+            raw_events = final.get("events")
+            present = isinstance(raw_events, str)
+            data = base64.b64decode(raw_events, validate=True) if present else b""
+            framed = not data or data.endswith(b"\n")
+            events.write_bytes(data)
             with tracing.span("ferry.results.parse"):
                 result = parse_file(events, self.busy_marker, rc=int(final["rc"]), log_tail="".join(tail),
                                     log="".join(full))
                 result.timed_out = bool(final.get("timed_out"))
+                # Older executors still provide rc, timeout and callback events.
+                kinds = [event.get("type") for event in result.events]
+                # Without an explicit flag, empty bytes cannot distinguish a pre-task exit
+                # from a lost event file. Fail closed on that older-executor ambiguity.
+                callback_ended = ((final.get("ended") is True and (not kinds or kinds[-1:] == ["stats"]))
+                                  if "ended" in final else kinds[-1:] == ["stats"])
+                result.ended = (present and framed and callback_ended
+                                and result.rc >= 0 and not result.timed_out)
                 return result
 
 
@@ -389,19 +402,20 @@ class Executor:
             env = dict(os.environ)  # the executor's own environment holds no secrets
             env.update(ferry_ansible_env(env, str(events)))
             env.update({k: _subst(v, job) for k, v in req_env.items()})
-            follow = None
-            if msg.get("live") is True:  # #156: the events file's lines too, as they are written
-                follow = EventTail(events, lambda line: send({"ev": line})).start()
+            forward = (lambda line: send({"ev": line})) if msg.get("live") is True else None
+            evidence = CompletionEvidence(events, forward)
+            follow = evidence.start()
             try:
                 may_have_started = True
                 check_latest_start(msg.get("latest_start"))
-                rc, timed_out = self._run([self.bin, *[_subst(a, job) for a in args]], cwd, env, timeout, send,
-                                          latest_start=msg.get("latest_start"))
+                rc, timed_out, ended = self._run([self.bin, *[_subst(a, job) for a in args]], cwd, env, timeout, send,
+                                                latest_start=msg.get("latest_start"))
             finally:
                 if follow:
                     follow.stop()
             data = events.read_bytes() if events.exists() else b""
-            send({"rc": rc, "timed_out": timed_out, "events": base64.b64encode(data).decode()})
+            ended = ended and evidence.ended()
+            send({"rc": rc, "timed_out": timed_out, "ended": ended, "events": base64.b64encode(data).decode()})
         except RunNotStarted as e:
             send({"error": str(e), "not_started": True})
         except ExecutorError as e:
@@ -413,7 +427,7 @@ class Executor:
             if job is not None:
                 shutil.rmtree(job, ignore_errors=True)
 
-    def _run(self, cmd, cwd, env, timeout, send, latest_start=None) -> tuple[int, bool]:
+    def _run(self, cmd, cwd, env, timeout, send, latest_start=None) -> tuple[int, bool, bool]:
         try:
             check_latest_start(latest_start)
             proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -421,6 +435,8 @@ class Executor:
         except OSError as e:
             raise ExecutorNotStarted(str(e)) from e
         timed_out = threading.Event()
+        stopped = threading.Event()
+        drained = False
 
         def kill():
             try:
@@ -440,8 +456,11 @@ class Executor:
         try:
             for line in proc.stdout:
                 if not send({"out": line}):  # the service went away: don't run on unobserved
+                    stopped.set()
                     kill()
                     break
+            else:
+                drained = True
             rc = proc.wait()
         finally:
             if timer:
@@ -449,4 +468,4 @@ class Executor:
             kill()  # anything the run left in its process group
         if timed_out.is_set():
             rc = rc if rc else -signal.SIGKILL
-        return rc, timed_out.is_set()
+        return rc, timed_out.is_set(), rc >= 0 and not timed_out.is_set() and not stopped.is_set() and drained
