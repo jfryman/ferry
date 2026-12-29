@@ -29,6 +29,7 @@ import ctypes
 from contextlib import closing
 from dataclasses import dataclass, field
 import json
+from pathlib import Path
 import sqlite3
 import sys
 import threading
@@ -108,10 +109,14 @@ def _encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 
 
-def _connection(database):
+def _connection(database, create=False):
     if isinstance(database, sqlite3.Connection):
         raise InvalidState()
-    return database() if callable(database) else sqlite3.connect(database)
+    if callable(database):
+        return database()
+    # connect(path) would make a missing file, and an empty snapshot replaces the state.
+    return sqlite3.connect(database) if create else sqlite3.connect(
+        Path(database).absolute().as_uri() + "?mode=rw", uri=True)
 
 
 def _snapshot(database):
@@ -172,6 +177,7 @@ class S3State:
         self._sequence = self._confirmed = 0
         self._receipt = None
         self._failure = False
+        self._releasing = False
 
     def _lock(self, key):
         with self._condition:
@@ -343,7 +349,7 @@ class S3State:
                 self._classify_lost("state")
             self._state_etag = result.etag
             try:
-                with closing(sqlite3.connect(":memory:")) as source, closing(_connection(database)) as target:
+                with closing(sqlite3.connect(":memory:")) as source, closing(_connection(database, create=True)) as target:
                     source.deserialize(raw)
                     source.backup(target)
             except Exception:
@@ -356,7 +362,8 @@ class S3State:
 
     def _may_start(self, now):
         return (self._loaded and not self._fenced and not self._state_pending
-                and not self._lease_pending and now < self._deadline)
+                and not self._lease_pending and not self._releasing
+                and now < self._deadline)
 
     def may_start(self):
         return self._may_start(self.clock())
@@ -367,7 +374,7 @@ class S3State:
     def renew(self):
         with self._lock("lease"):
             self._alive()
-            if self._lease_etag is None:
+            if self._lease_etag is None or self._releasing:
                 raise Away()
             result, operation = self._write("lease", self._body(), self._lease_etag)
             if isinstance(result, Lost):
@@ -437,7 +444,7 @@ class S3State:
         """Caller finishes jobs and confirms their saves before release."""
         with self._lock("lease"):
             self._alive()
-            self._deadline = 0
+            self._deadline, self._releasing = 0, True
             while True:
                 result, operation = self._write("lease", self._body(released=True), self._lease_etag)
                 if isinstance(result, Lost):
