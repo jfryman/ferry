@@ -425,6 +425,12 @@ class Service:
 
     def setup_audit(self) -> None:
         """#152: the audit store and access rule, from the settings (off without audit_db)."""
+        persistence = getattr(self.state, "persistence", None)
+        if persistence and not self.settings.audit_url:
+            log.warning("S3 audit adapter not connected: audit records are not kept")
+        if persistence and self.settings.audit_url and not self.settings.audit_db:
+            self.settings.audit_db = str(persistence.path.parent / "audit.sqlite")
+            log.warning("S3 audit adapter not connected: audit records are local and are not kept after exit")
         if self.settings.audit_db:
             from . import audit as audit_mod
             if not self.settings.audit_url:
@@ -449,6 +455,12 @@ class Service:
         certify no previous execution remains. With no sidecar, fail closed: an orphan
         local process cannot safely be inferred dead from a new service PID.
         """
+        persistence = getattr(self.state, "persistence", None)
+        if persistence:
+            # A sidecar on this node cannot certify that a former node is idle.
+            if persistence.ready():
+                self._drift_recovery_pending = False
+            return
         with self._drift_recovery_mutex:
             if not self._drift_recovery_pending or not self.state.claim():
                 return  # done, or another ferry still works on this state file: its drift may be running
@@ -486,8 +498,10 @@ class Service:
         self._intake.t = tracing.now_ns()  # the job's trace starts here (#134)
         try:
             # Before the dedupe: a redelivery to the ferry that comes next must count.
+            persistence = getattr(self.state, "persistence", None)
+            unavailable = self.standby or (persistence and not persistence.ready())
             status, text = ((503, STOPPING) if self.stopping.is_set() else
-                            (503, STANDBY) if self.standby else self.handle_request(headers, body))
+                            (503, STANDBY) if unavailable else self.handle_request(headers, body))
         finally:
             self._intake.respond = None
             self._intake.t = None
@@ -1225,7 +1239,8 @@ class Service:
 
     def _edit_ack(self, job: Job, body: str) -> bool:
         """Replace the ack's body; False (and the ack forgotten) if the code host won't."""
-        if not job.ack:
+        persistence = getattr(self.state, "persistence", None)
+        if not job.ack or (persistence and job.id in persistence.old_jobs):
             return False
         try:
             self.vcs.edit_note(job.pr, job.ack, body)
@@ -2803,8 +2818,11 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
 
     def recover():
         service.open_stores()
+        persistence = getattr(service.state, "persistence", None)
+        if persistence:
+            persistence.recovered(service)
         service.inventory_blocks.recover()
-        if webhook:
+        if webhook and (not persistence or persistence.ready()):
             service.recover_unlocks()  # before the worker: closed changes whose locks it left (#196)
             service.recover_acks()  # and jobs the last run left queued or running (#89)
         if service.live is not None:
@@ -2830,6 +2848,18 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
             except Exception as error:
                 return give_up("cannot initialize owned databases", error)
             service.standby = False
+        persistence = getattr(service.state, "persistence", None)
+        if persistence:
+            while not stop.is_set() and not persistence.ready():
+                if persistence.failure:
+                    return give_up("S3 ownership failed", persistence.failure)
+                if stop.wait(1):
+                    return
+            if stop.is_set():
+                return
+            if webhook:
+                service.recover_unlocks()
+                service.recover_acks()
         if webhook:
             try:
                 start(service.drift_scheduler, stop, name="ferry-drift")
@@ -2887,7 +2917,8 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
             worker = thread
         def expire_runs():
             while not stop.wait(1):
-                if service.standby:
+                persistence = getattr(service.state, "persistence", None)
+                if service.standby or (persistence and not persistence.ready()):
                     continue
                 try:
                     service.recover_drift()

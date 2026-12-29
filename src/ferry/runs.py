@@ -79,6 +79,9 @@ class Runs:
     def db(self):
         if getattr(self.svc.state, "deferred", False) and self.svc.state._claim is None:
             raise RuntimeError("run database requires ownership")
+        persistence = getattr(self.svc.state, "persistence", None)
+        if persistence:
+            return persistence.operator_connection()
         return sqlite3.connect(self.path, timeout=30, isolation_level=None)
 
     def save(self, run):
@@ -115,7 +118,8 @@ class Runs:
     def request(self, path, headers, body):
         claims = None
         try:
-            if self.svc.standby:
+            persistence = getattr(self.svc.state, 'persistence', None)
+            if self.svc.standby or (persistence and not persistence.ready()):
                 raise RunError(503, "another ferry owns the state file, try again later")
             if len(body) > self.svc.settings.max_body_bytes:
                 raise RunError(413, 'body too large')
@@ -151,7 +155,7 @@ class Runs:
             self.svc.recover_drift()
             self.expire()
             if path == '/api/runs':
-                if self.svc.standby:
+                if self.svc.standby or (persistence and not persistence.ready()):
                     raise RunError(503, "another ferry owns the state file, try again later")
                 if self.svc.stopping.is_set():  # leases and results of runs under way still count
                     raise RunError(503, 'ferry is stopping, try again later')
