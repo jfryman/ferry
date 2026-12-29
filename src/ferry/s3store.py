@@ -30,6 +30,7 @@ import http.client
 import ssl
 import time
 from urllib.parse import quote, urlsplit
+from typing import Optional
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -236,6 +237,14 @@ class S3Store:
         result = self._get(key)
         return result[0] if result else None
 
+    def add(self, key, body):
+        """Send If-None-Match without a probe, for immutable audit records.
+
+        Servers may not enforce this on buckets with versions; the caller must
+        read the oldest version. retry() resumes the same save unchanged.
+        """
+        return self._save(key, body, ("if-none-match", "*"))
+
     def create(self, key, body):
         if self._quoted is None:
             raise StoreError("S3 conditional-write probe required")
@@ -378,3 +387,88 @@ class S3Store:
             except (ET.ParseError, LookupError, ValueError):
                 pass
             raise StoreError("S3 list response invalid", status)
+
+    def versions(self, key):
+        """Oldest-first exact-key versions, including delete markers and save ids.
+
+        Listing order breaks timestamp ties: S3 lists newest versions first.
+        Never substitute a current-name GET for a version-specific read.
+        """
+        entries, marker, seen = [], None, set()
+        while True:
+            query = {"versions": "", "prefix": key}
+            if marker is not None:
+                query.update(zip(("key-marker", "version-id-marker"), marker))
+            status, _, body = self._read("", query=query)
+            if status != 200:
+                raise StoreError("S3 version listing failed")
+            try:
+                root = ET.fromstring(body)
+                # Ceph omits the namespace on some bucket configuration replies.
+                for element in root.iter():
+                    element.tag = element.tag.rsplit("}", 1)[-1]
+                if root.tag != "ListVersionsResult":
+                    raise ValueError
+                for element in root:
+                    if element.tag not in ("Version", "DeleteMarker"):
+                        continue
+                    if element.findtext("Key") != key:
+                        continue
+                    version_id = element.findtext("VersionId")
+                    if not version_id:
+                        raise ValueError
+                    deleted = element.tag == "DeleteMarker"
+                    if deleted:
+                        entries.append(Version(version_id, None, None, True))
+                        continue
+                    answer, headers, data = self._read(key, query={"versionId": version_id})
+                    headers = {name.lower(): value for name, value in headers.items()}
+                    if answer != 200 or not headers.get("etag"):
+                        raise ValueError
+                    entries.append(Version(version_id, data,
+                                           headers.get("x-amz-meta-ferry-save-id"), False))
+                truncated = root.findtext("IsTruncated")
+                if truncated == "false":
+                    return list(reversed(entries))
+                marker = (root.findtext("NextKeyMarker"), root.findtext("NextVersionIdMarker"))
+                if truncated != "true" or not all(marker) or marker in seen:
+                    raise ValueError
+                seen.add(marker)
+            except (ET.ParseError, ValueError, LookupError):
+                raise StoreError("S3 version response invalid") from None
+
+    def object_lock(self):
+        """Return retained, unlocked-retention, none or unknown; never a gate."""
+        try:
+            status, _, body = self._read("", query={"object-lock": ""})
+            if status == 404:
+                root = ET.fromstring(body)
+                code = next((node.text for node in root.iter()
+                             if node.tag.rsplit("}", 1)[-1] == "Code"), None)
+                return "none" if code == "ObjectLockConfigurationNotFoundError" else "unknown"
+            if status != 200:
+                return "unknown"
+            root = ET.fromstring(body)
+            for element in root.iter():
+                element.tag = element.tag.rsplit("}", 1)[-1]
+            if root.tag != "ObjectLockConfiguration":
+                return "unknown"
+            if root.findtext("ObjectLockEnabled") != "Enabled":
+                return "none"
+            retention = root.find("Rule/DefaultRetention")
+            if retention is None:
+                return "unlocked-retention"
+            duration = retention.findtext("Days") or retention.findtext("Years")
+            if retention.findtext("Mode") not in ("COMPLIANCE", "GOVERNANCE"):
+                return "unknown"
+            return "retained" if duration and int(duration) > 0 else "unknown"
+        except (StoreError, ET.ParseError, ValueError, LookupError):
+            return "unknown"
+
+
+@dataclass(frozen=True)
+class Version:
+    version_id: str = field(repr=False)
+    body: Optional[bytes] = field(repr=False)
+    save_id: Optional[str] = field(repr=False)
+    delete_marker: bool
