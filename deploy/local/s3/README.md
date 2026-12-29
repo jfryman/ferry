@@ -161,12 +161,10 @@ inventory blocks. The lab does not enable or change any production retention,
 credential or bucket settings.
 ## Interrupted initial setup
 
-If `s3-init` wrote state but could not create the lease, a new instance refuses
-with recovery instructions rather than overwriting existing state. Stop every
-copy, verify the source database used for this never-owned installation, create
-a new never-versioned bucket and rerun `s3-init` there. Do not remove or overwrite
-objects to make setup pass; if the installation might ever have been owned, use
-the trusted-state recovery procedure above instead. Snapshot input paths must
+The next start of `ferry serve` finishes a setup that wrote state but not the lease,
+as long as no copy ever owned that state. In every other case follow
+[When Ferry refuses to set up](../../../docs/s3.md#when-ferry-refuses-to-set-up); do not
+remove or overwrite objects to make setup pass. Snapshot input paths must
 already exist; WAL databases are copied into a private rollback-journal snapshot
 without changing the live database or its journal mode.
 

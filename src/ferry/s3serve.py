@@ -53,6 +53,14 @@ class PrefixedStore:
         start = len(self.key(''))
         return [key[start:] for key in self.store.list(self.key(prefix))]
 
+    def other_leases(self):
+        """Leases of other installations in this bucket: a sign of a wrong FERRY_S3_PREFIX."""
+        return [key for key in self.store.list('') if key.rpartition('/')[2] == 'lease' and key != self.key('lease')]
+
+    def place(self):
+        """For messages: where this is."""
+        return f"{self.store.endpoint}/{self.store.bucket}/{self.key('')}"
+
     def versions(self, key):
         return self.store.versions(self.key(key))
 
@@ -335,6 +343,8 @@ class Persistence:
         self.completing = threading.Event()
         self.pause = lambda: time.sleep(1)
         self.claimed = False
+        self.found = False  # a lease was there: this installation has been set up
+        self.said_denied = False
         self.receipt = None
         self.failure = None
         self.old_jobs = set()
@@ -466,17 +476,13 @@ class Persistence:
         return sqlite3.connect(self.path, timeout=30, isolation_level=None, factory=Connection)
 
     def initialize(self):
-        # Schema setup is allowed only in this explicit create-only operation.
-        self.state._claim = True
+        """`ferry s3-init`: the setup by hand, also next to old audit records."""
         try:
             self.remote.probe()
             if self.remote.store.get('lease') is not None or self.remote.store.get('state') is not None:
                 raise ValueError('S3 initialization refuses existing lease or state')
-            self.state.initialize()
-            self.locks.initialize()
-            self.remote.initialize(self.path)
+            self.create()
         finally:
-            self.state._claim = None
             self.directory.cleanup()
 
     def claim(self):
@@ -491,6 +497,8 @@ class Persistence:
             self.lifetime.start()
             self.recovery = threading.Thread(target=self._recover, name="ferry-s3-recover", daemon=True)
             self.recovery.start()
+        if not self.found and not self._found_or_set_up():
+            return False
         try:
             acquired = self.remote.acquire(self.path)
         except Fenced as error:
@@ -505,8 +513,9 @@ class Persistence:
             raise
         except InvalidState as error:
             self.failure = error
-            raise ValueError('S3 state missing or invalid; for a new installation run ferry s3-init') from None
+            raise ValueError('S3 state missing or invalid; see "Recover an unsafe state bucket" in docs/s3.md') from None
         if acquired:
+            self.remote.mark_owned()  # After Away the next try comes back to this.
             self.state._claim = True
             self.claimed = True
             try:
@@ -516,6 +525,57 @@ class Persistence:
             self.switch_thread = threading.Thread(target=self._switch_poll, name='ferry-s3-switches', daemon=True)
             self.switch_thread.start()
         return acquired
+
+    def _found_or_set_up(self):
+        """The first start on empty buckets creates the state. A state that is lost is never created again.
+
+        Copies that start together all try; the creates are conditional, so one of them wins and the others find
+        its lease on a later try. False: not there yet, try again.
+        """
+        place = self.remote.store.place()
+        try:
+            there = self.remote.found_at_start()
+        except InvalidState as error:
+            self.failure = error
+            raise ValueError('S3 state invalid; see "Recover an unsafe state bucket" in docs/s3.md') from None
+        except Away as error:
+            if error.reason == "denied" and not self.said_denied:
+                self.said_denied = True
+                log.warning("S3 refuses to say whether ferry's lease is in %s; the first start needs s3:ListBucket "
+                            "on both buckets", place)
+            raise
+        if there == "lease":
+            self.found = True
+            return True
+        if isinstance(there, list):
+            self.failure = InvalidState()
+            raise ValueError(f"S3: no lease in {place}, but found: {', '.join(there)}. ferry sets up an empty state "
+                             'only where nothing of it is. See "When ferry refuses to set up" in docs/s3.md')
+        remote = self.remote
+        setup = Persistence(S3State(remote.store, remote.run_store, clock=remote.clock))
+        try:
+            setup.create(only_lease=there == "unowned")
+        except Fenced:
+            # Another copy was faster, or the bucket's last check failed. The next try looks again, and
+            # acquire() says what is wrong with the bucket.
+            log.info("the S3 state was not set up by this copy; looking again")
+            return False
+        finally:
+            setup.directory.cleanup()
+        log.warning("set up a new, empty S3 state in %s, audit records in %s. If this installation has run before, "
+                    "stop ferry now and check these settings", place, remote.run_store.place())
+        self.found = True
+        return True
+
+    def create(self, only_lease=False):
+        """Create state and lease from this instance's empty database."""
+        self.state._claim = True
+        try:
+            self.state.initialize()
+            self.locks.initialize()
+            self.remote.initialize(self.path, only_lease=only_lease)
+        finally:
+            self.state._claim = None
 
     def refresh_switches(self):
         with self.switch_mutex:

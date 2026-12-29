@@ -154,6 +154,7 @@ class S3Store:
                 or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789.-" for c in bucket)
                 or connect_timeout <= 0 or read_timeout <= 0):
             raise StoreError("invalid S3 configuration")
+        self.endpoint, self.bucket = endpoint.rstrip("/"), bucket  # for messages
         self.host = f"{bucket}.{parsed.hostname}" if virtual_hosted else parsed.hostname
         self.port = parsed.port
         self.base = "/" if virtual_hosted else "/" + bucket + "/"

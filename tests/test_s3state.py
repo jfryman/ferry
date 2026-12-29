@@ -72,6 +72,17 @@ class FakeS3:
     def object_lock(self):
         return "retained" if self.versioned else "none"
 
+    def list(self, prefix):
+        if self.away:
+            raise Unreachable("unavailable")
+        return [key for key in self.objects if key.startswith(prefix)]
+
+    def other_leases(self):
+        return []
+
+    def place(self):
+        return "the test's store"
+
     def get(self, key):
         if self.away:
             raise StoreError("unavailable")

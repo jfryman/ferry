@@ -1,10 +1,11 @@
 """S3 ownership and SQLite snapshots, independent of service schema and lifecycle.
 
-Each process uses a new instance. initialize() is explicit; missing state is
-never local-file fallback. Pass a database path or a function OPENING a fresh
-SQLite connection: commit before queueing save(), never share connections among
-threads. All callers of an instance save the same database. Probe precedes setup
-or takeover. Renew every ten seconds, independently of state saves.
+Each process uses a new instance. acquire() never creates a missing state; only
+initialize() does, for a first start or by hand. There is no local-file fallback.
+Pass a database path or a function OPENING a fresh SQLite connection: commit
+before queueing save(), never share connections among threads. All callers of an
+instance save the same database. Probe precedes setup or takeover. Renew every
+ten seconds, independently of state saves.
 
 Supported clocks count suspend, with rates between .9 and 1.1 local seconds per
 real second. Owner validity is 40 local seconds from the FIRST send of a confirmed
@@ -462,8 +463,8 @@ class S3State:
         return zlib.compress(_encode(dict(value, version=1, writer=self.owner,
             database=base64.b64encode(raw).decode("ascii"))))
 
-    def initialize(self, database):
-        """Create-only setup; partial setup requires explicit operator recovery."""
+    def initialize(self, database, only_lease=False):
+        """Create-only setup. only_lease: found_at_start() saw a state that no copy ever owned."""
         with self._lock("state"), self._lock("lease"):
             self._alive()
             self._check_state_bucket()
@@ -471,10 +472,51 @@ class S3State:
                 self.probe()
             for key, body in (("state", self._body(_snapshot(database))),
                               ("lease", self._body(released=True))):
+                if only_lease and key == "state":
+                    continue
                 result, _ = self._write(key, body)
                 if isinstance(result, Lost):
                     self._fence("setup")
             self._confirm_state_bucket()
+
+    def found_at_start(self):
+        """What a first start finds: "lease", "new", "unowned", or a list of what speaks against a new installation.
+
+        "new": nothing that ferry writes is there. "unowned": a setup that ended between its two objects. Only an answer that something isn't there counts as empty: a refusal or an outage is Away.
+        """
+        if self._read("lease") is not None:
+            return "lease"
+        state = self._read("state")
+        found = [] if state is None or _decode(state.body)[0]["epoch"] == 0 else ["state"]
+        found += [key for key in ("owned", "switches") if self._read(key) is not None]
+        try:
+            found += [prefix for prefix in ("runs/", "followups/") if self.run_store.list(prefix)]
+            found += self.store.other_leases()
+        except StoreError as error:
+            if error.code == "NoSuchBucket":
+                raise ValueError("S3 audit bucket missing (NoSuchBucket); create the configured bucket") from None
+            raise Away("denied" if error.status in (401, 403) else "unavailable") from None
+        if found and self._read("lease") is not None:
+            return "lease"  # Another copy set up and started while this one was looking.
+        return found or ("new" if state is None else "unowned")
+
+    def mark_owned(self):
+        """Written before a copy's first work, never removed. From then on a state with epoch 0 is not this one's."""
+        try:
+            self.store.create("owned", _encode(dict(owner=self.owner, epoch=self.epoch)))  # Lost: it is there.
+        except StoreError as error:
+            raise Away("denied" if isinstance(error, AccessDenied) else "unavailable") from None
+
+    def _not_a_late_setup(self, body):
+        """The creates of a setup can land at any time later, also over a state that was lost meanwhile.
+
+        A copy raises the state's epoch before it writes the mark. So once the mark is seen, a state that is read
+        after it and still has epoch 0 (or is gone) isn't the one that the mark belongs to.
+        """
+        if _decode(body)[0]["epoch"] == 0 and self._read("owned") is not None:
+            now = self._read("state")
+            if now is None or _decode(now.body)[0]["epoch"] == 0:
+                raise InvalidState()
 
     def acquire(self, database):
         """Claim, fence and restore; a restoration error terminates this instance."""
@@ -508,7 +550,7 @@ class S3State:
                         state = self._read("state")
                         if state is None:
                             raise InvalidState()
-                        _decode(state.body)  # Do not claim unreadable state.
+                        self._not_a_late_setup(state.body)  # Nor claim unreadable state.
                         self.epoch = value["epoch"] + 1
                     if self._lease_etag is None:
                         self._check_state_bucket()
@@ -526,6 +568,7 @@ class S3State:
                 current = self._read("state")
                 if current is None:
                     raise InvalidState()
+                self._not_a_late_setup(current.body)
                 envelope, raw = _decode(current.body)
                 if "state" in self._ops:
                     _, raw = _decode(self._ops["state"].body)
