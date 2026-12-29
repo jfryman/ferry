@@ -218,6 +218,8 @@ class S3State:
             if error.status is not None and error.status >= 500:
                 raise Away() from None
             self._unsafe_bucket = (
+                f"S3 refused the key ({error.code}); check the access key id and the secret key"
+                if error.code in ("InvalidAccessKeyId", "SignatureDoesNotMatch", "ExpiredToken") else
                 "Cannot read state bucket versioning; require s3:GetBucketVersioning "
                 "and a valid GetBucketVersioning response")
             raise UnsafeStateBucket(self._unsafe_bucket) from None

@@ -18,7 +18,7 @@ class Stub:
     _unread = _unclosed = ()
     _pages_left = False
     jobs = queue.Queue(1)
-    worker = Service.worker
+    worker, _work = Service.worker, Service._work
     _intake_lock = Service._intake_lock
     _intake = threading.local()
     stopping, _enqueue_mutex = threading.Event(), threading.Lock()

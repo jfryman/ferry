@@ -90,6 +90,8 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **An error no longer ends the worker**: it's logged and the next job runs. Before, ferry went on taking
+  comments without running anything.
 - **Post-enqueue publication failures keep deduplication intact**: redelivering the same
   command cannot dispatch another apply, including after an ownership handoff.
 - **Delayed queued statuses cannot overwrite the same job's later status**:

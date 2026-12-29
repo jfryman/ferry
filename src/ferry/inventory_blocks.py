@@ -422,7 +422,7 @@ class InventoryBlocks:
             return "the plan predates a cut-off apply: re-run the plan"
         for row in self.svc.state.safety_rows("released"):
             # Made while the inventory was blocked: a task of the cut-off run may have changed hosts since.
-            if row["inventory"] == inventory and plan.get("at", 0) < row["at"]:
+            if row["inventory"] == inventory and plan.get("at", 0) <= row["at"]:
                 return "the plan was made before the inventory's block was released: re-run the plan"
         return None
 
@@ -473,7 +473,18 @@ class InventoryBlocks:
                        certificate_expires_at=certificate_expires_at,
                        **({"playbook": playbook} if playbook else {}))
             # This save must succeed before the runner can dispatch even one task.
-            self.svc.state.safety_put("running", row["run_id"], row)
+            persistence = getattr(self.svc.state, "persistence", None)
+            try:
+                self.svc.state.safety_put("running", row["run_id"], row)
+            except Exception as error:
+                from .s3state import Away
+                if not isinstance(error, Away):
+                    raise
+                # Written here, not confirmed in S3: take it back, or the next recovery takes it for a run that
+                # was cut off. If S3 has it after all and this copy dies now, the next one blocks, to be safe.
+                persistence.local.refused_start = True
+                self.svc.state.safety_drop("running", row["run_id"])
+                raise RunNotStarted("ferry couldn't save its state") from error
             self.active.add(row["run_id"])
         def record_result(result):
             if outcome.get("recorded"):

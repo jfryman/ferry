@@ -367,10 +367,7 @@ class Persistence:
                 yield
                 if depth == 0:
                     try:
-                        if getattr(self.local, "finished", False):
-                            self.retry(self.persist, waiting=getattr(self.local, "waiting", None))
-                        else:
-                            self.persist()
+                        self.persist()
                     except Away:
                         if not getattr(self.local, "refused_start", False):
                             raise
@@ -382,7 +379,20 @@ class Persistence:
         with self.mutex:
             self.dirty = True
 
+    def finishing(self):
+        """From here on this thread only says how something ended: each of its saves waits until S3 has it.
+
+        A failed save must not turn a result into an error, or end the thread. The wait is bounded: without a
+        renewal the lease is over after a minute, and then `failure` ends it.
+        """
+        self.local.finished = True
+
     def persist(self):
+        if getattr(self.local, "finished", False):
+            return self.retry(self._persist, waiting=getattr(self.local, "waiting", None))
+        return self._persist()
+
+    def _persist(self):
         with self._mutation_lock():
             if self.failure:
                 raise self.failure
@@ -519,9 +529,6 @@ class Persistence:
             if not self.claimed:
                 continue
             try:
-                if self.audit_store is not None:
-                    # Audit writers acquire persistence after their own lock.
-                    self.audit_store.flush()
                 with self.mutex:
                     self._flush_forgotten()
                     if self.dirty:
@@ -535,6 +542,10 @@ class Persistence:
                         self.request_scan()
                         log.info("S3 available: durable state recovered; open-change scan pending")
                 self.ready()
+                # Last, so that an audit record the store refuses can't keep the state unsaved and the intake
+                # closed. Outside the mutex: audit writers take their own lock first, then this one.
+                if self.audit_store is not None:
+                    self.audit_store.flush()
             except Away:
                 continue
             except (Fenced, InvalidState) as error:
@@ -690,8 +701,13 @@ class Persistence:
     def release(self):
         try:
             if self.claimed and not self.failure:
+                # With the store away, a stop waits for the last save and the release, at most until the lease
+                # is over: another copy can work from then on, and the process has to end.
+                self.finishing()
                 self.persist()
-                self.remote.release()
+                self.retry(self.remote.release)
+        except (Fenced, InvalidState) as error:
+            self.failure = self.failure or error
         finally:
             self.stop.set()
             timeout = .2 if self.failure else 15

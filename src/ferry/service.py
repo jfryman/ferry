@@ -63,7 +63,7 @@ from .inventory_blocks import InventoryBlocks
 from .ssh import known_hosts, host_key_env
 from .engine import Engine, Outcome, matched_no_hosts, nothing_to_apply, unchanged
 from .locks import LockStore, Lock
-from .runner import AnsibleRunner
+from .runner import AnsibleRunner, RunNotStarted
 from .sanitize import Redactor
 from . import __version__
 from .metrics import RESULTS, Metrics, reject_reason
@@ -384,6 +384,8 @@ class Service:
         self._job_red: Redactor | None = None  # the running job's redactor, for its error report
         self.inventory_blocks = InventoryBlocks(self)
         self._drift_recovery_pending = True
+        self._former_locks = None  # S3: (inventory, holder) of the scheduled runs' locks found at the takeover
+        self._former_until = 0.0
         self._drift_recovery_mutex = threading.Lock()
         self.runs = None
         if self.settings.run_oidc_issuer and self.settings.run_oidc_audience:
@@ -395,6 +397,7 @@ class Service:
             self.runs = Runs(self)
         self._status_off = False  # the code host refused a status for lack of permission: stop trying
         self._running: dict[tuple, str] = {}  # statuses this job set to running: (sha, kind, inv) -> kind
+        self._settled: set[tuple[str, str, str]] = set()  # statuses that this job has ended
         self._current: Job | None = None  # the job whose statuses _status posts: they link its page (#198)
         # Acks (#89): posted and queued under one mutex, so the acks on a PR are in queue order and an
         # edited result sits where a new comment would have. A result that has to go to a new
@@ -480,9 +483,20 @@ class Service:
         """
         persistence = getattr(self.state, "persistence", None)
         if persistence:
-            # A sidecar on this node cannot certify that a former node is idle.
-            if persistence.ready():
-                self._drift_recovery_pending = False
+            # A sidecar on this node cannot certify that a former node is idle, so time has to: the former owner
+            # starts nothing after its lease, and what it had started ends at the job limit. A catch-up that was
+            # cut off while it applied blocks its inventory besides, and that stays.
+            if not persistence.ready():
+                return
+            if self._former_locks is None:
+                self._former_locks = [(key, holder) for holder in SCHEDULED for key in self.locks.held(holder)]
+                self._former_until = self.clock() + self.settings.job_timeout_minutes * 60 + 300
+            if self._former_locks and self.clock() >= self._former_until:
+                for key, holder in self._former_locks:
+                    if self.locks.release(key, holder):
+                        log.info("released the %s lock on %s that a former owner left", holder, key)
+                self._former_locks = []
+            self._drift_recovery_pending = False
             return
         with self._intake_lock(self._drift_recovery_mutex):
             if not self._drift_recovery_pending or not self.state.claim():
@@ -644,6 +658,7 @@ class Service:
             self._running[key] = kind
         else:
             self._running.pop(key, None)
+            self._settled.add(key)
         self._post_status(sha, kind, inv, state, description, self._current)
 
     def _post_status(self, sha: str, kind: str, inv: str, state: str, description: str,
@@ -777,7 +792,7 @@ class Service:
             # GitLab refuses running -> pending (#117).
             self._status(sha, "apply", inv, "failure", f"only {extra} applied; plan the default playbook next"[:140])
         elif out.ok:
-            self._status(sha, "apply", inv, "success", f"applied by {user}"[:140])
+            self._status(sha, "apply", inv, "success", f"applied by {user}"[:140] if user else "applied")
         elif out.run is not None and out.extra.get("ok") and out.extra.get("unsaved") is not None:
             self._status(sha, "apply", inv, "failure", "applied, but not all of it was saved: see the comment")
         elif out.run is not None:
@@ -2009,7 +2024,7 @@ class Service:
                         self._status(sha, "plan", inv, "success" if complete else "failure",
                                      "affected automatic playbooks planned" if complete else "missing or failed: " + ", ".join(missing))
                     outcome = Outcome(bool(meta.get("ok")), job.action, extra=meta)
-                    self._apply_status(sha, inv, outcome, str(meta.get("user")), pr=job.pr, engine=engine)
+                    self._apply_status(sha, inv, outcome, meta.get("user") or job.user, pr=job.pr, engine=engine)
         finally:
             self.workspace.discard(checkout)
 
@@ -2146,7 +2161,7 @@ class Service:
             out = Outcome(bool(m.get("ok")) and m.get("unsaved") is None, "apply", run=RunResult(0), extra=m)
             with self._intake_lock(self._enqueue_mutex):
                 if not self._newer(job, m, inv, notes):
-                    self._apply_status(sha, inv, out, str(m.get("user")))
+                    self._apply_status(sha, inv, out, m.get("user") or job.user)
             for name in m.get("not_run") or []:
                 with self._intake_lock(self._enqueue_mutex):
                     if not self._newer(job, m, name, notes):
@@ -2332,18 +2347,8 @@ class Service:
 
     vcs_kind = "github"
 
-    def _run_job(self, job: Job) -> dict:
-        try:
-            if self.runs:
-                self.runs.expire()
-            self.recover_drift()
-        except Exception:  # what they would have freed stays locked; the worker must live to say so (#197)
-            log.exception("couldn't clean up old leases and drift locks before job %s", job.id or job.action)
-        started = self.clock()
-        result = {"job": job.action, "pr": job.pr, "sha": job.sha[:12], "ok": False}
-        self._job_red = None
-        self._running = {}
-        self._current = job
+    def _do_job(self, job: Job, result: dict) -> None:
+        """What the job is for. However it leaves, the thread only says from then on how the job ended."""
         try:
             if self._acked(job):
                 with tracing.span("ferry.ack", {"ferry.ack.state": "running"}):
@@ -2363,9 +2368,42 @@ class Service:
                 result.update(self._catchup(job))
             else:
                 result.update(self._plan_or_apply(job))
+        finally:
+            persistence = getattr(self.state, "persistence", None)
+            if persistence:
+                persistence.finishing()
+
+    def _run_job(self, job: Job) -> dict:
+        try:
+            if self.runs:
+                self.runs.expire()
+            self.recover_drift()
+        except Exception:  # what they would have freed stays locked; the worker must live to say so (#197)
+            log.exception("couldn't clean up old leases and drift locks before job %s", job.id or job.action)
+        started = self.clock()
+        result = {"job": job.action, "pr": job.pr, "sha": job.sha[:12], "ok": False}
+        self._job_red = None
+        self._running, self._settled = {}, set()
+        self._current = job
+        try:
+            self._do_job(job, result)
         except Fenced:
             # The dispatch result is archived separately. Never edit an ack or write state.
             return {**result, "error": "S3 ownership lost", "result": "error", "fenced": True}
+        except (RunNotStarted, Away) as e:
+            # Away only comes from a save before Ansible started: later ones wait (Persistence.finishing).
+            red = self._job_red or Redactor(values=list(self.startup_secret_values))
+            result["error"] = "ferry couldn't save its state" if isinstance(e, Away) else red.text(str(e))
+            log.error("job %s (%s for #%s): Ansible not started: %s", job.id, job.action, job.pr, result["error"])
+            if job.action in COMMANDS:
+                for inv in ([job.inventory] if job.inventory else self._inventories):
+                    key = (job.sha, job.action, inv)
+                    if inv in self._inventories and (key in self._running or key not in self._settled):
+                        self._status(job.sha, job.action, inv, "error", f"not run: {result['error']}"[:140])
+            if job.pr and job.action in ("plan", "apply"):
+                self._report_not_run(job, f"{result['error']}. Ansible wasn't started. If this job has results in "
+                                          f"earlier comments, they stand. Comment `/ferry {job.action}` again when "
+                                          "that is mended.")
         except CheckoutError as e:
             result.update(error=str(e), skipped=True)
             log.warning("job %s for #%s skipped: %s", job.action, job.pr, e)
@@ -2544,7 +2582,6 @@ class Service:
         persistence = getattr(self.state, "persistence", None)
         if persistence:
             from .s3state import Fenced
-            from .runner import RunNotStarted
             try:
                 persistence.start(request, execution, refusal=lambda: self._disabled('apply', fresh=True))
             except Fenced as error:
@@ -2571,7 +2608,8 @@ class Service:
                               job=job.id if job else None, pr=job.pr if job else None,
                               inventory=job.inventory if job else None, sha=job.sha if job else ""))
         row.update(ok=run.clean, killed_at_limit=run.timed_out, ended=run.ended_by_itself, finished=self.clock(), at=self.clock(),
-                   rc=run.rc, counts=run.counts(), deferred=run.deferred)
+                   rc=run.rc, counts=run.counts(), deferred=run.deferred,
+                   user=job.user if job else "ferry")  # a successor's status says who applied
         row["marker"] = render.marker("plan" if request.check else "apply", row, self.marker_key())
         notified = False
         def waiting():
@@ -2627,13 +2665,12 @@ class Service:
         persistence = getattr(self.state, "persistence", None)
         end = self._certificate_end(env)
         if persistence:
+            persistence.local.finished = False  # before this start a save that fails refuses it
             off = self._disabled('apply', fresh=True)
             if off:
-                from .runner import RunNotStarted
                 raise RunNotStarted(off)
             persistence.require_ready()
             if self.bao is not None and (end is None or end < self.clock() + self.settings.job_timeout_minutes * 60):
-                from .runner import RunNotStarted
                 raise RunNotStarted("SSH certificate does not cover the job limit")
         try:
             with self.inventory_blocks.execution(*args, certificate_expires_at=end, **meta) as execution:
@@ -2644,7 +2681,6 @@ class Service:
         finally:
             if persistence:
                 persistence.local.refused_start = False
-                persistence.local.finished = False
 
     @staticmethod
     def _certificate_end(env):
@@ -3495,6 +3531,17 @@ class Service:
             log.exception("couldn't report the error on #%s", job.pr)
 
     def worker(self, stop: threading.Event) -> None:
+        """Runs jobs until the stop. No error ends it: a ferry without a worker would go on taking comments."""
+        while not stop.is_set():
+            try:
+                return self._work(stop)
+            except Fenced:
+                return
+            except Exception:
+                log.exception("the worker goes on after an error")
+                stop.wait(1)
+
+    def _work(self, stop: threading.Event) -> None:
         while not stop.is_set():
             persistence = getattr(self.state, "persistence", None)
             if persistence:
@@ -3547,7 +3594,10 @@ class Service:
         if interval <= 0:
             return
         while not stop.wait(interval):
-            self._enqueue(Job("drift"))
+            try:
+                self._enqueue(Job("drift"))
+            except Exception:  # noqa: BLE001 - the schedule keeps going
+                log.exception("couldn't queue the scheduled drift run")
 
 
 def _audit_get(handler, service: Service, path: str, query: dict) -> None:
@@ -4148,7 +4198,10 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
         leases and the pages until then."""
         log.info("stopping: the running job ends first, queued ones don't start")
         if worker is not None:
-            service.tell_waiting()
+            try:
+                service.tell_waiting()
+            except Exception:  # the next start tells them
+                log.exception("couldn't tell all waiting jobs")
             join_service_thread(worker)
         httpd.stop()
 

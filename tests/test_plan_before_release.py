@@ -28,3 +28,13 @@ def test_only_a_plan_from_after_the_release_counts(kind, repo, tmp_path, change,
     side.say("/ferry apply")
     assert side.one()["ok"]
     assert [r.check for r in side.runner.requests[len(requests):]] == [True, False]
+
+
+def test_a_plan_of_the_same_moment_does_not_count(kind, repo, tmp_path):  # noqa: F811
+    """Times can be equal: then nobody knows which came first."""
+    side = Restartable(kind, repo, tmp_path)
+    blocks = side.svc.inventory_blocks
+    side.svc.state.safety_put("released", "homelab", {"inventory": "homelab", "at": NOW})
+    assert "before the inventory's block was released" in blocks.plan_refusal(1, "homelab", {"at": NOW})
+    assert blocks.plan_refusal(1, "homelab", {"at": NOW + 1}) is None
+    assert blocks.plan_refusal(1, "prod", {"at": NOW}) is None
