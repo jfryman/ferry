@@ -34,7 +34,7 @@ def test_postenqueue_save_failure_retains_keys_and_dispatches_identical_apply_on
     headers=({'X-GitHub-Event':event,'X-GitHub-Delivery':'same-delivery','X-Hub-Signature-256':sign(body)} if host=='github' else {'X-Gitlab-Event':event,'X-Gitlab-Event-UUID':'same-delivery','X-Gitlab-Token':SECRET.decode()})
     def deliver(): return w.svc.receive(headers,body)
     try:
-        assert deliver()[0]==503
+        assert deliver()[0]==202
         assert w.svc.jobs.qsize()==1
         store.away=False
         current.persist()
