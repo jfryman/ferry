@@ -30,7 +30,7 @@ as the App and fetches code with short-lived installation tokens.
 | Checks: read, Commit statuses: read | See which required checks passed on the head |
 | Commit statuses: write | Only with `FERRY_COMMIT_STATUS=1` |
 | Checks: write | Publish the full plan/apply report as a check run ([the report](concepts.md#the-report)). Without it the comment keeps the details and says the report wasn't published. |
-| Administration: read | Only if the target branch uses classic branch protection. ferry refuses to apply until it can read the rules. |
+| Administration: read | Only if the target branch uses classic branch protection. ferry refuses to apply until it can read the rules. Not needed when the branch has rulesets only. |
 
 Do not give the App a bypass on the branch's rulesets. It does not need one, and GitHub computes
 the merge state for the viewer, so an App with bypass would see every pull request as mergeable.
@@ -159,7 +159,7 @@ constant time. The webhook must therefore use HTTPS. Deliveries for another proj
 | Change | Pull request | Merge request |
 | Comment | Issue comment | Note |
 | May plan and apply | `write`, `maintain` or `admin` permission | Developer or higher |
-| Approval of the head | The latest decisive review per user, if it approves the current head commit | An approval whose `approved_at` is not older than the head |
+| Approval of the head | The latest decisive review per user, if GitHub records it on the current head commit. GitHub can move an approval to a new head by itself ([details](security.md#an-unreviewed-commit-gets-applied)) | An approval whose `approved_at` is not older than the head |
 | Not mergeable | `mergeable_state` of `dirty`, `behind`, `draft` or `unknown`, plus the rule check above | A blocking `detailed_merge_status` |
 | Behind the base | The compare API's `behind_by` | `diverged_commits_count` |
 | Contributors whose approval does not count | Commit author and committer logins, plus pushers seen in webhooks | Push events to the source branch, plus pushers seen in webhooks |

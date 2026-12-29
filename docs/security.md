@@ -102,7 +102,10 @@ Use the CI driver for single-owner repositories. For a team, run `ferry serve`.
 
 - Apply requires the plan record to match the head commit, and the run to be for the head commit.
 - **Head-aware approvals.** An approval counts only for the current head. On GitHub that is the
-  review's commit. GitLab does not record one, so ferry compares the approval time with the time
+  review's commit. GitHub itself can move an approval to a new head: seen after a rebase and after
+  merges of the base branch, each with an unchanged pull request diff. ferry then counts it, although nobody
+  approved again on top of the new base. The plan still has to be for the new head. GitLab
+  does not record a commit, so ferry compares the approval time with the time
   the head arrived, and counts nothing if it cannot tell
   ([#61](https://github.com/jfryman/ferry/issues/61) confirms the behaviour after a rebase).
   `apply.keep_approval_on_same_diff` (GitLab, off by default) relaxes this for one case only: an

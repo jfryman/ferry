@@ -215,10 +215,12 @@ class GitHubBackend:
         b = urllib.parse.quote(branch, safe="")
         try:
             protection.from_rules(self.client.paged(f"{self._r}/rules/branches/{b}"), req)
-            protected = bool(self.client.request("GET", f"{self._r}/branches/{b}").get("protected"))
+            info = self.client.request("GET", f"{self._r}/branches/{b}")
         except GitHubError as e:
             raise _Unreadable("rules", e) from e
-        if protected:
+        # `protected` is also true for a branch that only has rulesets. `protection.enabled` is about classic
+        # protection alone, and an App sees it without Administration: read. Only a plain false counts.
+        if info.get("protected") and (info.get("protection") or {}).get("enabled") is not False:
             try:
                 classic = self.client.request("GET", f"{self._r}/branches/{b}/protection")
             except GitHubError as e:
