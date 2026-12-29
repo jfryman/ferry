@@ -19,7 +19,7 @@ from . import limits as limits_mod, policy, render, report as report_mod, scope 
 from .config import Config
 from .locks import LockStore, new_lock
 from .results import RunResult
-from .runner import PLAYBOOK_DIR, RunRequest, Runner
+from .runner import PLAYBOOK_DIR, RunNotStarted, RunRequest, Runner
 from .sanitize import Redactor
 from .vcs.base import VCSBackend, is_not_found
 
@@ -1069,8 +1069,10 @@ class Engine:
         """Check-mode run over every host at `sha` (main). Writes per-host metrics to each host's
         textfile collector (via ferry's drift_report playbook) and a combined .prom/.json locally."""
         inv = self.cfg.inventory(inventory)
-        run = tracing.run(self.runner, RunRequest(self.cfg.playbook, inv.path, None, check=True, diff=True),
-                          redact=self.red.text)
+        check = RunRequest(self.cfg.playbook, inv.path, None, check=True, diff=True)
+        if self.start_guard is not None:
+            self.start_guard(check, None)
+        run = tracing.run(self.runner, check, redact=self.red.text)
         now = self.clock()
         metrics = {}
         report_hosts = []
@@ -1088,6 +1090,12 @@ class Engine:
                                                         "hosts": summary}, indent=2, sort_keys=True))
             (out / "drift.prom").write_text(drift_combined(inv.name, sha, now, run))
         report_rc = None
+        if write_report and report_hosts and self.start_guard is not None:
+            try:  # the check run can take long, and the report writes on the hosts: only while ferry owns the state
+                self.start_guard(check, None)
+            except RunNotStarted as e:
+                log.warning("drift report for %s not written on the hosts: %s", inv.name, e)
+                write_report = False
         if write_report and report_hosts:
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
                 json.dump({

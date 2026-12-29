@@ -291,6 +291,36 @@ def test_serve_blocks_what_a_former_drift_run_may_still_touch(repo, tmp_path):
     assert (tmp_path / "seen").read_text() == "['drift'] []"
 
 
+@pytest.mark.parametrize("lost", ["never", "before", "during"])
+def test_drift_starts_nothing_on_hosts_without_the_lease(kind, repo, tmp_path_factory, lost):  # noqa: F811
+    """Its report is a real run (check=False), and the check run before it can outlast the lease."""
+    side, store, current = world(kind, repo, tmp_path_factory.mktemp("world"))
+    svc, runner = side.svc, side.runner
+    svc.settings.drift_write_report = True
+    owns, run, acquire = current.remote.may_start, runner.run, svc.locks.try_acquire
+    try:
+        svc.locks.release_all(1)
+
+        def lose(done):
+            current.remote.may_start = lambda: False
+            return done
+
+        if lost == "before":
+            svc.locks.try_acquire = lambda lock: lose(acquire(lock))
+        if lost == "during":
+            runner.run = lambda request: lose(run(request))
+        before = len(runner.requests)
+        svc.jobs.put(Job("drift"))
+        [result] = side.w.drain()
+        started = [Path(request.playbook).name for request in runner.requests[before:]]
+        assert started == {"never": ["site.yml", "drift_report.yml"], "before": [], "during": ["site.yml"]}[lost], result
+        assert result["ok"] is (lost != "before")
+    finally:
+        current.remote.may_start = owns
+        svc.locks.try_acquire = acquire
+        current.release()
+
+
 def test_a_catch_up_cut_off_while_applying_is_one_block(kind, repo, tmp_path_factory):  # noqa: F811
     side, store, current = world(kind, repo, tmp_path_factory.mktemp("world"))
     svc = side.svc
