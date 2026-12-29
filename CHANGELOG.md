@@ -72,6 +72,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   no longer warn that S3 is unavailable; failed established owners exit once without
   a misleading startup traceback.
 
+- **Expired idle S3 owners exit even behind a hanging gateway** with one error reason
+  and a nonzero status. Health no longer advertises an unusable copy as active;
+  losing a standby lease race instead retries with a fresh identity.
+
 - **S3 readiness pauses trigger catch-up scans**, including refused deliveries and recovery
   during an existing scan. Several pending requests share a scan without losing later requests.
 

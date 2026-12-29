@@ -21,7 +21,7 @@ from .s3store import StoreError, Undecided, Written
 
 from .runner import RunNotStarted
 from .locks import SQLiteLocks
-from .s3state import Away, Fenced, InvalidState, S3State
+from .s3state import Away, Fenced, InvalidState, S3State, UnsafeStateBucket
 from .s3store import S3Store
 from .state import SQLiteState
 
@@ -217,6 +217,8 @@ class Persistence:
         self.renewal = None
         self.recovery = None
         self.switch_thread = None
+        self.lifetime = None
+        self.failure_note = None
         self.switch_mutex = threading.Lock()
         self.switch_values = None
         self.dirty = False
@@ -247,20 +249,23 @@ class Persistence:
         finally:
             self.local.intake_deadline = previous
 
-    @contextmanager
     def _mutation_lock(self):
+        return self.wait_lock(self.mutex)
+
+    @contextmanager
+    def wait_lock(self, lock):
         deadline = getattr(self.local, 'intake_deadline', None)
         if deadline is None:
-            self.mutex.acquire()
+            lock.acquire()
         else:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not self.mutex.acquire(timeout=max(0, remaining)):
+            if remaining <= 0 or not lock.acquire(timeout=max(0, remaining)):
                 self.away()
                 raise Away()
         try:
             yield
         finally:
-            self.mutex.release()
+            lock.release()
 
     def _save(self):
         deadline = getattr(self.local, 'intake_deadline', None)
@@ -325,6 +330,8 @@ class Persistence:
             except Fenced as error:
                 self.failure = error
                 raise
+            if self.failure:
+                raise self.failure
             with self.rollback_lock:
                 self.rollback_saved = max(self.rollback_saved, ticket)
                 self.dirty = self.rollback_requested != self.rollback_saved
@@ -363,11 +370,24 @@ class Persistence:
         if self.renewal is None:
             self.renewal = threading.Thread(target=self._renew, name='ferry-s3-renew', daemon=True)
             self.renewal.start()
+            self.lifetime = threading.Thread(target=self._lifetime, name='ferry-s3-lifetime', daemon=True)
+            self.lifetime.start()
             self.recovery = threading.Thread(target=self._recover, name="ferry-s3-recover", daemon=True)
             self.recovery.start()
         try:
             acquired = self.remote.acquire(self.path)
-        except InvalidState:
+        except Fenced as error:
+            if error.reason == 'takeover' and self.remote.confirmed_at is None and not self.claimed:
+                # Losing a conditional lease race is normal for a copy that never owned it.
+                old = self.remote
+                self.remote = S3State(old.store, old.run_store, clock=old.clock)
+                self.unavailable = False
+                log.info('another standby claimed S3 ownership; continuing to wait')
+                return False
+            self.failure = error
+            raise
+        except InvalidState as error:
+            self.failure = error
             raise ValueError('S3 state missing or invalid; for a new installation run ferry s3-init') from None
         if acquired:
             self.state._claim = True
@@ -392,6 +412,16 @@ class Persistence:
                 self.refresh_switches()
             except StoreError:
                 pass  # Cached values remain useful; every apply still requires a fresh read.
+
+    def _lifetime(self):
+        """A hanging gateway cannot hide expiry, including during claim recovery."""
+        while not self.stop.wait(.2):
+            if self.failure:
+                return
+            if self.remote.lease_over():
+                self.failure_note = 'lease maximum lifetime passed without a confirmed renewal'
+                self.failure = Fenced()
+                return
 
     def _renew(self):
         while not self.stop.wait(1):
@@ -519,6 +549,8 @@ class Persistence:
             raise RunNotStarted("apply has no saved running evidence")
         receipt = execution["receipt"]
         for attempt in range(3):
+            if self.failure:
+                raise self.failure
             if self.remote.may_start_apply(receipt):
                 # The executor shares this machine's clock, not a remote wall clock.
                 request.latest_start = receipt.started + self.remote.START_WINDOW
@@ -584,12 +616,10 @@ class Persistence:
                 self.remote.release()
         finally:
             self.stop.set()
-            if self.renewal:
-                self.renewal.join(timeout=15)
-            if self.recovery:
-                self.recovery.join(timeout=15)
-            if self.switch_thread:
-                self.switch_thread.join(timeout=15)
+            timeout = .2 if self.failure else 15
+            for thread in (self.renewal, self.recovery, self.switch_thread, self.lifetime):
+                if thread:
+                    thread.join(timeout=timeout)
             self.state._claim = None
             self.directory.cleanup()
 

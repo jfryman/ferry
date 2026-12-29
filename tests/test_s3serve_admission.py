@@ -255,3 +255,71 @@ def test_s3_gitlab_defers_early_response_until_job_is_saved(repo, tmp_path, monk
     assert not world.svc.jobs.qsize()
     monkeypatch.setattr(current.state, 'open_job', original)
     current.release()
+
+
+def test_terminal_guardian_bounds_a_blocked_error_log_handler(repo, tmp_path):
+    from pathlib import Path
+    import os
+    import subprocess
+    import sys
+    root = Path(__file__).resolve().parents[1]
+    marker = tmp_path / 'private-path'
+    code = """
+import logging, sys, threading, time
+from pathlib import Path
+from ferry.s3state import Fenced
+from ferry.service import serve
+from test_service import World
+from test_s3serve_recovery import attach
+from test_s3state import FakeS3
+class BlockError(logging.Handler):
+    def emit(self, record):
+        if record.levelno >= logging.ERROR:
+            threading.Event().wait()
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger('ferry.service')
+logger.addHandler(BlockError())
+world = World(Path(sys.argv[1]), Path(sys.argv[2]))
+current = attach(world, FakeS3())
+Path(sys.argv[3]).write_text(str(current.path.parent))
+def fail():
+    time.sleep(.3)
+    current.failure = Fenced()
+threading.Thread(target=fail, daemon=True).start()
+serve(world.svc, '127.0.0.1', 0)
+"""
+    env = {**os.environ, 'PYTHONPATH': str(root / 'src') + os.pathsep + str(root / 'tests')}
+    started = time.monotonic()
+    process = subprocess.run([sys.executable, '-c', code, str(repo), str(tmp_path / 'child'), str(marker)],
+                             cwd=root, env=env, capture_output=True, text=True, timeout=16)
+    assert process.returncode == 1, process.stderr
+    assert time.monotonic() - started < 14
+    assert not Path(marker.read_text()).exists()
+
+
+def test_intake_enqueue_mutex_wait_has_the_same_eight_second_bound(repo, tmp_path):
+    world = World(repo, tmp_path / 'world')
+    store = FakeS3()
+    current = attach(world, store)
+    entered, release = threading.Event(), threading.Event()
+    def hold():
+        with world.svc._enqueue_mutex:
+            entered.set()
+            release.wait(14)
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert entered.wait(2)
+    body = json.dumps(world.comment_event(f'/ferry plan --sha {world.sha}', cid=9900)).encode()
+    headers = {'X-GitHub-Event': 'issue_comment', 'X-GitHub-Delivery': 'queue-wait',
+               'X-Hub-Signature-256': sign(body)}
+    started = time.monotonic()
+    try:
+        assert world.svc.receive(headers, body)[0] == 503
+        assert 7.5 <= time.monotonic() - started < 9.5
+        assert world.svc.jobs.empty()
+    finally:
+        release.set()
+        holder.join(3)
+        assert until(current.accepting, seconds=4)
+        assert not set(delivery_keys('queue-wait', body)) & durable_keys(store)
+        current.release()

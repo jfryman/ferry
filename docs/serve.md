@@ -748,6 +748,16 @@ a confirmed save by the same owner retires it without creating a cut-off block.
 
 ### S3 outages and takeover recovery
 
+An established owner whose lease expires exits nonzero even if storage or an
+operator signing request remains hung. A dispatched Ansible job and its result
+archival are not time-limited. Once no job is active, a failed owner closes intake
+and permits ten seconds for request/cleanup draining, then closes remaining
+connections, removes its private state directory, attempts bounded log flushing,
+and exits. This supervision stays armed during SIGTERM, recovery, and ownership
+release. Healthy graceful shutdown retains its existing unlimited job wait.
+A standby that never owned the lease can instead retry a lost claim race with a
+fresh identity; it does not announce an S3 outage merely for being standby.
+
 Losing S3 refuses new work but does not kill Ansible already running. Completed
 results wait in memory and retry their immutable `runs/<dispatch-id>` evidence
 before any completion state or normal result comment. After a minute, one notice

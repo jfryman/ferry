@@ -12,6 +12,7 @@ hanging-gateway cases and a SIGSTOP takeover. Code-host responses are fixtures.
 import argparse
 import importlib.util
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 from pathlib import Path
@@ -67,7 +68,11 @@ class HangingGateway:
             do_GET = request
             do_PUT = request
             do_HEAD = request
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        class GatewayServer(ThreadingHTTPServer):
+            # The transport probes eight simultaneous writers; the stdlib's
+            # five-connection backlog can drop the probe before any outage.
+            request_queue_size = 128
+        self.server = GatewayServer(('127.0.0.1', 0), Handler)
         self.server.daemon_threads = True
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -95,6 +100,18 @@ def command(child, action, *, expect=202):
     except urllib.error.HTTPError as error:
         status = error.code
     assert status == expect, (action, status, expect)
+
+
+def operator_switch(endpoint, bucket, state):
+    """Use the real CLI with only disposable fixture credentials in its environment."""
+    env = {'PATH': os.environ.get('PATH', ''), 'PYTHONPATH': str(BASE.ROOT / 'src'),
+           'FERRY_S3_ENDPOINT': endpoint, 'FERRY_S3_STATE_BUCKET': bucket,
+           'FERRY_S3_ACCESS_KEY': 'testkey', 'FERRY_S3_SECRET_KEY': 'testsecret',
+           'FERRY_JOB_TIMEOUT_MINUTES': '5'}
+    subprocess.run([sys.executable, '-c',
+                    'from ferry.cli import main; raise SystemExit(main())',
+                    'switch', 'apply', state, '--reason', 'fixture persistent freeze'],
+                   env=env, check=True, stdout=subprocess.DEVNULL)
 
 
 def jobs_done(child, expected):
@@ -194,6 +211,8 @@ def hanging_case(root, endpoint, seconds, stage, *, suspend=False):
         state, bucket, first = fresh(root, endpoint, proxy_endpoint=gateway.endpoint,
                                      hold=stage == 'before')
         children.append(first)
+        if stage == 'idle' and seconds == 75:
+            operator_switch(endpoint, bucket, 'off')
         if stage != 'idle':
             command(first, 'apply')
             marker = 'before-start' if stage == 'before' else 'ansible-running'
@@ -215,7 +234,14 @@ def hanging_case(root, endpoint, seconds, stage, *, suspend=False):
             before = state.store.get('state').body
             if stage != 'idle':
                 assert successor.get('/jobs')['inventory_blocks'], 'running evidence did not become a block'
-        if not suspend:
+        expired_idle = bool(successor and stage == 'idle')
+        if expired_idle:
+            assert first.process.wait(timeout=5) != 0, 'expired idle owner did not exit while gateway hangs'
+            first.log.flush()
+            text = (first.root / 'service.log').read_text()
+            assert text.count('ERROR:ferry.service:S3 owner stopped:') == 1, text[-3000:]
+            print('PASS: idle owner exits nonzero with one reason while gateway still accepts and hangs', flush=True)
+        if not suspend and not expired_idle:
             try:
                 first.active()
                 raise AssertionError('old copy stayed ready beyond its 40s owner validity')
@@ -237,6 +263,23 @@ def hanging_case(root, endpoint, seconds, stage, *, suspend=False):
                 assert state.read_run(rid) is not None
             if stage == 'before':
                 assert not (first.root / 'apply-dispatched').exists()
+            if expired_idle:
+                assert successor.get('/healthz')['switches']['apply'] is False
+                command(successor, 'apply')
+                BASE.wait_for('shared freeze reason on successor',
+                              lambda: any('fixture persistent freeze' in row['body'] for row in comments(successor)))
+                assert not (successor.root / 'apply-dispatched').exists()
+                restarted = BASE.Child(root / 'restarted', endpoint, bucket, apply_lab=True)
+                children.append(restarted)
+                BASE.wait_for('restarted process is healthy standby',
+                              lambda: restarted.get('/healthz')['standby'] is True)
+                stop(successor)
+                BASE.wait_for('restarted standby takes released lease', restarted.active)
+                assert restarted.get('/healthz')['switches']['apply'] is False
+                operator_switch(endpoint, bucket, 'on')
+                BASE.wait_for('operator on write observed',
+                              lambda: restarted.get('/healthz')['switches']['apply'] is True)
+                print('PASS: shared CLI freeze survives takeover; restarted standby later owns and observes on', flush=True)
         else:
             BASE.wait_for('confirmed renewal after 45 second outage', first.active, seconds=100)
             if stage == 'running':
@@ -259,9 +302,145 @@ def hanging_case(root, endpoint, seconds, stage, *, suspend=False):
         gateway.close()
 
 
+def idle_phase_case(root, endpoint, phase):
+    root.mkdir()
+    gateway = HangingGateway(endpoint)
+    child = None
+    try:
+        bucket = 'idle-phase-' + uuid.uuid4().hex
+        state = BASE.remote(endpoint, bucket)
+        BASE.wait_for('phase fixture bucket', lambda: state.store._request('PUT', '')[0] == 200)
+        BASE.Persistence(state).initialize()
+        child = BASE.Child(root / 'owner', gateway.endpoint, bucket,
+                           hold_recovery=phase.startswith('recovering'), operator_open=phase == 'operator',
+                           release_hang=phase == 'release-stop')
+        if phase == 'release-stop':
+            BASE.wait_for('release fixture ready', child.active)
+        else:
+            marker = 'recovering' if phase.startswith('recovering') else 'operator-opened'
+            BASE.wait_for('phase marker', lambda: (child.root / marker).exists())
+        gateway.hang.set()
+        started = time.monotonic()
+        if phase.endswith('-stop'):
+            child.process.send_signal(signal.SIGTERM)
+        if phase != 'release-stop':
+            time.sleep(45)
+            assert child.get('/healthz')['standby'] is True
+        assert child.process.wait(timeout=80 if phase == 'release-stop' else 35) != 0
+        elapsed = time.monotonic() - started
+        assert elapsed < 75, elapsed
+        child.log.flush()
+        text = (child.root / 'service.log').read_text()
+        assert text.count('ERROR:ferry.service:S3 owner stopped:') == 1, text[-3000:]
+        print(f'PASS: {phase} owner exits while gateway remains hanging, elapsed={elapsed:.1f}s', flush=True)
+    finally:
+        gateway.hang.clear()
+        if child is not None:
+            stop(child)
+        gateway.close()
+
+
+def standby_race_case(root, endpoint):
+    root.mkdir()
+    barrier = root / 'barrier'
+    barrier.mkdir()
+    children = []
+    try:
+        bucket = 'standby-race-' + uuid.uuid4().hex
+        state = BASE.remote(endpoint, bucket)
+        BASE.wait_for('race fixture bucket', lambda: state.store._request('PUT', '')[0] == 200)
+        BASE.Persistence(state).initialize()
+        owner = BASE.Child(root / 'owner', endpoint, bucket)
+        children.append(owner)
+        BASE.wait_for('race initial owner', owner.active)
+        contenders = [BASE.Child(root / name, endpoint, bucket, claim_race=barrier)
+                      for name in ('one', 'two')]
+        children.extend(contenders)
+        for child in contenders:
+            BASE.wait_for('healthy standby before race', lambda: child.get('/healthz')['standby'])
+        stop(owner)
+        def owners():
+            active = []
+            for child in contenders:
+                try:
+                    if child.active():
+                        active.append(child)
+                except OSError:
+                    pass
+            return active if len(active) == 1 else None
+        active = BASE.wait_for('one race winner', owners, seconds=30)
+        winner = active[0]
+        loser = next(child for child in contenders if child is not winner)
+        BASE.wait_for('lost-race log', lambda: 'another standby claimed S3 ownership' in
+                      (loser.root / 'service.log').read_text(), seconds=10)
+        assert loser.process.poll() is None and loser.get('/healthz')['standby']
+        stop(winner)
+        BASE.wait_for('race loser later takes released lease', loser.active, seconds=30)
+        print('PASS: two real standbys race; loser stays healthy and later owns', flush=True)
+    finally:
+        for child in children:
+            stop(child)
+
+
+def signing_hang_case(root, endpoint, *, healthy_stop=False):
+    root.mkdir()
+    gateway = HangingGateway(endpoint)
+    child = None
+    request_thread = None
+    answer = {}
+    try:
+        bucket = 'signing-hang-' + uuid.uuid4().hex
+        state = BASE.remote(endpoint, bucket)
+        BASE.wait_for('signing fixture bucket', lambda: state.store._request('PUT', '')[0] == 200)
+        BASE.Persistence(state).initialize()
+        child = BASE.Child(root / 'owner', gateway.endpoint, bucket, signing_hang=True)
+        BASE.wait_for('signing fixture readiness', child.active)
+        def request():
+            try:
+                data = (child.root / 'operator-request.json').read_bytes()
+                query = urllib.request.Request(f'http://127.0.0.1:{child.port}/api/runs', data,
+                    {'Authorization': 'Bearer fixture-identity', 'Content-Type': 'application/json'}, method='POST')
+                with urllib.request.urlopen(query, timeout=100) as response:
+                    answer['body'] = response.read().decode()
+            except (OSError, http.client.HTTPException) as error:
+                answer['error'] = type(error).__name__
+        request_thread = threading.Thread(target=request, daemon=True)
+        request_thread.start()
+        BASE.wait_for('operator request held in signer', lambda: (child.root / 'signing').exists())
+        gateway.hang.set()
+        started = time.monotonic()
+        if healthy_stop:
+            child.process.send_signal(signal.SIGTERM)
+        assert child.process.wait(timeout=80) == 1
+        elapsed = time.monotonic() - started
+        assert elapsed < 75, elapsed
+        request_thread.join(5)
+        assert not request_thread.is_alive() and 'certificate' not in answer.get('body', ''), answer
+        assert not Path((child.root / 'private-path').read_text()).exists()
+        child.log.flush()
+        text = (child.root / 'service.log').read_text()
+        assert text.count('ERROR:ferry.service:S3 owner stopped:') == 1, text[-3000:]
+        print(f'PASS: real operator HTTP request hangs in signing; healthy_stop={healthy_stop}, bounded exit1/no credential/private cleanup, elapsed={elapsed:.1f}s', flush=True)
+    except BaseException:
+        if child is not None:
+            child.log.flush()
+            print((child.root / 'service.log').read_text()[-5000:], file=sys.stderr)
+        raise
+    finally:
+        gateway.hang.clear()
+        if child is not None:
+            stop(child)
+        if request_thread is not None:
+            request_thread.join(5)
+        gateway.close()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--quick', action='store_true')
+    parser.add_argument('--idle-only', action='store_true')
+    parser.add_argument('--lifecycle-only', action='store_true')
+    parser.add_argument('--signing-only', action='store_true')
     args = parser.parse_args()
     name = 'ferry-serve-fault-' + uuid.uuid4().hex[:10]
     with tempfile.TemporaryDirectory(prefix='ferry-fault-proof-') as directory:
@@ -273,8 +452,26 @@ def main():
             endpoint = 'http://' + subprocess.check_output(['docker', 'port', name, '8000/tcp'], text=True).strip()
             probe = BASE.remote(endpoint, 'probe-' + uuid.uuid4().hex)
             BASE.wait_for('Ceph 20.2.4 gateway', lambda: probe.store._request('PUT', '')[0] == 200)
-            gateway_pause_case(root / 'pause', endpoint, name)
-            if not args.quick:
+            if args.signing_only:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    futures = [pool.submit(signing_hang_case, root / 'signing', endpoint),
+                               pool.submit(signing_hang_case, root / 'signing-stop', endpoint, healthy_stop=True)]
+                    for future in futures:
+                        future.result()
+            elif args.lifecycle_only:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futures = [pool.submit(idle_phase_case, root / phase, endpoint, phase)
+                               for phase in ('operator', 'recovering', 'recovering-stop', 'release-stop')]
+                    for future in futures:
+                        future.result()
+                standby_race_case(root / 'race', endpoint)
+            elif args.idle_only:
+                hanging_case(root / 'idle-owner', endpoint, 75, 'idle')
+            else:
+                gateway_pause_case(root / 'pause', endpoint, name)
+            if not args.quick and not args.idle_only and not args.lifecycle_only and not args.signing_only:
                 for seconds in (45, 75):
                     for stage in ('idle', 'before', 'running'):
                         hanging_case(root / f'hang-{seconds}-{stage}', endpoint, seconds, stage)
