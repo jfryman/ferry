@@ -7,7 +7,7 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.22.0; per-release detail in CHANGELOG.md)
+## State (0.23.0; per-release detail in CHANGELOG.md)
 
 - S3 service mode uses shared ownership and snapshots, private disposable SQLite
   working copies, immutable audit objects and shared operator switches. Local-state
