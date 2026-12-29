@@ -576,3 +576,26 @@ def test_nothing_to_apply_needs_a_clean_no_host_plan_of_this_head_and_config():
     assert not nothing_to_apply({**base, "counts": "0"}, SHA, "d")
     assert not nothing_to_apply({**base, "counts": {"hosts": True}}, SHA, "d")
     assert not nothing_to_apply({k: v for k, v in base.items() if k != "counts"}, SHA, "d")
+
+
+def test_no_host_replan_keeps_lock_after_any_apply(env):
+    cfg, vcs, locks, clock, make = env
+    planned(env)
+    eng, _ = make(clean_plan_run())
+    operator = next(iter(vcs.approvals[1]))
+    assert eng.apply(1, SHA, operator).ok
+    vcs.files[1] = ["README.md"]
+    assert eng.plan(1, SHA, operator).ok
+    assert locks.get("homelab").holder == 1
+
+
+def test_apply_precheck_refuses_live_run_lock_before_batch_execution(env):
+    cfg, vcs, locks, clock, make = env
+    planned(env)
+    locks.release("homelab", 1)
+    locks.try_acquire(new_lock("homelab", "run:other", SHA, "operator"))
+    eng, runner = make()
+    out = eng.apply_precheck(1, SHA, next(iter(vcs.approvals[1])), "homelab")
+    assert out is not None and not out.ok
+    assert "locked" in " ".join(out.reasons)
+    assert not runner.requests

@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Drive the lab like GitHub would: signed webhooks, approvals, pushes. See up.sh.
+# Drive the disposable lab with signed GitHub webhooks, approvals and pushes.
+# Operators run this to verify the real service/executor loop after deploy/local/up.sh.
+# Usage: deploy/local/lab.sh COMMAND [ARG]; see deploy/local/README.md.
+# Changes lab git branches, fake forge state and target files; never use against production.
 set -euo pipefail
 . "$(cd "$(dirname "$0")" && pwd)/runtime.sh"
 LAB=${LAB_DIR:-/tmp/ferry-lab}
@@ -48,6 +51,125 @@ healthy() { curl -sf localhost:18080/healthz >/dev/null; }
 kill_ferry() { docker kill -s KILL ferry-lab-ferry >/dev/null; hold '{"path": null}'; docker start ferry-lab-ferry >/dev/null; until_ok healthy; }
 last_job() { curl -s 'localhost:18080/jobs?limit=1' | python3 -c 'import json,sys; j=json.load(sys.stdin)["jobs"][0]; print(j["action"], j["result"])'; }
 status_of() { curl -s localhost:18999/_state | python3 -c "import json,sys; print(json.load(sys.stdin)['statuses'].get(open('$LAB/pr_head').read().strip(), {}).get('$1'))"; }
+
+# Inspect actual fake-forge comments and verify service signatures, not just rendered headings.
+project_comment_count() {
+  curl --fail --silent localhost:18999/_state > "$LAB/project-state.json"
+  python3 -c 'import json, sys; print(len(json.load(sys.stdin)["comments"]))' < "$LAB/project-state.json"
+}
+
+project_marker_names() {  # KIND FIRST-COMMENT-INDEX: successful current-head project results in order
+  curl --fail --silent localhost:18999/_state > "$LAB/project-state.json"
+  docker exec --interactive ferry-lab-ferry python -c '
+import hashlib
+import hmac
+import json
+import sys
+from pathlib import Path
+from ferry.render import trusted_marker
+
+kind, first, sha = sys.argv[1:]
+secret = Path("/secrets/webhook-secret").read_bytes().strip()
+key = hmac.new(secret, b"ferry plan marker v1", hashlib.sha256).digest()
+names = []
+for note in json.load(sys.stdin)["comments"][int(first):]:
+    if note["user"]["login"] != "ferry-lab[bot]":
+        continue
+    marker = trusted_marker(note["body"], key)
+    if marker is None or marker[0] != kind:
+        continue
+    data = marker[1]
+    if data.get("inventory") != "lab" or data.get("sha") != sha:
+        continue
+    if not data.get("clean" if kind == "plan" else "ok"):
+        raise SystemExit("project result was not successful")
+    names.append(data.get("playbook", "<missing>"))
+print(",".join(names))
+' "$1" "$2" "$(cat "$LAB/pr_head")" < "$LAB/project-state.json"
+}
+
+project_apply_status() {
+  curl --fail --silent localhost:18999/_state > "$LAB/project-state.json"
+  # The fake forge keeps the latest status per commit and context, exactly as the service posts it.
+  python3 -c '
+import json
+import sys
+state = json.load(sys.stdin)
+print(state["statuses"].get(sys.argv[1], {}).get("ferry/apply: lab", {}).get("state", "missing"))
+' "$(cat "$LAB/pr_head")" < "$LAB/project-state.json"
+}
+
+named_project_scenario() {
+  local first_comment batch_text selected_text
+
+  # Step 1: put the project configuration on trusted main, then merge it into the PR.
+  # Preserve operator authorization and other settings from up.sh; only change the lab project list.
+  git -C "$LAB/src" checkout --quiet main
+  docker exec --interactive ferry-lab-ferry python -c '
+import sys
+import yaml
+config = yaml.safe_load(sys.stdin)
+config.pop("playbook", None)
+config["playbooks"] = [{"name": "site", "path": "site.yml"}, {"name": "note", "path": "note.yml"}]
+print(yaml.safe_dump(config, sort_keys=False), end="")
+' < "$LAB/src/ferry.yaml" > "$LAB/project-config.yaml"
+  cp "$LAB/project-config.yaml" "$LAB/src/ferry.yaml"
+  git -C "$LAB/src" add ferry.yaml
+  if ! git -C "$LAB/src" diff --cached --quiet; then
+    git -C "$LAB/src" commit --quiet --message "Configure named lab projects"
+  fi
+  git -C "$LAB/src" push --quiet "$LAB/remote/acme/ansible.git" main
+  git -C "$LAB/src" checkout --quiet feature
+  git -C "$LAB/src" merge --quiet --no-edit main
+  curl --fail --silent --request POST localhost:18999/_pr_state \
+    --data '{"state":"open"}' >/dev/null
+
+  # Step 2: change shared host variables, which the existing fake files API reports for this PR.
+  # Both projects consume motd_text; no invented changed-files API is needed.
+  batch_text="named project batch $(date +%s)"
+  first_comment=$(project_comment_count)
+  "$0" push "$batch_text" >/dev/null
+  expect projects-both-planned '^site,note$' "$(project_marker_names plan "$first_comment")"
+  expect projects-gate-pending '^pending$' "$(project_apply_status)"
+  curl --fail --silent --request POST localhost:18999/_approve --data '{"user":"james"}' >/dev/null
+
+  # Step 3: bare apply must run the entire batch in project YAML order, not just its last plan.
+  first_comment=$(project_comment_count)
+  comment james "/ferry apply" >/dev/null
+  wait_idle >/dev/null
+  expect projects-bare-apply-order '^site,note$' "$(project_marker_names apply "$first_comment")"
+  expect projects-bare-site "^$batch_text$" "$(docker exec ferry-lab-target cat /etc/motd)"
+  expect projects-bare-note "^$batch_text$" "$(docker exec ferry-lab-target cat /etc/lab-note)"
+  expect projects-bare-gate-success '^success$' "$(project_apply_status)"
+
+  # Step 4: new head, two new plans. Replanning one must retain the other signed plan.
+  selected_text="named project selected $(date +%s)"
+  first_comment=$(project_comment_count)
+  "$0" push "$selected_text" >/dev/null
+  expect projects-new-head-planned '^site,note$' "$(project_marker_names plan "$first_comment")"
+  first_comment=$(project_comment_count)
+  comment james "/ferry plan -p site" >/dev/null
+  wait_idle >/dev/null
+  expect projects-replan-only-site '^site$' "$(project_marker_names plan "$first_comment")"
+  curl --fail --silent --request POST localhost:18999/_approve --data '{"user":"james"}' >/dev/null
+
+  # Step 5: selected apply changes only site, and must not green the inventory merge gate.
+  first_comment=$(project_comment_count)
+  comment james "/ferry apply --playbook site" >/dev/null
+  wait_idle >/dev/null
+  expect projects-selected-apply '^site$' "$(project_marker_names apply "$first_comment")"
+  expect projects-selected-site "^$selected_text$" "$(docker exec ferry-lab-target cat /etc/motd)"
+  expect projects-sibling-untouched "^$batch_text$" "$(docker exec ferry-lab-target cat /etc/lab-note)"
+  expect projects-selected-gate-closed '^(pending|failure)$' "$(project_apply_status)"
+
+  # Step 6: the retained sibling plan still applies, and only then does the aggregate gate pass.
+  first_comment=$(project_comment_count)
+  comment james "/ferry apply -p note" >/dev/null
+  wait_idle >/dev/null
+  expect projects-retained-sibling-plan '^note$' "$(project_marker_names apply "$first_comment")"
+  expect projects-final-note "^$selected_text$" "$(docker exec ferry-lab-target cat /etc/lab-note)"
+  expect projects-final-gate-success '^success$' "$(project_apply_status)"
+}
 
 case "${1:-help}" in
   run|run-apply|run-apply-unmerged|run-contention|run-expiry|run-denied)
@@ -191,6 +313,8 @@ case "${1:-help}" in
             until_ok says "<!-- ferry:apply "; sleep 1
             expect restart-saved-by-the-next "success.*applied by james" "$(status_of 'ferry/apply: lab')" ;;
   tags)     # Native task selection through the executor, with unrelated real drift left alone.
+            # Force a real partial apply even when an earlier scenario already applied this head.
+            docker exec ferry-lab-target sh -c 'echo selected-task-drift > /etc/motd'
             comment james "/ferry plan --tags=motd --skip-tags vault" >/dev/null; wait_idle >/dev/null
             expect tags-plan "Partial task selection.*tags: .motd.; skip-tags: .vault." "$(last_comment)"
             expect tags-clean "plan is clean" "$(last_comment)"
@@ -201,8 +325,10 @@ case "${1:-help}" in
             expect tags-apply "applied" "$(last_comment)"
             expect tags-apply-selection "Partial task selection.*tags: .motd.; skip-tags: .vault." "$(last_comment)"
             expect tags-unrelated-drift-untouched '^unrelated-drift$' "$(docker exec ferry-lab-target cat /etc/lab-secret)"
-            expect tags-selected-task-applied 'hello from the PR' "$(docker exec ferry-lab-target cat /etc/motd)"
+            expected_motd=$(sed -n 's/^motd_text: "\(.*\)"/\1/p' "$LAB/src/inventories/lab/host_vars/target.yml")
+            expect tags-selected-task-applied "^$expected_motd$" "$(docker exec ferry-lab-target cat /etc/motd)"
             expect tags-history 'motd.*vault' "$(curl -sf localhost:18080/jobs)" ;;
+  playbook) named_project_scenario ;;
   limit)    # #102: /ferry plan --limit, resolved by Ansible in the executor; apply takes no --limit
             comment james "/ferry plan --limit 'nosuch'" >/dev/null; wait_idle >/dev/null
             expect limit-zero-match "matches no host in inventory .lab." "$(last_comment)"

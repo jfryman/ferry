@@ -268,6 +268,11 @@ class GitLabService(Service):
         if bad_tags:
             self._say_refused(iid, bad_tags)
             return 202, f"{action} refused: bad tags"
+        playbook = opts.get("playbook")
+        bad_playbook = self._playbook_refusal(action, playbook)
+        if bad_playbook:
+            self.vcs.post_note(iid, bad_playbook)
+            return 202, f"{action} refused: bad --playbook"
         bad_limit = self._limit_refusal(action, limit)
         if bad_limit:  # before anything else: costs nothing, and says why
             self._say_refused(iid, bad_limit)
@@ -285,7 +290,8 @@ class GitLabService(Service):
         if sha is None:
             return 202, f"{action} refused: the head isn't the one commented on"
         return self._enqueue(Job(action, iid, sha, user, inventory, delivery, pinned=True,
-                                 comment_id=note["id"], limit=limit, tags=tags, skip_tags=skip_tags),
+                                 comment_id=note["id"], limit=limit, tags=tags, skip_tags=skip_tags,
+                                 playbook=playbook),
                              change_url=cr.web_url)
 
     def _head_since(self, number: int, sha: str) -> float | None:

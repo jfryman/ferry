@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Stand up the full ferry loop locally, in Docker: OpenBao (dev) with Nomad-style JWT auth, the SSH
 # user CA and the vault password; a fake GitHub API; a git remote with one PR; an sshd host that
-# trusts the CA; and the ferry service. Needs: docker or rootless podman, bash, git, curl, openssl.
+# trusts the CA; and the ferry service. Operators run it to verify the integration loop.
+# Changes disposable containers, images and git fixtures; wipes LAB_DIR. Never use in production.
+# Needs: docker or rootless podman, bash, git, curl, openssl.
 #
 #   deploy/local/up.sh          # build and start (re-run to rebuild from scratch)
 #   deploy/local/lab.sh open    # deliver a signed "PR opened" webhook, then see lab.sh help
@@ -127,6 +129,16 @@ YAML
     content: "{{ lab_secret }}\n"
     mode: "0600"
   no_log: true
+YAML
+  # An independent project outside site.yml: `/ferry plan -p note`.
+  cat > note.yml <<'YAML'
+- hosts: all
+  gather_facts: false
+  tasks:
+    - name: Write the note
+      ansible.builtin.copy:
+        dest: /etc/lab-note
+        content: "{{ motd_text }}\n"
 YAML
   # A real, committed long-running playbook: contention/expiry must not dirty the operator tree.
   cat > slow.yml <<'YAML'

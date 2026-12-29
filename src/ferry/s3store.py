@@ -23,13 +23,16 @@ also raise AccessDenied regardless of status. Other refused PUTs carry their sav
 in WriteRefused, or Undecided on retry. Reads do not retry a 4xx.
 """
 from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import hmac
 import http.client
 import ssl
+import threading
 import time
 from urllib.parse import quote, urlsplit
+from typing import Optional
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -54,6 +57,15 @@ def error_code(body):
 class _CredentialsError(StoreError):
     """Credentials could not be obtained; no request was sent."""
 
+class Unreachable(StoreError):
+    """No usable response from the endpoint after bounded retries."""
+
+class BucketMissing(StoreError):
+    """The endpoint reports NoSuchBucket, not an absent object."""
+
+class ConditionsNotEnforced(StoreError):
+    """The endpoint failed an explicit conditional-write proof."""
+
 class _SigningError(StoreError):
     """Signing failed before any request was sent."""
 
@@ -65,9 +77,9 @@ class WriteRefused(StoreError):
         self.save = save
 
 class AccessDenied(WriteRefused):
-    """Write authentication failed; retain save for retry with new credentials."""
+    """Read/write authentication failed; reconciliation retains the same save."""
 
-    def __init__(self, save, status=None, code=None):
+    def __init__(self, save=None, status=None, code=None):
         StoreError.__init__(self, "S3 access denied", status, code)
         self.save = save
 
@@ -82,7 +94,7 @@ class Undecided(StoreError):
 
 @dataclass(frozen=True, repr=False)
 class Save:
-    """One immutable write, including its original condition and identity."""
+    """One immutable write: bare etag condition and identity, not wire form."""
     key: str
     body: bytes
     condition: tuple
@@ -201,7 +213,7 @@ class S3Store:
         finally:
             if connection is not None:
                 connection.close()
-        raise StoreError("S3 request failed")
+        raise Unreachable("S3 endpoint unreachable")
 
     def _read(self, key, query=None):
         # Only reads are safe to repeat silently. A 4xx is always final.
@@ -217,7 +229,7 @@ class S3Store:
                 pass
             if attempt < 2:
                 time.sleep(0.05)
-        raise StoreError("S3 read retries exhausted", response[0] if response else None,
+        raise Unreachable("S3 read retries exhausted", response[0] if response else None,
                          error_code(response[2]) if response else None)
 
     def _get(self, key):
@@ -225,7 +237,9 @@ class S3Store:
         headers = {k.lower(): v for k, v in headers.items()}
         code = error_code(body) if status >= 300 else None
         if code == "NoSuchBucket":
-            raise StoreError("S3 bucket missing", status, code)
+            raise BucketMissing("S3 bucket missing", status, code)
+        if status in (401, 403) or code == "AccessDenied":
+            raise AccessDenied(status=status, code=code)
         if status == 404 and code in (None, "NoSuchKey", "NotFound"):
             return None
         if status != 200 or not headers.get("etag"):
@@ -236,6 +250,39 @@ class S3Store:
         result = self._get(key)
         return result[0] if result else None
 
+    def versioning(self):
+        """Read bucket versioning; unreadable replies never imply it is off."""
+        status, _, body = self._read("", query={"versioning": ""})
+        code = error_code(body) if status >= 300 else None
+        if code == "NoSuchBucket":
+            raise BucketMissing("S3 bucket missing", status, code)
+        if status in (401, 403) or code == "AccessDenied":
+            raise AccessDenied(status=status, code=code)
+        if status != 200:
+            raise StoreError("S3 GetBucketVersioning failed", status, code)
+        try:
+            root = ET.fromstring(body)
+            for element in root.iter():
+                element.tag = element.tag.rsplit("}", 1)[-1]
+            if root.tag != "VersioningConfiguration":
+                raise ValueError
+            statuses = root.findall("Status")
+            if not statuses:
+                return "off"
+            if len(statuses) == 1 and statuses[0].text in ("Enabled", "Suspended"):
+                return statuses[0].text.lower()
+        except (ET.ParseError, ValueError):
+            pass
+        raise StoreError("S3 GetBucketVersioning response invalid", status)
+
+    def add(self, key, body):
+        """Send If-None-Match without a probe, for immutable audit records.
+
+        Servers may not enforce this on buckets with versions; the caller must
+        read the oldest version. retry() resumes the same save unchanged.
+        """
+        return self._save(key, body, ("if-none-match", "*"))
+
     def create(self, key, body):
         if self._quoted is None:
             raise StoreError("S3 conditional-write probe required")
@@ -244,9 +291,7 @@ class S3Store:
     def replace(self, key, body, etag):
         if self._quoted is None:
             raise StoreError("S3 conditional-write probe required")
-        bare = etag.strip('"')
-        match = f'"{bare}"' if self._quoted else bare
-        return self._save(key, body, ("if-match", match))
+        return self._save(key, body, ("if-match", etag.strip('"')))
 
     def _save(self, key, body, condition):
         save = Save(key, body, condition, uuid.uuid4().hex)
@@ -257,6 +302,10 @@ class S3Store:
         observed, read_failed = None, False
         try:
             observed = self._get(save.key)
+        except AccessDenied as error:
+            raise AccessDenied(save, error.status, error.code) from None
+        except BucketMissing as error:
+            raise WriteRefused(save, error.status, error.code) from None
         except StoreError:
             read_failed = True
         if read_failed:
@@ -265,8 +314,14 @@ class S3Store:
             return Written(observed[0].etag)
         return self._send(save, resuming=True)
 
-    def _send(self, save, resuming=False):
-        headers = {save.condition[0]: save.condition[1], "x-amz-meta-ferry-save-id": save.save_id}
+    def _send(self, save, resuming=False, *, quoted=None, switch=True):
+        quoted = self._quoted if quoted is None else quoted
+        condition, value = save.condition
+        if condition == "if-match":
+            if quoted is None:
+                raise Undecided(save)
+            value = f'"{value}"' if quoted else value
+        headers = {condition: value, "x-amz-meta-ferry-save-id": save.save_id}
         status, code = None, None
         credential_failure = signing_failure = False
         try:
@@ -300,6 +355,10 @@ class S3Store:
         observed, read_failed = None, False
         try:
             observed = self._get(save.key)
+        except AccessDenied as error:
+            raise AccessDenied(save, error.status, error.code) from None
+        except BucketMissing as error:
+            raise WriteRefused(save, error.status, error.code) from None
         except StoreError:
             read_failed = True
         if read_failed:
@@ -310,45 +369,72 @@ class S3Store:
                      and observed[0].etag.strip('"') == save.condition[1].strip('"'))
         if status in (409, 412) and observed and not unchanged:
             return LOST
-        # Absence or an unchanged version does not prove another writer won.
-        # Only an explicit 412 with unchanged content permits probe fallback.
-        raise Undecided(save, rejected_match=status == 412 and unchanged, status=status, code=code)
+        if status in (409, 412) and unchanged and switch:
+            try:
+                self._prove_match(not quoted)
+            except StoreError:
+                pass  # The alternate form is never used on a real key unproven.
+            else:
+                result = self._send(save, resuming=True, quoted=not quoted, switch=False)
+                if isinstance(result, Written):
+                    self._quoted = not quoted
+                return result
+        # An unchanged version proves neither refusal nor ownership.
+        raise Undecided(save, rejected_match=status in (409, 412) and unchanged, status=status, code=code)
+
+    def _prove_match(self, quoted, prefix=".ferry-probe/"):
+        key = prefix + uuid.uuid4().hex
+        first = self.add(key, b"probe-1")
+        if not isinstance(first, Written) or self.add(key, b"probe-2") != LOST:
+            raise StoreError("S3 probe: create condition not enforced")
+        trial_save = Save(key, b"probe-3", ("if-match", first.etag.strip('"')), uuid.uuid4().hex)
+        trial = self._send(trial_save, quoted=quoted, switch=False)
+        observed = self._get(key)
+        if not isinstance(trial, Written) or not observed or observed[1] != trial_save.save_id:
+            raise StoreError("S3 probe: save metadata missing")
+        wrong_save = Save(key, b"probe-4", ("if-match", "0" * 32), uuid.uuid4().hex)
+        if self._send(wrong_save, quoted=quoted, switch=False) != LOST:
+            raise StoreError("S3 probe: wrong etag not refused")
 
     def probe(self, prefix=".ferry-probe/"):
-        """Prove both conditions on throwaway keys; leave them for lifecycle expiry."""
+        """Prove both conditions on throwaway keys; publish only a proven form."""
         self._quoted = None
-        key = prefix + uuid.uuid4().hex
         try:
-            first = self._save(key, b"probe-1", ("if-none-match", "*"))
-            if not isinstance(first, Written) or self._save(key, b"probe-2", ("if-none-match", "*")) != LOST:
-                raise StoreError("S3 probe: create condition not enforced")
             for quoted in (True, False):
-                self._quoted = quoted
                 try:
-                    bare = first.etag.strip('"')
-                    match = f'"{bare}"' if quoted else bare
-                    trial_save = Save(key, b"probe-3", ("if-match", match), uuid.uuid4().hex)
-                    trial = self._send(trial_save)
+                    self._prove_match(quoted, prefix)
                 except Undecided as error:
                     if error._rejected_match:
                         continue
                     raise
-                if isinstance(trial, Written):
-                    observed = self._get(key)
-                    if not observed or observed[1] != trial_save.save_id:
-                        raise StoreError("S3 probe: save metadata missing")
-                    wrong = self.replace(key, b"probe-4", "0" * 32)
-                    if wrong != LOST:
-                        raise StoreError("S3 probe: wrong etag not refused")
-                    return
-                raise StoreError("S3 probe: version changed during probe")
-            raise StoreError("S3 probe: no supported If-Match form")
-        except WriteRefused:
-            self._quoted = None
+                self._race_conditions(quoted, prefix)
+                self._quoted = quoted
+                return
+        except (WriteRefused, Unreachable, BucketMissing, ConditionsNotEnforced):
             raise
+        except Undecided as error:
+            if error.status is None or error.status >= 500:
+                raise Unreachable("S3 conditional-write probe unreachable", error.status, error.code) from None
         except StoreError:
-            self._quoted = None
-        raise StoreError("S3 conditional-write probe failed")
+            pass
+        raise ConditionsNotEnforced("S3 conditional-write probe failed: conditions not enforced")
+
+    def _race_conditions(self, quoted, prefix):
+        # Sequential correctness is insufficient on versioned Ceph buckets.
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            for _ in range(5):
+                key = prefix + uuid.uuid4().hex
+                for kind in ("if-none-match", "if-match"):
+                    etag = "*" if kind == "if-none-match" else self.get(key).etag.strip('"')
+                    barrier = threading.Barrier(8)
+                    def contender(number):
+                        save = Save(key, uuid.uuid4().hex.encode(), (kind, etag), uuid.uuid4().hex)
+                        barrier.wait(timeout=10)
+                        return self._send(save, quoted=quoted, switch=False)
+                    results = list(workers.map(contender, range(8)))
+                    if sum(isinstance(result, Written) for result in results) != 1:
+                        raise ConditionsNotEnforced(
+                            "S3 conditional-write probe failed: concurrent " + kind + " not enforced")
 
     def list(self, prefix):
         """Return keys from every ListObjectsV2 page; malformed pages fail closed."""
@@ -378,3 +464,88 @@ class S3Store:
             except (ET.ParseError, LookupError, ValueError):
                 pass
             raise StoreError("S3 list response invalid", status)
+
+    def versions(self, key):
+        """Oldest-first exact-key versions, including delete markers and save ids.
+
+        Listing order breaks timestamp ties: S3 lists newest versions first.
+        Never substitute a current-name GET for a version-specific read.
+        """
+        entries, marker, seen = [], None, set()
+        while True:
+            query = {"versions": "", "prefix": key}
+            if marker is not None:
+                query.update(zip(("key-marker", "version-id-marker"), marker))
+            status, _, body = self._read("", query=query)
+            if status != 200:
+                raise StoreError("S3 version listing failed")
+            try:
+                root = ET.fromstring(body)
+                # Ceph omits the namespace on some bucket configuration replies.
+                for element in root.iter():
+                    element.tag = element.tag.rsplit("}", 1)[-1]
+                if root.tag != "ListVersionsResult":
+                    raise ValueError
+                for element in root:
+                    if element.tag not in ("Version", "DeleteMarker"):
+                        continue
+                    if element.findtext("Key") != key:
+                        continue
+                    version_id = element.findtext("VersionId")
+                    if not version_id:
+                        raise ValueError
+                    deleted = element.tag == "DeleteMarker"
+                    if deleted:
+                        entries.append(Version(version_id, None, None, True))
+                        continue
+                    answer, headers, data = self._read(key, query={"versionId": version_id})
+                    headers = {name.lower(): value for name, value in headers.items()}
+                    if answer != 200 or not headers.get("etag"):
+                        raise ValueError
+                    entries.append(Version(version_id, data,
+                                           headers.get("x-amz-meta-ferry-save-id"), False))
+                truncated = root.findtext("IsTruncated")
+                if truncated == "false":
+                    return list(reversed(entries))
+                marker = (root.findtext("NextKeyMarker"), root.findtext("NextVersionIdMarker"))
+                if truncated != "true" or not all(marker) or marker in seen:
+                    raise ValueError
+                seen.add(marker)
+            except (ET.ParseError, ValueError, LookupError):
+                raise StoreError("S3 version response invalid") from None
+
+    def object_lock(self):
+        """Return retained, unlocked-retention, none or unknown; never a gate."""
+        try:
+            status, _, body = self._read("", query={"object-lock": ""})
+            if status == 404:
+                root = ET.fromstring(body)
+                code = next((node.text for node in root.iter()
+                             if node.tag.rsplit("}", 1)[-1] == "Code"), None)
+                return "none" if code == "ObjectLockConfigurationNotFoundError" else "unknown"
+            if status != 200:
+                return "unknown"
+            root = ET.fromstring(body)
+            for element in root.iter():
+                element.tag = element.tag.rsplit("}", 1)[-1]
+            if root.tag != "ObjectLockConfiguration":
+                return "unknown"
+            if root.findtext("ObjectLockEnabled") != "Enabled":
+                return "none"
+            retention = root.find("Rule/DefaultRetention")
+            if retention is None:
+                return "unlocked-retention"
+            duration = retention.findtext("Days") or retention.findtext("Years")
+            if retention.findtext("Mode") not in ("COMPLIANCE", "GOVERNANCE"):
+                return "unknown"
+            return "retained" if duration and int(duration) > 0 else "unknown"
+        except (StoreError, ET.ParseError, ValueError, LookupError):
+            return "unknown"
+
+
+@dataclass(frozen=True)
+class Version:
+    version_id: str = field(repr=False)
+    body: Optional[bytes] = field(repr=False)
+    save_id: Optional[str] = field(repr=False)
+    delete_marker: bool
