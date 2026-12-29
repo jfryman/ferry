@@ -27,7 +27,7 @@ def _clean_plan_run():
              ev_stats(**{"dns-1": stats(ok=5, changed=1)})], 0)
 
 
-def test_apply_refusal_on_config_digest_mismatch_mentions_effective_config_and_upgrade_defaults(repo):
+def test_apply_refusal_on_config_digest_mismatch_says_ferry_was_updated(repo):
     cfg = config.load(repo / "ferry.yaml")
     vcs = FakeVCS()
     locks = MemoryLocks()
@@ -47,6 +47,6 @@ def test_apply_refusal_on_config_digest_mismatch_mentions_effective_config_and_u
     out = eng.apply(1, SHA, "james")
     assert not out.ok
     body = vcs.notes[1][-1].body
-    assert "effective config" in body.lower()
-    assert "upgrade" in body.lower()
+    assert "ferry was updated since the plan" in body
+    assert "ferry.yaml changed" not in body
     assert "re-run the plan" in body.lower()

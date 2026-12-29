@@ -325,6 +325,16 @@ production should depend on it. Then:
 The service runs as a single instance, so an upgrade is a short outage for webhooks. Do not count on
 the code host to retry deliveries that arrive while it is down, and a manual redelivery more than
 10 minutes late is refused as stale. Comment again, or push again.
+Open plans stay valid across an update unless the changelog says otherwise. A refusal that says "ferry was
+updated since the plan" needs a new plan, nothing else.
+
+**Going back to an older version.** An applier refuses a plan that uses something it doesn't know, but only if
+it is newer than 0.19.0. ferry 0.19.0 and older ignore the list in the plan record, and no newer ferry can
+change that: such an applier runs what it understands of the plan, which can be more than was planned (0.9.0
+applies the whole playbook for a `--tags` plan). So update every applier of a repository together, CI jobs
+pinned to a version too. Before you go back to 0.19.0 or older, plan open changes again without the features
+the older version lacks.
+
 A job that is running gets to finish if the runtime's grace period is long enough, and the defaults
 usually are not: see [Stopping the service](serve.md#stopping-the-service). A job that was cut off does
 not resume.

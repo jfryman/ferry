@@ -15,6 +15,25 @@ authored by ferry's token user (forged markers in human comments are ignored). N
 needed: Ansible has no plan file, so apply re-runs live with the same `--limit`; staleness is bounded
 by `max_plan_age_hours` (24h) and the head-SHA check.
 
+**The digest and new keys (#81).** `Config.digest()` hashes the parsed config, so each new key with a default
+used to void every open plan and blame ferry.yaml. Now a key added after 0.19.0 is declared with
+`config.later(<default>)` and left out while it has the default it came with, so digests are those of 0.19.0.
+Not chosen: hashing the file's bytes (a comment would void plans, a changed default would not) and ignoring
+defaults in general (a changed default must refuse). The record also holds a digest of what the file says
+(`config_file`) and the ferry version (`ferry`). They only choose the refusal's words, never whether to refuse.
+
+**What an applier must know (#116).** `needs` names the features that narrow an apply. It is worked out from
+the record's keys, and a key that nobody classified counts as a need no ferry knows, so forgetting one fails
+closed in our own tests, not on an older applier. `v` stays 1: it is for a change of the record's shape.
+Not chosen: a second marker kind that 0.19.0 and older don't parse. They would then refuse, but a plan with
+`--limit` that 0.19.0 applies correctly would be refused too, and both formats would have to stay.
+Limit: appliers up to 0.19.0 never look at `needs`.
+
+**A cut-off run names its hosts (#165).** `RunResult.unanswered` folds the callback's events: the play's hosts
+that gave no answer to the last task started. For a handler or a `run_once` task that includes hosts that
+weren't going to answer. Reasons on the outcome of a run that did run carry `ran`, or `job_result` would call
+the job "refused".
+
 ## Locks as GitLab tags
 Need atomic create without new infra. Tag create fails if it exists; tags show the holder in the
 UI. Lock taken at plan, held until merge/close (Atlantis semantics); stale holders (closed/merged

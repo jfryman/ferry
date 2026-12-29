@@ -10,12 +10,43 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass, field
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path, PurePosixPath
 
 import yaml
 
 from .sshkeys import sensitive_globs
+
+
+# In a field's metadata: the default it had in the first release with it.
+_CAME_WITH = "ferry_came_with"
+
+
+def later(came_with, **kw):
+    """A ferry.yaml key added after 0.19.0 (#81): `key: type = later(<default>)`. While it has that value it is
+    left out of Config.digest(), so plans from before the key stay valid. If a later release changes the
+    default, write `later(<the first default>, default=<the new one>)`: the digest then changes, as it must."""
+    if not kw:
+        kw = {"default_factory": lambda: deepcopy(came_with)}
+    return field(metadata={_CAME_WITH: came_with}, **kw)
+
+
+def _digested(value):
+    """asdict(), without the later() fields that say nothing new."""
+    if is_dataclass(value):
+        return {f.name: _digested(getattr(value, f.name)) for f in fields(value)
+                if _CAME_WITH not in f.metadata
+                or _json(_digested(getattr(value, f.name))) != _json(_digested(f.metadata[_CAME_WITH]))}
+    if isinstance(value, (list, tuple)):
+        return [_digested(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _digested(v) for k, v in value.items()}
+    return value
+
+
+def _json(value) -> str:
+    return json.dumps(value, sort_keys=True)
 
 
 # What an inventory may override from the top-level `apply` (#27): who may apply it, how many approvals.
@@ -169,7 +200,7 @@ class Config:
     ssh: SSHConfig = field(default_factory=SSHConfig)
     playbook: str = "site.yml"
     # Named projects replace the legacy single playbook; the first remains the drift default.
-    playbooks: list[PlaybookConfig] = field(default_factory=list)
+    playbooks: list[PlaybookConfig] = later([])
     inventories: list[InventoryConfig] = field(
         default_factory=lambda: [InventoryConfig("default", "inventory")]
     )
@@ -185,6 +216,10 @@ class Config:
     # planned or applied: that branch's merge rules (usually none) would be the only review gate.
     # The service reads this from the default branch's ferry.yaml, so a PR can't add its own base.
     base_branches: list[str] = field(default_factory=list)
+
+    # Not a key: a digest of what ferry.yaml itself says, set by load(). It tells a changed file from a
+    # ferry that reads the same file differently (#81), and decides nothing.
+    file_digest = ""
 
     def inventory(self, name: str | None) -> InventoryConfig:
         if name is None:
@@ -225,11 +260,12 @@ class Config:
     def digest(self) -> str:
         """Stable hash: a plan made under one config is not valid for an apply under another."""
         # `report` only changes how results are shown (#146): a plan stays valid across it.
-        values = {k: v for k, v in asdict(self).items() if k != "report"}
-        if not self.playbooks:
-            values.pop("playbooks")  # preserve digests of legacy single-playbook plans
-        blob = json.dumps(values, sort_keys=True).encode()
-        return hashlib.sha256(blob).hexdigest()[:16]
+        # Keys added since 0.19.0 are left out while they have their first default (later(), #81).
+        return _hash({k: v for k, v in _digested(self).items() if k != "report"})
+
+
+def _hash(value) -> str:
+    return hashlib.sha256(_json(value).encode()).hexdigest()[:16]
 
 
 PLAYBOOK_RE = re.compile(r"\A(?!-)[A-Za-z0-9_./-]{1,200}\.ya?ml\Z")
@@ -340,4 +376,5 @@ def load(path: str | Path) -> Config:
         raise ValueError("ferry.yaml: report.publish must be true or false")
     if not isinstance(cfg.base_branches, list) or not all(isinstance(b, str) and b for b in cfg.base_branches):
         raise ValueError("ferry.yaml: base_branches must be a list of branch names")
+    cfg.file_digest = _hash({k: v for k, v in raw.items() if k != "report"})
     return cfg

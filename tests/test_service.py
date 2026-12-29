@@ -1453,7 +1453,8 @@ def test_drift_skips_held_inventory_before_credentials(world, monkeypatch, holde
     credentials = Mock(side_effect=AssertionError('must not mint'))
     monkeypatch.setattr('ferry.service.job_credentials', credentials)
     result = world.svc._drift()
-    assert result['drift']['homelab'] == {'skipped': 'inventory locked'}
+    assert not world.runner.requests
+    assert result['drift']['homelab'] == {'skipped': 'inventory locked', 'ran': False}
     credentials.assert_not_called()
     assert world.svc.state.jobs()[0]['result'] == 'skipped'
     assert world.locks.get('homelab').holder == holder
@@ -1833,7 +1834,12 @@ def test_a_bare_apply_skips_an_inventory_whose_plan_matched_no_hosts(repo, tmp_p
     [applied] = w.drain()
     assert applied["ok"], applied
     assert len(w.runner.requests) == 3  # two plans and the homelab apply: nothing ran for fleet
-    assert applied["inventories"]["fleet"] == {"ok": True, "reasons": ["nothing to apply: its plan matched no hosts"]}
+    assert [(req.inventory, req.check) for req in w.runner.requests] == [
+        ("inventories/fleet", True), ("inventories/homelab", True), ("inventories/homelab", False),
+    ]
+    assert applied["inventories"]["fleet"] == {
+        "ok": True, "reasons": ["nothing to apply: its plan matched no hosts"], "ran": False,
+    }
     assert states(posted, "ferry/apply: fleet")[-1] == ("success", "nothing to apply")
     assert states(posted, "ferry/apply: homelab")[-1] == ("success", "applied by james")
     assert not any("refused" in c["body"] for c in w.comments)

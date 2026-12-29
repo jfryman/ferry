@@ -311,7 +311,7 @@ def test_missing_automatic_plan_with_planned_manual_refuses_before_credentials(m
 
 @pytest.mark.parametrize("field,value,reason", [
     ("sha", "f" * 40, "not the MR head"),
-    ("config", "obsolete", "config changed"),
+    ("config", "obsolete", "ferry was updated since the plan"),
     ("clean", False, "not clean"),
     ("at", 1, "old"),
     ("limit", "wrong-group", "scope differs"),

@@ -62,6 +62,9 @@ A host failed, was unreachable, or was blocked by a busy guard. Fix the cause an
 plan that is not clean cannot be applied. If a host is down on purpose (switched off for service
 work), plan without it: `/ferry plan --limit 'all:!HOST'`. Don't comment it out of the inventory
 in the change. See [Limiting a plan](concepts.md#limiting-a-plan).
+If the comment starts with "Job timed out", ferry killed the plan at `FERRY_JOB_TIMEOUT_MINUTES`. Look at the
+hosts it names first: a host that hangs or reboots holds up everyone. If they are fine, the run needs more
+time than the limit gives.
 
 **"the limit `...` matches no host" / "matches none of the hosts this change affects"**
 Ansible found no host for the pattern in that inventory, or none inside the change's scope.
@@ -87,9 +90,14 @@ Rebase or merge the base branch into the change, then plan again. Apply will ref
 | "latest plan is for `...`, not the MR head" | A push came after the plan. Plan the new head. |
 | "this run is for `...` but the MR head is `...`" | The apply was for an older commit. Run it for the newest. |
 | "latest plan is N h old" | Plans expire after `apply.max_plan_age_hours`. Plan again. |
-| "effective config changed since the plan (ferry.yaml or upgrade defaults)" | Plan again |
+| "ferry.yaml changed since the plan" | Plan again |
+| "ferry was updated since the plan ... and reads the same ferry.yaml differently" | Nobody changed `ferry.yaml`; a default did. Plan again. |
+| "effective config changed since the plan (ferry.yaml or upgrade defaults)" | The plan is from 0.19.0 or older, which didn't record which of the two it was. Plan again. |
+| "the latest plan uses `...`, which this ferry (...) doesn't know" | A newer ferry made the plan. Update this one, or plan again with it. |
+| "the latest plan's record has version N" | The same |
 | "scope differs from the plan's" | Plan again |
 | "latest plan was not clean" | Fix the failing hosts and plan again, or plan without a host that is down on purpose: `/ferry plan --limit 'all:!HOST'` |
+| "latest plan was not clean: it was cut off at the time limit" | See [The plan is not clean](#plan-problems), then plan again |
 | "latest plan's limit can't be read" | Plan again |
 | "the lock was released with `/ferry unlock` ... re-run the plan" | Plan again |
 | "needs N approval(s) ..., has M" | Get an approval of the current head from someone with write access who did not contribute to the change |

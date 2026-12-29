@@ -121,8 +121,13 @@ Do not break these. If a task seems to require it, stop and ask.
 
 24. No new runtime dependencies. The package depends on `PyYAML`, and `cryptography` for the
     service.
-25. Unknown `ferry.yaml` keys are an error. Adding a key changes the config digest, which
-    invalidates existing plans. That is expected. Say so in the changelog.
+25. Unknown `ferry.yaml` keys are an error. Declare a new key with `config.later(<default>)`: it stays
+    out of the config digest while it has that default, so existing plans stay valid.
+    `tests/test_plan_records.py` fails without it. A changed default does invalidate plans: say so in
+    the changelog.
+26. A new key in the plan record goes into `render.PLAN_FEATURES` if an apply that ignores it would do
+    more than was planned, else into `render.PLAN_FACTS`. In neither, every apply of such a plan is
+    refused. Never rename a feature or raise `PLAN_VERSION` without need: older appliers refuse then.
 
 ## Changelog
 

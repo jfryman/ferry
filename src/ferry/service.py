@@ -144,7 +144,7 @@ def job_result(result: dict) -> str:
     if result.get("ok"):
         return "ok"
     outcomes = list((result.get("inventories") or {}).values())
-    if outcomes and all(o["ok"] or o.get("reasons") for o in outcomes):
+    if outcomes and all(o["ok"] or o.get("reasons") and not o.get("ran") for o in outcomes):
         return "refused"
     return "failed"
 
@@ -618,7 +618,9 @@ class Service:
             else:
                 self._status(sha, "apply", inv, "pending", "planned; not applied yet")
         else:
-            self._status(sha, "plan", inv, "failure", "plan is not clean" if out.run is not None else "plan refused")
+            self._status(sha, "plan", inv, "failure", "plan refused" if out.run is None else
+                         "plan was cut off at the time limit" if (out.extra or {}).get("killed_at_limit") else
+                         "plan is not clean")
 
     def _still_head(self, pr: int, sha: str) -> bool:
         """Whether sha is still the change's head (a plan of an older head is never auto-passed).
@@ -665,7 +667,7 @@ class Service:
         self.metrics.inc("ferry_rebases_total")
         why = f"rebased onto `{cr.target_branch}` (now `{new[:12]}`); apply again once it is planned"
         if job.action == "apply":
-            return {"ok": False, "rebased": new[:12], "inventories": {"*": {"ok": False, "reasons": [why]}}}
+            return {"ok": False, "rebased": new[:12], "inventories": {"*": {"ok": False, "ran": False, "reasons": [why]}}}
         return {"ok": False, "skipped": True, "rebased": new[:12], "error": why}
 
     def _apply_status(self, sha: str, inv: str, out, user: str, *, pr: int | None = None,
@@ -1978,7 +1980,7 @@ class Service:
             if job.action == "plan" and not job.pinned and not self.switches()["autoplan"]:
                 result.update(error="autoplan disabled", skipped=True)  # switched off while queued
             elif off:  # switched off while the job waited in the queue: nothing runs
-                result.update(inventories={"*": {"ok": False, "reasons": [off]}})
+                result.update(inventories={"*": {"ok": False, "ran": False, "reasons": [off]}})
                 if job.pr:
                     self._report_not_run(job, f"{off}. Nothing ran against the hosts.")
             elif job.action == "unlock":
@@ -2108,7 +2110,7 @@ class Service:
             why = f"ferry was restarted, and a plan or apply from before may still be running for this {self.noun}"
             self._post_result(job, job.pr, f"`/ferry unlock`: nothing changed. {why[0].upper() + why[1:]}. Comment "
                                            "again in a few minutes.")
-            return {"ok": False, "inventories": {job.inventory or "*": {"ok": False, "reasons": [why]}}}
+            return {"ok": False, "inventories": {job.inventory or "*": {"ok": False, "ran": False, "reasons": [why]}}}
         if job.inventory:
             released = [job.inventory] if self.locks.release(job.inventory, job.pr) else []
         else:
@@ -2116,7 +2118,7 @@ class Service:
         if not released:
             what = f"the lock on `{job.inventory}`" if job.inventory else "any inventory lock"
             self._post_result(job, job.pr, f"`/ferry unlock`: this {self.noun} doesn't hold {what}. Nothing changed.")
-            return {"ok": False, "inventories": {job.inventory or "*": {"ok": False, "reasons": ["no lock held"]}}}
+            return {"ok": False, "inventories": {job.inventory or "*": {"ok": False, "ran": False, "reasons": ["no lock held"]}}}
         for inv in released:
             stamp = {"job": job.id, **({"end": "ok"} if inv == released[-1] else {})} if job.id else None
             self._post_result(job, job.pr, render.unlock_comment(inv, job.user, self.clock(), self.marker_key(), stamp))
@@ -2238,7 +2240,7 @@ class Service:
             culprit, why = None, ""
 
             def ended(inv: str, ok: bool) -> dict:
-                return {"ok": ok, **({"unsaved": True} if inv in unsaved else {})}
+                return {"ok": ok, "ran": True, **({"unsaved": True} if inv in unsaved else {})}
 
             def stamp(inv: str, ok: bool) -> dict:
                 """What this job's results say of it (#194): its number, and on the last one how it ended."""
@@ -2248,7 +2250,7 @@ class Service:
                 if inv != todo[-1] and not failed:
                     return {"job": job.id}
                 rest = [i for i in invs if i not in outcomes and i != inv]
-                ends = {**outcomes, inv: ended(inv, ok), **{i: {"ok": False, "reasons": ["not run"]} for i in rest}}
+                ends = {**outcomes, inv: ended(inv, ok), **{i: {"ok": False, "ran": False, "reasons": ["not run"]} for i in rest}}
                 end = job_result({"ok": all(o["ok"] for o in ends.values()), "inventories": ends})
                 return {"job": job.id, "end": end,
                         **({"not_run": rest, "stopped_by": inv if failed else culprit} if rest else {})}
@@ -2274,18 +2276,18 @@ class Service:
                     out = pre.apply_precheck(job.pr, job.sha, job.user, None)
                     for inv in invs:
                         self._refused_status(job.sha, inv, out.reasons)
-                    return {"ok": False, "inventories": {"*": {"ok": False, "reasons": out.reasons}}}
+                    return {"ok": False, "inventories": {"*": {"ok": False, "ran": False, "reasons": out.reasons}}}
                 for inv in invs:
                     plan = pre.latest_plan(job.pr, inv)
                     auto = cfg.apply_for(inv).auto_pass_unchanged
                     if not job.inventory and nothing_to_apply(plan, job.sha, cfg.digest(), auto):
                         # #117: a bare apply skips what has nothing to apply; named, it's checked as ever
                         if matched_no_hosts(plan):
-                            outcomes[inv] = {"ok": True, "reasons": ["nothing to apply: its plan matched no hosts"]}
+                            outcomes[inv] = {"ok": True, "ran": False, "reasons": ["nothing to apply: its plan matched no hosts"]}
                             self._settle(job, inv, True, outcomes[inv]["reasons"])
                             self._status(job.sha, "apply", inv, "success", "nothing to apply")
                         else:  # apply.auto_pass_unchanged
-                            outcomes[inv] = {"ok": True, "reasons": ["nothing to apply: its plan changed nothing"]}
+                            outcomes[inv] = {"ok": True, "ran": False, "reasons": ["nothing to apply: its plan changed nothing"]}
                             self._settle(job, inv, True, outcomes[inv]["reasons"])
                             self._status(job.sha, "apply", inv, "success", AUTO_PASS)
                         continue
@@ -2296,7 +2298,7 @@ class Service:
                         planned[inv] = plan
                         selections[inv] = {k: plan.get(k) for k in ("tags", "skip_tags", "playbook")}
                     if out is not None:
-                        outcomes[inv] = {"ok": False, "reasons": out.reasons}
+                        outcomes[inv] = {"ok": False, "ran": False, "reasons": out.reasons}
                         self._settle(job, inv, False, out.reasons)
                         self._refused_status(job.sha, inv, out.reasons)
                         culprit, why = inv, "was refused"
@@ -2317,7 +2319,7 @@ class Service:
                         out = eng._refuse("plan", job.pr, inv, job.sha, reasons)
                         self._settle(job, inv, False, out.reasons)
                         self._plan_status(job.sha, inv, out, cfg.apply_for(inv), job.pr)
-                        outcomes[inv] = {"ok": False, "reasons": out.reasons}
+                        outcomes[inv] = {"ok": False, "ran": False, "reasons": out.reasons}
                     return {"ok": False, "inventories": {inv: outcomes[inv] for inv in invs}}
                 # Plans also must acquire before credentials: a CLI holder is never a PR to query.
                 # Only where the plan reaches a host (#123): a no-host plan takes no lock and waits
@@ -2341,7 +2343,7 @@ class Service:
                     reason = pre._lock_conflict(inv, job.pr, job.sha, job.user)
                     if reason:
                         self._report_not_run(job, reason)
-                        return {"ok": False, "inventories": {inv: {"ok": False, "reasons": [reason]}}}
+                        return {"ok": False, "inventories": {inv: {"ok": False, "ran": False, "reasons": [reason]}}}
             if todo:
                 if job.action == "plan":
                     for inv in todo:
@@ -2369,14 +2371,16 @@ class Service:
                             self._apply_status(job.sha, inv, out, job.user)
                         if out.extra:
                             selections[inv] = {k: out.extra.get(k) for k in ("tags", "skip_tags", "playbook")}
-                        outcomes[inv] = {**ended(inv, out.ok), "reasons": out.reasons, **selections.get(inv, {})}
+                        # A run that ended badly may have reasons too (#165): `ran` keeps it "failed", not "refused".
+                        outcomes[inv] = {**ended(inv, out.ok), "reasons": out.reasons,
+                                         "ran": out.run is not None, **selections.get(inv, {})}
                         if job.action == "apply" and not out.ok:
                             culprit, why = inv, ("was refused" if out.run is None else
                                                  self._stopped_why({**out.extra, "stopped_by": inv}))
                             break  # a half-applied staging doesn't go on to production (#27)
             skipped = [inv for inv in invs if inv not in outcomes]
             for inv in skipped:
-                outcomes[inv] = {"ok": False, "reasons": [f"not run: `{culprit}` {why}"]}
+                outcomes[inv] = {"ok": False, "ran": False, "reasons": [f"not run: `{culprit}` {why}"]}
                 self._page(job, "settle", inv, "notrun", [f"`{culprit}` {why}"])
                 if job.action == "apply":
                     self._status(job.sha, "apply", inv, "canceled", f"not run: `{culprit}` {why}")
@@ -2471,7 +2475,7 @@ class Service:
                 _, missing = pre.project_gate(job.pr, job.sha, inv, files=files)
                 if (name not in missing and nothing_to_apply(
                         plan, job.sha, cfg.digest(), cfg.apply_for(inv).auto_pass_unchanged)):
-                    outcomes[inv, name] = {"ok": True, "reasons": ["nothing to apply"], "skipped": True}
+                    outcomes[inv, name] = {"ok": True, "ran": False, "reasons": ["nothing to apply"], "skipped": True}
             pairs = [pair for pair in pairs if pair not in outcomes]
         if job.action == "apply":
             for inv, name in pairs:
@@ -2480,7 +2484,7 @@ class Service:
                 if out is not None:
                     self._refused_status(job.sha, inv, out.reasons)
                     report_not_run([pair for pair in pairs if pair != (inv, name)], "another project failed prechecks")
-                    return {"ok": False, "inventories": {inv: {"ok": False, "reasons": out.reasons}}}
+                    return {"ok": False, "inventories": {inv: {"ok": False, "ran": False, "reasons": out.reasons}}}
                 plans[inv, name] = plan
             for inv, name in pairs:
                 if plans[inv, name].get("noop"):
@@ -2554,7 +2558,7 @@ class Service:
                         self._post_result(job, job.pr,
                                           f"### ferry {job.action}: {render.inline(inv)}/{render.inline(name)} {state}\n\n" +
                                           render.marker(job.action, meta, self.marker_key()))
-                    outcomes[inv, name] = {"ok": out.ok, "reasons": out.reasons,
+                    outcomes[inv, name] = {"ok": out.ok, "ran": out.run is not None, "reasons": out.reasons,
                                            **({"unsaved": True} if out.extra.get("unsaved") is not None else {})}
                     previous = page_outcomes.get(inv)
                     # Match recovery: never hide a failed execution behind a clean sibling.
@@ -2578,13 +2582,14 @@ class Service:
         gates = {inv: update_gate(pre, inv) for inv in invs}
         result = {inv: {"ok": all(outcomes.get((inv, name), {"ok": False})["ok"]
                                  for target_inv, name in all_pairs if target_inv == inv),
+                        "ran": any(out["ran"] for (target, _), out in outcomes.items() if target == inv),
                         "reasons": [f"{name}: {reason}"
                                     for target_inv, name in all_pairs if target_inv == inv
                                     for reason in outcomes.get((inv, name), {
                                         "reasons": ["not run after earlier failure"]})["reasons"]],
                         **({"unsaved": True} if any(out.get("unsaved") for (target, _), out in outcomes.items()
                                                     if target == inv) else {}),
-                        "playbooks": {name: outcomes.get((inv, name), {"ok": False, "reasons": ["not run after earlier failure"]})
+                        "playbooks": {name: outcomes.get((inv, name), {"ok": False, "ran": False, "reasons": ["not run after earlier failure"]})
                                       for target_inv, name in all_pairs if target_inv == inv}}
                   for inv in invs}
         for inv in invs:
@@ -2646,11 +2651,11 @@ class Service:
         self._learn(cfg)
         host_env = host_key_env(known_hosts(cfg, main_dir)[0])
         env = {**self._collections(main_dir), **host_env}
-        results = {}
+        results, cut = {}, False
         for inv in cfg.inventories:
             held = self.locks.try_acquire(Lock(inv.name, "drift", sha, "schedule", self.clock()))
             if held:
-                results[inv.name] = {"skipped": "inventory locked"}
+                results[inv.name] = {"skipped": "inventory locked", "ran": False}
                 self.state.record_job({"action": "drift", "trigger": "schedule", "inventory": inv.name,
                                        "sha": sha, "result": "skipped", "started": self.clock(), "seconds": 0})
                 continue
@@ -2662,10 +2667,13 @@ class Service:
                     eng = Engine(cfg, main_dir, self._runner(cfg, main_dir, job_env, red), redactor=red, clock=self.clock)
                     out = eng.drift(sha, inv.name, write_report=self.settings.drift_write_report,
                                     out_dir=self.workspace.root / "drift" / inv.name)
-                    results[inv.name] = out.extra
+                    results[inv.name] = {**({"reasons": out.reasons} if out.reasons else {}), "ran": out.run is not None, **out.extra}
+                    cut = cut or out.run.timed_out
+                    for reason in out.reasons:
+                        log.warning("drift of %s: %s", inv.name, reason)
             finally:
                 self.locks.release(inv.name, "drift")
-        return {"ok": True, "sha": sha[:12], "drift": results}
+        return {"ok": not cut, "sha": sha[:12], "drift": results}
 
     # ---- catch-up of deferred hosts (#154) --------------------------------------------------------
     # An apply that skipped hosts a guard deferred leaves them behind the change. ferry tracks them
