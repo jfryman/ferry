@@ -71,6 +71,7 @@ against your own repository, start with [Drivers](docs/drivers.md).
 | [Drivers](docs/drivers.md) | GitLab CI or `ferry serve`: which to pick, and how to set up the CI driver |
 | [Backends](docs/backends.md) | GitHub App permissions, GitLab token and webhook, branch protection and rulesets |
 | [`ferry serve`](docs/serve.md) | Deploying the service: image, webhooks, comment commands, credentials, executor, endpoints |
+| [S3 service mode](docs/s3.md) | Two buckets, active/standby ownership, readiness, freezes, outages and recovery |
 | [`ferry run`](docs/run.md) | Operator runs from a workstation: identity, authorization, leases, audit |
 | [Security model](docs/security.md) | Trust boundaries, threat model, the decisions behind them, known limits |
 | [Reporting a vulnerability](SECURITY.md) | How to report security problems privately, supported versions |
@@ -99,6 +100,7 @@ ferry unlock     release the locks of merged merge requests (CI driver)
 ferry scope      print the --limit a set of changed files maps to
 ferry policy     run the static policy checks
 ferry serve      the webhook service (GitHub App or GitLab)
+ferry s3-init    initialize an empty S3 service namespace
 ferry executor   run the service's playbooks as a separate user
 ferry switch     switch applies or automatic plans off and on for a running service
 ferry run        an operator run through the service

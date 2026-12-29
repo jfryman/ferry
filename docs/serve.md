@@ -17,9 +17,11 @@ how the service treats it.
 - [Commit statuses](#commit-statuses)
 - [HTTP endpoints and edge routing](#http-endpoints-and-edge-routing)
 - [Deployment examples](#deployment-examples)
+- [S3 service mode](s3.md)
 
 For the code host side (GitHub App, GitLab token and webhook) see [Backends](backends.md). For
 every setting see the [configuration reference](configuration.md#ferry-serve).
+For S3-backed active/standby copies, start with [S3 service mode](s3.md).
 
 ## Request flow
 
@@ -578,7 +580,8 @@ FERRY_WEBHOOK_SECRET_OPENBAO=secret/data/ferry#webhook_secret
 ```
 
 Do not also set the corresponding inline or `_FILE` source. These values stay in service
-memory, never on disk or in job environments. Restart to pick up rotated KV values.
+memory, never on disk or in job environments. Restart to pick up rotated KV values for
+these startup secrets. The two S3 keys have separate [refresh rules](s3.md#rotate-s3-credentials).
 Use the separate executor to isolate playbooks from the service process and workload JWT.
 
 ## Stopping the service
@@ -668,6 +671,9 @@ which is stopped after ferry. The sidecar shares the pod’s grace period (30 se
 it gets no separate grace period. The Nomad example does the same with its `lifecycle` block. With Docker,
 stop ferry first (Compose: `depends_on` the executor).
 
+**The following file-ownership rules apply to local-state mode.** For shared S3
+ownership and private working copies, see [S3 service mode](s3.md).
+
 **One state file per repository.** Two services can share a directory if each has a distinct
 `FERRY_LOCK_DB` file. Share the whole directory, not just the database, between replacements:
 the lock lives on `<state file>.owner`. After a crash the file can remain; the kernel releases
@@ -693,7 +699,8 @@ services with different `FERRY_LOCK_DB` paths. The owner file is advisory; it ca
 SQLite clients that ignore it, or detect ownership lost through filesystem eviction/reconnect.
 
 `ferry run` talks to the service API and opens neither database. `ferry switch` changes only
-switch files and opens neither database. Standalone GitHub `plan`, `apply` and `unlock`
+switch files in local-state mode and opens neither database. In S3 mode it writes
+the [shared switches object](s3.md#freeze-work-across-all-copies). Standalone GitHub `plan`, `apply` and `unlock`
 claim the same owner file before opening their lock store and refuse while a service owns it;
 use a separate state file for an independent CLI driver. GitLab's CI driver uses code-host tag
 locks, not SQLite. Never inspect an active service's databases with an independent SQLite reader;
@@ -718,93 +725,14 @@ unavailable S3 ownership answers 503 with the same fixed words as webhook intake
 Neither endpoint exposes storage errors. Route webhooks only to ready copies: GitHub
 and GitLab do not automatically deliver a refused webhook again.
 
-In S3 mode, a healthy state save or lease renewal does not make `/readyz` fail.
-Admission uses the freshness of the last confirmed own lease; the stricter
-execution and certificate guards still reject a pending ownership write.
-Webhook storage waits have an eight-second budget. A snapshot that cannot be
-confirmed in time produces 503, not a successful acknowledgement; rollback keys
-are flushed before admission reopens. A failed established owner exits with one
-error reason rather than a misleading startup traceback.
+For S3 setup, strict execution and certificate guards, outage handling, takeover,
+credential rotation and recovery scans, see [S3 service mode](s3.md). Healthy
+state saves and lease renewals do not by themselves close webhook admission.
 
 ### S3 apply dispatch
 
-S3 applies save per-inventory running evidence (run id, job limit and signed certificate
-expiry) before dispatch. A configured SSH certificate must cover the whole job limit.
-The service checks a fresh save receipt immediately before dispatch, renewing and saving
-again at most twice if needed. Failure proven to precede Ansible does not quarantine
-the inventory. Plans require current ownership too. Operator credentials are checked
-for current ownership before signing and before return, including a fresh issuance
-receipt after the active row is saved.
-
-Upgrade the executor with the service: requests carry `latest_start`, a same-machine
-suspend-aware clock deadline checked immediately before Ansible starts. An older
-executor ignores this field and cannot enforce the paused-dispatch guard. This does
-not fence tasks already sent to hosts or revoke established SSH sessions.
-
-A dispatch fenced before Ansible starts leaves its previously saved running evidence
-untouched: the new owner conservatively blocks that inventory during recovery.
-When storage alone disappears before dispatch, refusal removes the local running row;
-a confirmed save by the same owner retires it without creating a cut-off block.
+See [dispatch and certificate guards](s3.md#before-ansible-or-certificate-issuance).
 
 ### S3 outages and takeover recovery
 
-An established owner whose lease expires exits nonzero even if storage or an
-operator signing request remains hung. A dispatched Ansible job and its result
-archival are not time-limited. Once no job is active, a failed owner closes intake
-and permits ten seconds for request/cleanup draining, then closes remaining
-connections, removes its private state directory, attempts bounded log flushing,
-and exits. This supervision stays armed during SIGTERM, recovery, and ownership
-release. Healthy graceful shutdown retains its existing unlimited job wait.
-A standby that never owned the lease can instead retry a lost claim race with a
-fresh identity; it does not announce an S3 outage merely for being standby.
-
-Losing S3 refuses new work but does not kill Ansible already running. Completed
-results wait in memory and retry their immutable `runs/<dispatch-id>` evidence
-before any completion state or normal result comment. After a minute, one notice
-says Ansible finished but its result cannot be saved yet. `ferry_s3_unavailable`
-and one warning identify the outage. Lease renewal and failed-snapshot recovery
-use separate threads, so a hanging save cannot queue ahead of renewal.
-
-After fencing, the old copy finishes its current Ansible process, saves only its
-immutable dispatch result, and appends a separate late-result comment. It never
-updates state, old acknowledgements, or statuses, and exits nonzero. The new
-owner recovers running applies into inventory blocks before accepting work; an
-exact signed clean late result may clear a block. Already established SSH
-sessions are not revoked by fencing.
-
-At every start/takeover and after each storage recovery, ferry scans the code
-host's paginated open changes. A missed head is handled by the same push handler
-and access/autoplan rules; known closed or merged changes get the close handler.
-The scan retries if a listing fails or exceeds its pagination bound. It is
-independent of `catchup_interval_minutes`: existing catch-up only examines saved
-deferred-host rows and can have automatic retries switched off. A scan is a
-reconciliation of current heads, not an event replay. Intermediate pushes and
-who pushed them may no longer be observable; known contributors must pass the
-access check. GitHub does not expose a historical pusher in its pull listing.
-
-**A person must repeat any `/ferry` comment written while no copy was active.**
-Commands are never inferred or replayed from a scan; no per-comment reminder is
-posted. A refused webhook can be redelivered harmlessly, but GitHub and GitLab do
-not do that automatically. Current heads and closures are what the scan recovers.
-
-Compact signed apply dispatch completion evidence uses an id separate from the full
-audit record id. It contains identity, counts and completion status, not raw
-Ansible output. Full permanent reports and audit-page indexing require the S3
-audit adapter; compact evidence is not a substitute for that adapter.
-
-
-Recovery scans yield when the queue is full and resume from durable per-change
-checkpoints after queued jobs have run. One unreadable change does not stop the
-others. Listing failures retry with exponential backoff up to 60 seconds and do
-not stop already queued work (an apply checks its head again before running).
-The GitHub App needs **Pull requests: Read** for its repository listing; a GitLab
-token needs **read_api** and access to the project for the opened-MR listing.
-
-Plans and drift do not create immutable dispatch evidence or `result` rows: they
-may be planned again. Their normal state saves still retry before reporting.
-Compact `result` rows are pruned by inventory-safety maintenance once no running
-row or block needs them; timeout quarantine is saved before a result can retire
-running evidence. Immutable S3 run objects remain subject to bucket retention.
-Change checkpoints retain all open changes and the newest 500 closed changes.
-A push already queued durably before a crash is not automatically queued twice:
-acknowledgement recovery tells its change to comment again if it never ran.
+See [S3 outages](s3.md#during-an-s3-outage) and [crash recovery](s3.md#after-a-crash-or-takeover).

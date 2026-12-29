@@ -17,6 +17,9 @@ Runbooks for running `ferry serve`.
 The examples use `kubectl`. Use the equivalent `docker exec` or `nomad alloc exec` elsewhere. The
 `curl` examples assume you are inside the private network, on the service's port.
 
+For S3 installations, use the [S3 operations guide](s3.md) for setup, shared
+freezes, key rotation, storage outages, takeover and trusted-state recovery.
+
 ## Health check
 
 ```bash
@@ -42,15 +45,20 @@ kubectl -n ferry exec deploy/ferry -c ferry -- ferry switch            # show th
 kubectl -n ferry exec deploy/ferry -c ferry -- ferry switch apply on
 ```
 
-- Takes effect at once. Applies already waiting in the queue are refused too.
+- Refuses applies already waiting in the queue. In S3 mode each apply checks the
+  shared switch freshly; automatic plans also use the polled value.
 - A refused `/ferry apply` gets a note on the change that includes the reason.
 - It also refuses all new [`ferry run`](run.md) runs, check mode included.
 - It does not revoke credentials already issued, and does not stop a job that is running.
 
-`ferry switch` writes or removes a file named `disable-apply` in `FERRY_SWITCH_DIR` (default: the
+In local-state mode, `ferry switch` writes or removes a file named `disable-apply` in `FERRY_SWITCH_DIR` (default: the
 directory of `FERRY_LOCK_DB`). Run it where that volume is mounted. The service reads the file on
 every request and before each queued job. If the service cannot check the directory, applies and
 automatic plans count as disabled.
+
+In S3 mode the command writes a [shared switch](s3.md#freeze-work-across-all-copies),
+so the freeze survives takeover. Local off files still apply. A failed or
+unconfirmed switch write is not a confirmed freeze.
 
 For a permanent plan-only ferry, set `FERRY_ALLOW_COMMANDS=plan` and restart.
 
@@ -67,8 +75,8 @@ works. The permanent form is `FERRY_DISABLE_AUTOPLAN=1`.
 
 | Switch | How | Effect |
 |---|---|---|
-| `disable-apply` file | `ferry switch apply off` | Applies and CLI runs refused at once |
-| `disable-autoplan` file | `ferry switch autoplan off` | No plans on push |
+| `disable-apply` file or shared S3 apply switch | `ferry switch apply off` | Applies and CLI runs refused at once |
+| `disable-autoplan` file or shared S3 autoplan switch | `ferry switch autoplan off` | No plans on push |
 | `FERRY_ALLOW_COMMANDS=plan` | Environment, restart | Plan-only ferry |
 | `FERRY_DISABLE_AUTOPLAN=1` | Environment, restart | Plans only on `/ferry plan` |
 
@@ -88,6 +96,10 @@ below.
 
 ## A drift lock survives a restart
 
+For S3 mode, follow [S3 crash and takeover recovery](s3.md#after-a-crash-or-takeover);
+do not edit a process's private working database. The manual SQL steps below are
+for local-state mode only.
+
 If the service is restarted during a drift run, the `drift` holder stays in the lock table.
 
 - **With an executor:** the service recovers by itself. Once the executor confirms it is idle (the
@@ -105,6 +117,10 @@ If the service is restarted during a drift run, the `drift` holder stays in the 
      ```
 
 ## Back up the state file
+
+This section applies to local-state mode. Do not back up or restore an S3
+process's private SQLite working copy as authoritative state. See
+[S3 trusted-state recovery](s3.md#recover-an-unsafe-state-bucket).
 
 `FERRY_LOCK_DB` is one SQLite file. It holds:
 
@@ -128,6 +144,9 @@ Losing it loses the audit trail (the links in comments and statuses then answer 
 the volume too; ferry never prunes it.
 
 ## Rotate secrets
+
+For the two S3 keys, follow [S3 credential rotation](s3.md#rotate-s3-credentials).
+The rules below concern the other service secrets.
 
 | Secret | How |
 |---|---|
@@ -318,7 +337,8 @@ production should depend on it. Then:
    `/ferry apply`, and check the host changed and the audit page (if enabled) opens. Only then
    repeat steps 3-5 on production.
 
-The service runs as a single instance, so an upgrade is a short outage for webhooks. Do not count on
+In local-state mode the service has one owner, so an upgrade can cause a short outage for webhooks.
+S3 copies can run active/standby; route to [`/readyz`](s3.md#route-to-the-active-owner). Do not count on
 the code host to retry deliveries that arrive while it is down, and a manual redelivery more than
 10 minutes late is refused as stale. Comment again, or push again.
 A job that is running gets to finish if the runtime's grace period is long enough, and the defaults
@@ -369,7 +389,7 @@ resume while its certificate is still valid: check the old execution before rele
 lease expiry nor certificate expiry recalls a remote task. An explicit finish report is a client assertion, not execution
 attestation. A pending operator request that never returned credentials does not set a block.
 
-`GET /jobs` includes `inventory_blocks`, with inventory, run id, job and time only (no hosts or
+`GET /jobs` includes `inventory_blocks`, with inventory, code, run id, job and time only (no hosts or
 free-text reason on this unauthenticated endpoint). `ferry_inventory_blocks` is an unlabelled gauge
 counting active blocks. Private logs and the refusal comment identify the run and known hosts;
 unknown hosts are reported as unknown. Release records live in the state database independently
@@ -383,8 +403,10 @@ Completion evidence is retired only when no running row or block needs it. Host 
 plan invalidations are retained while the change is open or blocked. Closed-change cleanup first
 posts a signed unlock marker, so reopening cannot revive an old plan. A failed marker write retains
 the evidence. The newest 200 releases already present in the audit store stay in state; unarchived
-releases are never pruned. Without an audit store all release records stay in state. Preserve this
-database in backups.
+releases and releases awaiting a late-status correction are not pruned. Without an
+audit store all release records stay in state. Preserve this database in backups. In S3 mode these rows are in the shared snapshot; releases
+are saved before confirmation and audit follow-ups use the audit bucket. See
+[S3 block recovery](s3.md#release-an-inventory-block).
 
 These blocks belong to `ferry serve`'s state. The standalone GitLab CI driver uses code-host tag
 locks, not this database, and does not gain cross-driver quarantine. Do not mix independent CI

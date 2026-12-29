@@ -34,3 +34,5 @@ A job's own page (#198): `src/ferry/job_page.py` (`JobPage`, its pages), `LiveHu
 tests/test_job_page.py; docs/audit.md "From the first comment on".
 
 - [inventory-blocks.md](inventory-blocks.md): completion evidence, durable quarantine, exact-block codes and release gates
+
+- [s3.md](s3.md): shared ownership, service persistence, audit retention, switches and S3-only key refresh; operator guide in [docs/s3.md](../docs/s3.md)

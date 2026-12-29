@@ -7,12 +7,21 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.19.0; per-release detail in CHANGELOG.md)
+## State (Unreleased; per-release detail in CHANGELOG.md)
+
+- S3 service mode uses shared ownership and snapshots, private disposable SQLite
+  working copies, immutable audit objects and shared operator switches. Local-state
+  mode remains available. Setup and operations: [S3 guide](../docs/s3.md).
+- Cut-off applies keep durable per-inventory blocks with exact-block release codes.
+  Takeover ends former queued/running statuses; unknown applies stay failed. Exact
+  clean late evidence corrects only unsuperseded statuses; human release needs a new plan.
+- Only the two S3 credential sources refresh after authentication failures, using
+  one atomic pair and a shared one-minute attempt limit. Other startup secrets are unchanged.
 
 - 0.19.0: every plan and apply has a page of its own from the first comment on, `/runs/job/<id>`, linked by
   comments and commit statuses (#198). A restart keeps posted results, saved deferred hosts and the unlock of a
-  closed change (#194, #196, #197); a failed delivery can be redelivered (#195). `s3store.py` is a client that
-  nothing uses yet (#206). No new setting, same config digest. [decisions](decisions.md).
+  closed change (#194, #196, #197); a failed delivery can be redelivered (#195). That release
+  added the S3 client (#206); service mode now uses it. [decisions](decisions.md).
 
 - 0.18.2: one fix. The state lock is taken before any database opens, a standby opens none, and audit
   storage uses the DELETE rollback journal instead of WAL (#192). [decisions](decisions.md).
@@ -85,7 +94,7 @@ from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook ser
   [task selection](../docs/concepts.md#selecting-tasks-in-a-plan) and [decisions](decisions.md).
 
 - Startup secrets straight from OpenBao KV v2 (0.9.0, #111): `FERRY_*_OPENBAO=<path>#<field>`,
-  exclusive with `_FILE`/inline; read once at startup, restart to rotate. Repository-managed SSH
+  exclusive with `_FILE`/inline; startup-only except for the two S3 sources. Repository-managed SSH
   host pins (0.9.0, #112): `ssh.known_hosts` in default-branch ferry.yaml; API 5 `run.known_hosts`.
   A 0.9.0 CLI needs an API 5 service for every run; the new schema changes plan digests (re-plan).
 
@@ -121,12 +130,8 @@ from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook ser
 
 ## S3 service storage
 
-S3 service mode restores a private SQLite working copy after ownership acquisition.
-Apply completion writes compact execution evidence before the block/result/retirement
-snapshot; the sealed full report follows before publication. Audit indexes and page
-metadata share the state snapshot. Live output stays in a fresh per-process directory.
-Standby audit reads return 503. See [audit storage](../docs/audit.md#audit-storage-with-s3-state).
-Transport memory for unresolved audit writes is not bounded by adapter spool limits.
+See [S3 contracts](s3.md) for module seams, ordering, ownership and limits, and the
+[operator guide](../docs/s3.md) for setup and recovery.
 
 ## Shape
 

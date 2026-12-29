@@ -4,13 +4,6 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
-### Fixed
-
-- **Takeover ends the former owner's queued and running commit statuses**: unknown applies stay
-  failed, transient status failures retry before recovery closes the job, and exact clean late
-  evidence can correct only its unsuperseded inventory status. A human block release still needs
-  a new plan and does not report apply success.
-
 ### Security
 
 - **Operator freezes survive S3 takeover**: `ferry switch` uses a separate conditional S3 object
@@ -21,6 +14,7 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   configured certificates must cover the job limit, and operator issuance checks ownership
   again before signing and returning credentials. Upgrade the executor with the service
   to enforce the suspend-aware latest-start deadline; older executors ignore it.
+
 - **Releases name the exact current block** (#208): each block gets a fresh public eight-hex code.
   Copy `/ferry release INVENTORY CODE REASON`, or `ferry run --release INVENTORY --code CODE --reason TEXT`.
   Old comments and old codes cannot release a replacement block; existing authorization and recovery
@@ -36,13 +30,30 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   The block survives unlocks, change closure and history pruning. A human with inventory apply access
   must check the hosts and use `/ferry release INVENTORY CODE REASON` after the recorded limit; an exact
   signed clean late result may also clear it. Expired operator apply leases block too. Older unfinished
-  applies without a recorded limit require executor idle confirmation or an explicit human
-  `--unverified REASON` release. Failures proven to occur before Ansible starts do not block.
+  service applies without a recorded limit require executor idle confirmation or an explicit human
+  `--unverified REASON` release; operator runs without a limit require `--unverified`. Failures proven to occur before Ansible starts do not block.
   Releases are retried into the run's audit follow-ups, and retired safety evidence is bounded.
   Upgrade the service and executor
   together. See [the recovery runbook](docs/operations.md#inventory-blocked-after-a-cut-off-apply).
 
+- **S3 state requires a never-versioned bucket** (#210):
+  state ownership requires `s3:GetBucketVersioning`; enabled and suspended
+  versioning, including object lock, are refused. Live checks permanently close
+  this process's new-work gates on a non-off answer; running work is preserved
+  as far as the store accepts it. Recovery requires stopping all copies and
+  copying state to a new never-versioned bucket. Keep bucket administration separate from ferry's credentials: changes
+  may take about 60 seconds to detect. Five minutes without a readable off
+  answer temporarily closes new-work gates until off is readable again, without
+  delaying lease renewal; the permanent non-off latch remains separate.
+  Separate audit buckets may still retain versions. Conditional-write probes now
+  race eight writers as well as checking sequential conditions.
+
 ### Added
+
+- **S3-backed active/standby services**: initialize an empty namespace with `ferry s3-init`,
+  then run copies against the same state bucket and prefix. SQLite working copies are private
+  and disposable; there is no local-state fallback. Use a never-versioned state bucket and
+  a separate retained audit bucket. See [setup and operations](docs/s3.md).
 
 - **S3 audit storage is connected to service recovery**: sealed reports, a shared
   bounded index and job pages survive takeover; node-local live output does not.
@@ -54,7 +65,26 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   with comment releases. API 9 advertises `run.release_code` only in run-only mode. Upgrade service first;
   webhook services still require `/ferry release` on an open change.
 
+- **Webhook readiness probe**: `/readyz` on the webhook port matches admission, including
+  stopping, standby and unavailable S3 ownership. Use it for load-balancer routing;
+  `/healthz` remains liveness and still answers on a standby.
+
+- **S3 callers can bound unsaved audit memory** (#210): `forget_record(key)`
+  discards a run or follow-up's local retained write without deleting remote
+  records. Already-sent unresolved writes may still land; they remain create-only.
+
 ### Fixed
+
+- **Release replies name the evidence, not a host-safety guarantee**: job-limit expiry,
+  executor-idle confirmation, or an explicit unchecked release. Interrupted and limited
+  applies name the block and recovery command; tasks may still be running on the hosts.
+  Unauthorized release refusals do not disclose block details.
+
+
+- **Takeover ends the former owner's queued and running commit statuses**: unknown applies stay
+  failed, transient status failures retry before recovery closes the job, and exact clean late
+  evidence can correct only its unsuperseded inventory status. A human block release still needs
+  a new plan and does not report apply success.
 
 - **Local preparation failures do not quarantine an inventory** (#208): temporary-directory,
   callback-file and job-environment OS errors carry explicit pre-dispatch proof before `Popen`.
@@ -77,6 +107,37 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 - **New applies are not mistaken for abandoned older jobs** (#208): their first running save
   includes dispatch tracking, and legacy recovery runs only at startup. No operator action needed.
 
+- **Healthy S3 saves no longer remove the owner from readiness**: HTTP admission
+  uses confirmed lease freshness while execution and certificate checks remain strict.
+  Webhook storage waits are bounded to eight seconds; an unconfirmed write returns 503,
+  with its delivery keys rolled back before admission resumes. Never-owned standbys
+  no longer warn that S3 is unavailable; failed established owners exit once without
+  a misleading startup traceback.
+
+- **Expired idle S3 owners exit even behind a hanging gateway** with one error reason
+  and a nonzero status. Health no longer advertises an unusable copy as active;
+  losing a standby lease race instead retries with a fresh identity.
+
+- **S3 readiness pauses trigger catch-up scans**, including refused deliveries and recovery
+  during an existing scan. Several pending requests share a scan without losing later requests.
+
+- **S3 recovery keeps completed work ahead of publication**: immutable dispatch evidence
+  precedes completion state and result comments; outages retry without killing Ansible.
+  Fenced copies archive their late result without updating state and exit nonzero.
+  Startup, takeover and storage recovery scan current open heads and known closures;
+  missed command comments must be repeated.
+
+- **S3 state refuses starts after an uncertain release** (#210): missing snapshot
+  inputs are no longer created, WAL snapshots restore without sidecars, and an
+  incompatible state is checked before claiming its lease. Confirmed save callers
+  return independently of later saves; refused audit records do not block the
+  remaining flush. Interrupted setup now explains safe recovery into a new bucket.
+
+- **S3 keys reload after authentication failures**: only the two S3 key sources reload
+  in the background, at most once per minute across state and audit transports,
+  including failed attempts. The pair changes atomically; unresolved writes keep
+  their original identity. Other startup secrets are unchanged.
+
 ## [0.19.0] - 2026-12-28
 
 Follow a plan or apply from its first comment to its end, and restarts that say what really happened. No new
@@ -97,26 +158,8 @@ setting, and plans made by 0.18.x stay valid. From 0.18.2, upgrade as usual: wai
 - **A plan or apply doesn't start if the state file can't be written**, on a full disk for example.
 
 The package also contains a client for S3 storage (#206). Nothing uses it yet, and there is nothing to set.
-- **S3 state requires a never-versioned bucket** (#210):
-  state ownership requires `s3:GetBucketVersioning`; enabled and suspended
-  versioning, including object lock, are refused. Live checks permanently close
-  this process's new-work gates on a non-off answer; running work is preserved
-  as far as the store accepts it. Recovery requires stopping all copies and
-  copying state to a new never-versioned bucket. Keep bucket administration separate from ferry's credentials: changes
-  may take about 60 seconds to detect. Five minutes without a readable off
-  answer temporarily closes new-work gates until off is readable again, without
-  delaying lease renewal; the permanent non-off latch remains separate.
-  Separate audit buckets may still retain versions. Conditional-write probes now
-  race eight writers as well as checking sequential conditions.
 
 ### Added
-
-- **Webhook readiness probe**: `/readyz` on the webhook port matches admission, including
-  stopping, standby and unavailable S3 ownership. Use it for load-balancer routing;
-  `/healthz` remains liveness and still answers on a standby.
-- **S3 callers can bound unsaved audit memory** (#210): `forget_record(key)`
-  discards a run or follow-up's local retained write without deleting remote
-  records. Already-sent unresolved writes may still land; they remain create-only.
 
 - **One link per plan and apply, from the first comment on** (#198): with audit pages on, the "queued"
   comment already links a page that says how many jobs are ahead, then what ferry prepares, then shows
@@ -139,43 +182,7 @@ The package also contains a client for S3 storage (#206). Nothing uses it yet, a
 - **Without audit storage, ferry says so once at startup** (#198), with `FERRY_AUDIT_DB` and
   `FERRY_AUDIT_URL`, which turn on the pages and the live view. Comments and statuses are as before then.
 
-### Added
-
-- **Webhook readiness probe**: `/readyz` on the webhook port matches admission, including
-  stopping, standby and unavailable S3 ownership. Use it for load-balancer routing;
-  `/healthz` remains liveness and still answers on a standby.
-
 ### Fixed
-
-- **Healthy S3 saves no longer remove the owner from readiness**: HTTP admission
-  uses confirmed lease freshness while execution and certificate checks remain strict.
-  Webhook storage waits are bounded to eight seconds; an unconfirmed write returns 503,
-  with its delivery keys rolled back before admission resumes. Never-owned standbys
-  no longer warn that S3 is unavailable; failed established owners exit once without
-  a misleading startup traceback.
-
-- **Expired idle S3 owners exit even behind a hanging gateway** with one error reason
-  and a nonzero status. Health no longer advertises an unusable copy as active;
-  losing a standby lease race instead retries with a fresh identity.
-
-- **S3 readiness pauses trigger catch-up scans**, including refused deliveries and recovery
-  during an existing scan. Several pending requests share a scan without losing later requests.
-
-- **S3 recovery keeps completed work ahead of publication**: immutable dispatch evidence
-  precedes completion state and result comments; outages retry without killing Ansible.
-  Fenced copies archive their late result without updating state and exit nonzero.
-  Startup, takeover and storage recovery scan current open heads and known closures;
-  missed command comments must be repeated.
-- **A reporting outage no longer quarantines a finished apply** (#208): ferry saves Ansible's
-  ending before posting its result and retires running evidence only after that save succeeds.
-
-- **New applies are not mistaken for abandoned older jobs** (#208): their first running save
-  includes dispatch tracking, and legacy recovery runs only at startup. No operator action needed.
-- **S3 state refuses starts after an uncertain release** (#210): missing snapshot
-  inputs are no longer created, WAL snapshots restore without sidecars, and an
-  incompatible state is checked before claiming its lease. Confirmed save callers
-  return independently of later saves; refused audit records do not block the
-  remaining flush. Interrupted setup now explains safe recovery into a new bucket.
 
 - **A webhook that failed can be redelivered** (#195). If the code host's API failed while ferry checked who
   may plan, for example, ferry still counted the delivery as seen: a redelivery got "duplicate delivery", and

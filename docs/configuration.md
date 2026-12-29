@@ -384,7 +384,7 @@ header describe compatibility; unknown API request fields are refused. See [API]
 Exactly one of the inline, `_FILE`, or `_OPENBAO` sources may be set per secret.
 OpenBao sources require `FERRY_OPENBAO_ADDR` and `FERRY_OPENBAO_JWT_FILE` and use the existing
 CA/auth mount/auth role settings. Values are read at startup into memory only, with a workload
-login whose token is revoked after the read. **Restart ferry to rotate OpenBao secrets**;
+login whose token is revoked after the read. **Restart ferry to rotate the startup secrets listed here**;
 GitLab token files retain their existing per-request reread behavior. Transport/5xx failures
 use `FERRY_STARTUP_ATTEMPTS`; auth/permission and configuration failures are fatal.
 Memory-only values are included in service output/error redaction; upstream startup error bodies
@@ -407,43 +407,12 @@ change, a non-bot account with live apply access, and the trusted inventory's
 
 ### S3 deployment settings
 
-`FERRY_S3_ENDPOINT` enables S3 state instead of a local database. Set
-`FERRY_S3_STATE_BUCKET`, positive `FERRY_JOB_TIMEOUT_MINUTES`, and
-`FERRY_S3_ACCESS_KEY` / `FERRY_S3_SECRET_KEY` (or their `_OPENBAO` sources).
-Optional: `FERRY_S3_AUDIT_BUCKET` (defaults to the state bucket),
-`FERRY_S3_REGION` (`us-east-1`), `FERRY_S3_CA_FILE`, `FERRY_S3_PREFIX`.
-First setup is explicit: `ferry s3-init`; it refuses existing state or lease.
-There is never a local-state fallback.
+See [S3 service mode](s3.md#settings) for the complete S3 settings table,
+`ferry s3-init`, bucket permissions, local-path startup checks and shared switches.
+The [credential rotation rules](s3.md#rotate-s3-credentials) apply only to the two
+S3 key sources; the startup secrets listed above are unchanged.
 
-The image's default `FERRY_LOCK_DB` may remain set if no file exists there.
-In S3 mode a nonexistent `FERRY_LOCK_DB` or `FERRY_AUDIT_DB` is ignored with an
-informational log. If a local file exists, startup refuses, naming the path:
-unset that setting or move the file away after preserving any needed state.
-It is not imported into S3. Startup refusals print one line and exit 1.
-
-In S3 mode, `ferry switch` reads and conditionally writes the independent
-`switches` object in the state bucket under `FERRY_S3_PREFIX`. It works from a
-standby too; only the operator command writes this object, never the service.
-Both `off` and `on` are writes, so no delete permission is needed. A save that
-cannot be confirmed is reported as a failure, not a successful switch.
-
-The service combines this object with `FERRY_SWITCH_DIR` files: either can
-switch applies or automatic plans off. A shared `on` never overrides a local
-off file. A new owner reads the object before becoming ready, then polls it
-about every five seconds independently of lease renewal. Each apply, including
-catch-up, and operator certificate issuance also requires a fresh readable
-object. An unreadable or malformed fresh value refuses the apply. Local-only
-mode retains its existing file behavior.
 ### Releasing a block in run-only mode
 
-`ferry run --release INVENTORY --code CODE --reason "checked old execution and hosts"` authenticates with the
-same identity JWT and global/inventory `run_allowed` rules as an apply. It needs no local clean
-checkout, playbook or SSH key. The service records who, when, why and which cut-off run was released.
-The recorded job deadline must have passed; `--unverified` cannot bypass it. Without a recorded
-limit the executor must confirm idle, or explicitly add `--unverified` after checking the old
-execution and hosts yourself. Plans remain available while blocked. API 9 advertises `run.release_code`
-only in run-only mode. In webhook mode the open-change comment remains the only release route.
-The service sees the authenticated account, not whether a person or an agent uses it.
-
-The public eight-hex `CODE` names the exact current block, not an authorization credential. Copy it
-from the refusal or `/jobs`; a new block, including a reblocked run, requires a new code.
+See [run-only block recovery](operations.md#releasing-a-block-in-run-only-mode)
+for `ferry run --release`, the exact block code and the shared release gates.
