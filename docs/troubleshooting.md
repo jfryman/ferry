@@ -147,6 +147,14 @@ change is merged already, plan those hosts with the next change.
 
 ## Service problems
 
+**"the state of FILE moved to ...", "the state of this bucket moved back into the file ..."**
+The state was moved with `ferry s3-import` or `ferry s3-export`, and this ferry has the settings of the side it
+left. The message names the other side. See [Move to S3 and back](operations.md#move-to-s3-and-back).
+
+**"sqlite3.DatabaseError: file is not a database"**
+The same, from a version that doesn't know these commands. Read the first line of the file: "ferry: this state has
+moved" means that the state is in S3 now. Don't delete the file, or ferry starts with an empty state.
+
 **The service exits at startup with "missing ..."**
 A required variable is unset. See the [configuration reference](configuration.md#ferry-serve).
 

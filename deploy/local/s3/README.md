@@ -12,6 +12,15 @@ PYTHONPATH=src python deploy/local/s3-client-lab.py --mutations
 PYTHONPATH=src python deploy/local/s3/check-state-mutations.py
 ```
 
+`move-process-lab.py` moves a state into S3 and back with real processes: a released version works on the file,
+this version works on S3, each applies the plan that the other one made. It leaves an old ferry running on
+purpose, one with the owner lock and one from before it, and kills the commands at random moments.
+
+```sh
+PYTHONPATH=src python deploy/local/s3/move-process-lab.py --ceph-version v20.2.4
+PYTHONPATH=src python deploy/local/s3/move-process-lab.py --endpoint http://127.0.0.1:8000   # a store that runs already
+```
+
 ## Measured gateway behavior
 
 | Ceph release | Accepted If-Match etag form | Conditions with versioning/object lock |

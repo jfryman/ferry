@@ -755,3 +755,22 @@ which takes them before its queue. A stop (`tell_waiting`) leaves the row open f
 - **Twice is harmless:** if ferry dies between the release and closing the row, the next start checks again.
 - **Not covered:** a kill between saving the delivery and the row, a close event that arrives while ferry is
   down or stopping, and locks that were left before this version. A later plan takes those over, as before.
+
+## Moving a state into S3 and back
+`ferry s3-import` and `s3-export` (`src/ferry/s3move.py`). The danger is two ferries at work on two copies.
+
+- **The old side is closed before the new one opens.** So a cut leaves none that starts, never two. The price is
+  a ferry that stays down until the command has run again.
+- **The file's name gets a text, not a mark inside the database.** Only a new version would read a mark. Every
+  version fails on a text, also one that is running, since ferry opens the file anew for each access, and SQLite
+  refuses to write through a connection from before ("readonly database"). It also keeps the name taken: with no
+  file there, ferry would start empty.
+- **The bucket's lease gets a sixth field.** S3State accepts exactly five, so every version refuses, without a
+  change to it. The write needs the etag of our own lease, so it can't land after somebody else's claim.
+- **No second lock for the file.** `<state file>.owner` (0.18.0) does it: the kernel holds it for the process and
+  frees it with the process, and it counts between containers on one volume.
+- **The whole file moves, not a list of tables**, so a later table can't be forgotten. `sqlite_sequence` is in it:
+  if job numbers started again, a new plan could look older than a cut-off apply (`plan_refusal`).
+- **`initialize()` isn't used on the way in.** It sends state and lease in one go. Between them comes the comparison
+  of what S3 gives back, and the last look whether an old process still wrote.
+- **A cut-off export goes on only where its file is.** On another volume a second run could make a second copy.

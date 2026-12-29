@@ -8,6 +8,7 @@ Runbooks for running `ferry serve`.
 - [Release a stuck lock](#release-a-stuck-lock)
 - [A drift lock survives a restart](#a-drift-lock-survives-a-restart)
 - [Back up the state file](#back-up-the-state-file)
+- [Move to S3 and back](#move-to-s3-and-back)
 - [Rotate secrets](#rotate-secrets)
 - [Metrics](#metrics)
 - [Alerts](#alerts)
@@ -126,6 +127,66 @@ Back it up with the volume. Run one service per file.
 `FERRY_AUDIT_DB` ([audit pages](audit.md)) is a second SQLite file, usually on the same volume.
 Losing it loses the audit trail (the comment links then answer 404), nothing else. Back it up with
 the volume too; ferry never prunes it.
+
+## Move to S3 and back
+
+`ferry s3-import` moves the state of a stopped ferry from its file into an S3 bucket, `ferry s3-export` moves
+it back into a file. Both read the result back, compare every table and print what they took. Neither deletes
+the side it leaves; it makes sure that no ferry starts there any more.
+
+**Before the first move**
+
+- The bucket must never have had versions or object lock: with versions, two ferries can own the lease at the
+  same time. The command asks the bucket and refuses one that has them, or that doesn't say.
+- Use the same webhook secret afterwards. Open plans are signed with a key derived from it.
+- The command needs the `FERRY_S3_*` settings and `FERRY_JOB_TIMEOUT_MINUTES` that `ferry serve` will get, the
+  directory with the state file (not the single file as a mount), and the user that ferry runs as.
+- `disable-apply` and `disable-autoplan` files are not part of the state. They lie beside the state file by
+  default, and ferry on S3 has no such directory. The import refuses while one is set, unless `FERRY_SWITCH_DIR`
+  names a directory. Give ferry the same one, also after the way back.
+- Audit pages (`FERRY_AUDIT_DB`) don't move, and ferry on S3 doesn't keep new ones yet. Links to earlier
+  pages answer 404 there. Keep the file: after a move back, it is used again.
+
+**Into S3**
+
+1. Let the queue end, then stop ferry, and make sure that nothing starts it again: scale it to 0, or stop the job.
+2. In a container of the same image with the state volume, run:
+
+   ```bash
+   ferry s3-import /var/lib/ferry/state/locks.db
+   ```
+3. Start ferry with the `FERRY_S3_*` settings and with `FERRY_LOCK_DB` and `FERRY_AUDIT_DB` empty (the image sets
+   `FERRY_LOCK_DB`). Locks, open plans, deferred hosts, seen deliveries and job numbers go on.
+
+The place of the old file now holds a short text, not a database. Leave it there: without it, a ferry with the
+old settings would start with an empty state. The old file stays beside it as `locks.db.before-s3-<id>`. Never
+point `FERRY_LOCK_DB` at it: this version refuses it, but an older one would start on it, beside the ferry on S3.
+
+**Back**
+
+1. Stop every ferry on the bucket. If the last one was killed, the command waits a minute to see
+   whether anybody still renews the lease, and refuses if somebody does.
+2. `ferry s3-export /var/lib/ferry/state/locks.db`, with the same settings. The file must not exist, or be the
+   text that the move into this bucket left. The command never writes over another file.
+3. Start ferry with `FERRY_LOCK_DB`, without `FERRY_S3_ENDPOINT`. Version 0.19.0 can work with that file as well. It
+   doesn't know [inventory blocks](#inventory-blocked-after-a-cut-off-apply), and would apply again where one is
+   set: release them first. The command warns about them.
+
+The bucket keeps its last state, but no ferry works with it any more. The next move into S3 needs another
+`FERRY_S3_PREFIX` or another bucket.
+
+**If a move is interrupted**, run the same command again, on the same volume. It goes on where it was, or says
+that it is done. Until then at most one side can be started, often none. If S3 doesn't come back during an
+import, the message says whether the old file may still be used, and gives the `mv` for it.
+
+**What the command can't see.** A `ferry serve` from 0.18.0 on holds a lock on `<state file>.owner` as long as it
+runs, also seen from another container on the same volume. An older one has no such lock. In the same container the
+command sees that it has the file open. From another one it doesn't. After the move such a process can't write the
+state any more, so it takes no lock and starts no job, but look for yourself that:
+
+- no playbook it started before is still running,
+- nobody starts a ferry on a backup or a copy of the old file,
+- the state file is on a local disk, not on a network drive: locks don't hold there.
 
 ## Rotate secrets
 

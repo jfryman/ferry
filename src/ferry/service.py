@@ -68,7 +68,7 @@ from .sanitize import Redactor
 from . import __version__
 from .metrics import RESULTS, Metrics, reject_reason
 from .results import RunResult
-from .state import MemoryState
+from .state import MemoryState, StateMoved
 from .vcs.base import Note, is_not_found
 from .vcs.github import GitHubBackend
 from .webhook import classify_command, command_groups, command_options
@@ -3070,6 +3070,8 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
                         break
                 except OSError:
                     log.exception("cannot claim the state file; still refusing work")
+                except (StateMoved, ValueError) as error:  # not here any more: waiting longer won't help
+                    return give_up("cannot claim the state", error)
                 if stop.wait(1):
                     return
             if stop.is_set():
