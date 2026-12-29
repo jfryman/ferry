@@ -4,6 +4,8 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-29
+
 ### Added
 
 - **`GET /jobs` says why a job was refused or failed**, in the new field `cause`: one of a fixed set of values, for
@@ -11,19 +13,19 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   on the change, wait, look at the hosts, look at ferry, or look at the run. The text of the reason stays on the change and
   in the service log, because `/jobs` has no login. `reason` is unchanged. The state file gets one column, which
   0.21.0 and 0.22.0 ignore if you go back. See
-  [why a job was refused or failed](docs/operations.md#why-a-job-was-refused-or-failed).
+  [why a job was refused or failed](docs/operations.md#why-a-job-was-refused-or-failed). (#246)
 
 ### Changed
 
 - **GitHub: a refusal over a missing App permission names the second step.** Granting the permission to the App isn't
-  enough: its installation has to accept it too.
+  enough: its installation has to accept it too. (#246)
 
 ### Documentation
 
-- How to install collections [from Git when Ansible Galaxy is down](docs/serve.md#without-ansible-galaxy).
+- How to install collections [from Git when Ansible Galaxy is down](docs/serve.md#without-ansible-galaxy). (#246)
 - Put `FERRY_EXECUTOR_COLLECTIONS` on [storage that outlives a restart](docs/serve.md#keep-the-cache-across-restarts):
-  the default is under `$TMPDIR`, so every restart needs the collections' source again.
-- GitHub: [a new App permission also has to be accepted](docs/backends.md#create-the-app) by the installation.
+  the default is under `$TMPDIR`, so every restart needs the collections' source again. (#246)
+- GitHub: [a new App permission also has to be accepted](docs/backends.md#create-the-app) by the installation. (#246)
 
 ## [0.22.0] - 2026-12-29
 
@@ -1227,7 +1229,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.22.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.23.0...HEAD
+[0.23.0]: https://github.com/jfryman/ferry/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/jfryman/ferry/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/jfryman/ferry/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/jfryman/ferry/compare/v0.19.0...v0.20.0
