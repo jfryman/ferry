@@ -204,3 +204,23 @@ def test_older_executor_missing_or_cut_events_are_ambiguous(tmp_path, payload):
     with one_executor(tmp_path, reply=reply) as path:
         runner = ExecutorRunner(path, tmp_path, "BUSY")
         assert runner.run(RunRequest("site.yml", "inventory")).ended is False
+
+
+@pytest.mark.parametrize("where", ["temporary-directory", "event-file", "job-environment"])
+def test_local_os_failure_proven_before_popen_never_blocks(world, tmp_path, monkeypatch, where):
+    from unittest.mock import Mock
+    from ferry import runner as runner_module
+    from ferry.runner import RunNotStarted
+    runner = AnsibleRunner(tmp_path, "BUSY")
+    failure = Mock(side_effect=OSError("local preparation unavailable"))
+    if where == "temporary-directory":
+        monkeypatch.setattr(runner_module.tempfile, "TemporaryDirectory", failure)
+    elif where == "event-file":
+        monkeypatch.setattr(runner_module, "CompletionEvidence", failure)
+    else:
+        monkeypatch.setattr(runner, "job_env", failure)
+    with pytest.raises(RunNotStarted):
+        with world.svc.inventory_blocks.execution("homelab", world.sha, 1, []):
+            runner.run(RunRequest("site.yml", "inventory", check=False))
+    assert world.svc.state.blocks() == []
+    assert world.svc.state.safety_rows("running") == []

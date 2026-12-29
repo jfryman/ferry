@@ -233,13 +233,21 @@ class AnsibleRunner:
                 tail.pop(0)
 
     def run(self, req: RunRequest) -> RunResult:
-        with tempfile.TemporaryDirectory(prefix="ferry-") as tmp:
-            events = Path(tmp) / "events.jsonl"
-            env = {k: v for k, v in os.environ.items() if k not in SERVICE_SECRET_ENV} if self.inherit_env else {}
-            env.update(ferry_ansible_env(env, str(events)))
-            env.update(self.job_env(req))
-            on_event = self.on_event
-            evidence = CompletionEvidence(events, lambda line: feed_line(on_event, line) if on_event else None)
+        try:
+            temporary = tempfile.TemporaryDirectory(prefix="ferry-")
+        except OSError as error:
+            raise RunNotStarted(str(error)) from error
+        with temporary as tmp:
+            try:
+                events = Path(tmp) / "events.jsonl"
+                env = {k: v for k, v in os.environ.items() if k not in SERVICE_SECRET_ENV} if self.inherit_env else {}
+                env.update(ferry_ansible_env(env, str(events)))
+                env.update(self.job_env(req))
+                on_event = self.on_event
+                evidence = CompletionEvidence(events, lambda line: feed_line(on_event, line) if on_event else None)
+            except OSError as error:
+                # Every operation above precedes Popen; no task can have been dispatched.
+                raise RunNotStarted(str(error)) from error
             try:
                 proc = subprocess.Popen(
                     self.command(req), cwd=self.repo_dir, env=env, stdout=subprocess.PIPE,

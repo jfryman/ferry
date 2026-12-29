@@ -57,6 +57,9 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **Local preparation failures do not quarantine an inventory** (#208): temporary-directory,
+  callback-file and job-environment OS errors carry explicit pre-dispatch proof before `Popen`.
+
 - **Recovery limits are explicit** (#208): the runbook covers the missing watchdog after a local
   service kill, downgrades, pre-0.19 catch-up execution records, and the still-open remote-task scope.
 
