@@ -237,7 +237,7 @@ def test_the_new_lines_displace_nothing(final):
             return render.plan_comment("lab", "a" * 40, scope, run, meta, RED, 60000, rep=rep, report_link="", budget=budget)
         return report.comment(rep, "h", "", budget, RED, "")
 
-    complete = 0
+    complete = counted = 0
     for budget in range(1200, 7000, 50):
         plain, asked = comment(without_asked(lines), budget), comment(lines, budget)
         for part in ("FAILURE_0_", "FAILURE_1_", "DIFF_0_", "DIFF_1_", "DIFF_2_"):
@@ -247,9 +247,10 @@ def test_the_new_lines_displace_nothing(final):
         complete += shown == 5
         if "is only in the full report" in asked:
             assert f"_{5 - shown} more task(s) without a diff" in asked
+            counted += 1
         elif shown < 5:
             assert budget - len(asked) < 700, budget
-    assert complete > 20
+    assert complete > 20 and counted
 
 
 def test_what_was_asked_can_differ_by_host():
