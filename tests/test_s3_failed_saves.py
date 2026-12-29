@@ -621,15 +621,21 @@ def refuse(kind, real, *args):
 store.get = lambda *args: refuse("read", get, *args)
 store.replace = lambda *args: refuse("write", replace, *args)
 store.retry = lambda save: refuse("write", None, save.key)
-def look():
+def note():
+    (root / "note").write_text(f"{svc.standby} {len(asked) > 1} {svc.stopping.is_set()}")
+    (root / "note").replace(root / "seen")  # whole, or not there
+def look():  # only for a copy that goes on; one that ends would take this thread with it
     end = time.monotonic() + 12
-    while not svc.stopping.is_set() and svc.standby and time.monotonic() < end:
+    while svc.standby and time.monotonic() < end:
+        if svc.stopping.is_set():
+            return
         time.sleep(.05)
-    (root / "seen").write_text(f"{svc.standby} {len(asked) > 1} {svc.stopping.is_set()}")
+    note()
 threading.Thread(target=look, daemon=True).start()
 try:
     ferry.service.serve(svc, "127.0.0.1", 0)
 except BaseException as error:
+    note()
     (root / "error").write_text(str(error))
     raise
 """
