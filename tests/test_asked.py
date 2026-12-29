@@ -4,6 +4,7 @@ Arguments are chosen in the callback, so whatever isn't on its list must be miss
 import json
 import shutil
 import textwrap
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,8 +21,8 @@ SECRETS = ("hunter2", "s3cret", "t0ken", "sig=", "us3r", "p4ss", "hidden-item", 
 
 
 @pytest.fixture(scope="module")
-def ran(tmp_path_factory):
-    """A real run in check mode against this machine; returns its result."""
+def whole_run(tmp_path_factory):
+    """A real run in check mode against this machine: (its result, the events the callback wrote)."""
     root = tmp_path_factory.mktemp("asked")
     (root / "inv.yml").write_text(
         "all: {hosts: {testhost: {ansible_connection: local, ansible_python_interpreter: auto_silent}}}\n")
@@ -66,8 +67,20 @@ def ran(tmp_path_factory):
             - name: Unknown module
               unknown_thing: {name: x, key: hunter2}
     '''))
-    result = AnsibleRunner(root, "BUSY").run(RunRequest("pb.yml", "inv.yml", None, check=True, diff=True))
-    return result
+    lines = []
+    runner = AnsibleRunner(root, "BUSY")
+    runner.on_event = lines.append
+    return runner.run(RunRequest("pb.yml", "inv.yml", None, check=True, diff=True)), lines
+
+
+@pytest.fixture(scope="module")
+def ran(whole_run):
+    return whole_run[0]
+
+
+@pytest.fixture(scope="module")
+def ran_events(whole_run):
+    return "\n".join(json.dumps(ev) for ev in whole_run[1])
 
 
 @needs_ansible
@@ -104,6 +117,20 @@ def test_the_reader_sees_what_would_happen(ran):
     assert "no_log task: changed, details hidden." in secret[:300]
     # A module that isn't on the list: its message only.
     assert "- Module: `done`" in body
+
+
+@pytest.mark.parametrize("action", ["uri", "ansible.builtin.uri"])
+@pytest.mark.parametrize("url, shown", [
+    ("https://hooks.example.com:8443/services/T0PATH/abc?x=1", "https://hooks.example.com:8443/..."),
+    ("https://me:pw@api.example.com/botT0PATH/send", "https://api.example.com/..."),
+    ("https://example.com", "https://example.com/..."),
+    ("{{ T0PATH }}", None)])
+def test_a_called_url_shows_its_host_only(action, url, shown):
+    """Webhook and bot addresses carry the secret in the path. (Ansible skips uri in check mode: applies only.)"""
+    pytest.importorskip("ansible")
+    from ferry.ansible.callback_plugins.ferry_events import _asked
+    line, = _asked(SimpleNamespace(action=action), {"changed": True, "invocation": {"module_args": {"url": url, "method": "POST"}}})
+    assert line == "uri method=POST" + (f" url={shown}" if shown else "")
 
 
 def event(host, task="Get it", **more):
@@ -158,6 +185,15 @@ def test_markup_from_the_events_file_stays_text():
     _, rep = built(event("web01", asked=["get_url url=https://e.com/<img src=x> @everyone `x`"], msg="</details><b>hi"))
     more = rep.changes[0].variants[0].more
     assert "<img" not in more and "</details>" not in more
+
+
+@needs_ansible
+def test_no_secret_in_the_stored_record(ran_events):
+    """What goes to the store: the callback's own lines, each as the audit record keeps it."""
+    lines = [json.loads(line) for line in ran_events.splitlines()]
+    stored = json.dumps([_sanitized_event(ev, RED) for ev in lines]) + json.dumps(task_results(lines, RED))
+    assert "get_url url=https://example.com/a.asc" in stored
+    assert not [s for s in SECRETS if s in ran_events + stored]
 
 
 def test_the_stored_record():

@@ -124,6 +124,12 @@ def _shown(value):
     return re.sub(r"(\w://[^\s?#]*)[?#]\S*", r"\1", text)
 
 
+def _host_only(url):
+    """scheme://host of a URL that a task calls: a webhook's or a bot's address carries its secret in the path."""
+    match = re.match(r"(\w+://)([^/\s]+)", _shown(url) or "")
+    return "".join(match.groups()) + "/..." if match else None
+
+
 def _program(args):
     """A command's program, never its arguments: passwords there are common. None when it isn't plain."""
     line = args.get("argv") or args.get("cmd") or args.get("_raw_params")
@@ -154,7 +160,8 @@ def _asked(task, res):
             words = [module]
             for names in _ASKED[module]:
                 value = next((args[n] for n in names if args.get(n) not in (None, "", [])), None)
-                text = None if value is False and names[0] in _ONLY_IF_TRUE else _shown(value)
+                show = _host_only if module == "uri" and names[0] == "url" else _shown
+                text = None if value is False and names[0] in _ONLY_IF_TRUE else show(value)
                 if text is not None:
                     words.append(f"{names[0]}={text}")
             if len(words) == 1:

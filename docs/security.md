@@ -231,7 +231,7 @@ When ferry cannot determine something, it refuses. This is a rule, and changes m
 - **Few task arguments are recorded.** For a changed task, the comment, the audit page and the stored events name
   what it was asked to do, such as a download's URL and target. Ferry's callback picks these from a fixed list of
   modules and arguments, inside the Ansible process. No other argument is written. For commands it is the program only.
-  A URL loses its user part, its query and its fragment. `no_log` tasks and items show nothing.
+  A URL loses its user part, its query and its fragment, and a URL that a task calls (`uri`) also its path. `no_log` tasks and items show nothing.
 
 ## Partial task plans
 
