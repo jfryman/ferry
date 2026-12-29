@@ -228,12 +228,14 @@ def _bounded(text: str, tail: str, max_chars: int) -> str:
 def apply_comment(inventory: str, sha: str, run: RunResult, meta: dict, red: Redactor, max_chars: int,
                   job_url: str = "", marker_key: bytes | None = None, trace_id: str | None = None,
                   rep: "report_mod.Report | None" = None, report_link: str = "", budget: int | None = None,
-                  scope: Scope | None = None, audit_link: str = "") -> str:
+                  scope: Scope | None = None, audit_link: str = "", inventory_block: str | None = None) -> str:
     ok = run.clean
     unsaved = meta.get("unsaved")  # hosts, or None: all was saved
     word = ("❌ apply had failures" if not ok else "✅ applied" if unsaved is None else
             UNSAVED_WORD)
     head = f"### ferry apply: `{inventory}` @ `{sha[:8]}` {word}"
+    if inventory_block:
+        head += "\n\n⚠️ " + neutralize(red.text(inventory_block))
     if unsaved is not None:
         head += "\n\n⚠️ " + unsaved_text(inventory, unsaved, red)
     head += task_selection(meta, red)
@@ -325,6 +327,8 @@ HELP = """### ferry commands
   exactly that plan's limit, tags and skip-tags (to change selection, plan again).
 - `/ferry unlock [inventory]`: release the inventory lock this change holds, so another change can
   plan. The plan on this change can't be applied after that: plan it again first.
+- `/ferry release INVENTORY CODE REASON`: after checking remote tasks have ended, release a cut-off
+  apply's inventory block (human account with inventory apply access; recorded job limit must pass).
 - `/ferry help`: this list.
 
 Only comments that start with `/ferry` are read; the command is the first line."""

@@ -816,3 +816,64 @@ def test_standby_refuses_starts_and_leases_without_opening_the_store(api):
         assert api.request()[0] == 503
         assert api.request(f"/api/runs/{run['run_id']}/lease", {})[0] == 503
         assert api.request(f"/api/runs/{run['run_id']}/finish", {'ok': True})[0] == 503
+
+
+def test_expired_apply_blocks_inventory_before_next_credential(api):
+    api.svc.settings.job_timeout_minutes = 2
+    status, run = api.request()
+    assert status == 201
+    api.now = NOW + 61
+    api.svc.runs.expire()
+    [block] = api.svc.state.blocks()
+    assert block['run_id'] == run['run_id']
+    assert block['inventory'] == 'homelab'
+    assert block['sha'] == api.sha
+    assert block['deadline'] == NOW + 120
+    assert block['certificate_expires_at'] == NOW + 180
+    api.bao.reset_mock()
+    status, answer = api.request()
+    assert status == 409
+    assert run['run_id'] in answer['error']
+    release = (f"ferry run --release homelab --code {block['code']} --reason TEXT" if api.svc.settings.mode == 'run-only'
+               else f"/ferry release homelab {block['code']} REASON")
+    assert release in answer['error']
+    assert api.bao.mock_calls == []
+    assert api.locks.count() == 0
+
+
+def test_expired_check_does_not_block_inventory(api):
+    status, run = api.request(data={**api.payload, 'mode': 'check'})
+    assert status == 201
+    api.now = NOW + 61
+    api.svc.runs.expire()
+    assert api.svc.state.blocks() == []
+
+
+def test_finished_apply_never_sets_cutoff_block(api):
+    status, run = api.request()
+    assert status == 201
+    assert api.request(f"/api/runs/{run['run_id']}/finish", data={'ok': False, 'ended': True})[0] == 200
+    assert api.svc.state.blocks() == []
+
+
+def test_block_created_between_guard_and_lock_refuses_before_credentials(api, monkeypatch):
+    status, first = api.request()
+    assert status == 201
+    original = api.svc.inventory_blocks.refusal
+    inserted = []
+
+    def interleave(inventory):
+        answer = original(inventory)
+        if not inserted:
+            inserted.append(True)
+            api.now = first['lease_expires_at'] + 1
+            api.svc.runs.expire()
+        return answer
+
+    api.bao.reset_mock()
+    monkeypatch.setattr(api.svc.inventory_blocks, 'refusal', interleave)
+    status, body = api.request()
+    assert status == 409
+    assert first['run_id'] in body['error']
+    assert api.bao.mock_calls == []
+    assert len(api.svc.state.blocks()) == 1

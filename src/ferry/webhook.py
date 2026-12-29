@@ -29,6 +29,7 @@ COMMAND_RE = re.compile(r"^\s*/(?:ferry\s+)?(plan|apply)(?:\s+(?:-i\s+|--invento
 # /ferry unlock [inventory] (#30): group 1 the inventory.
 UNLOCK_RE = re.compile(r"^\s*/ferry\s+unlock(?:\s+(?:-i\s+|--inventory[ =])?([A-Za-z0-9_.-]+))?\s*$")
 HELP_RE = re.compile(r"^\s*/ferry(?:\s+(?:help|--help|-h))\s*$")
+RELEASE_RE = re.compile(r"^\s*/ferry\s+release\s+([A-Za-z0-9_.-]+)\s+(.+?)\s*$")
 FERRY_PREFIX_RE = re.compile(r"^/ferry(?:\s|$)")
 
 
@@ -60,7 +61,7 @@ def classify_command(text: str):
     if not FERRY_PREFIX_RE.match(text):
         return None
     first = text.splitlines()[0]
-    for kind, rx in (("run", COMMAND_RE), ("unlock", UNLOCK_RE), ("help", HELP_RE)):
+    for kind, rx in (("run", COMMAND_RE), ("unlock", UNLOCK_RE), ("release", RELEASE_RE), ("help", HELP_RE)):
         m = rx.match(first)
         if m:
             if kind == "run" and not valid_command_options(m):

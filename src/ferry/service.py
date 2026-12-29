@@ -57,6 +57,7 @@ from typing import Callable
 from . import config as config_mod
 from . import limits as limits_mod, render, tracing
 from .credentials import OpenBao, job_credentials
+from .inventory_blocks import InventoryBlocks
 from .ssh import known_hosts, host_key_env
 from .engine import Engine, Outcome, matched_no_hosts, nothing_to_apply, unchanged
 from .locks import LockStore, Lock
@@ -370,6 +371,7 @@ class Service:
         self.jobs: "queue.Queue[Job | None]" = queue.Queue(maxsize=self.settings.max_queued_jobs)
         self.last_job: dict = {}
         self._job_red: Redactor | None = None  # the running job's redactor, for its error report
+        self.inventory_blocks = InventoryBlocks(self)
         self._drift_recovery_pending = True
         self._drift_recovery_mutex = threading.Lock()
         self.runs = None
@@ -397,6 +399,7 @@ class Service:
         # #194: rows of the last run that aren't closed yet (None: any of them), and when to try again.
         self._unread: set[int] | None = set()
         self._reread_at = 0.0
+        self._retire_at = 0.0
         self._pages_left = False  # #198: pages of the last run that couldn't be closed yet
         self._unclosed: dict[int, dict] = {}  # rows of this run's own jobs that ended, but couldn't be saved
         self._reclose_at = 0.0
@@ -682,6 +685,7 @@ class Service:
         live["ferry_deferred_hosts_pending"] = lambda: float(len(self.state.defer_rows()))
         live["ferry_deferred_hosts_overdue"] = lambda: float(len(self.overdue_hosts()))
         live["ferry_standby"] = lambda: float(self.standby)
+        live["ferry_inventory_blocks"] = lambda: float(len({r["inventory"] for r in self.state.blocks()}))
         if self.standby:
             live = {"ferry_standby": lambda: 1.0}
         return self.metrics.render(live, version=__version__)
@@ -824,6 +828,8 @@ class Service:
 
     def _on_other_command(self, number: int, user: str, kind: str, m, first_line: str,
                           delivery: str, comment_id: int = 0) -> tuple[int, str]:
+        if kind == "release":
+            return self._release_inventory(number, user, m)
         if kind in ("help", "bad"):
             now = self.clock()
             key = f"help:{self.settings.repo.lower()}:{number}:{int(now // self.HELP_INTERVAL)}"
@@ -840,6 +846,61 @@ class Service:
             self._say_refused(number, f"`/ferry unlock` needs {self.access}; @{user} doesn't have it.")
             return 202, f"unlock refused: no {self.access}"
         return self._queue_unlock(number, user, m, delivery, comment_id)
+
+    def _release_inventory(self, number, user, match):
+        from .runs import clean_text
+        inventory = match.group(1)
+        words = (match.group(2) or "").split(None, 1)
+        code = words[0] if words else None
+        reason = clean_text(words[1] if len(words) == 2 else "", 1024, spaces=True)
+        unverified = reason == "--unverified" or reason.startswith("--unverified ")
+        if unverified:
+            reason = reason[len("--unverified"):].strip()
+        why = None
+        released = []
+        cr = self.vcs.get_change_request(number)
+        cfg = self._default_config()
+        if not cr.open:
+            why = "the change must be open"
+        elif not reason:
+            why = "a reason is required"
+        elif not self.vcs.can_apply(user):
+            why = "apply access is required"
+        elif not getattr(self.vcs, "is_human", lambda _: False)(user):
+            why = "only a human account may release a block; bots are refused"
+        elif cfg is None:
+            why = "trusted inventory configuration is unavailable"
+        else:
+            try:
+                allowed = cfg.apply_for(cfg.inventory(inventory).name).allowed_users
+                if allowed and user not in allowed:
+                    why = "not in apply.allowed_users for this inventory"
+            except KeyError:
+                why = "unknown inventory"
+        with self.inventory_blocks.mutex:
+            self.inventory_blocks.recover()
+            rows = [r for r in self.state.blocks() if r["inventory"] == inventory]
+            if why is None:
+                rows, why = self.inventory_blocks.select_release(inventory, code)
+            if why is None:
+                why = self.inventory_blocks.release_refusal(rows, unverified=unverified)
+            if why is None:
+                for row in rows:
+                    released.append(self.inventory_blocks.release(row, user, reason, verified=not unverified))
+        certificate = self.inventory_blocks.certificate_note(rows)
+        if why is not None:
+            current = self.inventory_blocks.refusal(inventory)
+            if current and current not in why:
+                why += ". " + current
+        text = (f"Inventory {render.inline(inventory)} block released "
+                f"({'unverified' if unverified else 'verified'}); reason: {render.inline(reason)}." if why is None else
+                f"`/ferry release` refused: {why}.")
+        if certificate:
+            text += f" Note: {certificate}."
+        if self.audit is not None and released:
+            text += " Audit: " + ", ".join(f"[run]({self.audit.url(r['audit_id'])})" for r in released) + "."
+        self.vcs.post_note(number, Redactor(values=list(self.startup_secret_values)).text(text))
+        return 202, "inventory block released" if why is None else "release refused"
 
     def _queue_unlock(self, number, user, m, delivery, comment_id):
         # Not only on an open change: a closed one can still hold a lock that ferry didn't dare to free (#196).
@@ -1231,6 +1292,9 @@ class Service:
             extra = out.extra or {}
             rid = (extra.get("audit") or {}).get("id")
             missing = [] if rid else ["It ran, but its record couldn't be stored. The result is in the change's comment."]
+            blocked = self.inventory_blocks.refusal(inv) if job.action == "apply" else None
+            if blocked:
+                return self._page(job, "settle", inv, "blocked", [blocked, *missing], run=rid)
             if extra.get("unsaved") is not None:  # the record says how Ansible ended, not this (#194)
                 return self._page(job, "settle", inv, "unsaved", [render.unsaved_text(inv, extra["unsaved"], red), *missing],
                                   run=rid, verdict=render.UNSAVED_WORD if extra.get("ok") else None)
@@ -1354,7 +1418,8 @@ class Service:
         try:
             if not job.id:  # its row couldn't be written when it was queued
                 job.id = self.state.open_job(self._open_row(job))
-            self.state.update_job(job.id, {"result": "running", "ack": job.ack or None})
+            self.state.update_job(job.id, {"result": "running", "ack": job.ack or None,
+                                           "apply_tracked": job.action == "apply"})
             job.saved = True
         except Exception as e:
             log.exception("couldn't save that job %s (%s for #%s) runs", job.id or "without a row", job.action, job.pr)
@@ -1394,12 +1459,20 @@ class Service:
     # So read the change first, and overwrite only what still is an ack ("queued", "running").
 
     REREAD_SECONDS = 60.0
+    RETIRE_SECONDS = 3600.0
 
     def recover_acks(self, only: set[int] | None = None) -> None:
         """At startup: close the jobs the last run of the service queued or started but never finished,
         with the result they posted, or as errors. A change that can't be read keeps its comments and
         rows as they are; the worker asks again (`only`: those rows)."""
         try:
+            self.inventory_blocks.recover()
+            self.inventory_blocks.reconcile()
+            # Asking whether changes are closed costs a request per change with a plan: once an hour is enough.
+            retire = self.clock() >= self._retire_at
+            self.inventory_blocks.maintain(closed=retire)
+            if retire:
+                self._retire_at = self.clock() + self.RETIRE_SECONDS
             with self._enqueue_mutex:  # this ferry's own jobs, taken while it waited for the last one, are fine
                 mine = {j.id for j in self._pending.values()} | set(self._unclosed)
                 rows = [r for r in self.state.unfinished_jobs() if r["id"] not in mine and r["reason"] != CLOSED
@@ -1461,6 +1534,12 @@ class Service:
         end = self._ended(job, [m for _, m in done])
         fields: dict = {"result": end or "error"}
         again = f"Check the service log, then run `/ferry {job.action}` again."
+        if job.action == "apply":
+            blocked = {r["inventory"] for r in self.state.blocks()
+                       if r.get("job") == job.id or r["inventory"] == job.inventory}
+            instructions = [self.inventory_blocks.refusal(inv) for inv in sorted(blocked)]
+            if any(instructions):
+                again = " ".join(text for text in instructions if text)
         if end:
             self._say_not_run(job, done, notes)
             if shows in ("queued", "running"):  # as _close_ack does
@@ -1920,7 +1999,17 @@ class Service:
                       clock=self.clock, config_from_default_branch=True, apply_how="comment `/ferry apply` once the PR is approved",
                       default_branch=self.settings.default_branch, marker_key=self.marker_key(),
                       pushers=self.state.pushers, audit=self.audit,
-                      live=JobLive(self, job) if self.live is not None else None, stamp=stamp)
+                      live=JobLive(self, job) if self.live is not None else None, stamp=stamp,
+                      apply_guard=self.inventory_blocks.refusal,
+                      plan_guard=self.inventory_blocks.plan_refusal,
+                      plan_observer=self.inventory_blocks.planned,
+                      apply_context=lambda *args, **meta: self.inventory_blocks.execution(*args, job=job,
+                          certificate_expires_at=self._certificate_end(env), **meta))
+
+    @staticmethod
+    def _certificate_end(env):
+        value = env.get("FERRY_CERTIFICATE_EXPIRES_AT")
+        return int(value) if value is not None else None
 
     def _report_moved(self, job: Job, why: str) -> None:
         self._report_not_run(job, f"{why}. Nothing ran against the hosts. Read the new commits, then "
@@ -2014,7 +2103,8 @@ class Service:
                 pre = Engine(cfg, checkout, _NoRunner(), _JobVCS(self, job), self.locks, self._redactor(cfg, env),
                              clock=self.clock, default_branch=self.settings.default_branch,
                              marker_key=self.marker_key(), pushers=self.state.pushers,
-                             config_from_default_branch=True)
+                             config_from_default_branch=True, apply_guard=self.inventory_blocks.refusal,
+                             plan_guard=self.inventory_blocks.plan_refusal)
                 bare = pre.bare_apply_reason(job.inventory)
                 if bare:  # apply.require_inventory (#27): nothing runs, not even the first one
                     out = pre.apply_precheck(job.pr, job.sha, job.user, None)
@@ -2214,6 +2304,9 @@ class Service:
         if out.run is None:
             return None
         now = self.clock()
+        tree = self._tree(checkout)
+        # A signed late result must retain content identity across a merge commit's new SHA.
+        out.extra["tree"] = tree
         deferred = dict(plan.get("deferred") or {}) if isinstance(plan.get("deferred"), dict) else {}
         deferred.update(out.extra.get("deferred") or {})
         skipped = sorted(set(out.extra.get("skipped_deferred") or []) | set(out.extra.get("deferred") or {}))
@@ -2242,7 +2335,7 @@ class Service:
                 self._followup(row, "covered", [row["host"]], job.sha, note=f"applied by #{job.pr}")
             if out.ok:
                 hist = (self.state.applied_get(inv) or {}).get("history") or []
-                hist = ([{"sha": job.sha, "tree": self._tree(checkout), "pr": job.pr, "at": now}]
+                hist = ([{"sha": job.sha, "tree": tree, "pr": job.pr, "at": now}]
                         + hist)[:self.APPLIED_HISTORY]
                 self.state.applied_put(inv, {"history": hist})
         except Exception:
@@ -2349,7 +2442,19 @@ class Service:
             with self._catchup_mutex:
                 self._catchup_queued.discard(inv)
 
+    def _postpone_blocked_catchup(self, inv):
+        now = self.clock()
+        retry = now + max(60.0, self.settings.catchup_interval_minutes * 60)
+        for row in self.state.defer_rows(inv):
+            if row.get("state") == "pending" and float(row.get("next_check") or 0) <= now:
+                row["next_check"] = retry
+                self.state.defer_put(row)
+
     def _catchup_run(self, inv: str) -> dict:
+        blocked = self.inventory_blocks.refusal(inv)
+        if blocked:
+            self._postpone_blocked_catchup(inv)
+            return {"ok": False, "skipped": "inventory blocked", "reasons": [blocked]}
         now = self.clock()
         rows = [r for r in self.state.defer_rows(inv)
                 if r.get("state") == "pending" and float(r.get("next_check") or 0) <= now]
@@ -2398,6 +2503,10 @@ class Service:
         result: dict = {"ok": True, "sha": sha[:12], "applied": [], "deferred": [], "not_clean": [],
                         "apply_failed": []}
         try:
+            blocked = self.inventory_blocks.refusal(inv)
+            if blocked:
+                self._postpone_blocked_catchup(inv)
+                return {"ok": False, "skipped": "inventory blocked", "reasons": [blocked]}
             host_env = host_key_env(known_hosts(cfg, main_dir)[0])
             env = {**self._collections(main_dir), **host_env}
             with job_credentials(self.bao, self.settings.ssh_user) as creds:
@@ -2405,7 +2514,10 @@ class Service:
                 red = self._redactor(cfg, job_env)
                 eng = Engine(cfg, main_dir, self._runner(cfg, main_dir, job_env, red), redactor=red,
                              clock=self.clock, audit=self.audit,
-                             live=JobLive(self, None) if self.live is not None else None)
+                             live=JobLive(self, None) if self.live is not None else None,
+                             apply_guard=self.inventory_blocks.refusal,
+                             apply_context=lambda *args, **meta: self.inventory_blocks.execution(*args,
+                                 certificate_expires_at=self._certificate_end(job_env), **meta))
                 by_run: dict = {}
                 for r in rows:
                     by_run.setdefault((r.get("run_id"), r.get("pr")), []).append(r)
@@ -2500,7 +2612,7 @@ class Service:
             if self._left or self._left_unread:
                 self._run_left()
             # Here, so never beside a running job.
-            if (self._unread is None or self._unread or self._pages_left) and self.clock() >= self._reread_at:
+            if self.clock() >= self._reread_at:
                 self.recover_acks(only=self._unread)
             if self._unclosed and self.clock() >= self._reclose_at:
                 try:
@@ -2566,12 +2678,28 @@ def _audit_get(handler, service: Service, path: str, query: dict) -> None:
         run = service.live.get(m.group(1))
         if run is not None and run.ended is None:
             log.info("live run %s read by %s", run.id, who)
-            return handler._send_bytes(200, render_live_page(run, base, audit_mod._page).encode(),
+            page = render_live_page(run, base, audit_mod._page)
+            followups = service.audit.store.followups(m.group(1))
+            if followups:
+                page = page.replace("</main>", audit_mod._followups_html(followups, base) + "</main>", 1)
+            return handler._send_bytes(200, page.encode(),
                                        "text/html; charset=utf-8")
         row = service.audit.store.live_get(m.group(1))
         if row is not None and (run is None or run.sealed is None):
-            return handler._send_bytes(200, render_ended_page(row, run, base, audit_mod._page).encode(),
+            page = render_ended_page(row, run, base, audit_mod._page)
+            followups = service.audit.store.followups(m.group(1))
+            if followups:
+                page = page.replace("</main>", audit_mod._followups_html(followups, base) + "</main>", 1)
+            return handler._send_bytes(200, page.encode(),
                                        "text/html; charset=utf-8")
+    if stored is None and m and not m.group(2):
+        followups = service.audit.store.followups(m.group(1))
+        if followups:
+            # Old/CLI runs may have no execution record. Show real follow-ups without inventing one.
+            page = audit_mod._page("Run follow-ups", "<h1>Run follow-ups</h1><p>No execution record was "
+                "stored for this run. These follow-ups do not certify its execution or outcome.</p>" +
+                audit_mod._followups_html(followups, base))
+            return handler._send_bytes(200, page.encode(), "text/html; charset=utf-8")
     if stored is None:
         return handler._send(404, "not found")
     log.info("audit %s read by %s", stored.id, who)
@@ -2780,7 +2908,9 @@ def make_handler(service: Service, max_body: int | None = None):
                 except ValueError:
                     return self._send(400, "bad limit")
                 self._send(200, json.dumps({"jobs": service.state.jobs(limit),
-                                            "active": service.active_jobs()}), "application/json")
+                                            "active": service.active_jobs(),
+                                            "inventory_blocks": [{k: r.get(k) for k in ("inventory", "code", "run_id", "job", "at")}
+                                                                 for r in service.state.blocks()]}), "application/json")
             elif (path == "/runs" or path.startswith("/runs/")) and (service.audit or service.settings.audit_db) and not service.settings.audit_port:
                 _audit_get(self, service, path, query)
             else:
@@ -2947,6 +3077,7 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
 
     def recover():
         service.open_stores()
+        service.inventory_blocks.recover(startup=True)
         if webhook:
             service.recover_unlocks()  # before the worker: closed changes whose locks it left (#196)
             service.recover_acks()  # and jobs the last run left queued or running (#89)

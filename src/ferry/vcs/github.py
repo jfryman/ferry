@@ -345,6 +345,11 @@ class GitHubBackend:
             self._bot = self.client.request("GET", "/user")["login"]
         return self._bot
 
+    def is_human(self, username: str) -> bool:
+        # Webhook display names and permissions cannot distinguish App and human accounts.
+        account = self.client.request("GET", f"/users/{urllib.parse.quote(username, safe='')}")
+        return account.get("login") == username and account.get("type") == "User"
+
     def can_apply(self, username: str) -> bool:
         try:
             perm = self.client.request(
