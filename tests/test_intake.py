@@ -830,3 +830,65 @@ def test_age_checked_again_after_slow_access_lookup(side, monkeypatch):
     [notice] = side.said
     assert "didn't run" in notice["body"]
     assert [j.action for j in side.svc.jobs.queue] == ["unlock"]
+
+
+def test_rate_limited_refusal_is_replayed_without_rechecking_rights(side, monkeypatch):
+    posted = threading.Event()
+    now = [NOW]
+    side.svc.clock = lambda: now[0]
+    real = side.client._transport
+    waits = []
+
+    def transport(method, url, headers, data):
+        if method == "POST" and not waits:
+            posted.set()
+            return 429, b'{}'
+        return real(method, url, headers, data)
+
+    def wait(delay):
+        waits.append(delay)
+        now[0] += delay
+        # The original denial stays decided even if access changes meanwhile.
+        monkeypatch.setattr(side.svc.vcs, "can_apply", lambda user: True)
+        return False
+
+    monkeypatch.setattr(side.svc.stopping, "wait", wait)
+    monkeypatch.setattr(side.svc.vcs, "can_apply", lambda user: False)
+    side.client._transport = transport
+    side.accept(side.event("/ferry plan"))
+    side.svc.inbox.start()
+    side.settle()
+    [notice] = side.said
+    assert posted.is_set() and waits == [60]
+    assert "doesn't have it" in notice["body"]
+    assert side.svc.jobs.empty() and not side.svc.state.intake_rows()
+
+
+def test_gitlab_diff_versions_outage_defers_the_command(side, monkeypatch):
+    if not side.gitlab:
+        pytest.skip("GitLab fetches the diff version")
+    now = [NOW]
+    side.svc.clock = lambda: now[0]
+    real = side.client._transport
+    calls, waits = [], []
+
+    def transport(method, url, headers, data):
+        calls.append((now[0], url))
+        if "/versions" in url and len(waits) < 2:
+            return 429, b'{}'
+        return real(method, url, headers, data)
+
+    def wait(delay):
+        waits.append(delay)
+        now[0] += delay
+        return False
+
+    monkeypatch.setattr(side.svc.stopping, "wait", wait)
+    side.client._transport = transport
+    side.accept(side.event("/ferry plan"))
+    side.svc.inbox.start()
+    side.settle()
+    assert waits == [60, 120]
+    assert [at - NOW for at, url in calls if "/versions" in url] == [0, 60, 180]
+    assert next(at for at, url in calls if "/notes" in url) == NOW + 180
+    assert [j.action for j in side.svc.jobs.queue] == ["plan"]

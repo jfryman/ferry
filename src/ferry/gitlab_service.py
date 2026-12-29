@@ -30,6 +30,7 @@ import json
 import logging
 
 from .service import Service
+from .vcs.retry import passing
 
 log = logging.getLogger("ferry.gitlab_service")
 
@@ -133,6 +134,9 @@ class GitLabService(Service):
     def _head_since(self, number: int, sha: str) -> float | None:
         try:
             return self.vcs.head_arrived_at(number, sha)
-        except Exception:  # can't tell: refuse (the caller says why), never guess
+        except Exception as e:  # can't tell: never guess
+            item = getattr(self._intake, "item", None)
+            if item and item.background and passing(e):
+                raise
             log.warning("!%s: couldn't read the MR's diff versions", number, exc_info=True)
             return None

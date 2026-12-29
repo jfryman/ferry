@@ -969,6 +969,9 @@ class Service:
         try:
             self._reply(number, text)
         except Exception as e:
+            item = getattr(self._intake, "item", None)
+            if item and item.background and passing(e):
+                raise  # the saved refusal still needs to be delivered
             log.warning("couldn't tell #%s why its comment isn't acted on (%s): %s", number, type(e).__name__, text)
 
     # ---- /ferry unlock, /ferry help, and commands that don't parse (#30) -------------------------

@@ -29,6 +29,7 @@ class Item:
     row: dict  # what to do: `do` is plan | close | comment | approvals
     received_ns: int = 0
     again: bool = False  # it was begun before: by a ferry that was stopped, or in a try that failed
+    background: bool = False
     queued: bool = False  # its job is in the queue
 
 
@@ -158,6 +159,7 @@ class Inbox:
     def _deal(self, item: Item, background: bool) -> tuple[float, tuple[int, str]]:
         """(seconds until it has to be tried again, or 0 if it is over; what became of it)."""
         svc, local, error = self.svc, self.svc._intake, None
+        item.background = background
         local.t, local.item = item.received_ns, item
         answer = 202, "intake failed"
         try:
