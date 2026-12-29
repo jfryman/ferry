@@ -21,7 +21,9 @@ class Stub:
     worker = Service.worker
     stopping, _enqueue_mutex = threading.Event(), threading.Lock()
     state = SimpleNamespace(claim=lambda: True, release_claim=lambda: None)
-    inventory_blocks = SimpleNamespace(recover=lambda: None)
+    inventory_blocks = SimpleNamespace(recover=lambda **_: None)
+    clock = staticmethod(time.time)
+    _reread_at = _reclose_at = float('inf')
     def tell_waiting(self): pass
     def open_stores(self): pass
     def recover_acks(self): pass
