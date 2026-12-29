@@ -31,6 +31,8 @@ JOB_FIELDS = ("id", "action", "pr", "sha", "user", "inventory", "result", "start
 # A job opened when it was queued (#89) carries one of these results until it finishes. The jobs array lists
 # finished jobs only; the ack comment's id is stored with the row and never served.
 UNFINISHED = ("queued", "running")
+UNFINISHED_FIELDS = ("id", "action", "pr", "sha", "user", "inventory", "limit", "tags", "skip_tags", "started",
+                     "reason", "result", "ack")
 
 
 class MemoryState:
@@ -101,13 +103,15 @@ class MemoryState:
             return set(self._pushers.get(pr, set()))
 
     def record_job(self, job: dict) -> int:
-        """Append a finished job (JOB_FIELDS only), keeping the newest job_history."""
+        """Append a job (JOB_FIELDS only), keeping the newest job_history finished ones. An unfinished one is
+        never dropped: it says what runs, and a restart needs it (#194)."""
         with self._lock:
             row = {f: job.get(f) for f in JOB_FIELDS}
             row["id"] = self._next_job
             self._next_job += 1
             self._jobs.append(row)
-            del self._jobs[:-self.job_history]
+            old = [j["id"] for j in self._jobs if j.get("result") not in UNFINISHED][:-self.job_history]
+            self._jobs = [j for j in self._jobs if j["id"] not in old]
             return row["id"]
 
     def open_job(self, job: dict) -> int:
@@ -115,17 +119,19 @@ class MemoryState:
         return self.record_job({**job, "result": "queued"})
 
     def update_job(self, job_id: int, fields: dict) -> None:
-        """Set fields (JOB_FIELDS, and "ack": the ack comment's id) of an opened job."""
+        """Set fields (JOB_FIELDS, and "ack": the ack comment's id) of an opened job. LookupError if there is
+        no such row: then nothing was saved."""
         with self._lock:
             for row in self._jobs:
                 if row["id"] == job_id:
                     row.update({k: v for k, v in fields.items() if k in JOB_FIELDS[1:] or k == "ack"})
+                    return
+        raise LookupError(f"no row for job {job_id}")
 
     def unfinished_jobs(self) -> list[dict]:
-        """Opened jobs that never finished (the service stopped): id, action, pr, sha, inventory,
-        result and ack, oldest first."""
+        """Opened jobs that never finished (the service stopped): UNFINISHED_FIELDS, oldest first."""
         with self._lock:
-            return [{k: j.get(k) for k in ("id", "action", "pr", "sha", "inventory", "result", "ack")}
+            return [{k: j.get(k) for k in UNFINISHED_FIELDS}
                     for j in self._jobs if j.get("result") in UNFINISHED]
 
     def jobs(self, limit: int = 50) -> list[dict]:
@@ -309,7 +315,8 @@ class SQLiteState(MemoryState):
         with closing(self._connect()) as db:
             cur = db.execute(f"INSERT INTO jobs ({', '.join(chr(34) + c + chr(34) for c in cols)}) VALUES ({', '.join('?' * len(cols))})",
                              [json.dumps(job.get(c)) if c == "counts" and job.get(c) is not None else job.get(c) for c in cols])
-            db.execute("DELETE FROM jobs WHERE id <= ?", (cur.lastrowid - self.job_history,))
+            db.execute("DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE result IS NULL OR result NOT IN (?, ?)"
+                       " ORDER BY id DESC LIMIT -1 OFFSET ?)", (*UNFINISHED, self.job_history))
             return cur.lastrowid
 
     def update_job(self, job_id, fields):
@@ -318,15 +325,16 @@ class SQLiteState(MemoryState):
             return
         values = [json.dumps(fields[c]) if c == "counts" and fields[c] is not None else fields[c] for c in cols]
         with closing(self._connect()) as db:
-            db.execute(f"UPDATE jobs SET {', '.join(chr(34) + c + chr(34) + ' = ?' for c in cols)} WHERE id = ?",
-                       [*values, job_id])
+            cur = db.execute(f"UPDATE jobs SET {', '.join(chr(34) + c + chr(34) + ' = ?' for c in cols)} WHERE id = ?",
+                             [*values, job_id])
+            if cur.rowcount != 1:
+                raise LookupError(f"no row for job {job_id}")
 
     def unfinished_jobs(self):
-        keys = ("id", "action", "pr", "sha", "inventory", "result", "ack")
         with closing(self._connect()) as db:
-            rows = db.execute(f"SELECT {', '.join(chr(34) + c + chr(34) for c in keys)} FROM jobs"
+            rows = db.execute(f"SELECT {', '.join(chr(34) + c + chr(34) for c in UNFINISHED_FIELDS)} FROM jobs"
                               " WHERE result IN (?, ?) ORDER BY id", UNFINISHED).fetchall()
-        return [dict(zip(keys, r)) for r in rows]
+        return [dict(zip(UNFINISHED_FIELDS, r)) for r in rows]
 
     def jobs(self, limit=50):
         if limit <= 0:

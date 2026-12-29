@@ -37,6 +37,17 @@ last_comment() { curl -s localhost:18999/_state | python3 -c 'import json,sys; c
 expect() {  # expect NAME PATTERN TEXT: one PASS/FAIL line for the security scenarios
   if printf '%s' "$3" | grep -qE -- "$2"; then echo "PASS $1"; else echo "FAIL $1: wanted /$2/, got: $(printf '%s' "$3" | head -c 300)"; return 1; fi
 }
+hold() { curl -s -X POST localhost:18999/_hold -d "$1" >/dev/null; }
+until_ok() {  # until_ok CMD...: wait until it succeeds
+  for _ in $(seq 1 150); do "$@" && return; sleep 0.2; done
+  echo "timed out: $*" >&2; return 1
+}
+held() { curl -s localhost:18999/_state | grep -qE '"held": [1-9]'; }
+says() { last_comment | grep -qE -- "$1"; }
+healthy() { curl -sf localhost:18080/healthz >/dev/null; }
+kill_ferry() { docker kill -s KILL ferry-lab-ferry >/dev/null; hold '{"path": null}'; docker start ferry-lab-ferry >/dev/null; until_ok healthy; }
+last_job() { curl -s 'localhost:18080/jobs?limit=1' | python3 -c 'import json,sys; j=json.load(sys.stdin)["jobs"][0]; print(j["action"], j["result"])'; }
+status_of() { curl -s localhost:18999/_state | python3 -c "import json,sys; print(json.load(sys.stdin)['statuses'].get(open('$LAB/pr_head').read().strip(), {}).get('$1'))"; }
 
 case "${1:-help}" in
   run|run-apply|run-apply-unmerged|run-contention|run-expiry|run-denied)
@@ -138,6 +149,47 @@ case "${1:-help}" in
             expect ack-edited "^### ferry plan: .lab." "$(last_comment)"
             expect ack-marker "<!-- ferry:plan " "$(last_comment | tail -1)"
             expect ack-reaction "eyes" "$(curl -s localhost:18999/_state | python3 -c 'import json,sys; print(json.load(sys.stdin).get("reactions", [])[-1:])')" ;;
+  restart)  # #194, #197: ferry killed for real (SIGKILL) at three points, and what the next start says
+            "$0" push "restart" >/dev/null
+            curl -s -X POST localhost:18999/_approve -d '{"user":"james"}' >/dev/null
+            comment james "/ferry apply" >/dev/null
+            until_ok says "running"; sleep 1
+            hold '{"path": "/statuses/"}'  # the result will be posted, its status not: ferry hangs in between
+            until_ok says "<!-- ferry:apply "; until_ok held
+            result=$(last_comment)
+            kill_ferry
+            expect restart-result-stays "^same$" "$([ "$result" = "$(last_comment)" ] && echo same || last_comment)"
+            expect restart-result-in-history "^apply ok$" "$(last_job)"
+            expect restart-status "success.*applied by james" "$(status_of 'ferry/apply: lab')"
+            comment james "/ferry apply" >/dev/null
+            until_ok says "running"
+            kill_ferry
+            expect restart-mid-run "may have stopped part-way" "$(last_comment)"
+            expect restart-mid-run-in-history "^apply error$" "$(last_job)"
+            hold '{"path": "/issues/1/comments"}'  # after the webhook is saved, before the job runs:
+            comment james "/ferry apply" >/dev/null &
+            until_ok held
+            chmod a-w "$LAB/state/locks.db"         # the state file can't be written any more
+            hold '{"path": null}'; wait
+            until_ok says "not run"
+            expect restart-unwritable-state "couldn't write its state file.*Nothing ran" "$(last_comment | tr '\n' ' ')"
+            chmod u+w "$LAB/state/locks.db"
+            comment james "/ferry apply" >/dev/null; wait_idle >/dev/null
+            expect restart-applies-again "<!-- ferry:apply .*\"ok\": true" "$(last_comment | tail -1)"
+            comment james "/ferry apply" >/dev/null
+            until_ok says "running"; sleep 1
+            chmod a-w "$LAB/state/locks.db"         # and now while Ansible runs
+            until_ok says "<!-- ferry:apply "; sleep 2
+            expect restart-unsaved-apply "applied, but not all of it was saved.*Not saved.*/ferry apply lab" "$(last_comment | tr '\n' ' ')"
+            expect restart-unsaved-status "failure.*not all of it was saved" "$(status_of 'ferry/apply: lab')"
+            result=$(last_comment)
+            chmod u+w "$LAB/state/locks.db"
+            kill_ferry
+            expect restart-unsaved-same-story "^same failure" "$([ "$result" = "$(last_comment)" ] && echo same || last_comment | cut -c1-400) $(status_of 'ferry/apply: lab' | grep -o failure)"
+            expect restart-unsaved-in-history "^apply error$" "$(last_job)"
+            comment james "/ferry apply" >/dev/null
+            until_ok says "<!-- ferry:apply "; sleep 1
+            expect restart-saved-by-the-next "success.*applied by james" "$(status_of 'ferry/apply: lab')" ;;
   tags)     # Native task selection through the executor, with unrelated real drift left alone.
             comment james "/ferry plan --tags=motd --skip-tags vault" >/dev/null; wait_idle >/dev/null
             expect tags-plan "Partial task selection.*tags: .motd.; skip-tags: .vault." "$(last_comment)"

@@ -112,6 +112,10 @@ cleanly, and ferry stops at the first one. Fix it and apply again, or name the i
 **A new approval is needed after every push.** That is intended. Approvals count only for the
 current head.
 
+**Comments and statuses have no link to follow.** There is no page without audit storage: set
+`FERRY_AUDIT_DB` and `FERRY_AUDIT_URL` ([audit pages](audit.md)). With both set, the log has
+"couldn't open the page of job" when the audit file can't be written.
+
 **The required `ferry/apply` status never turns green.** Check that `FERRY_COMMIT_STATUS=1` is
 set and that the App has "Commit statuses: write". Without the permission, ferry logs it once and
 stops posting statuses until restarted.
@@ -134,6 +138,16 @@ A drift run is in progress. If the service was restarted mid-run, see
 
 **"`/ferry unlock`: this PR doesn't hold any inventory lock"**
 Comment on the change that holds the lock, not the one that is blocked.
+
+**"ferry couldn't write its state file, so it didn't start this apply"**
+Nothing ran, and no credentials were fetched. The service log has the reason: a full or read-only
+disk, or another program that holds the file. Once it can be written, comment `/ferry apply` again.
+
+**"Not saved. Ansible ran, but ferry couldn't write to its state file ..."**
+The apply itself is done, as the comment shows. But ferry couldn't save which hosts it still has to
+[catch up](concepts.md#deferred-hosts), or which commit it applied, so after a merge it may leave the named
+hosts without the change. Mend the file, then comment `/ferry apply` again before you merge. If the
+change is merged already, plan those hosts with the next change.
 
 ## Service problems
 

@@ -28,3 +28,7 @@ and the executor's `{"ev"}` lines, engine `_live_begin`/`_run`/seal in `_audit`,
 link) and `_live_events` (SSE); tables `live_runs`/`live_events` in `audit.py`; tests/test_live.py;
 docs/audit.md "While the run happens". Design + "As built": `docs/design/live-run-view.md`, replay
 prototype `docs/design/live-run-prototype/`.
+
+A job's own page (#198): `src/ferry/job_page.py` (`JobPage`, its pages), `LiveHub.open_job`/`job`/`job_stream`, table
+`live_jobs` in `audit.py`, service `_open_page`/`_page`/`_settle`/`_end_page`/`_find_page`/`_recover_pages`/`_status_link` and `_job_page` (HTTP);
+tests/test_job_page.py; docs/audit.md "From the first comment on".

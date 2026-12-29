@@ -79,7 +79,7 @@ First find out who holds it. The refusal comment on the blocked change names the
 | Holder | What to do |
 |---|---|
 | An open change | Merge or close it, or comment `/ferry unlock` on **that** change (needs write access). Its plan stops counting. |
-| A closed or merged change | Nothing. The next plan takes the lock over. If the code host was unreachable when ferry checked, retry. |
+| A closed or merged change | Usually nothing. ferry frees the lock, also after a restart once the executor is idle, and the next plan takes a stale one over. If the code host was unreachable when ferry checked, retry. Without an executor, a restart can leave the lock (the log says "is closed, but keeps its lock"): make sure that no `ansible-playbook` of it still runs, then comment `/ferry unlock` on that change. |
 | An operator run (`run:<id>`) | It is released when the run finishes or its lease expires (`FERRY_RUN_LEASE_SECONDS`, 5 minutes by default, after the last renewal). `GET /jobs` shows who started it. |
 | A scheduled job (`drift`) | A drift run in progress. It is released when the run ends. See the next section if it is not. |
 
@@ -124,7 +124,7 @@ commands on existing pull requests are refused until a new push arrives or the c
 Back it up with the volume. Run one service per file.
 
 `FERRY_AUDIT_DB` ([audit pages](audit.md)) is a second SQLite file, usually on the same volume.
-Losing it loses the audit trail (the comment links then answer 404), nothing else. Back it up with
+Losing it loses the audit trail (the links in comments and statuses then answer 404), nothing else. Back it up with
 the volume too; ferry never prunes it.
 
 ## Rotate secrets

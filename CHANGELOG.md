@@ -4,6 +4,73 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Added
+
+- **One link per plan and apply, from the first comment on** (#198): with audit pages on, the "queued"
+  comment already links a page that says how many jobs are ahead, then what ferry prepares, then shows
+  the run, and then how the job ended: the run's record, or what that doesn't say. It moves on by itself,
+  under one address. Several inventories get an overview that leads to each. A job that is refused, fails, has nothing to plan or is cut off by a restart ends there with
+  the reason its comment gives. The page is `<FERRY_AUDIT_URL>/runs/job/<id>`, behind the same login as
+  the records; a proxy that lets `/runs/` through needs no change. After a restart it says what the comment
+  says. While the change can't be read or told yet, the page says that its comment may be out of date.
+- **Commit statuses link that page** (#198), and the record of their inventory once there is one, on GitHub
+  and GitLab. Before, they had no link. An apply that couldn't be saved completely has a red status and a
+  green record: its status links the job's page, which says why.
+
+### Changed
+
+- **The "running" comment links the job instead of the run** (#198), and says since when each inventory runs.
+  Links to `/runs/<id>` in older comments keep working. If you read comments with a script, the
+  result comment's `🔒 Audit:` link is as before.
+- **An open page survives a restart behind a proxy** (#198): when the stream ends with an HTTP error, the page
+  asks again after 5 to 60 seconds. Before, it stopped until you reloaded it.
+- **Without audit storage, ferry says so once at startup** (#198), with `FERRY_AUDIT_DB` and
+  `FERRY_AUDIT_URL`, which turn on the pages and the live view. Comments and statuses are as before then.
+
+### Fixed
+
+- **A webhook that failed can be redelivered** (#195). If the code host's API failed while ferry checked who
+  may plan, for example, ferry still counted the delivery as seen: a redelivery got "duplicate delivery", and
+  nothing ran. Now it runs, on GitHub and GitLab. A delivery whose job was queued still runs only once. A
+  refused comment stays refused, even if ferry's reply couldn't be posted: comment again to ask again.
+- **A restart no longer writes over a result that was already posted** (#194). If ferry was killed between
+  posting a plan's or apply's result and saving it, the next start replaced the comment with "may have
+  stopped part-way", and a plan had to be run again. Now the start reads the change first. A result signed
+  for that job stays, its commit statuses are set, and `/jobs` shows how the job ended. If only some
+  inventories had a result, ferry names them. If the comments can't be read, nothing is changed and ferry
+  tries again every minute. What was applied, planned or refused in the meantime keeps its status.
+- **A kill after an apply no longer loses its deferred hosts** (#194). They, and the commit that was applied,
+  are now saved before the result is posted, so catch-up after the merge still finds them. If an apply by
+  0.18.2 or earlier was cut off there, the next start names the hosts that need a new plan.
+- **An apply whose deferred hosts couldn't be saved no longer counts as done** (#194). With a full disk, for
+  example, the comment said "applied", the status was green, and nobody heard that the skipped hosts would
+  never be caught up. The comment now says that the apply ran, names those hosts and asks for `/ferry apply`
+  again before the merge. The commit status is a failure, `/jobs` shows `error`, and a `/ferry apply` for
+  several inventories stops there.
+- **A plan with deferred hosts no longer passes `ferry/apply` by itself** (#194). With
+  `apply.auto_pass_unchanged`, a plan that changed nothing on the other hosts set the status to success, and
+  the deferred hosts were never caught up. Such a change now needs its `/ferry apply`.
+- **An apply no longer starts when ferry can't save that it runs** (#197). With a full disk, for example, the
+  apply ran, and the next start said "Nothing ran" over its result. Plans and applies now stop there, before
+  credentials are fetched, and say so on the change. Free the disk, then comment again. This holds for
+  automatic plans into a branch from `base_branches` too, also for the first one after a start.
+  An unwritable file could also end ferry's worker, so that no job ran until a restart; it goes on now.
+- **A short `FERRY_JOB_HISTORY` no longer drops jobs that wait or run** (#194). The setting counts finished
+  jobs only.
+- **A waiting job hears that ferry stopped, even if the code host was away at that moment** (#194). The next
+  start tells it then. Before, the job was closed without a word.
+- **A job whose end couldn't be saved is closed as soon as the state file can be written again** (#194). It
+  stayed open until the next restart, which then told the change that it had interrupted the job.
+- **A restart no longer loses the unlock of a closed or merged change** (#196). It was only in memory. If ferry
+  stopped first, or couldn't write its state file, the lock stayed until another change was planned on that
+  inventory: scheduled drift skipped it, and `ferry run` was refused. Now ferry tries again, also after a
+  restart, unless the change was reopened. It waits until the executor says that no plan or apply from before
+  the restart is still going. Without an executor (`FERRY_EXECUTOR_SOCKET`) ferry can't know that: the lock
+  stays, and the log says so. In `/jobs` such an unlock has `"reason": "closed"`. Locks that an earlier
+  version left behind stay: another plan on that inventory takes them over.
+- **`/ferry unlock` works on a closed or merged change** (#196). It was refused there, though such a change can
+  hold a lock. Right after a restart it is refused until the executor is idle.
+
 ## [0.18.2] - 2026-12-28
 
 One fix. No new setting, and plans made by 0.18.1 stay valid. This upgrade needs a full stop: drain, stop
