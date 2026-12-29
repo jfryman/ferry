@@ -80,6 +80,12 @@ def worker(args):
         return answer
     world._edit = edit
     world.gh.routes[('POST', f'{R}/issues/1/comments')] = post
+    statuses = []
+    def status(query, data):
+        statuses.append({**data, 'observed_at': time.monotonic()})
+        (root / 'statuses.json').write_text(json.dumps(statuses))
+        return 201, data
+    world.gh.routes[('POST', f'{R}/statuses/{world.sha}')] = status
     persistence = Persistence(remote(args.endpoint, args.bucket))
     if (root / 'claim-race').exists():
         barrier = Path((root / 'claim-race').read_text())
@@ -109,7 +115,7 @@ def worker(args):
         return actual
     started = time.monotonic()
     service = Service(settings=Settings(repo='acme/ansible', job_timeout_minutes=5,
-                                       galaxy='skip', catchup_interval_minutes=0),
+                                       galaxy='skip', catchup_interval_minutes=0, commit_status=True),
                       vcs=world.svc.vcs, workspace=world.svc.workspace, secret=b'whsec',
                       state=persistence.state, locks=persistence.locks,
                       runner_factory=runner, clock=lambda: world.svc.clock() + time.monotonic() - started)
@@ -253,7 +259,7 @@ class Child:
         self.log.close()
 
 
-def lab():
+def lab(ceph_version="v20.2.4"):
     name = 'ferry-s3-serve-' + uuid.uuid4().hex[:10]
     children = []
     with tempfile.TemporaryDirectory(prefix='ferry-s3-serve-proof-') as directory:
@@ -262,7 +268,7 @@ def lab():
             subprocess.run(['docker', 'run', '--detach', '--name', name, '--publish', '127.0.0.1::8000',
                             '--entrypoint', 'bash', '--volume',
                             str(ROOT / 'deploy/local/s3/start-ceph.sh') + ':/start-ceph.sh:ro',
-                            'quay.io/ceph/ceph:v20.2.4', '/start-ceph.sh'],
+                            'quay.io/ceph/ceph:' + ceph_version, '/start-ceph.sh'],
                            check=True, stdout=subprocess.DEVNULL)
             endpoint = 'http://' + subprocess.check_output(['docker', 'port', name, '8000/tcp'], text=True).strip()
             bucket = 'state-' + uuid.uuid4().hex
@@ -318,6 +324,7 @@ def lab():
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
+    parser.add_argument('--ceph-version', default='v20.2.4')
     parser.add_argument('--worker', action='store_true')
     parser.add_argument('--apply-lab', action='store_true')
     parser.add_argument('--directory')
@@ -325,4 +332,4 @@ if __name__ == '__main__':
     parser.add_argument('--bucket')
     parser.add_argument('--port', type=int)
     arguments = parser.parse_args()
-    worker(arguments) if arguments.worker else lab()
+    worker(arguments) if arguments.worker else lab(arguments.ceph_version)

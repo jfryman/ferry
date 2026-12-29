@@ -107,6 +107,21 @@ def fresh(root, endpoint, children, *, timeout_minutes):
     return state, bucket, child
 
 
+def terminal_statuses(children):
+    entries = []
+    for child in children:
+        path = child.root / "statuses.json"
+        if path.exists():
+            entries.extend(json.loads(path.read_text()))
+    latest = {}
+    for entry in sorted(entries, key=lambda item: item["observed_at"]):
+        latest[entry["context"]] = entry
+    assert latest, "process lab never exercised commit-status publication"
+    assert all(entry["state"] != "running" and entry["description"] != "running"
+               for entry in latest.values()), latest
+    return latest
+
+
 def cutoff_case(root, endpoint, children):
     state, bucket, first = fresh(root, endpoint, children, timeout_minutes=0.1)
     command(first, "/ferry apply")
@@ -133,13 +148,15 @@ def cutoff_case(root, endpoint, children):
     assert second.text(f"/runs/job/{pid}")
     assert json.loads(second.text(f"/runs/{record['id']}/record.json"))["id"] == record["id"]
     time.sleep(9)
-    command(second, "/ferry release homelab checked synthetic controller and hosts")
+    command(second, f"/ferry release homelab {block['code']} checked synthetic controller and hosts")
     BASE.wait_for("human fixture release", lambda: not second.get("/jobs")["inventory_blocks"])
     followups = state.read_followups(record["id"])
     entries = [json.loads(json.loads(body)["data"]) for _, body, _, _ in followups]
     assert any(entry.get("outcome") == "inventory_released" and entry.get("who") == "james"
                and "checked synthetic" in entry.get("reason", "") for entry in entries), entries
-    print("PASS: one full apply audit object; cutoff block survives takeover; job link answers; human release archived", flush=True)
+    latest = terminal_statuses([first, second])
+    assert latest["ferry/apply: homelab"]["state"] == "failure", latest
+    print("PASS: one full apply audit object; cutoff block survives takeover; job link answers; human release archived; status remains failed", flush=True)
 
 
 def late_case(root, endpoint, children):
@@ -163,10 +180,11 @@ def late_case(root, endpoint, children):
     [result] = [record for record in records if record["action"] == "apply"]
     assert result["result"]["clean"] is True and result["result"]["ended"] is True
     assert second.text(f"/runs/job/{pid}")
+    BASE.wait_for("late clean status correction", lambda: terminal_statuses([first, second])["ferry/apply: homelab"]["state"] == "success")
     print("PASS: suspended apply quarantined on takeover; fenced owner archived clean audit; exact late result lifted block", flush=True)
 
 
-def lab():
+def lab(ceph_version="v20.2.4"):
     name = "ferry-s3-audit-" + uuid.uuid4().hex[:10]
     children = []
     with tempfile.TemporaryDirectory(prefix="ferry-s3-audit-proof-") as directory:
@@ -175,7 +193,7 @@ def lab():
             subprocess.run(["docker", "run", "--detach", "--name", name, "--publish", "127.0.0.1::8000",
                             "--entrypoint", "bash", "--volume",
                             str(BASE.ROOT / "deploy/local/s3/start-ceph.sh") + ":/start-ceph.sh:ro",
-                            "quay.io/ceph/ceph:v20.2.4", "/start-ceph.sh"], check=True, stdout=subprocess.DEVNULL)
+                            "quay.io/ceph/ceph:" + ceph_version, "/start-ceph.sh"], check=True, stdout=subprocess.DEVNULL)
             endpoint = "http://" + subprocess.check_output(["docker", "port", name, "8000/tcp"], text=True).strip()
             cutoff_case(root / "cutoff", endpoint, children)
             late_case(root / "late", endpoint, children)
@@ -200,6 +218,7 @@ def lab():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--ceph-version", default="v20.2.4")
     parser.add_argument("--worker", action="store_true")
     parser.add_argument("--apply-lab", action="store_true")
     parser.add_argument("--directory")
@@ -208,4 +227,4 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int)
     parser.add_argument("--timeout-minutes", type=float, default=5)
     arguments = parser.parse_args()
-    worker(arguments) if arguments.worker else lab()
+    worker(arguments) if arguments.worker else lab(arguments.ceph_version)

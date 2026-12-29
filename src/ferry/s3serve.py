@@ -69,6 +69,67 @@ class PrefixedStore:
         return self.store.versioning()
 
 
+class S3Credentials:
+    """Only the two S3 secrets rotate; callers never wait for OpenBao refresh."""
+    def __init__(self, secret, *, clock=time.monotonic):
+        self.secret = secret
+        self.clock = clock
+        self.mutex = threading.Lock()
+        self.last_attempt = float('-inf')
+        self.refreshing = False
+        self.values = self.load()
+
+    def load(self):
+        access = self.secret('_FERRY_UNUSED_S3_ACCESS_FILE', 'FERRY_S3_ACCESS_KEY', 'FERRY_S3_ACCESS_KEY_OPENBAO')
+        key = self.secret('_FERRY_UNUSED_S3_SECRET_FILE', 'FERRY_S3_SECRET_KEY', 'FERRY_S3_SECRET_KEY_OPENBAO')
+        if not access or not key:
+            raise ValueError('S3 mode requires FERRY_S3_ACCESS_KEY and FERRY_S3_SECRET_KEY (or _OPENBAO)')
+        return access(), key(), None
+
+    def __call__(self):
+        with self.mutex:
+            return self.values
+
+    def denied(self):
+        with self.mutex:
+            now = self.clock()
+            if self.refreshing or now - self.last_attempt < 60:
+                return
+            self.last_attempt = now
+            self.refreshing = True
+        try:
+            threading.Thread(target=self._refresh, name='ferry-s3-keys', daemon=True).start()
+        except RuntimeError:
+            with self.mutex:
+                self.refreshing = False
+
+    def _refresh(self):
+        try:
+            values = self.load()
+        except BaseException:
+            # Secret-loading errors may contain values; do not emit their text or traceback.
+            log.warning('S3 key refresh failed; new work stays subject to S3 admission')
+        else:
+            with self.mutex:
+                self.values = values
+        finally:
+            with self.mutex:
+                self.refreshing = False
+
+
+class RefreshingS3Store(S3Store):
+    """Observe authentication failures without replacing an unresolved Save."""
+    def _request(self, *args, **kwargs):
+        response = super()._request(*args, **kwargs)
+        from .s3store import error_code
+        status, _, body = response
+        if status in (401, 403) or (status >= 300 and error_code(body) in {
+                'AccessDenied', 'InvalidAccessKeyId', 'SignatureDoesNotMatch', 'ExpiredToken'}):
+            self.credentials.denied()
+        return response
+
+
+
 def configured(env, secret):
     """Validate settings before constructing any local service stores."""
     if not env('FERRY_S3_ENDPOINT'):
@@ -91,13 +152,9 @@ def configured(env, secret):
     bucket = env('FERRY_S3_STATE_BUCKET')
     if not bucket:
         raise ValueError('S3 mode requires FERRY_S3_STATE_BUCKET')
-    access = secret('_FERRY_UNUSED_S3_ACCESS_FILE', 'FERRY_S3_ACCESS_KEY', 'FERRY_S3_ACCESS_KEY_OPENBAO')
-    key = secret('_FERRY_UNUSED_S3_SECRET_FILE', 'FERRY_S3_SECRET_KEY', 'FERRY_S3_SECRET_KEY_OPENBAO')
-    if not access or not key:
-        raise ValueError('S3 mode requires FERRY_S3_ACCESS_KEY and FERRY_S3_SECRET_KEY (or _OPENBAO)')
-    credentials = lambda: (access(), key(), None)
+    credentials = S3Credentials(secret)
     def store(name):
-        transport = S3Store(env('FERRY_S3_ENDPOINT'), name, credentials,
+        transport = RefreshingS3Store(env('FERRY_S3_ENDPOINT'), name, credentials,
                             region=env('FERRY_S3_REGION', 'us-east-1'), ca_file=env('FERRY_S3_CA_FILE'))
         return PrefixedStore(transport, env('FERRY_S3_PREFIX', ''))
     return S3State(store(bucket), store(env('FERRY_S3_AUDIT_BUCKET', bucket)))

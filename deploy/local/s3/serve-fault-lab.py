@@ -446,6 +446,7 @@ def signing_hang_case(root, endpoint, *, healthy_stop=False):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--ceph-version', default='v20.2.4')
     parser.add_argument('--quick', action='store_true')
     parser.add_argument('--idle-only', action='store_true')
     parser.add_argument('--lifecycle-only', action='store_true')
@@ -457,10 +458,10 @@ def main():
         try:
             subprocess.run(['docker', 'run', '--detach', '--name', name, '--publish', '127.0.0.1::8000',
                 '--entrypoint', 'bash', '--volume', str(BASE.ROOT / 'deploy/local/s3/start-ceph.sh') + ':/start-ceph.sh:ro',
-                'quay.io/ceph/ceph:v20.2.4', '/start-ceph.sh'], check=True, stdout=subprocess.DEVNULL)
+                'quay.io/ceph/ceph:' + args.ceph_version, '/start-ceph.sh'], check=True, stdout=subprocess.DEVNULL)
             endpoint = 'http://' + subprocess.check_output(['docker', 'port', name, '8000/tcp'], text=True).strip()
             probe = BASE.remote(endpoint, 'probe-' + uuid.uuid4().hex)
-            BASE.wait_for('Ceph 20.2.4 gateway', lambda: probe.store._request('PUT', '')[0] == 200)
+            BASE.wait_for('Ceph gateway', lambda: probe.store._request('PUT', '')[0] == 200)
             if args.signing_only:
                 from concurrent.futures import ThreadPoolExecutor
                 with ThreadPoolExecutor(max_workers=2) as pool:
