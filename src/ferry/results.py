@@ -9,6 +9,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+def asked_lines(ev: dict) -> list[str]:
+    """The event's `asked`, if it has the callback's shape."""
+    asked = ev.get("asked")
+    if ev.get("no_log") or not isinstance(asked, list):
+        return []
+    return [a for a in asked if isinstance(a, str)][:21]
+
+
 @dataclass
 class TaskChange:
     host: str
@@ -19,6 +27,7 @@ class TaskChange:
     msg: str | None = None
     no_log: bool = False
     target: str | None = None  # the file the task manages (its dest/path), when it names one (#146)
+    asked: list[str] = field(default_factory=list)  # what a changed task was asked to do, a line per item
 
 
 @dataclass
@@ -215,8 +224,10 @@ def parse_events(lines, busy_marker: str, rc: int = 0, log_tail: str = "", log: 
                     ev.get("role"),
                     "changed",
                     diffs=ev.get("diff") or [],
+                    msg=msg if isinstance(msg, str) and not ev.get("no_log") else None,
                     no_log=ev.get("no_log", False),
                     target=target,
+                    asked=asked_lines(ev),
                 )
             )
     return run

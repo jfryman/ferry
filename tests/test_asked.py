@@ -1,0 +1,177 @@
+"""A changed task without a diff: the report says what the task was asked to do and what its module answered.
+
+Arguments are chosen in the callback, so whatever isn't on its list must be missing from the events file itself."""
+import json
+import shutil
+import textwrap
+
+import pytest
+
+from ferry import report
+from ferry.audit import _sanitized_event, task_results
+from ferry.galaxy import _reason
+from ferry.results import parse_events
+from ferry.runner import AnsibleRunner, RunRequest
+from ferry.sanitize import Redactor
+
+RED = Redactor()
+needs_ansible = pytest.mark.skipif(shutil.which("ansible-playbook") is None, reason="ansible-playbook not installed")
+SECRETS = ("hunter2", "s3cret", "t0ken", "sig=", "us3r", "p4ss", "hidden-item", "abc123")
+
+
+@pytest.fixture(scope="module")
+def ran(tmp_path_factory):
+    """A real run in check mode against this machine; returns its result."""
+    root = tmp_path_factory.mktemp("asked")
+    (root / "inv.yml").write_text(
+        "all: {hosts: {testhost: {ansible_connection: local, ansible_python_interpreter: auto_silent}}}\n")
+    (root / "library").mkdir()
+    # Stand-ins that answer like the real modules, so that the run needs no root, no network and no systemd.
+    fake = textwrap.dedent('''
+        from ansible.module_utils.basic import AnsibleModule
+        m = AnsibleModule(argument_spec=dict(%s), supports_check_mode=True)
+        m.exit_json(changed=True, msg="%s")
+    ''')
+    specs = {
+        "get_url": ("url=dict(), dest=dict(), url_password=dict(no_log=True), headers=dict(type='dict')", "OK (3817 bytes)"),
+        "mount": ("src=dict(), path=dict(aliases=['name']), fstype=dict(), state=dict(), opts=dict()", ""),
+        "systemd_service": ("name=dict(), state=dict(), enabled=dict(type='bool'), daemon_reload=dict(type='bool', default=False)", ""),
+        "apt_repository": ("repo=dict(), state=dict()", ""),
+        "unknown_thing": ("name=dict(), key=dict()", "done"),
+    }
+    for name, (spec, msg) in specs.items():
+        (root / "library" / f"{name}.py").write_text("#!/usr/bin/python\n" + fake % (spec, msg))
+    (root / "pb.yml").write_text(textwrap.dedent('''
+        - hosts: all
+          gather_facts: false
+          tasks:
+            - name: Download
+              get_url: {url: "https://us3r:p4ss@example.com/a.asc?sig=abc123#x", dest: /tmp/a.asc, url_password: hunter2, headers: {X-Token: t0ken}}
+            - name: Command
+              ansible.builtin.command: {cmd: "/usr/bin/gpg --passphrase s3cret -o /tmp/y /tmp/x", creates: /nope}
+            - name: Shell with an assignment
+              ansible.builtin.shell: {cmd: "TOKEN=t0ken true", creates: /nope}
+            - name: Mount
+              mount: {src: //us3r:p4ss@nas/share, path: /mnt/x, fstype: cifs, state: mounted, opts: "password=hunter2"}
+            - name: Repository
+              apt_repository: {repo: "deb [signed-by=/k.gpg] https://us3r:p4ss@apt.example.com stable main", state: present}
+            - name: Restart
+              systemd_service: {name: "{{ item }}", state: restarted}
+              loop: [a.service, b.service]
+            - name: Stop
+              systemd_service: {name: c.service, enabled: false}
+            - name: Secret download
+              get_url: {url: https://example.com/hidden-item, dest: /tmp/s}
+              no_log: true
+            - name: Unknown module
+              unknown_thing: {name: x, key: hunter2}
+    '''))
+    result = AnsibleRunner(root, "BUSY").run(RunRequest("pb.yml", "inv.yml", None, check=True, diff=True))
+    return result
+
+
+@needs_ansible
+def test_what_the_callback_writes(ran):
+    asked = {c.task: c.asked for c in ran.changes}
+    assert asked == {
+        "Download": ["get_url url=https://example.com/a.asc dest=/tmp/a.asc"],
+        "Command": ["command /usr/bin/gpg (arguments not shown)"],
+        "Shell with an assignment": ["shell (arguments not shown)"],
+        "Mount": ["mount src=//nas/share path=/mnt/x fstype=cifs state=mounted"],
+        "Repository": ["apt_repository repo=deb [signed-by=/k.gpg] https://apt.example.com stable main state=present"],
+        "Restart": ["systemd_service name=a.service state=restarted", "systemd_service name=b.service state=restarted"],
+        "Stop": ["systemd_service name=c.service enabled=false"],
+        "Secret download": [],
+        "Unknown module": [],
+    }
+
+
+@needs_ansible
+def test_no_argument_outside_the_list_gets_out(ran):
+    everything = json.dumps([c.__dict__ for c in ran.changes])
+    rep = report.build(ran, None, [], RED)
+    everything += report.full(rep, "t", RED, None) + report.comment(rep, "h", "", 20000, RED, "")
+    assert not [s for s in SECRETS if s in everything]
+
+
+@needs_ansible
+def test_the_reader_sees_what_would_happen(ran):
+    body = report.comment(report.build(ran, None, [], RED), "h", "", 20000, RED, "")
+    assert "_changed; no diff from this module_\n\n- " in body
+    assert "example.com/a.asc" in body and "- Module: " in body and "3817 bytes" in body
+    assert "name=b.service state=restarted" in body
+    secret = body[body.index("Secret download"):]
+    assert "no_log task: changed, details hidden." in secret[:300]
+    # A module that isn't on the list: its message only.
+    assert "- Module: `done`" in body
+
+
+def event(host, task="Get it", **more):
+    return json.dumps({"type": "result", "play": "p", "host": host, "task": task, "action": "get_url", "role": None,
+                       "status": "changed", "changed": True, "no_log": False, "diff": [], "msg": None, **more})
+
+
+def built(*lines):
+    run = parse_events(list(lines), "BUSY")
+    return run, report.build(run, None, [], RED)
+
+
+def test_ten_messages_stay_one_change():
+    _, rep = built(*(event(f"web{i:02}", msg=f"OK ({3800 + i} bytes)", asked=["get_url url=https://e.com/x dest=/x"])
+                     for i in range(10)))
+    assert len(rep.changes) == 1 and len(rep.changes[0].variants) == 1
+    more = rep.changes[0].variants[0].more
+    assert more.count("get_url") == 1 and more.count("Module:") == 1 and "differs by host" in more
+
+
+def test_what_was_asked_can_differ_by_host():
+    _, rep = built(event("web01", asked=["get_url dest=/a"]), event("web02", asked=["get_url dest=/a"]), event("web03", asked=["get_url dest=/b"]))
+    variant, = rep.changes[0].variants
+    assert "dest=/a" in variant.more and "dest=/b" not in variant.more and "differs by host" in variant.more
+
+
+def test_host_names_alone_are_no_difference():
+    _, rep = built(*(event(h, asked=[f"get_url dest=/etc/{h}.pem"]) for h in ("web01", "web02")))
+    variant, = rep.changes[0].variants
+    assert "differs by host" not in variant.more
+
+
+def test_a_diff_is_shown_alone():
+    _, rep = built(event("web01", diff=[{"before": "a\n", "after": "b\n"}], msg="fine", asked=["get_url dest=/a"]))
+    variant, = rep.changes[0].variants
+    assert variant.text and not variant.more
+
+
+def test_a_sensitive_path_keeps_its_message_to_itself():
+    red = Redactor(sensitive_paths=["/etc/keys/*"])
+    run = parse_events([event("web01", target="/etc/keys/a", msg="content was xyz", asked=["get_url dest=/etc/keys/a"])], "BUSY")
+    assert "xyz" not in report.full(report.build(run, None, [], red), "t", red, None)
+
+
+@pytest.mark.parametrize("asked", ["text", {"a": 1}, [1, None, {"x": 2}], None])
+def test_an_events_file_with_other_content_is_harmless(asked):
+    run, rep = built(event("web01", asked=asked))
+    assert run.changes[0].asked == [] and rep.changes[0].variants[0].more == ""
+
+
+def test_markup_from_the_events_file_stays_text():
+    _, rep = built(event("web01", asked=["get_url url=https://e.com/<img src=x> @everyone `x`"], msg="</details><b>hi"))
+    more = rep.changes[0].variants[0].more
+    assert "<img" not in more and "</details>" not in more
+
+
+def test_the_stored_record():
+    ev = json.loads(event("web01", asked=["get_url dest=/a"], msg="m"))
+    assert _sanitized_event(ev, RED)["asked"] == ["get_url dest=/a"]
+    assert task_results([ev], RED)[0]["asked"] == ["get_url dest=/a"]
+    hidden = dict(ev, no_log=True)
+    assert "asked" not in _sanitized_event(hidden, RED) and "asked" not in task_results([hidden], RED)[0]
+
+
+def test_galaxy_says_the_reason_first():
+    out = ("Starting galaxy collection install process\n[WARNING]: " + "path " * 200 +
+           "\n[ERROR]: Error when finding available api versions (HTTP Code: 503, Message: Service Unavailable)\nmore\n")
+    assert _reason(out).startswith("[ERROR]: Error when finding") and "503" in _reason(out)
+    assert _reason("[ERROR]: " + "x" * 900) == ("[ERROR]: " + "x" * 900)[:500]
+    assert _reason("a" * 600 + "the end") == ("a" * 600 + "the end")[-500:]
+    assert _reason(None) == ""

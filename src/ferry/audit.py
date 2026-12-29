@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
-from .results import diff_paths, render_diff
+from .results import asked_lines, diff_paths, render_diff
 from .sanitize import MASK, Redactor
 
 RECORD_VERSION = 1
@@ -77,6 +77,7 @@ def _sanitized_event(ev: dict, red: Redactor) -> dict:
     if ev.get("type") == "result":
         if ev.get("no_log"):
             ev.pop("diff", None)
+            ev.pop("asked", None)
             ev["msg"] = None
         elif isinstance(ev.get("diff"), list):
             target = ev.get("target") if isinstance(ev.get("target"), str) else None
@@ -150,6 +151,9 @@ def task_results(events: list[dict], red: Redactor) -> list[dict]:
                 row["diff"] = "\n".join(_diff_parts(ev.get("diff"), target, red))
                 if target:
                     row["target"] = red.text(target)
+                asked = [red.text(a) for a in asked_lines(ev)]
+                if asked:
+                    row["asked"] = asked
             msg = ev.get("msg")
             if isinstance(msg, (dict, list)):
                 msg = json.dumps(msg, indent=2, sort_keys=True)
@@ -888,6 +892,8 @@ def render_run(stored: Stored, base: str = "", followups: list[dict] | None = No
                          + (f' → <code>{_e(r["target"])}</code>' if r.get("target") else "") + "</div>")
             if r.get("diff"):
                 parts.append(_diff_html(r["diff"]))
+            elif r.get("asked"):
+                parts.append("<pre>" + _e("\n".join(r["asked"])) + "</pre>")
             if r.get("msg"):
                 parts.append("<pre>" + _e(r["msg"]) + "</pre>")
         parts.append("</details>")

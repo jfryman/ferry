@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -80,6 +81,15 @@ def _kill_group(proc: subprocess.Popen) -> None:
         pass
 
 
+def _reason(out: str | None, limit: int = 500) -> str:
+    """Why ansible-galaxy failed: from its first error line on. Its warnings come before that and can push
+    the reason out of the end of the output, which is what's shown when there is no such line."""
+    text = (out or "").strip()
+    error = re.search(r"^(\[ERROR\]|ERROR!)", text, re.MULTILINE)
+    return text[error.start():][:limit].rstrip() if error else text[-limit:]
+
+
+
 def install(requirements: Path, cache_root: Path, galaxy: str = "ansible-galaxy", timeout: float = DEFAULT_TIMEOUT,
             server: str | None = None, max_age_days: float = DEFAULT_MAX_AGE_DAYS,
             environ: dict | None = None) -> Path:
@@ -115,7 +125,7 @@ def install(requirements: Path, cache_root: Path, galaxy: str = "ansible-galaxy"
             _kill_group(proc)  # anything it left behind
     if proc.returncode != 0:
         shutil.rmtree(dest, ignore_errors=True)
-        raise GalaxyError(f"ansible-galaxy failed (exit {proc.returncode}): {(out or '').strip()[-500:]}")
+        raise GalaxyError(f"ansible-galaxy failed (exit {proc.returncode}): {_reason(out)}")
     (dest / MARK).touch()
     prune(cache_root, max_age_days, keep={dest})
     return dest

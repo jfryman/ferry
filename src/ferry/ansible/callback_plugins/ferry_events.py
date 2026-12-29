@@ -6,7 +6,10 @@
 # censored, so a no_log task can only ever show up as "changed".
 #
 # Every line carries `t` (epoch seconds), and play and task starts are their own lines: the service
-# turns them into trace spans (ferry/tracing.py). Task arguments are never written.
+# turns them into trace spans (ferry/tracing.py).
+#
+# Of a task's arguments only those listed in _ASKED are written, for changed tasks. The choice is made
+# here, inside the Ansible process, so that no other argument reaches a record, a comment or the store.
 from __future__ import annotations
 
 DOCUMENTATION = """
@@ -20,6 +23,8 @@ DOCUMENTATION = """
 
 import json
 import os
+import re
+import shlex
 import time
 
 from ansible.plugins.callback import CallbackBase
@@ -74,6 +79,91 @@ def _target(task):
         if isinstance(value, str) and value.startswith("/") and len(value) < 1024 and "\n" not in value:
             return value
     return None
+
+
+# What a changed task was asked to do, for modules that often have no diff: module -> its arguments, each with
+# its aliases. Never add one that can carry a secret (a mount's opts, a service's arguments, an environment).
+_ASKED = {
+    "apt": (("name", "package", "pkg"), ("deb",), ("state",), ("upgrade",), ("update_cache",)),
+    "apt_repository": (("repo",), ("state",)),
+    "cron": (("name",), ("state",)),
+    "dnf": (("name", "pkg"), ("state",)),
+    "get_url": (("url",), ("dest",)),
+    "git": (("repo", "name"), ("dest",), ("version",)),
+    "group": (("name",), ("state",)),
+    "mount": (("src",), ("path", "name"), ("fstype",), ("state",)),
+    "package": (("name",), ("state",)),
+    "pip": (("name",), ("requirements",), ("virtualenv",), ("state",)),
+    "service": (("name",), ("state",), ("enabled",)),
+    "systemd": (("name", "service", "unit"), ("state",), ("enabled",), ("masked",), ("daemon_reload",)),
+    "unarchive": (("src",), ("dest",)),
+    "uri": (("method",), ("url",)),
+    "user": (("name",), ("state",)),
+}
+_ASKED["systemd_service"] = _ASKED["systemd"]
+_ASKED["yum"] = _ASKED["dnf"]
+_COMMANDS = ("command", "shell", "script", "raw")
+_NAMESPACES = ("", "ansible.builtin", "ansible.legacy", "ansible.posix")
+_ONLY_IF_TRUE = ("daemon_reload", "update_cache")
+_NO_LOG = "VALUE_SPECIFIED_IN_NO_LOG_PARAMETER"  # what Ansible writes for an argument its module marks no_log
+_ASKED_MAX, _ASKED_ITEMS = 300, 20
+
+
+def _shown(value):
+    """An argument as one line, without a URL's user part, query and fragment; None when there's nothing to show."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (list, tuple)):
+        value = ",".join(str(v) for v in value if isinstance(v, (str, int, float)))
+    if value is None or isinstance(value, dict):
+        return None
+    text = " ".join(str(value).split())
+    if not text or _NO_LOG in text:
+        return None
+    text = re.sub(r"//[^/\s]*@", "//", text)
+    return re.sub(r"(\w://[^\s?#]*)[?#]\S*", r"\1", text)
+
+
+def _program(args):
+    """A command's program, never its arguments: passwords there are common. None when it isn't plain."""
+    line = args.get("argv") or args.get("cmd") or args.get("_raw_params")
+    try:
+        words = [str(w) for w in line] if isinstance(line, (list, tuple)) else shlex.split(str(line or ""))
+    except ValueError:
+        return None
+    return words[0] if words and re.fullmatch(r"[\w./+-]{1,200}", words[0]) else None
+
+
+def _asked(task, res):
+    """One line per changed item of a changed task, such as `get_url url=... dest=...`."""
+    namespace, _, module = str(getattr(task, "action", None) or "").rpartition(".")
+    if namespace not in _NAMESPACES or (module not in _ASKED and module not in _COMMANDS):
+        return []
+    out = []
+    items = res.get("results")
+    for item in items if isinstance(items, list) else [res]:
+        if not isinstance(item, dict) or not item.get("changed") or item.get("censored") or item.get("_ansible_no_log"):
+            continue
+        invocation = item.get("invocation")
+        args = invocation.get("module_args") if isinstance(invocation, dict) else None
+        if not isinstance(args, dict):
+            continue
+        if module in _COMMANDS:
+            words = [module, _program(args) or "", "(arguments not shown)"]
+        else:
+            words = [module]
+            for names in _ASKED[module]:
+                value = next((args[n] for n in names if args.get(n) not in (None, "", [])), None)
+                text = None if value is False and names[0] in _ONLY_IF_TRUE else _shown(value)
+                if text is not None:
+                    words.append(f"{names[0]}={text}")
+            if len(words) == 1:
+                continue
+        line = " ".join(w for w in words if w)
+        line = line if len(line) <= _ASKED_MAX else line[:_ASKED_MAX - 3] + "..."
+        if line not in out:
+            out.append(line)
+    return out[:_ASKED_ITEMS] + ([f"and {len(out) - _ASKED_ITEMS} more"] if len(out) > _ASKED_ITEMS else [])
 
 
 class CallbackModule(CallbackBase):
@@ -146,6 +236,13 @@ class CallbackModule(CallbackBase):
         target = _target(task) if not censored else None
         if target:
             event["target"] = target
+        if status == "changed" and not censored:
+            try:
+                asked = _asked(task, res)
+            except Exception:  # noqa: BLE001 - never break a run over a report detail
+                asked = []
+            if asked:
+                event["asked"] = asked
         host = getattr(result, "_host", None)
         name = event["host"]
         if host is not None and name not in self._grouped:

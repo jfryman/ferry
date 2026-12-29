@@ -29,7 +29,7 @@
 
 <details><summary>🔀 <b>not from this change:</b> <code>macos_base</code>: Pending base changes &#40;check mode&#41; → build 1/2</summary>
 
-_changed, no diff reported by the module_
+_changed; no diff from this module_
 
 </details>
 
@@ -39,7 +39,7 @@ _changed, no diff reported by the module_
 
 - Hardening drop-in → pi 1/4 · 19-line diff
 
-- Reload ssh service → pi 1/4 · changed, no diff reported by the module
+- Reload ssh service → pi 1/4 · changed; no diff from this module
 
 **`ssh_user_ca`** (5)
 
@@ -83,7 +83,7 @@ _changed, no diff reported by the module_
 
 - CA drop-in → pi 1/4 · 8-line diff
 
-- Reload ssh service &#40;user CA&#41; → pi 1/4 · changed, no diff reported by the module
+- Reload ssh service &#40;user CA&#41; → pi 1/4 · changed; no diff from this module
 
 **`chrony`** (3)
 
@@ -103,7 +103,7 @@ The following NEW packages will be installed:
 
 - Chrony config → pi 1/4 · 54-line diff
 
-- Restart chrony → pi 1/4 · changed, no diff reported by the module
+- Restart chrony → pi 1/4 · changed; no diff from this module
 
 **`unattended_upgrades`** (3)
 
@@ -162,7 +162,7 @@ The following NEW packages will be installed:
 
 - Host checks units → pi 1/4 · 24-line diff
 
-- Host checks timer running → pi 1/4 · changed, no diff reported by the module
+- Host checks timer running → pi 1/4 · changed; no diff from this module
 
 **`syslog_forward`** (3)
 
@@ -170,7 +170,7 @@ The following NEW packages will be installed:
 
 - Forward config → pi 1/4 · 28-line diff
 
-- Restart rsyslog → pi 1/4 · changed, no diff reported by the module
+- Restart rsyslog → pi 1/4 · changed; no diff from this module
 
 **`pihole_install`** (4)
 
@@ -191,7 +191,7 @@ The following NEW packages will be installed:
 
 - Preseed pihole.toml &#40;unattended install, no random password&#41; → pi 1/4 · 11-line diff
 
-- Pinned installer → pi 1/4 · changed, no diff reported by the module
+- Pinned installer → pi 1/4 · changed; no diff from this module
 
 - Set the web password → pi 1/4 · no_log task: changed, details hidden.
 
@@ -231,7 +231,7 @@ The following NEW packages will be installed:
 
 - Units → pi 1/4 · 36-line diff
 
-- Timer → pi 1/4 · changed, no diff reported by the module
+- Timer → pi 1/4 · changed; no diff from this module
 
 **`bao_agent`** (11)
 
@@ -316,7 +316,7 @@ The following NEW packages will be installed:
 
 - Write the systemd units of host-pi-01 → pi 1/4 · 85-line diff
 
-- Report the seed &#40;check mode&#41;&#58; host-pi-01 → pi 1/4 · changed, no diff reported by the module
+- Report the seed &#40;check mode&#41;&#58; host-pi-01 → pi 1/4 · changed; no diff from this module
 
 **`ssh_host_cert`** (3)
 
@@ -347,7 +347,7 @@ The following NEW packages will be installed:
 
 **`access_guard`** (1)
 
-- Access is intact → pi 1/4 · changed, no diff reported by the module
+- Access is intact → pi 1/4 · changed; no diff from this module
 
 _16 diff(s) only in the full report._
 

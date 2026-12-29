@@ -18,7 +18,7 @@ Destination /etc/ssh not writable
 
 <details><summary>🔀 <b>not from this change:</b> <code>unattended_upgrades</code>: Refresh the apt cache → compute 3/6</summary>
 
-_changed, no diff reported by the module_
+_changed; no diff from this module_
 
 </details>
 
@@ -37,7 +37,7 @@ _changed, no diff reported by the module_
 
 <details><summary>∅ <b>missing on class peers:</b> <code>sshd</code>: Reload ssh → <code>compute-06</code> (compute&#58; 5/6 get it)</summary>
 
-_changed, no diff reported by the module_
+_changed; no diff from this module_
 
 </details>
 
@@ -57,7 +57,7 @@ _changed, no diff reported by the module_
 
 </details>
 
-- Reload ssh → compute 5/6 · changed, no diff reported by the module
+- Reload ssh → compute 5/6 · changed; no diff from this module
 
 </details>
 

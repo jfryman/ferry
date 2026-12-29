@@ -4,6 +4,19 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Changed
+
+- **A change without a diff now says what would happen.** Many modules (downloads, mounts, services, package
+  repositories) report "changed" and no diff. The comment, the full report and the audit page then name what the task
+  was asked to do, from a fixed list of arguments per module, and the comment and report give the module's own message.
+  Commands show the program only. Hosts whose messages differ stay one change. See
+  [secrets handling](docs/security.md#secrets-handling).
+
+### Fixed
+
+- **A failed collection install shows its reason.** The message now starts at `ansible-galaxy`'s first error line.
+  Long warnings used to push it out.
+
 ## [0.21.0] - 2026-12-29
 
 ### Upgrade notes
