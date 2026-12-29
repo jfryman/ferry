@@ -10,6 +10,7 @@ import json
 import logging
 import tempfile
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -71,6 +72,11 @@ class Engine:
         config_from_default_branch: bool = False,
         audit=None,
         live=None,
+        stamp=None,
+        apply_guard=None,
+        apply_context=None,
+        plan_guard=None,
+        plan_observer=None,
     ):
         self.cfg = cfg
         self.repo = Path(repo_dir)
@@ -99,6 +105,13 @@ class Engine:
         # #156: starts a run's live page (service.JobLive: `begin(**kw) -> live.LiveRun`), or None. Only
         # with an audit sink: the live page becomes the run's audit record.
         self.live = live
+        # #194: `stamp(inventory, ok) -> dict`, what the driver adds to a result's signed marker to know
+        # it again after a restart (the job it belongs to), or None.
+        self.stamp = stamp
+        self.apply_guard = apply_guard
+        self.apply_context = apply_context
+        self.plan_guard = plan_guard
+        self.plan_observer = plan_observer
 
     # ---- helpers -------------------------------------------------------------------------------
 
@@ -175,6 +188,10 @@ class Engine:
         return report_mod.expect_dict(report_mod.expectation(sc, explicit)) | ({"groups": ["all"]} if sc is None and
                                                                                  explicit is None else {})
 
+    def _stamp(self, meta: dict, ok: bool) -> None:
+        if self.stamp is not None:
+            meta.update(self.stamp(meta["inventory"], ok))
+
     def _post(self, cr_id: int, body: str) -> None:
         if self.vcs is not None:
             with tracing.span("ferry.comment", {"ferry.comment.chars": len(body)}):
@@ -221,7 +238,7 @@ class Engine:
         page's run id, and the live page seals into it."""
         from . import __version__
         from . import audit as audit_mod
-        rid = live.id if live is not None else audit_mod.new_run_id(self.clock())
+        rid = meta.pop("_audit_id", None) or (live.id if live is not None else audit_mod.new_run_id(self.clock()))
         heading = f"ferry {action}: {inventory} @ {sha[:8]}"
         kind = "plan" if action.endswith("plan") else "apply"  # "catch-up plan" reads as a plan (#154)
         try:
@@ -469,6 +486,8 @@ class Engine:
             return self._noop_plan(cr_id, inv.name, sha, sc, meta, warnings)
         meta["clean"] = run.clean
         meta["counts"] = run.counts()
+        if self.plan_observer:
+            self.plan_observer(inv.name, sha, cr_id, sorted(run.hosts))
         if partial(meta) and run.clean and not run.ran_task:
             meta["no_task"] = True  # #203: facts at most; apply_checks refuses it
         if run.deferred:
@@ -480,6 +499,7 @@ class Engine:
             else:
                 base = sorted(sc.patterns) if (sc.patterns and not sc.everything) else ["all"]
             meta["apply_limit"] = ",".join(base + [f"!{h}" for h in sorted(run.deferred)])
+        self._stamp(meta, run.clean)
         body = render.plan_comment(inv.name, sha, sc, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
                                    warnings=warnings, marker_key=self.marker_key, excluded=excluded,
                                    trace_id=tracing.trace_id(), **self._apply_how(),
@@ -491,6 +511,7 @@ class Engine:
 
     def _noop_plan(self, cr_id: int, inventory: str, sha: str, sc, meta: dict, warnings: list[str]) -> Outcome:
         meta["clean"] = True
+        self._stamp(meta, True)
         body = render.plan_comment(inventory, sha, sc, None, meta, self.red, self.cfg.max_comment_chars, self.job_url,
                                    warnings=warnings, marker_key=self.marker_key, trace_id=tracing.trace_id(),
                                    **self._apply_how())
@@ -505,6 +526,10 @@ class Engine:
     def apply_checks(self, cr_id: int, sha: str, user: str, inventory: str) -> tuple[list[str], dict | None]:
         assert self.vcs is not None
         reasons: list[str] = []
+        if self.apply_guard:
+            blocked = self.apply_guard(inventory)
+            if blocked:
+                return [blocked], None
         rules = self.cfg.apply_for(inventory)  # top-level apply rules plus this inventory's overrides
         cr = self.vcs.get_change_request(cr_id)
         if not cr.open:
@@ -585,6 +610,10 @@ class Engine:
         elif plan is None:
             reasons.append("no ferry plan on this MR yet")
         else:
+            if self.plan_guard:
+                stale = self.plan_guard(cr_id, inventory, plan)
+                if stale:
+                    reasons.append(stale)
             if plan.get("sha") != cr.head_sha:
                 reasons.append(f"latest plan is for `{str(plan.get('sha'))[:8]}`, not the MR head `{cr.head_sha[:8]}`: re-run the plan")
             if plan.get("config") != self.cfg.digest():
@@ -649,7 +678,10 @@ class Engine:
         return self._refuse("apply", cr_id, inv.name, sha, reasons) if reasons else None
 
     def apply(self, cr_id: int, sha: str, user: str, inventory: str | None = None,
-              expected_plan: dict | None = None) -> Outcome:
+              expected_plan: dict | None = None, ran=None) -> Outcome:
+        """`ran(outcome)`: called once Ansible has run, before the result is posted (#194), so what the
+        driver keeps of an apply is saved by the time its comment says that it is done. It returns None, or
+        the hosts it couldn't save: then the result says so, and the outcome isn't ok."""
         assert self.vcs is not None
         inv = self.cfg.inventory(inventory)
         bare = self.bare_apply_reason(inventory)
@@ -681,15 +713,28 @@ class Engine:
         live = self._live_begin("apply", cr_id, inv.name, sha, user, run_limit, expect,
                                 plan_run=(plan.get("audit") or {}).get("id"))
         try:
-            return self._apply_run(cr_id, inv, sha, user, plan, run_limit, live)
+            return self._apply_run(cr_id, inv, sha, user, plan, run_limit, live, ran)
         finally:
             self._live_close(live)
 
-    def _apply_run(self, cr_id, inv, sha, user, plan, run_limit, live) -> Outcome:
+    def _apply_run(self, cr_id, inv, sha, user, plan, run_limit, live, ran=None) -> Outcome:
+        context = (self.apply_context(inv.name, sha, cr_id, [], audit_id=self._execution_audit_id(live))
+                   if self.apply_context else nullcontext({}))
+        with context as execution:
+            return self._apply_run_result(cr_id, inv, sha, user, plan, run_limit, live, ran, execution)
+
+    def _apply_run_result(self, cr_id, inv, sha, user, plan, run_limit, live, ran, execution):
         run = self._run(RunRequest(self.cfg.playbook, inv.path, run_limit, check=False, diff=True,
                                    tags=plan.get("tags"), skip_tags=plan.get("skip_tags")), live)
+        execution.get("record_result", lambda result: None)(run)
+        execution["result"] = run
         meta = {"v": 1, "inventory": inv.name, "sha": sha, "limit": plan.get("limit"), "ok": run.clean,
-                "at": self.clock(), "user": user, "counts": run.counts()}
+                "at": self.clock(), "user": user, "counts": run.counts(), "killed_at_limit": run.timed_out,
+                "ended": run.ended_by_itself}
+        if execution.get("run_id"):
+            meta["run_id"] = execution["run_id"]
+        if execution.get("audit_id"):
+            meta["_audit_id"] = execution["audit_id"]
         for key in ("tags", "skip_tags"):
             if key in plan:
                 meta[key] = plan[key]
@@ -706,12 +751,26 @@ class Engine:
             cr, sc = None, None
         extra = (self._report("apply", cr, inv.name, sha, sc, run, user, meta, cr_id, live=live)
                  if cr is not None or self.audit is not None else {})
-        body = render.apply_comment(inv.name, sha, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
-                                    marker_key=self.marker_key, trace_id=tracing.trace_id(), scope=sc, **extra)
-        self._post(cr_id, body)
         rep = extra.get("rep")
-        return Outcome(run.clean, "apply", run=run, note_body=body, extra=meta,
-                       expect=report_mod.expect_dict(rep.expect) if rep is not None else None)
+        inventory_block = self.apply_guard(inv.name) if not run.ended_by_itself and self.apply_guard else None
+        out = Outcome(run.clean, "apply", run=run, extra=meta,
+                      expect=report_mod.expect_dict(rep.expect) if rep is not None else None)
+        unsaved = ran(out) if ran is not None else None
+        if unsaved is not None:
+            meta["unsaved"], out.ok = unsaved, False
+        self._stamp(meta, out.ok)
+        out.note_body = render.apply_comment(
+            inv.name, sha, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
+            marker_key=self.marker_key, trace_id=tracing.trace_id(), scope=sc,
+            inventory_block=inventory_block, **extra)
+        self._post(cr_id, out.note_body)
+        return out
+
+    def _execution_audit_id(self, live):
+        if self.audit is None:
+            return None
+        from .audit import new_run_id
+        return live.id if live is not None else new_run_id(self.clock())
 
     def catchup(self, sha: str, inventory: str, hosts: list[str], *, check: bool, change: int | None = None,
                 catchup_of: str | None = None, user: str = "ferry catch-up",
@@ -731,7 +790,16 @@ class Engine:
             self._live_close(live)
 
     def _catchup_run(self, inv, inventory, sha, hosts, limit, check, change, catchup_of, user, exp, live):
+        context = (self.apply_context(inventory, sha, change, hosts, audit_id=self._execution_audit_id(live))
+                   if not check and self.apply_context else nullcontext({}))
+        with context as execution:
+            return self._catchup_result(inv, inventory, sha, hosts, limit, check, change, catchup_of,
+                                        user, exp, live, execution)
+
+    def _catchup_result(self, inv, inventory, sha, hosts, limit, check, change, catchup_of, user, exp, live, execution):
         run = self._run(RunRequest(self.cfg.playbook, inv.path, limit, check=check, diff=True), live)
+        execution.get("record_result", lambda result: None)(run)
+        execution["result"] = run
         rid = None
         if self.audit is not None:
             # #158: a catch-up applies the original run's approved change set, so what that run expected
@@ -739,7 +807,8 @@ class Engine:
             # the change targeted, so they are what's expected.
             rep = report_mod.build(run, None, self.cfg.report.classes, self.red, exp or {"hosts": set(hosts)})
             rep.expect.source = f"catch-up of {catchup_of}" if catchup_of else "catch-up"
-            meta = {"run_limit": limit, "catchup_of": catchup_of, "at": self.clock()}
+            meta = {"run_limit": limit, "catchup_of": catchup_of, "at": self.clock(),
+                    "_audit_id": execution.get("audit_id")}
             self._audit("catch-up plan" if check else "catch-up apply", None, change, inventory, sha, None, run,
                         rep, user, meta, live)
             rid = (meta.get("audit") or {}).get("id")
@@ -822,11 +891,12 @@ def matched_no_hosts(plan: dict) -> bool:
 
 def unchanged(plan: dict) -> bool:
     """apply.auto_pass_unchanged: a clean check-mode run of the whole change (no --limit, --tags or
-    --skip-tags) that reached at least one host, changed nothing and failed nothing, of a head that
-    wasn't behind its base (or unknown). Applying it would change nothing on any host."""
+    --skip-tags) that reached at least one host, changed nothing, failed nothing and was deferred by none, of
+    a head that wasn't behind its base (or unknown). Applying it would change nothing on any host."""
     if not plan.get("clean") or plan.get("noop"):
         return False
-    if any(k in plan for k in ("user_limit", "run_limit", "tags", "skip_tags", "behind")):
+    # What a deferred host would change isn't known, and only an apply notes it for catch-up (#154).
+    if plan.get("deferred") or any(k in plan for k in ("user_limit", "run_limit", "tags", "skip_tags", "behind")):
         return False
     counts = plan.get("counts")
     if not isinstance(counts, dict):

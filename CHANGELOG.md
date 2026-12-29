@@ -4,15 +4,148 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Security
+
+- **Releases name the exact current block** (#208): each block gets a fresh public eight-hex code.
+  Copy `/ferry release INVENTORY CODE REASON`, or `ferry run --release INVENTORY --code CODE --reason TEXT`.
+  Old comments and old codes cannot release a replacement block; existing authorization and recovery
+  checks still apply. `/jobs` includes the code; metrics do not. API 9 advertises `run.release_code`.
+
+- **Stopped operator applies and interrupted Ansible block their inventory** (#208): finish now
+  reports whether Ansible ended by itself, independently of task success (API 7, `run.ended`).
+  After a task starts, the callback's final stats must have been read. Failed older-client finishes
+  without `ended` block conservatively. Upgrade service, executor and CLI together.
+
+- **Cut-off applies quarantine their inventory**: service applies killed at the job limit or found
+  unfinished after restart now block further comment, catch-up and operator applies before credentials.
+  The block survives unlocks, change closure and history pruning. A human with inventory apply access
+  must check the hosts and use `/ferry release INVENTORY CODE REASON` after the recorded limit; an exact
+  signed clean late result may also clear it. Expired operator apply leases block too. Older unfinished
+  applies without a recorded limit require executor idle confirmation or an explicit human
+  `--unverified REASON` release. Failures proven to occur before Ansible starts do not block.
+  Releases are retried into the run's audit follow-ups, and retired safety evidence is bounded.
+  Upgrade the service and executor
+  together. See [the recovery runbook](docs/operations.md#inventory-blocked-after-a-cut-off-apply).
+
+### Added
+
+- **Run-only services can release inventory blocks** (#208): use
+  `ferry run --release INVENTORY --code CODE --reason TEXT` (optionally `--unverified`). The authenticated
+  operator needs the inventory's run access; deadlines, idle checks and release audit are shared
+  with comment releases. API 9 advertises `run.release_code` only in run-only mode. Upgrade service first;
+  webhook services still require `/ferry release` on an open change.
+
 ### Fixed
 
-- **A mistyped tag no longer reads as "nothing to apply"** (#203). A plan with `--tags`, `--skip-tags`
-  or `--limit` that reached no host set `ferry/apply` to success and was skipped by a bare apply. Now
-  the status stays pending and says so, the comment names the selection, and an apply is refused, also
-  when only fact gathering ran. The CI driver prints the reason, and its apply job fails. An inventory
-  where the change has no host still has nothing to apply, whatever the selection. Plans stay valid,
-  except those whose selection matched nothing. A status such a plan already turned green stays green:
-  after the upgrade, plan open changes again that were last planned with a selection.
+- **A filtered plan that matches nothing no longer passes the apply gate**; replan open changes that were last planned with a selection (#203).
+- **Local preparation failures do not quarantine an inventory** (#208): temporary-directory,
+  callback-file and job-environment OS errors carry explicit pre-dispatch proof before `Popen`.
+
+- **Recovery limits are explicit** (#208): the runbook covers the missing watchdog after a local
+  service kill, downgrades, 0.18.2 catch-up execution records, and the still-open remote-task scope.
+
+- **A cut-off apply names its block and recovery command** (#208): result comments, restart notices
+  and job pages say how to release the inventory instead of suggesting an immediate apply retry.
+
+- **A blocked catch-up waits before retrying** (#208): pending hosts get the same retry delay as
+  a locked inventory, rather than producing a failed history row on every scheduler tick.
+
+- **Releasing the same run twice keeps both explanations** (#208): a repeated block can be released
+  again, and each release has its own retryable audit record, including during an audit-store outage.
+
+- **A reporting outage no longer quarantines a finished apply** (#208): ferry saves Ansible's
+  ending before posting its result and retires running evidence only after that save succeeds.
+
+- **New applies are not mistaken for abandoned older jobs** (#208): their first running save
+  includes dispatch tracking, and legacy recovery runs only at startup. No operator action needed.
+
+## [0.19.0] - 2026-12-28
+
+Follow a plan or apply from its first comment to its end, and restarts that say what really happened. No new
+setting, and plans made by 0.18.x stay valid. From 0.18.2, upgrade as usual: wait until `/jobs` shows
+`"active": []`, then replace the service and its executor together. From 0.18.1 or earlier, follow
+[the upgrade steps](docs/serve.md#upgrade-from-0180-or-0181) first. What you will notice:
+
+- **Comments and commit statuses link a page**, if audit pages are on. Its address is below `/runs/job/`. If
+  your proxy lists single paths instead of `/runs/`, let `/runs/job/<id>`, `/runs/job/<id>/<run>` and what is
+  below them through, behind the same login. The pages stream, like the live view of a run.
+- **After a restart, a comment, its statuses and `/jobs` say the same.** A result that was already posted
+  stays. If a script waits for "may have stopped part-way", it now sees that only when the result is missing.
+- **`/ferry unlock` right after a restart can be refused.** It waits until the executor is idle; comment again
+  then.
+- **Without an executor, the lock of a change that was closed before the restart can stay.** ferry can't tell
+  whether its last run is still going. The log names the change and the inventory:
+  [release it by hand](docs/operations.md#release-a-stuck-lock).
+- **A plan or apply doesn't start if the state file can't be written**, on a full disk for example.
+
+The package also contains a client for S3 storage (#206). Nothing uses it yet, and there is nothing to set.
+
+### Added
+
+- **One link per plan and apply, from the first comment on** (#198): with audit pages on, the "queued"
+  comment already links a page that says how many jobs are ahead, then what ferry prepares, then shows
+  the run, and then how the job ended: the run's record, or what that doesn't say. It moves on by itself,
+  under one address. Several inventories get an overview that leads to each. A job that is refused, fails, has nothing to plan or is cut off by a restart ends there with
+  the reason its comment gives. The page is `<FERRY_AUDIT_URL>/runs/job/<id>`, behind the same login as
+  the records; a proxy that lets `/runs/` through needs no change. After a restart it says what the comment
+  says. While the change can't be read or told yet, the page says that its comment may be out of date.
+- **Commit statuses link that page** (#198), and the record of their inventory once there is one, on GitHub
+  and GitLab. Before, they had no link. An apply that couldn't be saved completely has a red status and a
+  green record: its status links the job's page, which says why.
+
+### Changed
+
+- **The "running" comment links the job instead of the run** (#198), and says since when each inventory runs.
+  Links to `/runs/<id>` in older comments keep working. If you read comments with a script, the
+  result comment's `🔒 Audit:` link is as before.
+- **An open page survives a restart behind a proxy** (#198): when the stream ends with an HTTP error, the page
+  asks again after 5 to 60 seconds. Before, it stopped until you reloaded it.
+- **Without audit storage, ferry says so once at startup** (#198), with `FERRY_AUDIT_DB` and
+  `FERRY_AUDIT_URL`, which turn on the pages and the live view. Comments and statuses are as before then.
+
+### Fixed
+
+- **A webhook that failed can be redelivered** (#195). If the code host's API failed while ferry checked who
+  may plan, for example, ferry still counted the delivery as seen: a redelivery got "duplicate delivery", and
+  nothing ran. Now it runs, on GitHub and GitLab. A delivery whose job was queued still runs only once. A
+  refused comment stays refused, even if ferry's reply couldn't be posted: comment again to ask again.
+- **A restart no longer writes over a result that was already posted** (#194). If ferry was killed between
+  posting a plan's or apply's result and saving it, the next start replaced the comment with "may have
+  stopped part-way", and a plan had to be run again. Now the start reads the change first. A result signed
+  for that job stays, its commit statuses are set, and `/jobs` shows how the job ended. If only some
+  inventories had a result, ferry names them. If the comments can't be read, nothing is changed and ferry
+  tries again every minute. What was applied, planned or refused in the meantime keeps its status.
+- **A kill after an apply no longer loses its deferred hosts** (#194). They, and the commit that was applied,
+  are now saved before the result is posted, so catch-up after the merge still finds them. If an apply by
+  0.18.2 or earlier was cut off there, the next start names the hosts that need a new plan.
+- **An apply whose deferred hosts couldn't be saved no longer counts as done** (#194). With a full disk, for
+  example, the comment said "applied", the status was green, and nobody heard that the skipped hosts would
+  never be caught up. The comment now says that the apply ran, names those hosts and asks for `/ferry apply`
+  again before the merge. The commit status is a failure, `/jobs` shows `error`, and a `/ferry apply` for
+  several inventories stops there.
+- **A plan with deferred hosts no longer passes `ferry/apply` by itself** (#194). With
+  `apply.auto_pass_unchanged`, a plan that changed nothing on the other hosts set the status to success, and
+  the deferred hosts were never caught up. Such a change now needs its `/ferry apply`.
+- **An apply no longer starts when ferry can't save that it runs** (#197). With a full disk, for example, the
+  apply ran, and the next start said "Nothing ran" over its result. Plans and applies now stop there, before
+  credentials are fetched, and say so on the change. Free the disk, then comment again. This holds for
+  automatic plans into a branch from `base_branches` too, also for the first one after a start.
+  An unwritable file could also end ferry's worker, so that no job ran until a restart; it goes on now.
+- **A short `FERRY_JOB_HISTORY` no longer drops jobs that wait or run** (#194). The setting counts finished
+  jobs only.
+- **A waiting job hears that ferry stopped, even if the code host was away at that moment** (#194). The next
+  start tells it then. Before, the job was closed without a word.
+- **A job whose end couldn't be saved is closed as soon as the state file can be written again** (#194). It
+  stayed open until the next restart, which then told the change that it had interrupted the job.
+- **A restart no longer loses the unlock of a closed or merged change** (#196). It was only in memory. If ferry
+  stopped first, or couldn't write its state file, the lock stayed until another change was planned on that
+  inventory: scheduled drift skipped it, and `ferry run` was refused. Now ferry tries again, also after a
+  restart, unless the change was reopened. It waits until the executor says that no plan or apply from before
+  the restart is still going. Without an executor (`FERRY_EXECUTOR_SOCKET`) ferry can't know that: the lock
+  stays, and the log says so. In `/jobs` such an unlock has `"reason": "closed"`. Locks that an earlier
+  version left behind stay: another plan on that inventory takes them over.
+- **`/ferry unlock` works on a closed or merged change** (#196). It was refused there, though such a change can
+  hold a lock. Right after a restart it is refused until the executor is idle.
 
 ## [0.18.2] - 2026-12-28
 
@@ -822,7 +955,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.18.2...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/jfryman/ferry/compare/v0.18.2...v0.19.0
 [0.18.2]: https://github.com/jfryman/ferry/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/jfryman/ferry/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/jfryman/ferry/compare/v0.17.5...v0.18.0

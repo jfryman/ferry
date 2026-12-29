@@ -1,5 +1,6 @@
 // ferry live run view (#156). The server renders every fragment; this script only places them, keeps
-// what the reader is looking at still, ticks the clock, and swaps in the sealed record at the end.
+// what the reader is looking at still, ticks the clock, and swaps in what comes next: a job's page (#198)
+// shows its run, and then how the job ended: the sealed record, or what the record doesn't say.
 // No dependencies, no build step. Without it the page is a correct snapshot.
 (function () {
   "use strict";
@@ -58,11 +59,7 @@
     }
   }
 
-  if (!main.dataset.live) return; // a sealed record: expand-all only
-
-  readSkew();
   setInterval(tick, 1000);
-  tick();
 
   var sr = function (text) {
     var r = document.getElementById("sr");
@@ -109,9 +106,7 @@
   }
 
   // --- new rows: pill, follow ---
-  var unread = [];
-  var pill = document.getElementById("pill");
-  var follow = document.getElementById("follow");
+  var unread = [], pill, follow;
   function showPill() {
     unread = unread.filter(function (el) { return document.body.contains(el) && el.classList.contains("new"); });
     if (!pill) return;
@@ -124,17 +119,11 @@
     });
     showPill();
   }) : null;
-  if (pill) pill.addEventListener("click", function () {
-    if (unread[0]) unread[0].scrollIntoView({ block: "center", behavior: reduced ? "auto" : "smooth" });
-  });
   window.addEventListener("wheel", function (e) { if (e.deltaY < 0 && follow) follow.checked = false; }, { passive: true });
   window.addEventListener("touchmove", function () { if (follow) follow.checked = false; }, { passive: true });
 
   // --- patches ---
-  var held = [], hold = document.getElementById("hold"), heldEl = document.getElementById("held");
-  if (hold) hold.addEventListener("change", function () {
-    if (!hold.checked) { var q = held; held = []; heldEl.textContent = ""; run(q); }
-  });
+  var held = [], hold, heldEl;
 
   function openIds(root) {
     var ids = {};
@@ -212,16 +201,20 @@
     }
   }
 
-  // --- the end: swap in the sealed record without a reload ---
-  var es;
-  function seal(p) {
-    if (es) es.close();
-    fetch(location.pathname, { credentials: "same-origin", headers: { Accept: "text/html" } })
-      .then(function (r) { return r.text(); })
+  // --- what comes next, without a reload: this address again, swapped in ---
+  var es = null, fails = 0;
+  function load() {
+    // A job's address shows whatever the job is at: it is never left for the run's own.
+    return fetch(location.pathname, { credentials: "same-origin", headers: { Accept: "text/html" } })
+      .then(function (r) {
+        if (r.status === 401 || r.status === 403) location.reload(); // the sign-in ran out: let the proxy ask
+        if (!r.ok && r.status !== 409) throw new Error("HTTP " + r.status); // 409: a record that fails its check
+        return r.text();
+      })
       .then(function (text) {
         var doc = new DOMParser().parseFromString(text, "text/html");
         var fresh = doc.getElementById("main");
-        if (!fresh) { location.reload(); return; }
+        if (!fresh) { location.reload(); throw new Error("not ferry's page"); }
         var ids = openIds(main);
         still(function () {
           fresh = document.adoptNode(fresh);
@@ -230,30 +223,79 @@
           main = fresh;
         });
         document.title = doc.title;
-        sr("Run ended: " + (p.verdict || "").replace(/[*_`]/g, "") + ". Record sealed.");
-      })
-      .catch(function () { location.reload(); });
+        fails = 0;
+        start();
+      });
+  }
+  function next() {
+    load().then(function () { if (!main.dataset.live) sr(document.title); }).catch(later);
+  }
+  function later() {
+    // ferry restarts, or has too many viewers: ask again after 5 to 60 seconds, not all browsers at once.
+    fails += 1;
+    setTimeout(next, Math.min(60, 5 * Math.pow(2, fails - 1)) * (500 + 500 * Math.random()));
   }
 
-  function connect() {
-    var base = main.dataset.base || "";
-    var url = base + "/runs/" + main.dataset.run + "/events?after=" + (main.dataset.seq || "0");
-    es = new EventSource(url, { withCredentials: true });
-    es.addEventListener("patch", function (e) {
+  function connect(sealed) {
+    // A run on its job's page: first the run's stream, then (`sealed`) the job's, until that is over too.
+    var base = main.dataset.base || "", job = main.dataset.job, rid = main.dataset.run;
+    var url = base + "/runs/" + (rid && !sealed ? rid : "job/" + job) + "/events?after=" + (!sealed && main.dataset.seq || "0");
+    var here = es = new EventSource(url, { withCredentials: true });
+    here.addEventListener("patch", function (e) {
       try { enqueue(JSON.parse(e.data)); } catch (x) { /* a bad frame is skipped */ }
     });
-    es.addEventListener("seal", function (e) {
+    here.addEventListener("move", function () {
+      here.close();
+      next();
+    });
+    here.addEventListener("seal", function (e) {
       var p = {}; try { p = JSON.parse(e.data); } catch (x) {}
+      here.close();
       // apply what is queued first, then seal
       var q = queue.concat(held); queue = []; held = []; run(q);
-      seal(p);
+      if (job && location.pathname.slice(-job.length) === job) {
+        // The run stays in view, under the job's bar. (A run opened from an overview gives way to that, below.)
+        sr("Ansible is done: " + (p.verdict || "").replace(/[*_`]/g, "") + ". The job isn't over yet.");
+        connect(true);
+        return;
+      }
+      if (job) {
+        load().then(function () { sr("Run ended: " + (p.verdict || "").replace(/[*_`]/g, "") + "."); }).catch(later);
+        return;
+      }
+      load().then(function () {
+        sr("Run ended: " + (p.verdict || "").replace(/[*_`]/g, "") + ". Record sealed.");
+      }).catch(function () { location.reload(); });
     });
-    es.addEventListener("end", function (e) {
+    here.addEventListener("end", function (e) {
       var p = {}; try { p = JSON.parse(e.data); } catch (x) {}
-      es.close();
+      here.close();
       if (p.html) one({ op: "html", id: "bar", html: p.html });
-      sr("Run ended: " + (p.word || "ended") + (p.reason ? ": " + p.reason : ""));
+      sr((rid && !sealed ? "Run ended: " : "Job ended: ") + (p.word || "ended") + (p.reason ? ": " + p.reason : ""));
+      if (job && rid) next(); // a run is in view: how the job ended, or why there is no record, isn't
+    });
+    here.addEventListener("error", function () {
+      if (here.readyState === 2 && here === es) later(); // the browser gave up (an HTTP error); it retries the rest
     });
   }
-  connect();
+
+  function start() {
+    // Once per page shown: after loading and after every swap.
+    unread = []; held = []; queue = [];
+    pill = document.getElementById("pill");
+    follow = document.getElementById("follow");
+    hold = document.getElementById("hold");
+    heldEl = document.getElementById("held");
+    if (pill) pill.addEventListener("click", function () {
+      if (unread[0]) unread[0].scrollIntoView({ block: "center", behavior: reduced ? "auto" : "smooth" });
+    });
+    if (hold) hold.addEventListener("change", function () {
+      if (!hold.checked) { var q = held; held = []; heldEl.textContent = ""; run(q); }
+    });
+    if (!main.dataset.live) return; // sealed or ended: expand-all only
+    readSkew();
+    tick();
+    connect();
+  }
+  start();
 })();

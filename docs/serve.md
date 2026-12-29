@@ -167,8 +167,8 @@ note, and so is a pattern that fails the character check. `--tags LIST` / `--tag
 `--skip-tags LIST` / `--skip-tags=LIST` accept bounded comma-separated tag names, with the same
 validation as `ferry run`. Options may appear in any order after the inventory. Apply refuses
 `--tags` and `--skip-tags`: change task selection by planning again. Plan and apply comments
-show both selections; `/jobs` records them, without adding metric labels. Commands run only on
-open changes.
+show both selections; `/jobs` records them, without adding metric labels. Plans and applies run only
+on open changes; `/ferry unlock` also works on a closed or merged one.
 
 **A command runs the commit it was written about.** `/ferry plan` and `/ferry apply` are pinned to
 the head as of the comment's creation time. ferry knows when each head arrived from the signed
@@ -199,6 +199,9 @@ As soon as ferry queues a plan, an apply or a `/ferry unlock`, it posts one comm
    moved). The hidden plan record is on its last line, as in a new comment, so the apply gates
    read it the same way.
 
+With [audit pages](audit.md#from-the-first-comment-on-the-jobs-page) on, 1 and 2 link one page to follow the job
+on, the same for the whole job. The result links the record.
+
 The comment that asked for the job also gets an 👀 reaction (GitHub) or award emoji (GitLab). With
 [commit statuses](#commit-statuses) on, `ferry/plan: <inventory>` and `ferry/apply: <inventory>`
 say `queued` and then `running` at the same moments.
@@ -216,10 +219,43 @@ An automatic plan of a change into a branch ferry doesn't handle gets no ack, as
 comment. An automatic plan that ends up not running (the change moved on, or automatic plans were
 switched off while it waited) edits its ack to say so.
 
-**Restarts.** The queue is in memory. When the service starts, it edits the acks of jobs the last
-run left queued ("nothing ran") or running ("may have stopped part-way"), and records them as
-`error`. Run the command again. The ack's comment id is stored with the job in the state file;
-`/jobs` never shows the ack comment id.
+**Restarts.** The queue is in memory. When the service starts, it reads the comments of each change whose
+job the last run didn't finish, and says what it knows:
+
+| On the change | What ferry does |
+|---|---|
+| The job's last result, signed by this ferry for this job, commit and inventory | Leaves the comment alone, sets the commit statuses as after a normal end, and records the job with that result. |
+| Results for some of the job's inventories | Leaves them alone, names them, and says that the job may have stopped part-way at the others. Records `error`. |
+| Another comment in the ack's place, such as a refusal | Leaves it alone and says in a new comment that the job wasn't closed. Records `error`. |
+| Only the ack of a running job | Edits it: the job "may have stopped part-way". Records `error`. |
+| Only the ack of a queued job | Edits it: nothing ran. Records `error`. |
+| The comments can't be read, or can't be written | Leaves the job open, logs it, and tries again every minute between jobs. |
+
+An inventory that had a job of its own since keeps the commit status of that job, also while the job
+waits or runs, and isn't called "not run" any more.
+
+ferry saves that a job runs before it starts it. If the state file can't be written (a full disk, for
+example), a plan or apply doesn't start, gets no credentials, and says so on the change. Comment again
+once the file can be written.
+
+After an `error`, run the command again. The hosts an apply skipped as deferred, and the commit it
+applied, are saved before its result is posted. If that fails, the result says "Not saved" and names the
+hosts, the commit status is a failure, the job ends as `error`, and an apply of several inventories stops
+there. Comment `/ferry apply` again before the merge, once the file can be written: that saves them. The ack's comment id is stored with the job in the
+state file; `/jobs` never shows it.
+
+The unlock after a close or merge is the exception: nobody comments on a closed change again, so ferry
+saves it and runs it after the restart, before other jobs. It first reads the change. A change that was
+reopened in the meantime keeps its locks. So does one that can't be read, until it can: ferry asks again
+every minute. Locks that another change holds by then are never touched.
+
+Neither this unlock nor `/ferry unlock` frees a lock while a plan or apply from before the restart may still be
+going on the hosts: it is the lock that keeps an operator's run away from them. Three other ways don't wait for
+that yet: another change's plan that takes over the lock of a closed one, catch-up that does the same, and the
+new plan of a reopened change that reaches no host. With an executor (`FERRY_EXECUTOR_SOCKET`) ferry waits
+until the executor is idle, also for a change that is closed after the restart, and refuses `/ferry unlock`
+until then. Without one it can't tell. The lock then stays, and the service log names the change and the
+inventory: see [Release a stuck lock](operations.md#release-a-stuck-lock).
 
 ## Credentials from OpenBao
 
@@ -359,6 +395,13 @@ is not covered by GitHub's signature, so the id alone cannot identify a replay. 
 kept in the state file for 7 days, across restarts. Comment commands are also deduplicated on the
 comment or note id, so a comment re-encoded under a fresh delivery id still runs at most once.
 
+**Redeliveries.** If ferry fails while it handles a delivery and no job was queued (the code host's API was
+down during the access check, for example), it forgets the delivery. Redeliver it from the webhook's page
+on the code host while the event is younger than `FERRY_WEBHOOK_MAX_AGE_MINUTES`, or comment again. This
+also holds on GitLab, where ferry may have answered 202 before the failure: the note on the MR tells you.
+If ferry is killed at that moment, the delivery still counts as seen: comment again. A comment that ferry
+has refused stays refused, also when the reply couldn't be posted (the log has it then).
+
 **Repeated plans.** While a plan is queued or running, another request for the same change
 and head with identical limit, tags and skip-tags shares it. A whole-change plan covers a single
 inventory, not vice versa. A comment gets a link to the existing acknowledgement instead of
@@ -396,6 +439,9 @@ inventory:
 |---|---|---|---|
 | `ferry/plan: <inventory>` | Queued or running | The plan is clean, no host is affected, no host matched, or no task matched the selection | Not clean, refused, or not run |
 | `ferry/apply: <inventory>` | Planned and not applied yet, planned with a selection that matched nothing, queued, or running | Applied, or nothing to apply | The apply had failures, was refused (`refused: <reason>`), or didn't run (`not run: ...`, `canceled` on GitLab) |
+
+With [audit pages](audit.md#from-the-first-comment-on-the-jobs-page) on, every status links its job's page, and a
+finished one the record of its inventory. "Applied, but not all of it was saved" links the job's page.
 
 An apply that ends without applying never leaves its status pending or running. A refused apply
 fails its status with the same reason as the comment, and inventories a bare apply didn't reach
@@ -446,6 +492,7 @@ The service has one listener, plus an optional second one for [audit pages](audi
 | `/metrics` | GET | None | Prometheus metrics |
 | `/jobs` | GET | None | Active service jobs and history, `?limit=N` for history (default 50, at most 200) |
 | `/runs/{id}` | GET | Forward-auth proxy header | An [audit page](audit.md) (with `FERRY_AUDIT_DB`); `/runs/{id}/record.json`, `events.jsonl`, `output.txt` |
+| `/runs/job/{id}` | GET | Forward-auth proxy header | [One plan or apply](audit.md#from-the-first-comment-on-the-jobs-page) from the queue to its end, with its run; `/runs/job/{id}/{run}`: one run of several, while it goes on |
 | `/runs?repo=&pr=` | GET | Forward-auth proxy header | Every recorded run of a change |
 
 **`/healthz`, `/metrics` and `/jobs` are unauthenticated.** They contain no secrets and no error
@@ -600,7 +647,7 @@ On SIGTERM (`docker stop`, a rolling update, a drained node) ferry lets the job 
 and report, then exits. A second SIGTERM changes nothing. In the meantime:
 
 - **Queued jobs don't start.** Their acks say so at once, with the command to comment again. Nothing is
-  replayed after the restart.
+  replayed after the restart, except the unlock of a change that was closed or merged.
 - **Webhooks get 503.** A push or comment in that time is not acted on, and neither GitHub nor GitLab
   sends it again by itself. Comment again once ferry is back.
 - **Everything else keeps answering:** health, metrics, audit and live pages, and the lease renewals of
@@ -608,7 +655,7 @@ and report, then exits. A second SIGTERM changes nothing. In the meantime:
 
 **Set the grace period. The defaults are too short for most jobs:** when it ends, the runtime kills ferry
 and the playbook with it, possibly in the middle of an apply. The next start then says on the change
-that the job "may have stopped part-way". Take your longest job (`/jobs` shows the seconds) plus a
+that the job "may have stopped part-way", unless its result was already posted. Take your longest job (`/jobs` shows the seconds) plus a
 minute. A job that hangs uses all of it, so set `FERRY_JOB_TIMEOUT_MINUTES` below it; without that there
 is no limit on a job.
 

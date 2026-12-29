@@ -242,7 +242,8 @@ of them lets anything change a host that wasn't approved on that exact diff.
 
 - **`auto_pass_unchanged`**: a plan that changes nothing has nothing to apply. When the newest plan
   of the head is clean, covers the whole change (no `--limit`, `--tags` or `--skip-tags`), reached
-  at least one host, reported 0 changed and 0 failed tasks, and the head was neither behind its base
+  at least one host, reported 0 changed and 0 failed tasks and no
+  [deferred](#deferred-hosts) host, and the head was neither behind its base
   nor moved on while it ran, ferry sets `ferry/apply: <inventory>` to success ("no changes, nothing
   to apply (auto)") and a bare `/ferry apply` skips that inventory. Nothing runs. A named
   `/ferry apply <inventory>` is checked as ever. Check mode is a prediction: a task that can't run

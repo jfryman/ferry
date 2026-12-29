@@ -54,6 +54,10 @@ class MemoryLocks:
     def __init__(self):
         self.locks: dict[str, Lock] = {}
 
+    def held(self, holder) -> list[str]:
+        """The keys `holder` has now."""
+        return sorted(k for k, lock in self.locks.items() if lock.holder == holder)
+
     def get(self, key):
         return self.locks.get(key)
 
@@ -72,7 +76,7 @@ class MemoryLocks:
         return True
 
     def release_all(self, holder):
-        keys = sorted(k for k, lock in self.locks.items() if lock.holder == holder)
+        keys = self.held(holder)
         for k in keys:
             del self.locks[k]
         return keys
@@ -205,6 +209,11 @@ class SQLiteLocks:
                 db.execute("ROLLBACK")
                 raise
         return keys
+
+    def held(self, holder) -> list[str]:
+        """The keys `holder` has now."""
+        with closing(self._connect()) as db:
+            return sorted(r[0] for r in db.execute("SELECT key FROM locks WHERE holder = ?", (holder,)))
 
     def count(self) -> int:
         with closing(self._connect()) as db:

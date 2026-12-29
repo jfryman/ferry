@@ -14,13 +14,20 @@ import queue, threading, time
 class Stub:
     settings = SimpleNamespace(mode="webhook", request_timeout_seconds=10, max_connections=2, repo="demo", max_body_bytes=1024, audit_db=None, audit_port=0)
     audit = live = runs = None
+    _left, _left_unread = (), False
+    _unread = _unclosed = ()
+    _pages_left = False
     jobs = queue.Queue(1)
     worker = Service.worker
     stopping, _enqueue_mutex = threading.Event(), threading.Lock()
     state = SimpleNamespace(claim=lambda: True, release_claim=lambda: None)
+    inventory_blocks = SimpleNamespace(recover=lambda **_: None)
+    clock = staticmethod(time.time)
+    _reread_at = _reclose_at = float('inf')
     def tell_waiting(self): pass
     def open_stores(self): pass
     def recover_acks(self): pass
+    recover_unlocks = recover_acks
     def recover_drift(self): pass
     def drift_scheduler(self, stop): pass
     catchup_scheduler = drift_scheduler

@@ -7,7 +7,12 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.18.2; per-release detail in CHANGELOG.md)
+## State (0.19.0; per-release detail in CHANGELOG.md)
+
+- 0.19.0: every plan and apply has a page of its own from the first comment on, `/runs/job/<id>`, linked by
+  comments and commit statuses (#198). A restart keeps posted results, saved deferred hosts and the unlock of a
+  closed change (#194, #196, #197); a failed delivery can be redelivered (#195). `s3store.py` is a client that
+  nothing uses yet (#206). No new setting, same config digest. [decisions](decisions.md).
 
 - 0.18.2: one fix. The state lock is taken before any database opens, a standby opens none, and audit
   storage uses the DELETE rollback journal instead of WAL (#192). [decisions](decisions.md).
@@ -140,3 +145,5 @@ flowchart LR
 ```
 
 See [decisions.md](decisions.md) for why it's built this way, and [docs/](../docs/concepts.md) for user-facing behavior.
+
+Inventory quarantine and exact-block recovery: [inventory-blocks.md](inventory-blocks.md).

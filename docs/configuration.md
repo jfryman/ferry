@@ -120,7 +120,7 @@ Each entry in `inventories`:
 | `require_up_to_date` | `true` | Refuse to apply a change that is behind its base branch |
 | `require_inventory` | `false` | With several inventories, refuse a bare apply. Each inventory must be named. Not needed for an inventory whose plan matched no hosts: a bare apply skips it. |
 | `run_allowed` | `[]` | Subjects or groups that may use [`ferry run`](run.md#authorization) on an inventory. Empty refuses all. |
-| `auto_pass_unchanged` | `false` | A clean plan of the head that changes nothing sets `ferry/apply: <inventory>` to success by itself ("no changes, nothing to apply (auto)"), and a bare apply skips it. Only a whole-change plan (no `--limit`, `--tags` or `--skip-tags`) that reached at least one host, with 0 changed and 0 failed tasks, of a head that is still the head and not behind its base. See [Fewer round trips](concepts.md#fewer-round-trips). |
+| `auto_pass_unchanged` | `false` | A clean plan of the head that changes nothing sets `ferry/apply: <inventory>` to success by itself ("no changes, nothing to apply (auto)"), and a bare apply skips it. Only a whole-change plan (no `--limit`, `--tags` or `--skip-tags`) that reached at least one host, with 0 changed and 0 failed tasks and no [deferred](concepts.md#deferred-hosts) host, of a head that is still the head and not behind its base. See [Fewer round trips](concepts.md#fewer-round-trips). |
 | `auto_rebase` | `false` | GitLab: a change behind its base is rebased with GitLab's rebase API (no force-push) instead of being refused or planned stale; the new head is planned again by its push event. A conflicting rebase falls back to the usual refusal. Top level only. |
 | `keep_approval_on_same_diff` | `false` | GitLab: an approval of an earlier head still counts when the change's diff is unchanged since (a pure rebase): GitLab's patch-id and ferry's verbatim diff fingerprint must both match. Any change to the diff needs a fresh approval. Top level only. |
 
@@ -182,7 +182,7 @@ Each entry in `inventories`:
 | `FERRY_DEFAULT_BRANCH` | GitHub: `main`. GitLab: the project's default branch. | The branch `ferry.yaml` is read from; explicitly required in run-only mode (set the actual default branch) |
 | `FERRY_SSH_USER` | unset | The remote user for Ansible, for example `root` |
 | `FERRY_STARTUP_ATTEMPTS` | `8` | Attempts to reach the code host at start, with backoff |
-| `FERRY_JOB_HISTORY` | `200` | Finished jobs kept for `GET /jobs` |
+| `FERRY_JOB_HISTORY` | `200` | Finished jobs kept for `GET /jobs`. Jobs that wait or run are always kept |
 | `FERRY_JOB_TIMEOUT_MINUTES` | `0` (no limit) | Kill a plan, apply or drift run after this long |
 | `FERRY_DRIFT_INTERVAL_HOURS` | `0` (disabled) | Run drift this often |
 | `FERRY_CATCHUP_INTERVAL_MINUTES` | `15` | Re-check [deferred hosts](concepts.md#deferred-hosts) waiting for catch-up this often when they gave no ETA; `0` stops re-checks (they stay pending and become overdue) |
@@ -227,7 +227,8 @@ Each entry in `inventories`:
 
 ### Audit pages
 
-Every plan and apply recorded as a permanent page, linked from the comment. See [audit pages](audit.md).
+Every plan and apply recorded as a permanent page, and followed live from its first comment on; linked from
+the comments and commit statuses. See [audit pages](audit.md).
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -238,7 +239,7 @@ Every plan and apply recorded as a permanent page, linked from the comment. See 
 | `FERRY_AUDIT_USER_HEADER` | `x-authentik-username` | The proxy's user header (oauth2-proxy: `x-forwarded-user`) |
 | `FERRY_AUDIT_GROUPS_HEADER` | `x-authentik-groups` | The proxy's groups header (oauth2-proxy: `x-forwarded-groups`) |
 | `FERRY_AUDIT_GROUPS` | none | Comma-separated; the groups header must name one |
-| `FERRY_LIVE_MAX_PER_RUN` | `100` | Live run view (#156): most viewers streaming one run; past it, 503 |
+| `FERRY_LIVE_MAX_PER_RUN` | `100` | Live run view (#156): most viewers streaming one run or one job's page; past it, 503 |
 | `FERRY_LIVE_MAX_VIEWERS` | `400` | Most live streams in all; streams don't count against `FERRY_MAX_CONNECTIONS` |
 
 ### OpenBao
@@ -388,3 +389,31 @@ GitLab token files retain their existing per-request reread behavior. Transport/
 use `FERRY_STARTUP_ATTEMPTS`; auth/permission and configuration failures are fatal.
 Memory-only values are included in service output/error redaction; upstream startup error bodies
 are withheld. Grant the workload role read access only to the required KV v2 data paths.
+
+### Cut-off inventory blocks
+
+The service records each apply's `FERRY_JOB_TIMEOUT_MINUTES` deadline before dispatch. A cut-off
+apply creates a durable block independent of `FERRY_JOB_HISTORY` and inventory locks. No new
+setting disables this gate. Without a recorded positive limit, release requires an executor idle
+confirmation or explicit `--unverified` acknowledgement; changing the setting later does not bound
+the earlier run. Operator applies use the recorded job limit, not certificate expiry, as the
+release deadline after a missing finish report.
+
+`GET /jobs` adds `inventory_blocks` (inventory, code, run id, job, time). `GET /metrics` adds the
+unlabelled `ferry_inventory_blocks` gauge. `/ferry release INVENTORY CODE REASON` requires an open
+change, a non-bot account with live apply access, and the trusted inventory's
+`apply.allowed_users`, when set. See [recovery](operations.md#inventory-blocked-after-a-cut-off-apply).
+
+### Releasing a block in run-only mode
+
+`ferry run --release INVENTORY --code CODE --reason "checked old execution and hosts"` authenticates with the
+same identity JWT and global/inventory `run_allowed` rules as an apply. It needs no local clean
+checkout, playbook or SSH key. The service records who, when, why and which cut-off run was released.
+The recorded job deadline must have passed; `--unverified` cannot bypass it. Without a recorded
+limit the executor must confirm idle, or explicitly add `--unverified` after checking the old
+execution and hosts yourself. Plans remain available while blocked. API 9 advertises `run.release_code`
+only in run-only mode. In webhook mode the open-change comment remains the only release route.
+The service sees the authenticated account, not whether a person or an agent uses it.
+
+The public eight-hex `CODE` names the exact current block, not an authorization credential. Copy it
+from the refusal or `/jobs`; a new block, including a reblocked run, requires a new code.
