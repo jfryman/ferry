@@ -162,7 +162,7 @@ def task_results(events: list[dict], red: Redactor) -> list[dict]:
 def build_record(*, run_id: str, action: str, repo: str, change: int | None, sha: str, inventory: str,
                  user: str, at: float, result: dict, rollup: str, run, red: Redactor,
                  limit: str | None = None, run_limit: str | None = None, tags: str | None = None,
-                 skip_tags: str | None = None, trace_id: str | None = None, version: str = "",
+                 skip_tags: str | None = None, playbook: str | None = None, trace_id: str | None = None, version: str = "",
                  job_url: str = "", change_url: str = "", catchup_of: str | None = None) -> dict:
     """The record for one plan or apply (or a catch-up's, #154: `catchup_of` names the run whose
     deferred hosts it catches up). `rollup`: the full report (report.full, plain text);
@@ -202,6 +202,7 @@ def build_record(*, run_id: str, action: str, repo: str, change: int | None, sha
         "events": "".join(json.dumps(ev, sort_keys=True, ensure_ascii=False) + "\n" for ev in events),
         "log": sanitize_log(run.log or "", red),
         **({"catchup_of": catchup_of} if catchup_of else {}),
+        **({"playbook": playbook} if playbook else {}),
     }
 
 
@@ -822,6 +823,7 @@ def render_run(stored: Stored, base: str = "", followups: list[dict] | None = No
         ("Inventory", _e(rec.get("inventory"))),
         *([("Catch-up of", f'<a href="{base}/runs/{_e(rec["catchup_of"])}"><code>{_e(rec["catchup_of"])}</code></a>')]
           if isinstance(rec.get("catchup_of"), str) and RUN_ID_RE.match(rec["catchup_of"]) else []),
+        *([("Playbook", f'<code>{_e(rec["playbook"])}</code>')] if rec.get("playbook") else []),
         ("Limit", _e(rec.get("limit") or "none") + (f' (ran with <code>{_e(rec.get("run_limit"))}</code>)'
                                                      if rec.get("run_limit") else "")),
         ("Tags", _e(", ".join(f"{k} {v}" for k, v in (("tags", rec.get("tags")), ("skip-tags", rec.get("skip_tags"))) if v)

@@ -400,6 +400,8 @@ without fact gathering that is an empty recap, so a typing error passed the merg
 - Refused, not skipped with a note: a bare apply stops at the first inventory that doesn't apply, and
   going on to production after staging matched nothing would turn that order round. It also closes the
   case with fact gathering, where an approved apply ran nothing and ended as "applied".
+- Each named project records this evidence from its own playbook run, before the plan observer
+  records host evidence for that same project. The aggregate apply status still lists unapplied projects.
 - Fact gathering is told by the implicit task's name and action (`RunResult.ran_task`). Tasks tagged
   `always` hide a mistyped tag; the callback doesn't report tags. Known gap.
 - Not decided here: a clean apply of a partial plan that did match sets `ferry/apply` to success, as
@@ -727,6 +729,61 @@ history is bounded, writes are best effort and scheduled work need not have an a
 Report only id, action, state and the state transition time. Return null rather than
 claiming idle on standby or blocking a history reader behind a forge request.
 
+## Named playbook projects have separate plans and one aggregate inventory gate
+
+`playbooks` replaces the legacy `playbook` with ordered mappings containing `name`, `path`, optional
+`inventory` and `autoplan` (default true). Under `serve` this is trusted default-branch configuration;
+playbook content still comes from the change. The command selector `-p` / `--playbook` is a project
+name on both plan and apply. Repositories with only `playbook` retain the 0.18.2 digest. Import-path
+normalization also applies there: a changed `..` import now targets its own plays' hosts, not all hosts.
+
+Bare and automatic plans discover affected automatic projects, compute each scope independently,
+and produce one signed marker per inventory/project. Replanning one retains siblings' markers.
+Affected manual projects are listed with explicit plan commands and remain part of the inventory's
+merge requirement. Bare apply selects every affected automatic project, even with no plan or a
+stale plan. It selects affected manual projects only with a trusted current-head plan; omitted
+manual projects keep the aggregate gate closed. Configuration, scope, age, applicability and all
+other gates are prechecked for the entire selected batch before running any. Execution follows
+project YAML order across inventories, visiting inventories in their configured order for each
+project, and stops at the first execution failure.
+Each apply is tied to its own exact signed plan digest; a failed batch does not roll back earlier applies.
+A durable signed apply-start record invalidates prior completion before the runner starts. It is never
+stored in an editable ack, and only a later clean result reopens that project's gate.
+
+Scope adds one named-project rule: a file in another configured playbook's `import_playbook`
+graph does not widen this project's scope unless it is also in this project's graph. Exclusion requires
+every configured graph, including the current one, to resolve without templated, missing or
+outside-repository imports. Role, host-variable, group-variable and unknown-file rules are unchanged. An unknown file outside
+every configured playbook's import graph means every host.
+A play that reads another role’s files by path is not planned when only those files change.
+
+`ferry/apply: <inventory>` is the intersection of completion for every affected project: an apply
+matching its current plan, a clean no-host/noop plan, or a qualifying unchanged plan when
+`auto_pass_unchanged` is enabled. One project's apply cannot satisfy an unapplied sibling. Locks
+remain inventory-wide and persist after apply; a no-host sibling cannot release another project's
+working lock. Close, merge and explicit unlock retain their existing release semantics.
+
+Drift uses only the first project's path, or the legacy default when no named projects exist.
+Named projects are not added to deferred-host/catch-up tracking, including the first project:
+catch-up executes the default playbook and cannot safely substitute it for a named project's code.
+For each named project/inventory, an apply reporting skipped or deferred hosts leaves completion
+incomplete. This state is derived from existing trusted signed plan/apply markers across all heads
+of the change; it needs no new marker field or per-host tracking. Pushes, new plans, narrowed plans
+and narrowed applies do not clear it. Only a full successful apply with no skipped or deferred hosts,
+or a full nondeferred plan qualifying as nothing to apply under the existing no-host/noop or
+`auto_pass_unchanged` rules, clears it. Full means no user `--limit`, `--tags` or `--skip-tags` on the
+plan or apply; a scope-derived limit counts as full. Explicit-limit completion without an earlier
+deferral is unchanged.
+Comments name the hosts to revisit before merging. A plan-time deferral excludes them from its
+apply limit, so recovery needs a new full plan once they are free, then apply if needed. A deferral
+during apply permits a full retry that rechecks live host state: apply it again once they are free,
+or plan it again. Both paths require no user host or task selectors and add no catch-up.
+Pending legacy rows are retired without execution after migration to named projects, since their
+records have no playbook identity. The legacy-only catch-up workflow remains unchanged. Switching to
+or changing named-project configuration changes the digest and requires fresh plans; empty
+`playbooks` is omitted from the digest for legacy compatibility. See [operator concepts](../docs/concepts.md#named-playbook-projects)
+and [configuration](../docs/configuration.md#named-projects).
+
 ## A failed delivery is unseen again (#195)
 A delivery's keys are saved before it is handled, so that two copies at the same time are one job. If
 handling fails, they are forgotten: on an exception, on a 5xx, and on GitLab also when the failure comes after
@@ -769,7 +826,15 @@ and inventory must match too.
   doesn't pass such a plan.
 - **Results of 0.18.2 and earlier** name no job. They count only on the job's own ack, and end the job only
   if it named one inventory or `ferry.yaml` has one.
-- **Not covered:** a refusal and "nothing to apply" carry no marker, so their jobs are recorded as `error`;
+- **Named-project batches:** a signed `project_batch` records selected inventory/project pairs before
+  credentials. Each final project result carries its identity, `job`, and the selection. Only the
+  terminal result carries `end`; a stopped batch names remaining pairs in `not_run_projects`.
+  Recovery accounts for every selected pair, preserves posted results, and names missing projects.
+  Inventory apply statuses come from `project_gate`, not an individual project's success. Starting a
+  retry invalidates older success for every selected project until its new result arrives; `unsaved`
+  results never satisfy the gate. Recovery does not execute Ansible. Named refusals and no-host
+  applies receive signed accounting records; these do not change legacy single-playbook behavior.
+- **Not covered on the legacy single-playbook path:** a refusal and "nothing to apply" carry no marker, so their jobs are recorded as `error`;
   statuses of inventories without a result stay as the kill left them.
 
 ## No run without its row (#197)

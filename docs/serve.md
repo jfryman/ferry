@@ -156,8 +156,8 @@ never answered.
 
 | Command | Does | Needs |
 |---|---|---|
-| `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN] [--tags LIST] [--skip-tags LIST]` | Plan the change, optionally [limited](concepts.md#limiting-a-plan) to hosts and [selected tasks](concepts.md#selecting-tasks-in-a-plan) | Write access |
-| `/ferry apply [inventory] [--sha COMMIT]` | Apply, if every [apply gate](concepts.md#apply-gates) passes, with exactly the plan's limit, tags and skip-tags | Write access |
+| `/ferry plan [inventory] [--sha COMMIT] [--limit PATTERN] [--tags LIST] [--skip-tags LIST] [-p NAME]` | Plan affected automatic projects, or select one by `-p`/`--playbook NAME`, optionally [limited](concepts.md#limiting-a-plan) to hosts and [selected tasks](concepts.md#selecting-tasks-in-a-plan) | Write access |
+| `/ferry apply [inventory] [--sha COMMIT] [-p NAME]` | Apply the selected named project; without `-p`, select all affected automatic projects and affected manual projects with trusted current-head plans. Every selected [apply gate](concepts.md#apply-gates) must pass; retain each plan's host/task selections | Write access |
 | `/ferry unlock [inventory]` | Release this change's lock (all of its locks without an inventory) | Write access |
 | `/ferry help` | List the commands | Nothing |
 
@@ -395,6 +395,15 @@ is not covered by GitHub's signature, so the id alone cannot identify a replay. 
 kept in the state file for 7 days, across restarts. Comment commands are also deduplicated on the
 comment or note id, so a comment re-encoded under a fresh delivery id still runs at most once.
 
+Named projects keep separate signed plans and share an aggregate inventory apply status. Bare
+apply requires every affected automatic project; a missing or stale plan refuses the batch.
+Affected manual projects without trusted current-head plans are omitted with explicit plan
+commands, but keep the aggregate gate closed. A selected manual plan still has to pass
+configuration, scope, age, applicability and all other prechecks before any selected apply runs.
+Execution follows project YAML order across inventories, then inventory order within each project.
+See [named playbook projects](concepts.md#named-playbook-projects) for scope rules and limits,
+lock retention, first-project-only drift and the exclusion of named projects from catch-up tracking.
+
 **Redeliveries.** If ferry fails while it handles a delivery and no job was queued (the code host's API was
 down during the access check, for example), it forgets the delivery. Redeliver it from the webhook's page
 on the code host while the event is younger than `FERRY_WEBHOOK_MAX_AGE_MINUTES`, or comment again. This
@@ -403,7 +412,7 @@ If ferry is killed at that moment, the delivery still counts as seen: comment ag
 has refused stays refused, also when the reply couldn't be posted (the log has it then).
 
 **Repeated plans.** While a plan is queued or running, another request for the same change
-and head with identical limit, tags and skip-tags shares it. A whole-change plan covers a single
+and head with identical playbook, limit, tags and skip-tags shares it. A whole-change plan covers a single
 inventory, not vice versa. A comment gets a link to the existing acknowledgement instead of
 a second job, and the job history keeps the first requester. If the shared plan ends without planning
 what was asked for (automatic plans were switched off while it waited, or it stopped at another

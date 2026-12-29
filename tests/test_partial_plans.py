@@ -4,10 +4,13 @@ where the change itself has no host stays "nothing to apply", whatever the selec
 
 Real ansible-playbook on local connections, through the service, on both code hosts."""
 
+from copy import deepcopy
 import json
+from shutil import copytree, ignore_patterns
 import sys
 
 import pytest
+import yaml
 from fakes import FakeRunner, FakeVCS, ev_result, ev_stats, stats
 from test_gitlab_service import MR as GL_MR
 from test_gitlab_service import P as GL_P
@@ -47,9 +50,11 @@ def tree(repo, facts=False, hosts="printers", two=False):
         "apply:\n  max_plan_age_hours: 24\n")
 
 
-def change(kind, repo, tmp_path, *files, **kw):
+def change(kind, repo, tmp_path, *files, setup=None, **kw):
     """The change on one code host, with real ansible: `runs` are the playbook runs (not the resolver)."""
     tree(repo, **kw)
+    if setup:
+        setup()
     s = Side(kind, repo, tmp_path)
     s.runs, s.posted = [], []
 
@@ -275,3 +280,92 @@ def test_the_ci_driver_still_applies_a_change_without_a_host(repo, monkeypatch, 
     monkeypatch.delenv("CI_PIPELINE_SOURCE", raising=False)
     assert cli.main(["plan", "--tags=dns"]) == 0 and cli.main(["apply"]) == 0
     assert "no task matched" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("facts", [False, True], ids=["no-facts", "facts"])
+@pytest.mark.parametrize("projects", ["default", "named", "batch"])
+@pytest.mark.parametrize("option", [
+    ("--tags", "TYPO"), ("--skip-tags", "dns,users"), ("--limit", "other"), ("--tags", "dns"), (),
+], ids=["typo", "skip", "limit", "match", "full"])
+def test_project_selection_matrix(repo, tmp_path, monkeypatch, capsys, facts, projects, option):
+    """Run each distinct playbook/selection once, then replay its events on both hosts and in CI."""
+    records = {}
+
+    class Replay(AnsibleRunner):
+        def run(self, req):
+            key = req.playbook, req.limit, req.tags, req.skip_tags
+            if key not in records:
+                records[key] = super().run(req)
+            return deepcopy(records[key])
+
+    source = repo
+    def setup():
+        for filename, tag in (("site.yml", "dns"), ("users.yml", "users")):
+            (repo / filename).write_text(
+                f"- hosts: printers\n  gather_facts: {str(facts).lower()}\n"
+                "  gather_subset: ['!all', '!min']\n  tasks:\n"
+                f"    - debug: {{msg: {tag}}}\n      tags: [{tag}]\n      changed_when: true\n")
+        if projects != "default":
+            path = repo / "ferry.yaml"
+            extra = "  - {name: users, path: users.yml}\n" if projects == "batch" else ""
+            path.write_text("playbooks:\n  - {name: site, path: site.yml}\n" + extra + path.read_text())
+
+    names = {"default": [None], "named": ["site"], "batch": ["site", "users"]}[projects]
+    selected = ["-p", "site"] if projects == "named" else []
+    plan_args = selected + list(option)
+    expected = {}
+    for backend in ("github", "gitlab"):
+        work = tmp_path / backend
+        work.mkdir()
+        repo = copytree(source, work / "repo", ignore=ignore_patterns("github", "gitlab"))
+        s = change(backend, repo, work, facts=facts, setup=setup)
+        s.svc.runner_factory = lambda checkout, marker, env: Replay(checkout, marker, env=env, echo=lambda _: None)
+        inventory = yaml.safe_load((repo / "inventories/homelab/hosts.yml").read_text())["all"]["children"]
+        for name in names:
+            play, = yaml.safe_load((repo / f"{name or 'site'}.yml").read_text())
+            hosts = set(inventory[play["hosts"]]["hosts"])
+            tasks = play["tasks"]
+            flag, value = option or (None, "")
+            tags = set(value.split(","))
+            if flag == "--tags":
+                tasks = [task for task in tasks if tags.intersection(task["tags"])]
+            elif flag == "--skip-tags":
+                tasks = [task for task in tasks if not tags.intersection(task["tags"])]
+            elif flag == "--limit":
+                hosts &= {value}
+            expected[name] = not (hosts and tasks)
+
+        start = len(s.said)
+        assert go(s, " ".join(["/ferry", "plan", *plan_args]))["ok"]
+        observed = s.svc.state.safety_rows("plan_hosts")
+        assert {row.get("playbook") for row in observed} == set(names)
+        comments = [note["body"] for note in s.said[start:]]
+        assert sum("No task matched this selection" in body for body in comments) == sum(expected.values())
+        state, reason = gate(s)
+        assert state == "pending"
+        if projects == "default":
+            assert ("no task matched" in reason) == expected[None]
+        else:
+            assert reason == "not applied: " + ", ".join(names)
+        approve(s)
+        apply_args = [[], *([["-p", name] for name in names] if projects != "default" else [])]
+        for apply in apply_args:
+            failed = expected[apply[-1]] if apply else any(expected.values())
+            out = go(s, " ".join(["/ferry", "apply", *apply]))
+            assert out["ok"] is not failed
+            if failed:
+                assert "no task matched" in str(out) and LEFT in str(out)
+                assert any("no task matched" in note["body"] and LEFT in note["body"] for note in s.said)
+
+    vcs = FakeVCS()
+    vcs.add_cr(1, SHA, files=["ferry.yaml"])
+    vcs.developers.add("operator")
+    eng = engine(repo, Replay(repo, "BUSY", echo=lambda _: None), vcs)
+    monkeypatch.setattr(cli, "build_engine", lambda args: eng)
+    monkeypatch.setattr(cli, "_mr_args", lambda args: (1, SHA, "operator"))
+    for var in ("CI_PIPELINE_SOURCE", "FERRY_PLAYBOOK", "FERRY_LIMIT", "FERRY_TAGS", "FERRY_SKIP_TAGS"):
+        monkeypatch.delenv(var, raising=False)
+    assert cli.main(["plan", *plan_args]) == 0
+    assert ("no task matched" in capsys.readouterr().err) == any(expected.values())
+    assert cli.main(["apply", *selected]) == int(any(expected.values()))
+    assert ("no task matched" in capsys.readouterr().err) == any(expected.values())
