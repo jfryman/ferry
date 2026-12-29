@@ -778,10 +778,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "s3-init":
         from .s3serve import Persistence, configured
-        remote = configured(_env, _service_secret)
-        if remote is None:
-            p.error("s3-init requires FERRY_S3_ENDPOINT")
-        Persistence(remote).initialize()
+        try:
+            remote = configured(_env, _service_secret)
+            if remote is None:
+                raise ValueError("requires FERRY_S3_ENDPOINT")
+            Persistence(remote).initialize()
+        except (ValueError, RuntimeError) as error:
+            print(f"ferry s3-init: {error}", file=sys.stderr)
+            return 1
         print("S3 state initialized")
         return 0
 
@@ -791,7 +795,13 @@ def main(argv: list[str] | None = None) -> int:
         from .service import serve
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # PID 1 has no default; serve() sets its own
         host, _, port = (_env("FERRY_LISTEN", "0.0.0.0:8080")).rpartition(":")
-        serve(build_service_with_retry(args.vcs), host or "0.0.0.0", int(port))
+        try:
+            serve(build_service_with_retry(args.vcs), host or "0.0.0.0", int(port))
+        except (ValueError, RuntimeError) as error:
+            if not _env("FERRY_S3_ENDPOINT"):
+                raise
+            print(f"ferry serve: {error}", file=sys.stderr)
+            return 1
         return 0
 
     if args.cmd in ("scope", "policy"):

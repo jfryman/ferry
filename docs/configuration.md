@@ -401,3 +401,28 @@ certificate expiry as the conservative release deadline after a missing finish r
 unlabelled `ferry_inventory_blocks` gauge. `/ferry release INVENTORY REASON` requires an open
 change, a non-bot account with live apply access, and the trusted inventory's
 `apply.allowed_users`, when set. See [recovery](operations.md#inventory-blocked-after-a-cut-off-apply).
+
+
+### S3 deployment settings
+
+`FERRY_S3_ENDPOINT` enables S3 state instead of a local database. Set
+`FERRY_S3_STATE_BUCKET`, positive `FERRY_JOB_TIMEOUT_MINUTES`, and
+`FERRY_S3_ACCESS_KEY` / `FERRY_S3_SECRET_KEY` (or their `_OPENBAO` sources).
+Optional: `FERRY_S3_AUDIT_BUCKET` (defaults to the state bucket),
+`FERRY_S3_REGION` (`us-east-1`), `FERRY_S3_CA_FILE`, `FERRY_S3_PREFIX`.
+First setup is explicit: `ferry s3-init`; it refuses existing state or lease.
+There is never a local-state fallback.
+
+The image's default `FERRY_LOCK_DB` may remain set if no file exists there.
+In S3 mode a nonexistent `FERRY_LOCK_DB` or `FERRY_AUDIT_DB` is ignored with an
+informational log. If a local file exists, startup refuses, naming the path:
+unset that setting or move the file away after preserving any needed state.
+It is not imported into S3. Startup refusals print one line and exit 1.
+
+`ferry switch` still uses files: `FERRY_SWITCH_DIR`, or the parent directory of
+`FERRY_LOCK_DB` (the image defaults to `/var/lib/ferry/state`). These switches
+are **node-local**, not S3 state. A switch on one node does not stop another
+node after takeover. For a multi-node maintenance freeze set the deployment's
+command controls consistently on every copy; do not rely on one node's file.
+Shared switches would need durable operator-owned state, cross-copy reads and
+an authenticated writer; this implementation does not create that interface.

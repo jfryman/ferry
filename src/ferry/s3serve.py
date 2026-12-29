@@ -63,9 +63,14 @@ def configured(env, secret):
     """Validate settings before constructing any local service stores."""
     if not env('FERRY_S3_ENDPOINT'):
         return None
-    conflicts = [name for name in ('FERRY_LOCK_DB', 'FERRY_AUDIT_DB') if env(name) is not None]
-    if conflicts:
-        raise ValueError('S3 mode refuses ' + ', '.join(conflicts))
+    for name in ('FERRY_LOCK_DB', 'FERRY_AUDIT_DB'):
+        path = env(name)
+        if path is None:
+            continue
+        if Path(path).exists() or Path(path).is_symlink():
+            raise ValueError(f'S3 mode: old local state at {name}={path} will not be used; '
+                             'unset the setting or move the file away')
+        log.info("S3 mode: %s has no effect (no local state exists)", name)
     try:
         positive = float(env('FERRY_JOB_TIMEOUT_MINUTES', '0'))
         import math

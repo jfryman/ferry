@@ -117,8 +117,6 @@ def test_standby_then_crash_takeover_keeps_locks_without_global_wait():
 
 
 @pytest.mark.parametrize('bad,match', [
-    ({'FERRY_LOCK_DB': '/tmp/not-used'}, 'FERRY_LOCK_DB'),
-    ({'FERRY_AUDIT_DB': '/tmp/not-used'}, 'FERRY_AUDIT_DB'),
     ({'FERRY_JOB_TIMEOUT_MINUTES': '0'}, 'positive FERRY_JOB_TIMEOUT_MINUTES'),
     ({'FERRY_JOB_TIMEOUT_MINUTES': 'nan'}, 'positive FERRY_JOB_TIMEOUT_MINUTES'),
     ({'FERRY_S3_STATE_BUCKET': ''}, 'FERRY_S3_STATE_BUCKET'),
@@ -355,3 +353,35 @@ def test_prefix_is_added_to_every_key_and_taken_off_listed_ones(prefix, start):
     assert set(remote.objects) == {start + 'followups/run/1', start + 'lease'}
     assert store.list('followups/run/') == ['followups/run/1']
     assert store.get('followups/run/1').body == b'first'
+
+
+@pytest.mark.parametrize('name', ['FERRY_LOCK_DB', 'FERRY_AUDIT_DB'])
+def test_s3_local_path_is_ignored_only_when_no_file_exists(tmp_path, caplog, name):
+    path = tmp_path / 'legacy.sqlite'
+    values = {'FERRY_S3_ENDPOINT': 'http://localhost:9000', 'FERRY_S3_STATE_BUCKET': 'state',
+              'FERRY_JOB_TIMEOUT_MINUTES': '1', name: str(path)}
+    with caplog.at_level('INFO'):
+        assert configured(values.get, lambda *args: lambda: 'fixture') is not None
+    assert name in caplog.text and 'no effect' in caplog.text
+    path.write_bytes(b'old state')
+    with pytest.raises(ValueError, match='old local state') as error:
+        configured(values.get, lambda *args: lambda: 'fixture')
+    assert str(path) in str(error.value) and 'unset' in str(error.value)
+
+
+def test_s3_init_refuses_in_one_line(monkeypatch, capsys):
+    from ferry.cli import main
+    monkeypatch.setenv('FERRY_S3_ENDPOINT', 'http://localhost:9000')
+    monkeypatch.setenv('FERRY_JOB_TIMEOUT_MINUTES', '0')
+    assert main(['s3-init']) == 1
+    text = capsys.readouterr().err
+    assert text.startswith('ferry s3-init: ') and len(text.splitlines()) == 1
+    assert 'Traceback' not in text
+
+
+def test_s3_switch_default_remains_explicitly_node_local(tmp_path, monkeypatch):
+    from ferry.cli import _switch_dir
+    monkeypatch.setenv('FERRY_S3_ENDPOINT', 'http://localhost:9000')
+    monkeypatch.setenv('FERRY_LOCK_DB', str(tmp_path / 'state' / 'locks.db'))
+    monkeypatch.delenv('FERRY_SWITCH_DIR', raising=False)
+    assert _switch_dir() == str(tmp_path / 'state')
