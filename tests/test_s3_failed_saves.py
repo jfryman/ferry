@@ -309,3 +309,31 @@ def test_a_late_result_says_who_applied(kind, repo, tmp_path_factory, monkeypatc
         assert shown == [f"applied by {side.first}", "applied"]
     finally:
         current.release()
+
+
+def test_the_notice_about_a_waiting_result_stays_with_its_job(kind, repo, tmp_path_factory):  # noqa: F811
+    """A later job's save that hangs says nothing on the change of an earlier apply."""
+    side, store, current = world(kind, repo, tmp_path_factory.mktemp("world"))
+    try:
+        side.say("/ferry apply homelab")
+        [result] = side.w.drain()
+        assert result["ok"]
+        before, now, failures = side.bodies(), [0.0], [3]
+        current.remote.clock, clock = (lambda: now[0]), current.remote.clock
+
+        def save():
+            if failures[0]:
+                failures[0] -= 1
+                now[0] += 61
+                raise Away()
+
+        current._persist, current.away, persist, away = save, lambda: None, current._persist, current.away
+        try:
+            current.finishing()  # the next job says how it ended
+            current.persist()
+        finally:
+            current.remote.clock, current._persist, current.away = clock, persist, away
+            current.local.finished = False
+        assert failures == [0] and side.bodies() == before
+    finally:
+        current.release()

@@ -2333,6 +2333,7 @@ class Service:
                 persistence = getattr(self.state, "persistence", None)
                 if persistence:
                     persistence.local.finished = False
+                    persistence.local.waiting = None  # the notice was for this job's change
                 self._current = None
                 self._tell_queue()
             root.set_attributes({"ferry.result": result.get("result"), "ferry.seconds": result.get("seconds")})
