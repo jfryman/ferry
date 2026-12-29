@@ -392,3 +392,52 @@ def test_same_id_different_record_hash_is_refused(env):
     audit.put(row)
     with pytest.raises(AuditExists):
         audit.put(dict(row, rollup="changed"))
+
+
+@pytest.mark.parametrize("status,value,reason", [("retained", 1, None), ("none", 0, "no object lock"),
+                          ("unlocked-retention", 0, "no default retention"), ("unknown", -1, "cannot be queried")])
+def test_permanence_is_advisory_and_exports_gauge(env, caplog, status, value, reason):
+    from ferry.metrics import Metrics
+    audit, state, path = env
+    state.permanence = lambda: status
+    metrics = Metrics()
+    assert audit.permanence(metrics) == value
+    assert f"ferry_audit_object_lock {value}" in metrics.render()
+    if reason:
+        assert reason in caplog.text and "enable object lock" in caplog.text
+        assert len(caplog.records) == 1
+    else:
+        assert not caplog.records
+
+
+def test_permanence_exception_is_unknown_not_start_failure(env, caplog):
+    audit, state, path = env
+    def fail():
+        raise Away()
+    state.permanence = fail
+    assert audit.permanence() == -1
+    assert "cannot be queried" in caplog.text
+
+
+def test_late_result_requires_remote_mac_verified_record(env):
+    audit, state, path = env
+    row = record()
+    state.away = True
+    audit.put(row)
+    assert audit.late_result(row["id"]) is None
+    state.away = False
+    audit.flush()
+    assert audit.late_result(row["id"]) == row
+    state.runs[row["id"]].body = b'{}'
+    assert audit.late_result(row["id"]) is None
+    assert audit.late_result(record(2)["id"]) is None
+
+
+def test_late_result_rejects_unsigned_and_wrong_seal(env):
+    audit, state, path = env
+    row = record()
+    audit.put(row)
+    audit.key = b"wrong"
+    assert audit.late_result(row["id"]) is None
+    audit.key = None
+    assert audit.late_result(row["id"]) is None

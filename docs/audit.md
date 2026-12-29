@@ -228,3 +228,16 @@ Run puts are idempotent by record hash without in-memory receipts. Follow-up
 receipts retain only the newest 200 hashes and result identities in memory;
 a repeated note after eviction may be written twice, harmlessly. If the audit
 store is unavailable, follow-up pages warn that other entries may be missing.
+
+### S3 startup and late-result hooks
+
+Call `adapter.permanence(metrics)` once at each start. It exports
+`ferry_audit_object_lock` (1: lock with default retention; 0: lock or retention
+absent; -1: unknown). Missing lock, missing retention and unavailable settings
+produce distinct warning messages with setup guidance; none prevents startup.
+
+`late_result(run_id)` returns only a remotely stored record verified with the
+marker key, or `None`. It never substitutes a waiting local record. The block
+reconciler must additionally check the exact run, job, inventory, commit, clean
+outcome and positive evidence that Ansible ended by itself before releasing a
+block. A timeout flag being false alone is not sufficient completion evidence.

@@ -284,6 +284,48 @@ class S3Audit:
                 entry["note"] = entry.get("note", "") + " Audit store unavailable; other follow-ups may be missing."
         return sorted(entries.values(), key=lambda entry: entry.get("at", 0))
 
+    def permanence(self, metrics=None):
+        """Startup advisory only: inaccessible lock settings must never stop serve."""
+        if self._database is None:
+            raise RuntimeError("S3 audit bind required")
+        try:
+            status = self.state.permanence()
+        except Exception:
+            status = "unknown"
+        value = {"retained": 1, "none": 0, "unlocked-retention": 0}.get(status, -1)
+        reasons = {"none": "has no object lock", "unlocked-retention": "has no default retention"}
+        if value != 1:
+            log.warning("audit bucket %s; enable object lock and default retention for records "
+                        "that nobody can change or delete", reasons.get(status, "lock settings cannot be queried"))
+        if metrics is not None:
+            metrics.set("ferry_audit_object_lock", value)
+        return value
+
+    def late_result(self, run_id):
+        """Return a remotely stored, MAC-verified record, never a pending copy.
+
+        The block reconciler must still match run/job/inventory/commit, clean
+        outcome and positive evidence that Ansible ended by itself.
+        """
+        self._id(run_id)
+        if not self.key:
+            return None
+        try:
+            remote = self.state.read_run(run_id)
+        except Away:
+            return None
+        if remote is None:
+            return None
+        stored = self._stored(run_id, remote.body, versions=remote.versions,
+                              delete_marker=remote.delete_marker)
+        if not stored.intact or stored.mac_ok is not True:
+            return None
+        try:
+            record = stored.record()
+        except ValueError:
+            return None
+        return record if isinstance(record, dict) and record.get("id") == run_id else None
+
     def deliver(self, record):
         """Fenced-owner delivery: write the sealed object, never touch shared state."""
         rid = self._id(str(record.get("id") or ""))
