@@ -858,15 +858,23 @@ class Service:
             return self._enqueue(Job("unlock", do["pr"], do["sha"], do["user"], delivery=do["delivery"]))
         if do["do"] == "approvals":
             return self._say_stale_approvals(do["pr"], do["sha"])
-        minutes = (self.clock() - do["at"]) / 60
-        if minutes > self.settings.max_event_age_minutes:
-            do["expired"] = True
-            what, how = (("The command above didn't run", "Comment it again") if do["do"] == "comment" else
-                         (f"The automatic plan of `{do['sha'][:12]}` didn't run", "Comment `/ferry plan`"))
-            self._reply(do["pr"], f"{what}: ferry was away for {minutes:.0f} minutes. {how} to run it.\n\n"
-                        f"<!-- ferry-intake:{item.id}:{do['at']} -->")
-            return 202, "too late after a restart"
+        if self._expire_intake(item):
+            return 202, "too late to run"
         return self._on_change(do) if do["do"] == "plan" else self._on_command(do)
+
+    def _expire_intake(self, item) -> bool:
+        do = item.row
+        if do["do"] not in ("plan", "comment"):
+            return False
+        minutes = (self.clock() - do["at"]) / 60
+        if minutes <= self.settings.max_event_age_minutes:
+            return False
+        do["expired"] = True
+        what, how = (("The command above didn't run", "Comment it again") if do["do"] == "comment" else
+                     (f"The automatic plan of `{do['sha'][:12]}` didn't run", "Comment `/ferry plan`"))
+        self._reply(do["pr"], f"{what}: ferry was away for {minutes:.0f} minutes. {how} to run it.\n\n"
+                    f"<!-- ferry-intake:{item.id}:{do['at']} -->")
+        return True
 
     @staticmethod
     def _sure(lookup, *args):
@@ -1212,6 +1220,9 @@ class Service:
         with self._enqueue_mutex:  # the only producer section: a job and its ack go in in the same order
             if self.stopping.is_set():
                 return 503, STOPPING
+            item = getattr(self._intake, "item", None)
+            if item and self._expire_intake(item):
+                return 202, "too late to run"  # access/metadata checks may have used the remaining time
             covering = self._covering(job)
             if covering and self._share(job, covering, change_url):
                 return 202, "plan already queued or running"
@@ -1221,7 +1232,6 @@ class Service:
             self._seq += 1
             job.seq = self._seq
             job.received_ns = getattr(self._intake, "t", None) or 0
-            item = getattr(self._intake, "item", None)
             job.intake = item.id if item else 0
             busy = bool(self._pending)
             job.queued_ns = tracing.now_ns()

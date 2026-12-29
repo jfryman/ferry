@@ -19,8 +19,8 @@ def rate_limited(error):
 def passing(error):
     error = cause(error)
     status = getattr(error, "status", None)
-    return (rate_limited(error) or isinstance(error, OSError)
-            or (isinstance(status, int) and (status >= 500 or status == 408)))
+    return (getattr(error, "rate_limited", False) or isinstance(error, OSError)
+            or (isinstance(status, int) and (status >= 500 or status in (408, 429))))
 
 
 def retry_delay(error, now, attempts):

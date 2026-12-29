@@ -810,3 +810,23 @@ def test_expiry_reply_survives_lost_response(side):
     assert side.svc.jobs.empty() and side.svc.state.intake_rows() == []
     [notice] = side.said
     assert "didn't run" in notice["body"]
+
+
+def test_age_checked_again_after_slow_access_lookup(side, monkeypatch):
+    now = [NOW]
+    side.svc.clock = lambda: now[0]
+    real = side.svc.vcs.can_apply
+
+    def slow(user):
+        allowed = real(user)
+        now[0] += 601
+        return allowed
+
+    monkeypatch.setattr(side.svc.vcs, "can_apply", slow)
+    side.accept(side.event("/ferry plan"))
+    side.accept(side.event("closed"))
+    side.svc.inbox.start()
+    side.settle()
+    [notice] = side.said
+    assert "didn't run" in notice["body"]
+    assert [j.action for j in side.svc.jobs.queue] == ["unlock"]
