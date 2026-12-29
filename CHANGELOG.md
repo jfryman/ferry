@@ -4,6 +4,48 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-29
+
+### Upgrade notes
+
+- **A cut-off apply can now block further applies to its inventory, including with file-backed
+  state.** In S3 mode, takeover also blocks an inventory when the former owner left a plan, drift
+  run or catch-up that may still be running. Plans and scheduled drift remain available.
+  Find the current eight-hex code in the refusal or `/jobs`. Check the old controller, executor
+  and affected hosts, and wait for any recorded job deadline. Then a human with inventory apply
+  access can comment `/ferry release INVENTORY CODE REASON` on an open change. In run-only mode,
+  use `ferry run --release INVENTORY --code CODE --reason TEXT`. For a block from a former owner's
+  check run, explicitly acknowledge that Ferry cannot verify the old run with `--unverified`.
+  Plan again after release. A deadline is not proof that remote tasks have stopped.
+  See [file-backed recovery](docs/operations.md#inventory-blocked-after-a-cut-off-apply)
+  and [S3 recovery](docs/s3.md#release-an-inventory-block).
+- **Upgrade the service, executor and CLI together.** Wait for active jobs to finish before
+  replacing them. For run-only release commands, put the new service in place before using the
+  new CLI. Do not downgrade to a release that ignores inventory blocks.
+- **S3 is opt-in.** Without `FERRY_S3_ENDPOINT`, keep using file-backed state with the same
+  storage configuration. For S3, initialize an empty namespace with `ferry s3-init`. The
+  state bucket must never have had versioning enabled, and the endpoint must enforce conditional
+  writes (`If-Match` and `If-None-Match`). Set a finite positive
+  `FERRY_JOB_TIMEOUT_MINUTES` and both S3 credentials: `FERRY_S3_ACCESS_KEY_ID` and
+  `FERRY_S3_SECRET_KEY`, or the corresponding `_OPENBAO` sources.
+  See [S3 setup and requirements](docs/s3.md).
+
+### Known and open
+
+- **Releasing safely:** use a human account, not an agent using a human login
+  ([#223](https://github.com/jfryman/ferry/issues/223)); a remote task can outlive a timeout
+  ([#227](https://github.com/jfryman/ferry/issues/227)). Also open: inventory names containing
+  slash in release comments ([#229](https://github.com/jfryman/ferry/issues/229)),
+  release close to the recorded deadline ([#231](https://github.com/jfryman/ferry/issues/231)),
+  and requiring unverified release when no executor can verify a cut-off apply
+  ([#236](https://github.com/jfryman/ferry/issues/236)).
+- **Recovery and reporting:** tighter saved start/end evidence for check runs
+  ([#230](https://github.com/jfryman/ferry/issues/230)), clearer refused-save and takeover messages
+  ([#232](https://github.com/jfryman/ferry/issues/232), [#233](https://github.com/jfryman/ferry/issues/233)),
+  file-backed catch-up lock and status recovery ([#234](https://github.com/jfryman/ferry/issues/234)),
+  and an operator check run outliving its lease ([#235](https://github.com/jfryman/ferry/issues/235)).
+  See [S3 limits](docs/s3.md#limits-to-keep-visible).
+
 ### Security
 
 - **Operator freezes survive S3 takeover**: `ferry switch` uses a separate conditional S3 object
@@ -87,6 +129,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 - **S3 callers can bound unsaved audit memory** (#210): `forget_record(key)`
   discards a run or follow-up's local retained write without deleting remote
   records. Already-sent unresolved writes may still land; they remain create-only.
+
+### Changed
+
+- The service now requires `cryptography>=51.0.1` (#133); the artifact-upload action was updated (#132).
 
 ### Fixed
 
@@ -1101,7 +1147,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/jfryman/ferry/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/jfryman/ferry/compare/v0.18.2...v0.19.0
 [0.18.2]: https://github.com/jfryman/ferry/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/jfryman/ferry/compare/v0.18.0...v0.18.1
