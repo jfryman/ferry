@@ -413,21 +413,22 @@ catch-up refuse before credentials; check-mode requests remain available. A fail
 avoids quarantine only with `ended=true`. An explicit `ended=false`, or a legacy failed finish without
 `ended`, creates a block before the ordinary lock is released.
 
-Release requires host checks, the current code and the recorded job limit to have passed. Use a
-human's `/ferry release INVENTORY CODE REASON` comment in webhook mode, or
-`ferry run --release INVENTORY --code CODE --reason TEXT` in run-only mode. Certificate expiry is
-shown as a warning, not a release gate. Without a recorded limit, release requires an executor idle
-confirmation or an explicit human `--unverified REASON` override;
-see [the recovery runbook](operations.md#inventory-blocked-after-a-cut-off-apply).
+Release requires host checks, the current code and explicit `--unverified` for operator runs.
+Use a human's `/ferry release INVENTORY CODE --unverified REASON` comment in webhook mode, or
+`ferry run --release INVENTORY --code CODE --reason TEXT --unverified` in run-only mode.
+The CLI does not enforce the service job timeout; older service-derived deadlines do not
+bound its execution either. A locally idle service executor cannot check an operator run
+executed elsewhere. Certificate expiry is a warning, not proof that host tasks ended.
+See [the recovery runbook](operations.md#inventory-blocked-after-a-cut-off-apply).
 
 ### Releasing a block in run-only mode
 
 `ferry run --release INVENTORY --code CODE --reason "checked old execution and hosts"` authenticates with the
 same identity JWT and global/inventory `run_allowed` rules as an apply. It needs no local clean
 checkout, playbook or SSH key. The service records who, when, why and which cut-off run was released.
-The recorded job deadline must have passed; `--unverified` cannot bypass it. Without a recorded
-limit the executor must confirm idle, or explicitly add `--unverified` after checking the old
-execution and hosts yourself. Plans remain available while blocked. API 9 advertises `run.release_code`
+A recorded service-dispatch job deadline must have passed; `--unverified` cannot bypass it.
+Operator runs always require `--unverified` after inspecting the old execution and hosts;
+the service job timeout and local executor do not bound or check their remote execution. Plans remain available while blocked. API 9 advertises `run.release_code`
 only in run-only mode. In webhook mode the open-change comment remains the only release route.
 The service sees the authenticated account, not whether a person or an agent uses it.
 

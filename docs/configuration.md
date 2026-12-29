@@ -416,7 +416,7 @@ header describe compatibility; unknown API request fields are refused. See [API]
 Exactly one of the inline, `_FILE`, or `_OPENBAO` sources may be set per secret.
 OpenBao sources require `FERRY_OPENBAO_ADDR` and `FERRY_OPENBAO_JWT_FILE` and use the existing
 CA/auth mount/auth role settings. Values are read at startup into memory only, with a workload
-login whose token is revoked after the read. **Restart ferry to rotate OpenBao secrets**;
+login whose token is revoked after the read. **Restart ferry to rotate the startup secrets listed here**;
 GitLab token files retain their existing per-request reread behavior. Transport/5xx failures
 use `FERRY_STARTUP_ATTEMPTS`; auth/permission and configuration failures are fatal.
 Memory-only values are included in service output/error redaction; upstream startup error bodies
@@ -436,16 +436,15 @@ unlabelled `ferry_inventory_blocks` gauge. `/ferry release INVENTORY CODE REASON
 change, a non-bot account with live apply access, and the trusted inventory's
 `apply.allowed_users`, when set. See [recovery](operations.md#inventory-blocked-after-a-cut-off-apply).
 
+
+### S3 deployment settings
+
+See [S3 service mode](s3.md#settings) for the complete S3 settings table,
+`ferry s3-init`, bucket permissions, local-path startup checks and shared switches.
+The [credential rotation rules](s3.md#rotate-s3-credentials) apply only to the two
+S3 key sources; the startup secrets listed above are unchanged.
+
 ### Releasing a block in run-only mode
 
-`ferry run --release INVENTORY --code CODE --reason "checked old execution and hosts"` authenticates with the
-same identity JWT and global/inventory `run_allowed` rules as an apply. It needs no local clean
-checkout, playbook or SSH key. The service records who, when, why and which cut-off run was released.
-The recorded job deadline must have passed; `--unverified` cannot bypass it. Without a recorded
-limit the executor must confirm idle, or explicitly add `--unverified` after checking the old
-execution and hosts yourself. Plans remain available while blocked. API 9 advertises `run.release_code`
-only in run-only mode. In webhook mode the open-change comment remains the only release route.
-The service sees the authenticated account, not whether a person or an agent uses it.
-
-The public eight-hex `CODE` names the exact current block, not an authorization credential. Copy it
-from the refusal or `/jobs`; a new block, including a reblocked run, requires a new code.
+See [run-only block recovery](operations.md#releasing-a-block-in-run-only-mode)
+for `ferry run --release`, the exact block code and the shared release gates.

@@ -55,6 +55,7 @@ class Away(RuntimeError):
             "versioning": "S3 bucket seems to keep versions; save retained",
             "probe": "S3 state conditional-write probe failed",
             "refused": "S3 refused save; save retained",
+            "denied": "S3 refused the key; save retained",
         }[reason])
 
 
@@ -218,6 +219,8 @@ class S3State:
             if error.status is not None and error.status >= 500:
                 raise Away() from None
             self._unsafe_bucket = (
+                f"S3 refused the key ({error.code}); check the access key id and the secret key"
+                if error.code in ("InvalidAccessKeyId", "SignatureDoesNotMatch", "ExpiredToken") else
                 "Cannot read state bucket versioning; require s3:GetBucketVersioning "
                 "and a valid GetBucketVersioning response")
             raise UnsafeStateBucket(self._unsafe_bucket) from None
@@ -374,9 +377,11 @@ class S3State:
         try:
             self.store.probe()
             self._probed = True
-        except StoreError:
+        except StoreError as error:
             self._deadline = 0
-            raise Away("probe") from None
+            # An outage ends by itself; a store that doesn't keep the conditions won't.
+            outage = isinstance(error, (Unreachable, Undecided)) or (error.status or 0) >= 500
+            raise Away("unavailable" if outage else "probe") from None
 
     def permanence(self):
         return self.run_store.object_lock()
@@ -384,9 +389,9 @@ class S3State:
     def _read(self, key):
         try:
             return self.store.get(key)
-        except StoreError:
+        except StoreError as error:
             self._deadline = 0
-            raise Away() from None
+            raise Away("denied" if isinstance(error, AccessDenied) else "unavailable") from None
 
     def _write(self, key, body, etag=None):
         # Locks are per object: slow state/audit transport never blocks renewal.
@@ -416,7 +421,8 @@ class S3State:
                 operation.pending = error.save
                 if ownership:
                     self._deadline = 0
-                reason = "versioning" if getattr(error, "_rejected_match", False) else "unavailable"
+                reason = ("versioning" if getattr(error, "_rejected_match", False) else
+                          "denied" if isinstance(error, AccessDenied) else "unavailable")
                 raise Away(reason) from None
             except StoreError as error:
                 # WriteRefused, like authentication/uncertainty, carries its save.
@@ -659,15 +665,23 @@ class S3State:
     def write_run(self, run_id, body):
         self._record("runs/" + self._id(run_id), body)
 
-    def write_followup(self, run_id, number, body):
-        if type(number) is not int or number < 0:
+    @classmethod
+    def _followup_id(cls, value):
+        # Numeric module callers and independently generated service IDs coexist.
+        if type(value) is int and value >= 0:
+            return str(value)
+        identifier = cls._id(value)
+        if identifier.startswith("-") and identifier[1:].isdecimal():
             raise InvalidState()
-        self._record(f"followups/{self._id(run_id)}/{number}", body)
+        return identifier
+
+    def write_followup(self, run_id, followup_id, body):
+        self._record(f"followups/{self._id(run_id)}/{self._followup_id(followup_id)}", body)
 
     def forget_record(self, key):
         """Forget one run/follow-up's unsaved local write by its object key.
 
-        Accepts runs/<id> or followups/<id>/<nonnegative integer>. Idempotent;
+        Accepts runs/<id> or followups/<id>/<number-or-id>. Idempotent;
         never deletes remote data or discards ownership writes. An unresolved
         write that is forgotten may still land: writes are create-only, so this
         cannot replace an existing immutable result. The caller owns retention
@@ -676,10 +690,9 @@ class S3State:
         parts = key.split("/") if isinstance(key, str) else []
         if len(parts) == 2 and parts[0] == "runs":
             self._id(parts[1])
-        elif (len(parts) == 3 and parts[0] == "followups"
-              and parts[2].isascii() and parts[2].isdecimal()
-              and (parts[2] == "0" or not parts[2].startswith("0"))):
+        elif len(parts) == 3 and parts[0] == "followups":
             self._id(parts[1])
+            self._followup_id(parts[2])
         else:
             raise InvalidState()
         with self._lock(key):
@@ -716,6 +729,26 @@ class S3State:
         records = [item for item in versions if not item.delete_marker]
         return RunRecord(records[0].body, len(records), any(
             item.delete_marker for item in versions)) if records else None
+
+    def read_followups(self, run_id):
+        """Oldest surviving versions, ordered by independently unique object id."""
+        prefix = "followups/" + self._id(run_id) + "/"
+        try:
+            keys = self.run_store.list(prefix)
+        except StoreError:
+            raise Away() from None
+        result = []
+        for key in sorted(set(keys)):
+            identifier = key.removeprefix(prefix)
+            if not key.startswith(prefix) or "/" in identifier:
+                raise InvalidState()
+            self._id(identifier)
+            versions = self._versions(key)
+            records = [item for item in versions if not item.delete_marker]
+            if records:
+                result.append((identifier, records[0].body, len(records),
+                               any(item.delete_marker for item in versions)))
+        return result
 
     def save_result(self, run_id, body, database):
         self.write_run(run_id, body)

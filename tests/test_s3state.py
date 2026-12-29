@@ -28,7 +28,7 @@ import uuid
 
 import pytest
 
-from ferry.s3store import LOST, Object, Save, StoreError, Undecided, Unreachable, Version, Written
+from ferry.s3store import ConditionsNotEnforced, LOST, Object, Save, StoreError, Undecided, Unreachable, Version, Written
 from ferry.s3state import Away, Fenced, InvalidState, S3State
 
 
@@ -253,7 +253,7 @@ def test_r4_results_precede_state_and_survive_fencing():
         first.write_run("late", b"clean")
     store.away = False
     first.flush_results()
-    first.write_followup("late", 1, b"observed")
+    first.write_followup("late", "unique-followup", b"observed")
     assert second.read_run("late").body == b"clean"
     first.write_run("late", b"clean")
     with pytest.raises(InvalidState):
@@ -541,3 +541,37 @@ def test_state_probe_names_conditions():
     with pytest.raises(Away, match="conditional-write") as error:
         S3State(store, clock=Clock()).probe()
     assert "private" not in str(error.value)
+
+
+def test_followups_use_independent_ids_and_read_oldest_versions():
+    store = FakeS3()
+    store.versioned = True
+    first = S3State(store)
+    first.write_followup("run", "002", b"second")
+    first.write_followup("run", "001", b"first")
+    store.list = lambda prefix: [key for key in store.history if key.startswith(prefix)]
+    second = S3State(store)
+    assert second.read_followups("run") == [("001", b"first", 1, False), ("002", b"second", 1, False)]
+    first.write_followup("run", 1, b"numeric")
+    assert second.read_followups("run")[2] == ("1", b"numeric", 1, False)
+    def unavailable(prefix):
+        raise StoreError("bucket missing")
+    store.list = unavailable
+    with pytest.raises(Away):
+        second.read_followups("run")
+
+
+@pytest.mark.parametrize("error,reason", [
+    (Unreachable("no answer"), "unavailable"), (StoreError("busy", status=503), "unavailable"),
+    (StoreError("refused", status=403), "probe"), (ConditionsNotEnforced("ignores them"), "probe")])
+def test_the_first_check_tells_an_outage_from_a_store_that_is_no_use(error, reason):
+    """A waiting copy asks again after an outage, and ends if the store will never do."""
+    store = FakeS3()
+
+    def probe():
+        raise error
+
+    store.probe = probe
+    with pytest.raises(Away) as told:
+        S3State(store).probe()
+    assert told.value.reason == reason

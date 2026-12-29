@@ -17,9 +17,11 @@ how the service treats it.
 - [Commit statuses](#commit-statuses)
 - [HTTP endpoints and edge routing](#http-endpoints-and-edge-routing)
 - [Deployment examples](#deployment-examples)
+- [S3 service mode](s3.md)
 
 For the code host side (GitHub App, GitLab token and webhook) see [Backends](backends.md). For
 every setting see the [configuration reference](configuration.md#ferry-serve).
+For S3-backed active/standby copies, start with [S3 service mode](s3.md).
 
 ## Request flow
 
@@ -587,7 +589,8 @@ FERRY_WEBHOOK_SECRET_OPENBAO=secret/data/ferry#webhook_secret
 ```
 
 Do not also set the corresponding inline or `_FILE` source. These values stay in service
-memory, never on disk or in job environments. Restart to pick up rotated KV values.
+memory, never on disk or in job environments. Restart to pick up rotated KV values for
+these startup secrets. The two S3 keys have separate [refresh rules](s3.md#rotate-s3-credentials).
 Use the separate executor to isolate playbooks from the service process and workload JWT.
 
 ## Stopping the service
@@ -677,6 +680,9 @@ which is stopped after ferry. The sidecar shares the pod’s grace period (30 se
 it gets no separate grace period. The Nomad example does the same with its `lifecycle` block. With Docker,
 stop ferry first (Compose: `depends_on` the executor).
 
+**The following file-ownership rules apply to local-state mode.** For shared S3
+ownership and private working copies, see [S3 service mode](s3.md).
+
 **One state file per repository.** Two services can share a directory if each has a distinct
 `FERRY_LOCK_DB` file. Share the whole directory, not just the database, between replacements:
 the lock lives on `<state file>.owner`. After a crash the file can remain; the kernel releases
@@ -702,7 +708,8 @@ services with different `FERRY_LOCK_DB` paths. The owner file is advisory; it ca
 SQLite clients that ignore it, or detect ownership lost through filesystem eviction/reconnect.
 
 `ferry run` talks to the service API and opens neither database. `ferry switch` changes only
-switch files and opens neither database. Standalone GitHub `plan`, `apply` and `unlock`
+switch files in local-state mode and opens neither database. In S3 mode it writes
+the [shared switches object](s3.md#freeze-work-across-all-copies). Standalone GitHub `plan`, `apply` and `unlock`
 claim the same owner file before opening their lock store and refuse while a service owns it;
 use a separate state file for an independent CLI driver. GitLab's CI driver uses code-host tag
 locks, not SQLite. Never inspect an active service's databases with an independent SQLite reader;
@@ -717,3 +724,24 @@ overlay or CSI volumes can hide the underlying storage.
 Health checks can pass while webhooks and new runs get HTTP 503. Look for `standby` in
 `ferry_webhook_rejected_total`. Check which instance owns the file and let its job finish.
 Comment again once the replacement has taken the lock and finished recovery.
+
+### Liveness and readiness
+
+Use `GET /healthz` for liveness: a standby is a healthy process and answers 200.
+Use unauthenticated `GET /readyz` for readiness and load-balancer routing on the webhook
+port. It answers 200 only while webhook admission is open; stopping, standby, or
+unavailable S3 ownership answers 503 with the same fixed words as webhook intake.
+Neither endpoint exposes storage errors. Route webhooks only to ready copies: GitHub
+and GitLab do not automatically deliver a refused webhook again.
+
+For S3 setup, strict execution and certificate guards, outage handling, takeover,
+credential rotation and recovery scans, see [S3 service mode](s3.md). Healthy
+state saves and lease renewals do not by themselves close webhook admission.
+
+### S3 apply dispatch
+
+See [dispatch and certificate guards](s3.md#before-ansible-or-certificate-issuance).
+
+### S3 outages and takeover recovery
+
+See [S3 outages](s3.md#during-an-s3-outage) and [crash recovery](s3.md#after-a-crash-or-takeover).

@@ -1,9 +1,10 @@
 """Inventory quarantine after an apply whose remote effects may still be running."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import logging
+import json
 import re
 import secrets
 import threading
@@ -14,6 +15,8 @@ from .runner import RunNotStarted
 
 log = logging.getLogger(__name__)
 
+LEFT_RUNNING = {"drift": "drift run", "catchup": "catch-up", "plan": "plan"}  # what a person reads
+
 
 def finished_block_reason(*, ended, timed_out=False):
     """Decide quarantine from Ansible's ending, not whether its tasks succeeded.
@@ -22,7 +25,7 @@ def finished_block_reason(*, ended, timed_out=False):
     """
     if ended:
         return None
-    return "killed at the job limit" if timed_out else "Ansible was stopped or killed"
+    return "killed at the job limit" if timed_out else "no proof that Ansible ended by itself"
 
 
 class InventoryBlocks:
@@ -83,13 +86,72 @@ class InventoryBlocks:
         current = self.refusal(inventory)
         return [], why + (". " + current if current else ". The block is no longer current")
 
+    def _take_over(self):
+        """S3, before any work of this copy: what a former owner had started may still run on its node.
+
+        An apply has a row of its own (recover()). A drift run, a catch-up's check and a plan have none, and time
+        proves nothing: a direct runner's limit is a timer in the ferry that is gone. A lock doesn't keep applies
+        away either: a scheduled one would stay for good, and a change's own lock goes with the change. So each
+        becomes a block: a person looks, then releases it. All in one save.
+        """
+        with self.mutex, self.svc.state.persistence.mutation():
+            blocked = {row["run_id"] for row in self.svc.state.blocks()}
+            running = [row for row in self.svc.state.safety_rows("running") if row["run_id"] not in blocked]
+            for holder in ("drift", "catchup"):
+                for inventory in self.svc.locks.held(holder):
+                    lock = self.svc.locks.get(inventory)
+                    # Only a catch-up applies under such a lock, and then nothing else runs under it: recover()
+                    # makes that row the one block, or finds its result. Any other row is of an earlier run. It
+                    # stays until its block is released, and that says nothing about this one.
+                    applying = holder == "catchup" and any(
+                        row["inventory"] == inventory and row.get("job") is None and row.get("sha") == lock.sha
+                        and (row.get("started") or 0) >= lock.since for row in running)
+                    if not applying:
+                        self._left_running(f"{holder}-{uuid.uuid4().hex}", holder, inventory, lock.sha, lock.since)
+                    self.svc.locks.release(inventory, holder)
+            # Its id is the job's, so that a takeover before the job is closed, or after the release, adds nothing.
+            known = blocked | {row["run_id"] for row in self.svc.state.block_audit()}
+            for job in self.svc.state.unfinished_jobs():
+                if job["action"] != "plan" or job["result"] != "running" or not job.get("pr"):
+                    continue
+                for inventory in self.svc.locks.held(job["pr"]):  # Ansible starts only after the lock is taken
+                    run_id = f"plan-{job['id']}-{inventory}"
+                    if job.get("inventory") in (None, inventory) and run_id not in known:
+                        self._left_running(run_id, "plan", inventory, job["sha"], job["started"], job=job["id"])
+
+    def _left_running(self, run_id, kind, inventory, sha, started, job=None):
+        self._put(dict(run_id=run_id, inventory=inventory, sha=sha, pr=None, job=job, hosts=[], started=started,
+                       deadline=None, left_running=kind), "ferry ended while it ran")
+
+    @staticmethod
+    def job_deadline(row):
+        """Only service dispatches have an enforced job limit.
+
+        Operator blocks have no change-request identity, including legacy rows with a
+        missing/null pr. Their old service-derived deadline never bounded the remote CLI.
+        """
+        return row.get("deadline") if row.get("pr") is not None else None
+
+    @staticmethod
+    def unwatched(row):
+        """Nothing is known to have ended this run at its job limit: without an executor the limit is a timer
+        inside the ferry that started it, and that one ended first."""
+        return (row.get("reason") == "ferry ended while it ran" and row.get("deadline") is not None
+                and row.get("pr") is not None and not row.get("executor"))
+
     def release_refusal(self, rows, *, unverified=False):
         """Caller holds mutex and has authorized a person/account for this inventory."""
         if not rows:
             return "inventory is not blocked"
-        if any(r.get("deadline") is not None and self.svc.clock() < r["deadline"] for r in rows):
+        if any(self.job_deadline(r) is not None and self.svc.clock() < self.job_deadline(r) for r in rows):
             return "the cut-off run's job limit has not passed yet"
-        if any(r.get("deadline") is None for r in rows) and not unverified:
+        if any(r.get("left_running") for r in rows) and not unverified:
+            return ("ferry can't tell whether that run still goes on, on the machine of the copy that started it; "
+                    "use --unverified REASON only after checking there and on the hosts")
+        if any(self.job_deadline(r) is None for r in rows) and not unverified:
+            if any(r.get("pr") is None for r in rows):
+                return ("the operator run has no job limit; its executor ran elsewhere and cannot be checked by ferry; "
+                        "use --unverified REASON only after checking the old execution and hosts")
             from .executor import idle_barrier
             if not self.svc.settings.executor_socket:
                 return ("the cut-off run has no job limit and no executor is configured to verify idle; "
@@ -99,16 +161,32 @@ class InventoryBlocks:
                         "(busy or unreachable); use --unverified REASON only after checking it yourself")
         return None
 
-    def release(self, row, who, reason, *, verified=True):
+    @staticmethod
+    def release_evidence(row):
+        """Describe the persisted release gate without claiming that remote hosts are quiet."""
+        evidence = row.get("evidence", "not checked by ferry")
+        if evidence == "job limit passed" and row.get("unwatched"):
+            evidence += ", but nothing enforced it after ferry ended: that Ansible itself ended wasn't checked"
+        return f"{evidence}; ferry does not know whether tasks are still running on hosts"
+
+    def release(self, row, who, reason, *, verified=True, evidence=None):
+        # A legacy operator deadline is not execution evidence, even if a caller omits
+        # the verification flag. Explicit trusted late-result evidence remains separate.
+        if row.get("pr") is None and evidence is None:
+            verified = False
         audit_id = row.get("audit_id")
         if not audit_id and getattr(self.svc, "audit", None) is not None:
             from .audit import new_run_id
             audit_id = new_run_id(self.svc.clock())
         entry = {**row, "release_id": uuid.uuid4().hex, "who": who, "at": self.svc.clock(), "reason": reason,
-                 "verified": verified, "audit_id": audit_id}
+                 "verified": verified, "audit_id": audit_id, "unwatched": self.unwatched(row),
+                 "evidence": evidence or ("not checked by ferry" if not verified else
+                              "job limit passed" if self.job_deadline(row) is not None else "executor idle")}
+        # Before the release: whatever happens in between, no plan from before it is applied after it.
+        self.svc.state.safety_put("released", row["inventory"], {"inventory": row["inventory"], "at": entry["at"]})
         self.svc.state.block_release(row, entry)
-        log.warning("inventory block released: inventory=%s run=%s who=%s verified=%s reason=%s",
-                    row["inventory"], row["run_id"], who, verified, reason)
+        log.warning("inventory block released: inventory=%s run=%s who=%s evidence=%s reason=%s",
+                    row["inventory"], row["run_id"], who, self.release_evidence(entry), reason)
         # The state transaction is authoritative. Audit outages never undo an accepted release.
         try:
             self.maintain()
@@ -120,8 +198,9 @@ class InventoryBlocks:
         """Retry audit follow-ups and retire only evidence no safety decision still needs."""
         with self.mutex:
             needed = {r["run_id"] for kind in ("running", "block") for r in self.svc.state.safety_rows(kind)}
+            unfinished = {r["id"] for r in self.svc.state.unfinished_jobs()}
             for row in self.svc.state.safety_rows("result"):
-                if row["run_id"] not in needed:
+                if row["run_id"] not in needed and row.get("job") not in unfinished:
                     # Dispatch was retired and no quarantine needs this completion evidence.
                     self.svc.state.safety_drop("result", row["run_id"])
             audit = getattr(self.svc, "audit", None)
@@ -139,17 +218,22 @@ class InventoryBlocks:
                         event_id = "inventory-release:" + row.get("release_id", row["run_id"])
                         if not self._followup_saved(audit, row):
                             verified = row.get("verified", False)
-                            audit.store.add_followup(audit_id, dict(event_id=event_id, at=row["at"],
+                            receipt = audit.store.add_followup(audit_id, dict(event_id=event_id, at=row["at"],
                                 outcome="inventory_released", who=row["who"], reason=row.get("reason", ""),
                                 verified=verified, cutoff_run=row["run_id"], code=row.get("code"), hosts=[], note=(
                                 f"Inventory {row['inventory']}, cut-off run {row['run_id']}. Released by {row['who']}; "
-                                f"{'verified' if verified else 'unverified'}; reason: {row.get('reason', '')}")))
+                                f"{self.release_evidence(row)}; reason: {row.get('reason', '')}")))
+                            if getattr(receipt, "stored", True) is False:
+                                continue
                         self.svc.state.safety_put("release", row.get("release_id", row["run_id"]), {**row, "audit_saved": True})
                     except Exception:
                         log.warning("release follow-up for %s not stored; retrying", row["run_id"], exc_info=True)
                 archived = sorted((r for r in self.svc.state.block_audit() if r.get("audit_saved")),
                                   key=lambda r: (r.get("at", 0), r["run_id"]), reverse=True)
+                pending_status = {pending["row"]["run_id"] for pending in self.svc.state.safety_rows("late_status")}
                 for row in archived[200:]:
+                    if row["run_id"] in pending_status:
+                        continue
                     # The immutable audit store has the explanation; retain the newest 200 locally.
                     try:
                         if self._followup_saved(audit, row):
@@ -164,7 +248,7 @@ class InventoryBlocks:
 
     @staticmethod
     def _followup_saved(audit, row):
-        return any(f.get("intact") is True
+        return any(f.get("intact") is True and f.get("storage_status", "stored") == "stored"
                    and f.get("event_id") == "inventory-release:" + row.get("release_id", row["run_id"])
                    and all(f.get(k) == row.get(k, False if k == "verified" else None)
                            for k in ("who", "at", "reason", "verified"))
@@ -172,10 +256,11 @@ class InventoryBlocks:
 
     def _retire_closed(self):
         invalidated = self.svc.state.safety_rows("invalidated")
-        rows = self.svc.state.safety_rows("plan_hosts") + invalidated
+        rows = self.svc.state.safety_rows("plan_hosts") + invalidated + self.svc.state.safety_rows("status_claim")
         protected = {r.get("pr") for kind in ("block", "running") for r in self.svc.state.safety_rows(kind)}
         protected.update(r.get("pr") for r in self.svc.state.unfinished_jobs()
                          if r.get("action") in ("plan", "apply"))
+        protected.update(pending["row"].get("pr") for pending in self.svc.state.safety_rows("late_status"))
         for change in sorted({r["pr"] for r in rows if r.get("pr")} - protected):
             try:
                 if self.svc.vcs.get_change_request(change).open:
@@ -198,6 +283,7 @@ class InventoryBlocks:
                 # No running row or block of this change remains to need host or cutoff details.
                 self.svc.state.safety_drop_change("plan_hosts", change)
                 self.svc.state.safety_drop_change("invalidated", change)
+                self.svc.state.safety_drop_change("status_claim", change)
             except Exception:
                 log.warning("closed-change safety evidence for #%s retained; retrying", change, exc_info=True)
 
@@ -215,10 +301,34 @@ class InventoryBlocks:
             notes.append(f"the run's certificate is valid until {until}")
         return "; ".join(dict.fromkeys(notes))
 
+    def compact_result(self, row, *, strict=False):
+        """Read signed immutable execution evidence, never trust an unsigned outer body."""
+        persistence = getattr(self.svc.state, "persistence", None)
+        if not persistence or not re.fullmatch("[A-Za-z0-9_-]+", row["run_id"]):
+            return None  # an id with an inventory's name in it (a dot, a slash) names no object: nothing was dispatched
+        from .s3state import Away
+        try:
+            remote = persistence.remote.read_run(row["run_id"])
+            payload = json.loads(remote.body) if remote else {}
+            kind, marker = render.trusted_marker(payload.get("marker", ""), self.svc.marker_key()) or (None, {})
+        except Away:
+            if strict:
+                raise
+            return None
+        except (ValueError, TypeError, AttributeError):
+            return None
+        if (kind != "apply" or not all(marker.get(k) == row.get(k)
+                for k in ("run_id", "job", "inventory", "sha"))
+                or not isinstance(marker.get("ok"), bool) or not isinstance(marker.get("ended"), bool)):
+            return None
+        return {**marker, "marker": payload["marker"]}
+
     def recover(self, *, startup=False):
         """Recover dispatch evidence at admission; scan pre-tracking jobs only at startup."""
         with self.mutex:
             if startup:
+                if getattr(self.svc.state, "persistence", None):
+                    self._take_over()
                 for row in self.svc.state.blocks():
                     if not isinstance(row.get("code"), str) or not re.fullmatch("[0-9a-f]{8}", row["code"]):
                         self.svc.state.block_put({**row, "code": self._new_code(row)})
@@ -226,6 +336,11 @@ class InventoryBlocks:
             for row in self.svc.state.safety_rows("running"):
                 if row["run_id"] not in self.active:
                     result = results.get(row["run_id"], {})
+                    compact = self.compact_result(row)
+                    if compact:
+                        result = {**row, **compact}
+                        self.svc.state.safety_put("result", row["run_id"], result)
+                        self._merge_deferred(row, {**compact, "audit": {"id": row.get("audit_id")}})
                     if (all(result.get(k) == row.get(k) for k in ("run_id", "inventory", "sha", "job"))
                             and isinstance(result.get("ok"), bool) and result.get("ended", not result.get("killed_at_limit", True)) is True):
                         self.svc.state.safety_drop("running", row["run_id"])
@@ -270,6 +385,30 @@ class InventoryBlocks:
         """Only an exact signed result from ferry's account may remove a quarantine."""
         with self.mutex:
             for row in self.svc.state.blocks():
+                named = {"playbook": row["playbook"]} if row.get("playbook") else {}
+                compact = self.compact_result(row)
+                if compact and compact["ok"] is True and compact["ended"] is True:
+                    compact = {**compact, **named}
+                    self._merge_deferred(row, {**compact, "audit": {"id": row.get("audit_id")}})
+                    self.svc.queue_late_status(row, compact)
+                    self.release(row, "ferry", "clean trusted late dispatch result", evidence="clean trusted late result")
+                    continue
+                audit = getattr(self.svc, "audit", None)
+                late = getattr(audit.store, "late_result", None) if audit else None
+                record = late(row["audit_id"]) if late and row.get("audit_id") else None
+                evidence = (record or {}).get("execution") or {}
+                result = (record or {}).get("result") or {}
+                if (record and all(evidence.get(k) == row.get(k) for k in ("run_id", "job", "inventory", "sha"))
+                        and result.get("clean") is True and result.get("ended") is True):
+                    evidence = {**evidence, **named}
+                    self._merge_deferred(row, {**evidence, "ok": True, "at": record.get("at"),
+                                              "deferred": record.get("deferred") or {},
+                                              "audit": {"id": record["id"]}})
+                    self.svc.queue_late_status(row, {**evidence, "ok": True, "ended": True,
+                        "at": record.get("at") or row.get("started") or self.svc.clock(),
+                        "user": record.get("user") or "ferry"})
+                    self.release(row, "ferry", "clean trusted late audit result", evidence="clean trusted late result")
+                    continue
                 if not row.get("pr") or not row.get("job"):
                     continue
                 notes = self.svc._own_notes(row["pr"])
@@ -287,13 +426,14 @@ class InventoryBlocks:
                         if (marker.get("audit") or {}).get("id") and not row.get("audit_id"):
                             row = {**row, "audit_id": marker["audit"]["id"]}
                             self.svc.state.block_put(row)
-                        self.release(row, "ferry", "clean trusted late result")
+                        self.svc.queue_late_status(row, {**marker, **named})
+                        self.release(row, "ferry", "clean trusted late result", evidence="clean trusted late result")
                         log.info("inventory block cleared by clean result: inventory=%s run=%s",
                                  row["inventory"], row["run_id"])
                         break
 
     def _merge_deferred(self, row, marker):
-        if marker.get("playbook"):
+        if row.get("playbook") or marker.get("playbook"):
             return  # catch-up runs one playbook per inventory; named projects have none (#191)
         inventory = row["inventory"]
         at = marker.get("at") or row.get("started") or self.svc.clock()
@@ -333,6 +473,10 @@ class InventoryBlocks:
             elif plan.get("at", 0) > (row.get("started") or 0):
                 continue
             return "the plan predates a cut-off apply: re-run the plan"
+        for row in self.svc.state.safety_rows("released"):
+            # Made while the inventory was blocked: a task of the cut-off run may have changed hosts since.
+            if row["inventory"] == inventory and plan.get("at", 0) <= row["at"]:
+                return "the plan was made before the inventory's block was released: re-run the plan"
         return None
 
     def refusal(self, inventory):
@@ -351,13 +495,30 @@ class InventoryBlocks:
                 hosts += f" (+{len(names) - 6} more)"
             details.append(f"block {render.inline(row.get('code', 'CODE'))}, run {render.inline(row['run_id'])} (hosts: {hosts})")
         certificate = self.certificate_note(rows)
-        commands = [f"ferry run --release {inventory} --code {row.get('code', 'CODE')} --reason TEXT"
+        commands = [(f"ferry run --release {inventory} --code {row.get('code', 'CODE')} --reason TEXT"
+                     + (" --unverified" if row.get("pr") is None else ""))
                     if getattr(self.svc.settings, "mode", "webhook") == "run-only" else
-                    f"/ferry release {inventory} {row.get('code', 'CODE')} REASON" for row in rows]
+                    f"/ferry release {inventory} {row.get('code', 'CODE')} "
+                    + ("--unverified " if row.get("pr") is None else "") + "REASON" for row in rows]
+        cut_off = " and a cut-off ".join(sorted({LEFT_RUNNING.get(row.get("left_running"), "apply") for row in rows}))
+        # A cut-off apply can leave a host half changed. What ran in check mode hardly can: people who read the
+        # same words for both get used to releasing without a look.
+        checks = sorted({LEFT_RUNNING[row["left_running"]] for row in rows if row.get("left_running")})
+        advice = "Tasks may still be running on hosts. Check the hosts, then"
+        if checks:
+            report = ", and through its report" if "drift run" in checks else ""
+            why = (f"The {' and the '.join(checks)} ran in check mode, which changes nothing on hosts except through "
+                   f"tasks with `check_mode: false`{report}. Check that no ansible-playbook of it is left on the machine "
+                   "of the ferry that started it")
+            advice = f"{why}, then" if len(rows) == sum(1 for row in rows if row.get("left_running")) else (
+                f"{why}. The apply may have left hosts half changed, and its tasks may still be running there. "
+                "Check the hosts, then")
         release = "uses " + " or ".join(f"`{command}`" for command in commands)
-        return (f"inventory {render.inline(inventory)} is blocked after a cut-off apply: " + "; ".join(details)
-                + f". Check the hosts, then a person with apply access {release} after the run's job limit."
+        return (f"inventory {render.inline(inventory)} is blocked after a cut-off {cut_off}: " + "; ".join(details)
+                + f". {advice} a person with apply access {release} after any recorded service job limit has passed."
                 + (f" {extra} more blocks are listed in /jobs." if extra else "")
+                + (" ferry ended before that run did, and without an executor nothing else enforces the job limit: check"
+                   " the machine it ran on for ansible-playbook too." if any(self.unwatched(r) for r in rows) else "")
                 + (f" Note: {certificate}." if certificate else ""))
 
     @contextmanager
@@ -378,26 +539,46 @@ class InventoryBlocks:
                        job=job.id if job else None, hosts=hosts, started=now,
                        deadline=now + limit if limit > 0 else None, audit_id=audit_id,
                        certificate_expires_at=certificate_expires_at,
+                       executor=bool(self.svc.settings.executor_socket),
                        **({"playbook": playbook} if playbook else {}))
             # This save must succeed before the runner can dispatch even one task.
-            self.svc.state.safety_put("running", row["run_id"], row)
+            persistence = getattr(self.svc.state, "persistence", None)
+            try:
+                self.svc.state.safety_put("running", row["run_id"], row)
+            except Exception as error:
+                from .s3state import Away
+                if not isinstance(error, Away):
+                    raise
+                # Written here, not confirmed in S3: take it back, or the next recovery takes it for a run that
+                # was cut off. If S3 has it after all and this copy dies now, the next one blocks, to be safe.
+                persistence.local.refused_start = True
+                self.svc.state.safety_drop("running", row["run_id"])
+                raise RunNotStarted("ferry couldn't save its state") from error
             self.active.add(row["run_id"])
         def record_result(result):
+            if outcome.get("recorded"):
+                return
             outcome["result"] = result
-            reason = finished_block_reason(ended=result.ended_by_itself, timed_out=result.timed_out)
-            if reason:
-                self.put({**row, "hosts": sorted(result.hosts) or hosts}, reason)
-                outcome["blocked"] = True
-            # Save the ending before audit, report rendering or code-host publication. If either
-            # write fails, leave running evidence for recovery rather than asserting completion.
-            self.svc.state.safety_put("result", row["run_id"],
-                {**row, "ok": result.clean, "killed_at_limit": result.timed_out,
-                 "ended": result.ended_by_itself, "deferred": result.deferred,
-                 "finished": self.svc.clock()})
-            self.svc.state.safety_drop("running", row["run_id"])
+            persistence = getattr(self.svc.state, "persistence", None)
+            # One S3 snapshot contains the block, ending and running-row retirement.
+            transaction = persistence.mutation() if persistence else nullcontext()
+            # Recovery, release and completion all acquire inventory before persistence.
+            with self.mutex, transaction:
+                reason = finished_block_reason(ended=result.ended_by_itself, timed_out=result.timed_out)
+                if reason:
+                    self.put({**row, "hosts": sorted(result.hosts) or hosts}, reason)
+                    outcome["blocked"] = True
+                self.svc.state.safety_put("result", row["run_id"],
+                    {**row, "ok": result.clean, "killed_at_limit": result.timed_out,
+                     "ended": result.ended_by_itself, "deferred": result.deferred,
+                     "finished": self.svc.clock()})
+                if persistence:
+                    self._merge_deferred(row, {"ok": result.clean, "at": self.svc.clock(),
+                        "deferred": result.deferred, "audit": {"id": row.get("audit_id")}})
+                self.svc.state.safety_drop("running", row["run_id"])
             outcome["recorded"] = True
 
-        outcome = {"run_id": row["run_id"], "record_result": record_result, "audit_id": audit_id}
+        outcome = {"run_id": row["run_id"], "record_result": record_result, "audit_id": audit_id, "job": row["job"]}
         try:
             try:
                 yield outcome

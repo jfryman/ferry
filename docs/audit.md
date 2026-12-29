@@ -224,3 +224,125 @@ The comment still goes out, with "🔒 **Audit:** _not recorded (reason)_", and 
 
 The GitLab CI driver (`ferry plan|apply` in a pipeline) has no service to serve pages from and
 records nothing; the GitLab upload / GitHub check run full report still works there.
+
+## S3 audit adapter
+
+`S3Audit(state, persist, clock).bind(database=..., key=...)` uses the restored
+shared state database. `database` is a path or a function opening a fresh SQLite
+connection; `persist()` must save that database before returning. Calls before
+binding fail. This adapter is storage infrastructure; service wiring supplies
+its lifecycle and result-comment handling.
+
+`put(record)` returns `PutResult(id, sha256, stored)`. It can be unpacked as
+`id, sha256` for identity compatibility, but callers **must inspect `stored`**:
+false means the record is retained in shared state and the result comment must
+say that the audit record is not stored yet. Do not later edit that comment;
+the run page reports current storage status. `flush()` retries retained objects
+and persists each confirmed transition. A fenced owner uses `deliver(record)`
+to write only the sealed object, without changing or saving shared state.
+
+The state index retains the newest 2,000 runs. Older runs still open by their
+direct links, without being present in the index. Records are read from their
+oldest surviving S3 version and checked with the same SHA-256/HMAC rules as
+SQLite. Pages warn about multiple versions or a delete marker. Pending records
+are limited to the newest 50 entries and 5 MiB together, including pending
+follow-ups. Overflow drops the oldest pending entry, logs its run id, and leaves
+a loss notice on its page while its index row remains. An entry larger than
+5 MiB is not queued and does not evict other waiting entries. Follow-up loss
+notices retain only the newest 500 entries.
+
+Follow-ups use independently unique time-sortable object IDs rather than a state
+counter, so old and new owners can deliver them without reusing a number. Their
+entry timestamps control display order. Pending and dropped follow-up notices
+appear on the parent run page.
+
+The local disposable audit lab checks Ceph 20.2.4 and 19.2.3. A versioned 19.2.3
+bucket accepts repeated create-only writes; the adapter uses the state module's
+oldest-version protection rather than treating a PUT success as immutability.
+
+Run puts are idempotent by record hash without in-memory receipts. Follow-up
+receipts retain only the newest 200 hashes and result identities in memory;
+a repeated note after eviction may be written twice, harmlessly. If the audit
+store is unavailable, follow-up pages warn that other entries may be missing.
+
+### S3 startup and late-result hooks
+
+Call `adapter.permanence(metrics)` once at each start. It exports
+`ferry_audit_object_lock` (1: lock with default retention; 0: lock or retention
+absent; -1: unknown). Missing lock, missing retention and unavailable settings
+produce distinct warning messages with setup guidance; none prevents startup.
+
+`late_result(run_id)` returns only a remotely stored record verified with the
+marker key, or `None`. It never substitutes a waiting local record. The block
+reconciler must additionally check the exact run, job, inventory, commit, clean
+outcome and positive evidence that Ansible ended by itself before releasing a
+block. A timeout flag being false alone is not sufficient completion evidence.
+
+### S3 job pages and local live output
+
+The shared database uses #204's `live_jobs` shape and method names:
+`live_job_begin`, `live_job_save`, `live_job_get`, `live_jobs_of`, and
+`live_jobs_unended`. Page changes use `persist_later` (default: `persist`),
+a non-raising change notification; production wiring must make it return at once
+and save within about a second or with the next real save. These calls do not
+confirm durability to a reader. The first comment containing a page link must
+follow a real state save, so that snapshot contains the page. All open job pages
+remain; only the newest 500 ended pages remain. Job numbers may be reused, so
+`live_jobs_of` returns every matching page in newest-first order. On takeover,
+load open pages and close each with the same words posted to the change; the
+adapter never invents an outcome or posts on an earlier owner's behalf.
+
+Live-run metadata also survives takeover. Event output lives in a separate
+SQLite file beside the private state database, with matching file permissions.
+Only the main state database is snapshotted; the `.live.sqlite3` working copy
+must never be uploaded or restored with it. Event rows reject UPDATE but allow
+DELETE for retention. A restored run without local output gets the notice
+"The live output of this run isn't available: ferry was restarted on another
+machine while it ran." Healthy local runs and finished records with their log
+show no loss notice. Existing SQLite behavior is unchanged.
+
+Completed live-stream replay expires with the corresponding metadata (newest
+500 completed runs); open streams remain available. This avoids retaining every
+completed run's output in memory or in the local working copy indefinitely.
+
+Audit writers serialize with the audit write lock before calling persistence
+or state transport. Persistence and state callbacks must not call audit writers
+while holding their own locks. Page reads, page updates and local output I/O
+never acquire the audit write lock; transactions commit before any persistence
+callback. The deferred callback must only mark a snapshot pending.
+
+
+## Audit storage with S3 state
+
+S3 service mode records full reports through the S3 audit adapter, not a local
+`FERRY_AUDIT_DB`. Its index and job/live-run metadata are part of the shared state
+snapshot. Set `FERRY_AUDIT_URL` to link pages from comments; without it records
+are still written, but no live job pages or public links are produced. Use the
+usual audit authentication settings. A standby answers audit requests with 503,
+just like other database-backed routes; route readers to the active owner.
+
+Applies write two distinct immutable objects: compact execution evidence under
+`runs/<dispatch-id>` before the completion snapshot, then the sealed full report
+under `runs/<audit-id>` before its result comment. The compact object contains no
+output and permits recovery before rendering the report. Plans write full audit
+reports but never dispatch evidence or inventory blocks.
+
+The shared index keeps the newest 2,000 reports; older direct links still read
+S3. All open job pages and the newest 500 ended pages survive a takeover. Local
+live output does not: each process uses a new private directory and the restored
+page explicitly says when its old output is unavailable. The first public page
+link follows a confirmed snapshot, not just a deferred metadata notification.
+
+If the audit bucket is unavailable, bounded pending bodies are retained in shared
+state and retried by the recovery worker. The original result comment explicitly
+says the audit record is not stored yet and is never rewritten merely because a
+retry succeeded. A failed shared-state save never acknowledges durability.
+Pending adapter bodies are limited to 50 records / 5 MiB. The transport can retain
+unresolved bodies separately; this is not a bound on total process memory.
+
+At startup the advisory `ferry_audit_object_lock` gauge is 1 with object lock and
+default retention, 0 when either is absent, and -1 if it cannot be read. Missing
+protection emits a warning, never prevents startup. Put retention on a separate
+audit bucket: the lease/state bucket must have versioning disabled. Reads choose
+the oldest available run/follow-up version, verify its hash and seal, and warn of
+additional versions or delete markers. See [S3 settings](configuration.md#s3-deployment-settings).

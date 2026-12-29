@@ -361,6 +361,9 @@ def _build_service(vcs: str | None = None):
     from .service import Settings
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    if _env("FERRY_S3_ENDPOINT"):
+        from .s3serve import configured
+        configured(_env, _service_secret)  # Reject conflicting settings before code-host requests.
     mode = _env("FERRY_MODE", "webhook")
     if mode not in ("webhook", "run-only"):
         sys.exit("ferry serve: FERRY_MODE must be webhook or run-only")
@@ -373,6 +376,8 @@ def _build_service(vcs: str | None = None):
     names = ("FERRY_GITLAB_URL", "FERRY_GITLAB_PROJECT") if kind == "gitlab" else \
         ("FERRY_GITHUB_REPO", "FERRY_GITHUB_APP_ID")
     required = {n: _env(n) for n in (*names, "FERRY_LOCK_DB")}
+    if _env("FERRY_S3_ENDPOINT"):
+        required.pop("FERRY_LOCK_DB")
     secret = _service_secret("FERRY_WEBHOOK_SECRET_FILE", "FERRY_WEBHOOK_SECRET", "FERRY_WEBHOOK_SECRET_OPENBAO")
     token = _service_secret("FERRY_GITLAB_TOKEN_FILE", "FERRY_GITLAB_TOKEN", "FERRY_GITLAB_TOKEN_OPENBAO") if kind == "gitlab" else True
     key = _service_secret("FERRY_GITHUB_APP_KEY_FILE", "FERRY_GITHUB_APP_KEY", "FERRY_GITHUB_APP_KEY_OPENBAO") if kind == "github" else True
@@ -424,7 +429,7 @@ def _build_service(vcs: str | None = None):
     return Service(
         settings=settings,
         vcs=vcs,
-        **_service_stores(required["FERRY_LOCK_DB"]),
+        **_service_stores(required.get("FERRY_LOCK_DB")),
         workspace=Workspace(workdir, f"{git_url}/{repo}.git", tokens, git_timeout=_git_timeout()),
         secret=secret().encode(),
         startup_secret_values=(secret(), key()),
@@ -435,6 +440,10 @@ def _build_service(vcs: str | None = None):
 
 def _service_stores(path):
     """Construct handles only: serve claims ownership before opening either SQLite store."""
+    from .s3serve import configured, stores
+    remote = configured(_env, _service_secret)
+    if remote is not None:
+        return stores(remote, int(_env("FERRY_JOB_HISTORY", "200")))
     state = SQLiteState(path, job_history=int(_env("FERRY_JOB_HISTORY", "200")), deferred=True)
     return {"state": state, "locks": SQLiteLocks(path, owner=state)}
 
@@ -456,7 +465,7 @@ def _build_run_only_service(vcs=None):
         conflicts.append("--vcs")
     if conflicts:
         sys.exit(f"ferry serve: run-only refuses webhook settings: {', '.join(conflicts)}")
-    names = ("FERRY_LOCK_DB", "FERRY_RUN_REPO_URL", "FERRY_RUN_REPO_TOKEN_FILE",
+    names = (() if _env("FERRY_S3_ENDPOINT") else ("FERRY_LOCK_DB",)) + ("FERRY_RUN_REPO_URL", "FERRY_RUN_REPO_TOKEN_FILE",
              "FERRY_DEFAULT_BRANCH", "FERRY_RUN_OIDC_ISSUER", "FERRY_RUN_OIDC_AUDIENCE",
              "FERRY_OPENBAO_ADDR", "FERRY_OPENBAO_JWT_FILE")
     missing = [name for name in names if not _env(name)]
@@ -487,6 +496,7 @@ def _build_run_only_service(vcs=None):
     if float(_env("FERRY_DRIFT_INTERVAL_HOURS", "0")) != 0:
         sys.exit("ferry serve: scheduled drift is unavailable in run-only mode")
     settings = Settings(repo=parsed.path.strip('/').removesuffix('.git'), mode="run-only",
+        job_timeout_minutes=float(_env("FERRY_JOB_TIMEOUT_MINUTES", "0")),
         default_branch=_env("FERRY_DEFAULT_BRANCH"), switch_dir=_switch_dir(),
         run_oidc_issuer=_env("FERRY_RUN_OIDC_ISSUER"), run_oidc_audience=_env("FERRY_RUN_OIDC_AUDIENCE"),
         run_allowed_subjects=subjects, run_allowed_groups=groups,
@@ -525,7 +535,7 @@ def _build_gitlab_service(required: dict, secret: str, token, common: dict, work
     return GitLabService(
         settings=settings,
         vcs=vcs,
-        **_service_stores(required["FERRY_LOCK_DB"]),
+        **_service_stores(required.get("FERRY_LOCK_DB")),
         workspace=Workspace(workdir, remote, token, change_ref="refs/merge-requests/{number}/head",
                             git_user="oauth2", git_timeout=_git_timeout()),
         secret=secret.encode(),
@@ -538,7 +548,7 @@ def _build_gitlab_service(required: dict, secret: str, token, common: dict, work
 def _audit_settings() -> dict:
     """FERRY_AUDIT_* (#152): audit pages. Off without FERRY_AUDIT_DB."""
     db = _env("FERRY_AUDIT_DB")
-    if not db:
+    if not db and not (_env("FERRY_S3_ENDPOINT") and _env("FERRY_AUDIT_URL")):
         return {}
     try:
         port = int(_env("FERRY_AUDIT_PORT", "0"))
@@ -589,10 +599,31 @@ Writes or removes `disable-apply` / `disable-autoplan` in FERRY_SWITCH_DIR (defa
 of FERRY_LOCK_DB). Run it where the service's state volume is mounted, e.g.
 `kubectl exec deploy/ferry -c ferry -- ferry switch apply off --reason "incident"`. The service reads
 the files on every request and again before each queued job runs; the reason is shown on the PR.
+In S3 mode this command instead conditionally writes the shared `switches` object, using the same
+S3 settings. Both on and off are writes. Shared off or a local off file refuses applies; every
+apply and operator certificate issuance requires a fresh readable shared switch.
 """
 
 
 def run_switch(args) -> int:
+    if _env('FERRY_S3_ENDPOINT'):
+        from .s3serve import configured, read_switches, write_switch
+        from .s3store import StoreError
+        if args.what and args.state is None:
+            sys.exit("ferry switch: say on or off")
+        try:
+            remote = configured(_env, _service_secret)
+            if args.what:
+                remote.store.probe()
+                write_switch(remote.store, args.what, args.state == 'on', args.reason or '')
+                print(f"{args.what}: switched {args.state} (S3)")
+            else:
+                values, _ = read_switches(remote.store)
+                for name, value in values.items():
+                    print(f"{name}: {'on' if value['on'] else 'off'} ({value['reason']})")
+        except (StoreError, ValueError):
+            sys.exit("ferry switch: S3 switch could not be saved/read; no switch change confirmed")
+        return 0
     d = _switch_dir()
     if not d:
         sys.exit("ferry switch: set FERRY_SWITCH_DIR or FERRY_LOCK_DB")
@@ -859,6 +890,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--no-host-key-checking", action="store_true",
                    help="throwaway lab only: don't check SSH host keys (separate from --insecure-http)")
 
+    sub.add_parser("s3-init", help="explicitly initialize empty S3 state and lease")
     sub.add_parser("serve", help="webhook service (GitHub App or GitLab)", description=SERVE_HELP,
                    formatter_class=argparse.RawDescriptionHelpFormatter)
     sub.add_parser("executor", help="run serve's playbooks as a separate, unprivileged user",
@@ -900,13 +932,32 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "switch":
         return run_switch(args)
 
+    if args.cmd == "s3-init":
+        from .s3serve import Persistence, configured
+        try:
+            remote = configured(_env, _service_secret)
+            if remote is None:
+                raise ValueError("requires FERRY_S3_ENDPOINT")
+            Persistence(remote).initialize()
+        except (ValueError, RuntimeError) as error:
+            print(f"ferry s3-init: {error}", file=sys.stderr)
+            return 1
+        print("S3 state initialized")
+        return 0
+
     if args.cmd == "serve":
         import signal
 
         from .service import serve
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # PID 1 has no default; serve() sets its own
         host, _, port = (_env("FERRY_LISTEN", "0.0.0.0:8080")).rpartition(":")
-        serve(build_service_with_retry(args.vcs), host or "0.0.0.0", int(port))
+        try:
+            serve(build_service_with_retry(args.vcs), host or "0.0.0.0", int(port))
+        except (ValueError, RuntimeError) as error:
+            if not _env("FERRY_S3_ENDPOINT"):
+                raise
+            print(f"ferry serve: {error}", file=sys.stderr)
+            return 1
         return 0
 
     if args.cmd in ("scope", "policy"):

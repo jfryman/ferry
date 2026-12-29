@@ -76,9 +76,28 @@ class Runs:
         with closing(self.db()) as db:
             db.execute('CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
 
+    def _start_ready(self, *, returning=False):
+        persistence = getattr(self.svc.state, "persistence", None)
+        if self.svc.stopping.is_set() or self.svc.standby or (persistence and not persistence.ready()):
+            raise RunError(503, "S3 ownership or service admission unavailable")
+        if persistence:
+            off = self.svc._disabled('apply', fresh=True)
+            if off:
+                raise RunError(503, off)
+        if persistence and returning:
+            from .runner import RunNotStarted, RunRequest
+            try:
+                persistence.start(RunRequest("", "", check=False), {"receipt": persistence.receipt},
+                                  refusal=lambda: self.svc._disabled('apply', fresh=True))
+            except RunNotStarted as error:
+                raise RunError(503, str(error)) from None
+
     def db(self):
         if getattr(self.svc.state, "deferred", False) and self.svc.state._claim is None:
             raise RuntimeError("run database requires ownership")
+        persistence = getattr(self.svc.state, "persistence", None)
+        if persistence:
+            return persistence.operator_connection()
         return sqlite3.connect(self.path, timeout=30, isolation_level=None)
 
     def save(self, run):
@@ -92,16 +111,30 @@ class Runs:
                 if run['run_id'] not in self.inflight and run['lease_expires_at'] <= self.svc.clock():
                     self.complete(run, 'error')
 
+    def _never_started(self, rid, inventory, holder):
+        """Its operator got an error and no credentials: take back the run and its lock, whatever can be saved."""
+        with self.mutex:
+            try:
+                with closing(self.db()) as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    db.execute('DELETE FROM locks WHERE key = ? AND holder = ?', (inventory, holder))
+                    db.execute('DELETE FROM runs WHERE id = ?', (rid,))
+                    db.execute('COMMIT')
+            finally:  # S3 mode: gone from the working copy, so if this save fails too, the next one says so
+                self.inflight.discard(rid)
+
     def complete(self, run, result):
         # Record before releasing the lock; a failed audit write fails closed.
         now = self.svc.clock()
         from .inventory_blocks import finished_block_reason
         reason = finished_block_reason(ended=run.get('ended', result == 'ok'))
         if reason and run['mode'] == 'apply' and run.get('state', 'active') == 'active':
+            # The remote CLI enforces its lease, not the service job timeout. Discard
+            # legacy job_deadline values too: elapsed configuration is not evidence.
             self.svc.inventory_blocks.put(
                 dict(run_id=run['run_id'], inventory=run['inventory'], sha=run['sha'],
                      hosts=run.get('limit_hosts') or [], job=None, pr=None, started=run['started'],
-                     deadline=run.get('job_deadline'), certificate_expires_at=run.get('certificate_expires_at')),
+                     deadline=None, certificate_expires_at=run.get('certificate_expires_at')),
                 'ferry ended while it ran' if result == 'error' else reason)
         self.svc.state.record_job({**run, 'action': 'apply' if run['mode'] == 'apply' else 'plan',
             'trigger': 'cli', 'user': run['subject'], 'result': result,
@@ -117,7 +150,8 @@ class Runs:
     def request(self, path, headers, body):
         claims = None
         try:
-            if self.svc.standby:
+            persistence = getattr(self.svc.state, 'persistence', None)
+            if self.svc.standby or (persistence and not persistence.accepting()):
                 raise RunError(503, "another ferry owns the state file, try again later")
             if len(body) > self.svc.settings.max_body_bytes:
                 raise RunError(413, 'body too large')
@@ -156,7 +190,7 @@ class Runs:
             self.svc.recover_drift()
             self.expire()
             if path == '/api/runs':
-                if self.svc.standby:
+                if self.svc.standby or (persistence and not persistence.accepting()):
                     raise RunError(503, "another ferry owns the state file, try again later")
                 if self.svc.stopping.is_set():  # leases and results of runs under way still count
                     raise RunError(503, 'ferry is stopping, try again later')
@@ -289,9 +323,9 @@ class Runs:
                 why = svc.inventory_blocks.release_refusal(rows, unverified=unverified)
             if why:
                 raise RunError(409, why)
-            for row in rows:
-                svc.inventory_blocks.release(row, claims['sub'], reason, verified=not unverified)
-        return 200, {'ok': True}
+            released = [svc.inventory_blocks.release(row, claims['sub'], reason, verified=not unverified)
+                        for row in rows]
+        return 200, {'ok': True, 'evidence': svc.inventory_blocks.release_evidence(released[0])}
 
     def start(self, claims, data):
         svc, now = self.svc, self.svc.clock()
@@ -386,31 +420,30 @@ class Runs:
         run = dict(run_id=rid, holder=holder, subject=claims['sub'], display_name=name, inventory=inv.name,
                    limit=limit, limit_hosts=limit_hosts, limit_host_count=len(limit_hosts) if limit_hosts else None, tags=tags, skip_tags=skip_tags, mode=data['mode'], sha=data['sha'], playbook=playbook, reason=reason, state='pending', started=now,
                    certificate_serial=None, certificate_expires_at=now + svc.settings.run_lease_seconds,
-                   job_deadline=now + svc.settings.job_timeout_minutes * 60 if svc.settings.job_timeout_minutes > 0 else None,
                    lease_expires_at=now + svc.settings.run_lease_seconds)
-        # Same table/transaction as PR locks. Persist the initial lease atomically with acquire:
-        # a service crash between separate inserts must not leave an immortal operator holder.
-        with self.mutex, closing(self.db()) as db:
-            # Expiry can release the old lock after the earlier guard. Recheck while holding the
-            # same mutex as expiry, so a newly quarantined inventory never reaches signing.
-            blocked = svc.inventory_blocks.refusal(inv.name) if data['mode'] == 'apply' else None
-            if blocked:
-                raise RunError(409, blocked)
-            db.execute('BEGIN IMMEDIATE')
-            try:
-                held = db.execute('SELECT holder FROM locks WHERE key = ?', (inv.name,)).fetchone()
-                if held:
-                    raise RunError(409, 'inventory locked')
-                db.execute('INSERT INTO locks (key, holder, sha, user, since) VALUES (?, ?, ?, ?, ?)',
-                           (inv.name, holder, data['sha'], claims['sub'], now))
-                db.execute('INSERT INTO runs VALUES (?, ?)', (rid, json.dumps(run)))
-                db.execute('COMMIT')
-                self.inflight.add(rid)
-            except BaseException:
-                db.execute('ROLLBACK')
-                raise
         token = None
         try:
+            # Same table/transaction as PR locks. Persist the initial lease atomically with acquire:
+            # a service crash between separate inserts must not leave an immortal operator holder.
+            with self.mutex, closing(self.db()) as db:
+                # Expiry can release the old lock after the earlier guard. Recheck while holding the
+                # same mutex as expiry, so a newly quarantined inventory never reaches signing.
+                blocked = svc.inventory_blocks.refusal(inv.name) if data['mode'] == 'apply' else None
+                if blocked:
+                    raise RunError(409, blocked)
+                db.execute('BEGIN IMMEDIATE')
+                try:
+                    held = db.execute('SELECT holder FROM locks WHERE key = ?', (inv.name,)).fetchone()
+                    if held:
+                        raise RunError(409, 'inventory locked')
+                    db.execute('INSERT INTO locks (key, holder, sha, user, since) VALUES (?, ?, ?, ?, ?)',
+                               (inv.name, holder, data['sha'], claims['sub'], now))
+                    db.execute('INSERT INTO runs VALUES (?, ?)', (rid, json.dumps(run)))
+                    db.execute('COMMIT')
+                    self.inflight.add(rid)
+                except BaseException:
+                    db.execute('ROLLBACK')
+                    raise
             token = svc.bao.login()
             if svc._disabled('apply'):
                 raise RunError(403, 'CLI runs disabled while applies are disabled: check/apply is client-chosen')
@@ -420,6 +453,7 @@ class Runs:
             # CLI certificates are used from operator machines, not from where the service runs:
             # sign with the CLI role (#69) when one is configured, so its source networks, TTL and
             # principal are set in OpenBao separately from the service's role.
+            self._start_ready()
             cert = svc.bao.sign_ssh_key(token, pub, ttl=ttl, role=svc.settings.run_ssh_role,
                                         principal=svc.settings.run_ssh_principal)
             serial, expires = certificate_details(cert, svc.bao.s.ssh_key_types)
@@ -454,15 +488,12 @@ class Runs:
                     'trigger': 'cli', 'user': run['subject'], 'result': 'issued', 'seconds': 0})
                 audit_line('issued', run, serial=serial, certificate_expires_at=int(expires))
                 self.inflight.discard(rid)
+            self._start_ready(returning=True)
             return dict(run_id=rid, limit_hosts=limit_hosts, tags=run['tags'], skip_tags=run['skip_tags'], certificate=cert, vault_password=password,
                         lease_expires_at=run['lease_expires_at'], inventory_path=inv.path,
                         ssh_user=svc.settings.ssh_user, known_hosts=host_keys)
         except BaseException:
-            with self.mutex:
-                svc.locks.release(inv.name, holder)
-                with closing(self.db()) as db:
-                    db.execute('DELETE FROM runs WHERE id = ?', (rid,))
-                self.inflight.discard(rid)
+            self._never_started(rid, inv.name, holder)
             raise
         finally:
             if token:

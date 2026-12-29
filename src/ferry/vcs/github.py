@@ -101,6 +101,17 @@ class GitHubClient:
             raise GitHubError(status, method, path, raw.decode(errors="replace"))
         return json.loads(raw) if raw else None
 
+    def open_changes(self, repo: str) -> list[dict]:
+        """Complete, read-only pull listing; a truncated scan must never imply closure."""
+        path = "/repos/" + "/".join(urllib.parse.quote(part, safe="") for part in repo.split("/")) + "/pulls"
+        rows = []
+        for page in range(1, 51):
+            batch = self.request("GET", path, {"state": "open", "per_page": 100, "page": page})
+            rows.extend(batch)
+            if len(batch) < 100:
+                return rows
+        raise ValueError("open-change scan exceeds pagination limit")
+
     def graphql_url(self) -> str:
         # GitHub Enterprise Server: REST at /api/v3, GraphQL at /api/graphql.
         if self.api_url.endswith("/api/v3"):
@@ -147,6 +158,9 @@ class GitHubBackend:
         self._bot = bot_login
         self.own_checks = {c.strip() for c in own_checks if c.strip()}
         self.app_id = app_id
+
+    def open_change_events(self):
+        return self.client.open_changes(f"{self._owner}/{self._name}")
 
     def _pr(self, cr_id: int) -> dict:
         return self.client.request("GET", f"{self._r}/pulls/{cr_id}")

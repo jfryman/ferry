@@ -153,7 +153,7 @@ def test_audit_followup_failure_keeps_release_and_retries(world, tmp_path, monke
 def test_a_thousand_completed_applies_leave_bounded_evidence(tmp_path, persistent):
     state = SQLiteState(tmp_path / "state.db") if persistent else MemoryState()
     service = SimpleNamespace(state=state, clock=lambda: NOW,
-                              settings=SimpleNamespace(job_timeout_minutes=1), audit=None)
+                              settings=SimpleNamespace(job_timeout_minutes=1, executor_socket=None), audit=None)
     manager = InventoryBlocks(service)
     for index in range(1000):
         with manager.execution("example", "a"*40, None, []) as execution:
@@ -316,7 +316,7 @@ def test_a_thousand_closed_changes_retire_host_and_invalidation_rows(tmp_path, p
     store = AuditStore(tmp_path / "audit.db")
     notes = {}
     service = SimpleNamespace(state=state, clock=lambda: NOW, audit=AuditSink(store, "https://example.test", "example/repo"),
-        settings=SimpleNamespace(job_timeout_minutes=1), marker_key=lambda: b"test-key",
+        settings=SimpleNamespace(job_timeout_minutes=1, executor_socket=None), marker_key=lambda: b"test-key",
         _own_notes=lambda change: notes.get(change, []))
     def post_note(change, body):
         notes.setdefault(change, []).append(Note(len(notes.get(change, []))+1, "ferry", body))

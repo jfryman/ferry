@@ -52,7 +52,7 @@ from . import galaxy as galaxy_mod
 from . import tracing
 from .results import RunResult, parse_file
 from .runner import (CREDS_DIR_ENV, AnsibleRunner, CompletionEvidence, EventTail, RunNotStarted,
-                     RunRequest, feed_line, ferry_ansible_env)
+                     RunRequest, feed_line, ferry_ansible_env, check_latest_start)
 
 log = logging.getLogger("ferry.executor")
 
@@ -95,6 +95,8 @@ class ExecutorRunner(AnsibleRunner):
             args = [f"@{JOB}/extra-vars.json" if a == f"@{req.extra_vars_file}" else a for a in args]
         msg = {"v": 1, "args": args, "cwd": str(self.repo_dir), "env": env, "files": files,
                "timeout": self.timeout}
+        if req.latest_start is not None:
+            msg["latest_start"] = req.latest_start
         if self.on_event is not None:
             msg["live"] = True  # #156: forward ferry_events lines as they are written
         return msg
@@ -405,7 +407,9 @@ class Executor:
             follow = evidence.start()
             try:
                 may_have_started = True
-                rc, timed_out, ended = self._run([self.bin, *[_subst(a, job) for a in args]], cwd, env, timeout, send)
+                check_latest_start(msg.get("latest_start"))
+                rc, timed_out, ended = self._run([self.bin, *[_subst(a, job) for a in args]], cwd, env, timeout, send,
+                                                latest_start=msg.get("latest_start"))
             finally:
                 if follow:
                     follow.stop()
@@ -423,8 +427,9 @@ class Executor:
             if job is not None:
                 shutil.rmtree(job, ignore_errors=True)
 
-    def _run(self, cmd, cwd, env, timeout, send) -> tuple[int, bool, bool]:
+    def _run(self, cmd, cwd, env, timeout, send, latest_start=None) -> tuple[int, bool, bool]:
         try:
+            check_latest_start(latest_start)
             proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, text=True, start_new_session=True)
         except OSError as e:

@@ -19,7 +19,7 @@ from . import limits as limits_mod, policy, render, report as report_mod, scope 
 from .config import Config
 from .locks import LockStore, new_lock
 from .results import RunResult
-from .runner import PLAYBOOK_DIR, RunRequest, Runner
+from .runner import PLAYBOOK_DIR, RunNotStarted, RunRequest, Runner
 from .sanitize import Redactor
 from .vcs.base import VCSBackend, is_not_found
 
@@ -78,6 +78,8 @@ class Engine:
         apply_context=None,
         plan_guard=None,
         plan_observer=None,
+        start_guard=None,
+        finish_guard=None,
     ):
         self.cfg = cfg
         self.repo = Path(repo_dir)
@@ -113,6 +115,8 @@ class Engine:
         self.apply_context = apply_context
         self.plan_guard = plan_guard
         self.plan_observer = plan_observer
+        self.start_guard = start_guard
+        self.finish_guard = finish_guard
 
     # ---- helpers -------------------------------------------------------------------------------
 
@@ -162,8 +166,10 @@ class Engine:
             log.warning("live page for %s %s not started: %s", action, inventory, type(e).__name__)
             return None
 
-    def _run(self, req: RunRequest, live) -> RunResult:
+    def _run(self, req: RunRequest, live, execution=None) -> RunResult:
         """runner.run, feeding the live page as ansible writes its events (#156)."""
+        if self.start_guard is not None:
+            self.start_guard(req, execution)
         streams = live is not None and hasattr(self.runner, "on_event")
         if streams:
             self.runner.on_event = live.feed
@@ -175,6 +181,8 @@ class Engine:
         if live is not None and live.events_in == 0:
             for ev in run.events or []:  # a runner that doesn't stream (an older executor): all at once
                 live.feed(ev)
+        if self.finish_guard is not None:
+            self.finish_guard(req, run, execution)
         return run
 
     @staticmethod
@@ -244,6 +252,7 @@ class Engine:
         from . import __version__
         from . import audit as audit_mod
         rid = meta.pop("_audit_id", None) or (live.id if live is not None else audit_mod.new_run_id(self.clock()))
+        execution_job = meta.pop("_execution_job", meta.get("job"))
         heading = f"ferry {action}: {inventory} @ {sha[:8]}"
         kind = "plan" if action.endswith("plan") else "apply"  # "catch-up plan" reads as a plan (#154)
         try:
@@ -252,7 +261,8 @@ class Engine:
                     run_id=rid, action=action, repo=self.audit.repo,
                     change=cr.id if cr is not None else cr_id, sha=sha, inventory=inventory, user=user,
                     at=float(meta.get("at") or self.clock()),
-                    result={"verdict": report_mod.verdict(rep, kind), "clean": run.clean, "counts": run.counts()},
+                    result={"verdict": report_mod.verdict(rep, kind), "clean": run.clean, "counts": run.counts(),
+                            "ended": run.ended_by_itself, "killed_at_limit": run.timed_out},
                     rollup=report_mod.full(rep, heading, self.red, sc, plain=True, action=kind),
                     run=run, red=self.red, limit=meta.get("user_limit"),
                     run_limit=meta.get("run_limit") or meta.get("limit"),
@@ -261,12 +271,19 @@ class Engine:
                     version=__version__, job_url=self.job_url,
                     change_url=getattr(cr, "web_url", "") if cr is not None else "",
                     catchup_of=meta.get("catchup_of"))
-                rid, digest = self.audit.put(record)
+                record["execution"] = {key: meta.get(key) for key in ("run_id", "job", "inventory", "sha")}
+                record["execution"].update(inventory=inventory, sha=sha, job=execution_job)
+                record["deferred"] = run.deferred
+                receipt = self.audit.put(record)
+                rid, digest = receipt
         except Exception as e:  # noqa: BLE001 - the comment must still go out
             log.warning("audit record for %s %s @ %s not stored: %s", action, inventory, sha[:8], type(e).__name__)
             self._live_close(live, "Not recorded", f"the record couldn't be stored ({type(e).__name__})")
             return f"_not recorded ({inline_reason(type(e).__name__)})_"
         meta["audit"] = {"id": rid, "sha256": digest}
+        pending = getattr(receipt, "stored", True) is False
+        if pending:
+            meta["audit"]["stored"] = False
         url = self.audit.url(rid)
         if live is not None:
             try:
@@ -274,7 +291,8 @@ class Engine:
                           {"classes": dict(rep.classes)})
             except Exception:  # noqa: BLE001
                 log.exception("live page not sealed")
-        return f"[{url}]({url})" if _SAFE_URL(url) else f"`{rid}`"
+        link = f"[{url}]({url})" if _SAFE_URL(url) else f"`{rid}`"
+        return link + (" — the audit record is not stored yet" if pending else "")
 
     def _refuse(self, action: str, cr_id: int, inventory: str, sha: str, reasons: list[str]) -> Outcome:
         body = render.refusal_comment(action, inventory, sha, reasons, self.red)
@@ -939,7 +957,7 @@ class Engine:
 
     def _apply_run_result(self, cr_id, inv, sha, user, plan, run_limit, live, ran, execution):
         run = self._run(RunRequest(self.cfg.playbook_path(plan.get("playbook")), inv.path, run_limit, check=False, diff=True,
-                                   tags=plan.get("tags"), skip_tags=plan.get("skip_tags")), live)
+                                   tags=plan.get("tags"), skip_tags=plan.get("skip_tags")), live, execution)
         execution.get("record_result", lambda result: None)(run)
         execution["result"] = run
         meta = {"v": 1, "inventory": inv.name, "sha": sha, "limit": plan.get("limit"), "ok": run.clean,
@@ -948,6 +966,9 @@ class Engine:
                 "plan_at": plan.get("at"), "plan_digest": self._plan_digest(plan), "config": plan.get("config")}
         if execution.get("run_id"):
             meta["run_id"] = execution["run_id"]
+            if self.audit is not None:
+                # Audit is built before _stamp; do not change legacy marker semantics.
+                meta["_execution_job"] = execution.get("job")
         if execution.get("audit_id"):
             meta["_audit_id"] = execution["audit_id"]
         for key in ("tags", "skip_tags", "playbook"):
@@ -1012,7 +1033,7 @@ class Engine:
                                         user, exp, live, execution)
 
     def _catchup_result(self, inv, inventory, sha, hosts, limit, check, change, catchup_of, user, exp, live, execution):
-        run = self._run(RunRequest(self.cfg.playbook, inv.path, limit, check=check, diff=True), live)
+        run = self._run(RunRequest(self.cfg.playbook, inv.path, limit, check=check, diff=True), live, execution)
         execution.get("record_result", lambda result: None)(run)
         execution["result"] = run
         rid = None
@@ -1023,6 +1044,7 @@ class Engine:
             rep = report_mod.build(run, None, self.cfg.report.classes, self.red, exp or {"hosts": set(hosts)})
             rep.expect.source = f"catch-up of {catchup_of}" if catchup_of else "catch-up"
             meta = {"run_limit": limit, "catchup_of": catchup_of, "at": self.clock(),
+                    "run_id": execution.get("run_id"), "job": execution.get("job"),
                     "_audit_id": execution.get("audit_id")}
             self._audit("catch-up plan" if check else "catch-up apply", None, change, inventory, sha, None, run,
                         rep, user, meta, live)
@@ -1047,8 +1069,10 @@ class Engine:
         """Check-mode run over every host at `sha` (main). Writes per-host metrics to each host's
         textfile collector (via ferry's drift_report playbook) and a combined .prom/.json locally."""
         inv = self.cfg.inventory(inventory)
-        run = tracing.run(self.runner, RunRequest(self.cfg.playbook, inv.path, None, check=True, diff=True),
-                          redact=self.red.text)
+        check = RunRequest(self.cfg.playbook, inv.path, None, check=True, diff=True)
+        if self.start_guard is not None:
+            self.start_guard(check, None)
+        run = tracing.run(self.runner, check, redact=self.red.text)
         now = self.clock()
         metrics = {}
         report_hosts = []
@@ -1066,6 +1090,12 @@ class Engine:
                                                         "hosts": summary}, indent=2, sort_keys=True))
             (out / "drift.prom").write_text(drift_combined(inv.name, sha, now, run))
         report_rc = None
+        if write_report and report_hosts and self.start_guard is not None:
+            try:  # the check run can take long, and the report writes on the hosts: only while ferry owns the state
+                self.start_guard(check, None)
+            except RunNotStarted as e:
+                log.warning("drift report for %s not written on the hosts: %s", inv.name, e)
+                write_report = False
         if write_report and report_hosts:
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
                 json.dump({

@@ -135,6 +135,30 @@ versioning detection and stopped-copy migration to a new bucket, preserving rows
 epoch progression and audit records. The client lab checks 24-writer races and lost replies.
 The deterministic models also change gateway forms at random scheduling steps.
 
+## Service ownership and combined audit/block labs
+
+```sh
+PYTHONPATH=src python deploy/local/s3/serve-process-lab.py
+PYTHONPATH=src python deploy/local/s3/serve-fault-lab.py
+PYTHONPATH=src python deploy/local/s3/serve-audit-lab.py
+```
+
+These service labs use Ceph 20.2.4, real child service processes, real Ansible,
+loopback HTTP and synthetic code-host responses. Each owns its uniquely named
+container, temporary files and children, and cleans those resources on exit.
+The fault lab includes a gateway which accepts connections without responding,
+45/75-second interruptions at idle/before dispatch/while running, and suspended
+owner takeover. Its webhook client redelivers an identical request after a
+short admission 503 instead of assuming a terminal job row means the next
+snapshot cannot temporarily close admission.
+
+The combined audit lab checks a real timed-out apply, one sealed apply report
+alongside its distinct compact dispatch evidence, quarantine across takeover,
+job/report HTTP access from the successor, a synthetic human release with an
+audit follow-up, and a clean late result from a fenced suspended owner clearing
+the exact block. The synthetic account is not a route for agents to release real
+inventory blocks. The lab does not enable or change any production retention,
+credential or bucket settings.
 ## Interrupted initial setup
 
 If `s3-init` wrote state but could not create the lease, a new instance refuses

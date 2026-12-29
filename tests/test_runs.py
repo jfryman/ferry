@@ -828,14 +828,14 @@ def test_expired_apply_blocks_inventory_before_next_credential(api):
     assert block['run_id'] == run['run_id']
     assert block['inventory'] == 'homelab'
     assert block['sha'] == api.sha
-    assert block['deadline'] == NOW + 120
+    assert block['deadline'] is None
     assert block['certificate_expires_at'] == NOW + 180
     api.bao.reset_mock()
     status, answer = api.request()
     assert status == 409
     assert run['run_id'] in answer['error']
-    release = (f"ferry run --release homelab --code {block['code']} --reason TEXT" if api.svc.settings.mode == 'run-only'
-               else f"/ferry release homelab {block['code']} REASON")
+    release = (f"ferry run --release homelab --code {block['code']} --reason TEXT --unverified" if api.svc.settings.mode == 'run-only'
+               else f"/ferry release homelab {block['code']} --unverified REASON")
     assert release in answer['error']
     assert api.bao.mock_calls == []
     assert api.locks.count() == 0
@@ -877,3 +877,46 @@ def test_block_created_between_guard_and_lock_refuses_before_credentials(api, mo
     assert first['run_id'] in body['error']
     assert api.bao.mock_calls == []
     assert len(api.svc.state.blocks()) == 1
+
+
+@pytest.mark.parametrize('when', ['before-sign', 'before-return'])
+def test_s3_admission_is_rechecked_before_signing_and_credential_return(api, when):
+    calls = []
+    ready = [True]
+    persistence = SimpleNamespace(ready=lambda: ready[0], accepting=lambda: ready[0], operator_connection=lambda: sqlite3.connect(
+        api.locks.path, timeout=30, isolation_level=None), receipt=object(), start=lambda *args: calls.append('return'),
+        switch_values={name: {'on': True, 'reason': ''} for name in ('apply', 'autoplan')},
+        refresh_switches=lambda: {name: {'on': True, 'reason': ''} for name in ('apply', 'autoplan')})
+    api.svc.state.persistence = persistence
+    if when == 'before-sign':
+        api.bao.login.side_effect = lambda: ready.__setitem__(0, False) or 'token'
+    else:
+        api.bao.sign_ssh_key.side_effect = lambda *args, **kw: ready.__setitem__(0, False) or certificate(NOW+180)
+    status, reply = api.request()
+    assert status == 503
+    assert 'certificate' not in reply and 'vault_password' not in reply
+    if when == 'before-sign':
+        api.bao.sign_ssh_key.assert_not_called()
+    assert calls == []
+
+
+@pytest.mark.parametrize('when', ['before-sign', 'before-return'])
+def test_s3_switch_is_fresh_before_signing_and_credential_return(api, when):
+    calls = []
+    on = {name: {'on': True, 'reason': ''} for name in ('apply', 'autoplan')}
+    off = {**on, 'apply': {'on': False, 'reason': 'fixture freeze'}}
+    def fresh():
+        calls.append('read')
+        return off if when == 'before-sign' or len(calls) == 2 else on
+    persistence = SimpleNamespace(ready=lambda: True, accepting=lambda: True, operator_connection=lambda: sqlite3.connect(
+        api.locks.path, timeout=30, isolation_level=None), receipt=object(), start=lambda *args: None,
+        switch_values=on, refresh_switches=fresh)
+    api.svc.state.persistence = persistence
+    status, reply = api.request()
+    assert status == 503 and 'fixture freeze' in reply['error']
+    assert 'certificate' not in reply and 'vault_password' not in reply
+    if when == 'before-sign':
+        api.bao.sign_ssh_key.assert_not_called()
+    else:
+        api.bao.sign_ssh_key.assert_called_once()
+    assert len(calls) == (1 if when == 'before-sign' else 2)

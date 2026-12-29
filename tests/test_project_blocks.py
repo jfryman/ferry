@@ -105,3 +105,83 @@ def test_late_result_of_a_project_queues_no_catch_up(side):
         {"playbook": "users", "ok": True, "deferred": {"login-1": {"reasons": ["busy"]}}})
     assert side.svc.state.defer_rows("homelab") == []
     assert not (side.svc.state.applied_get("homelab") or {}).get("history")
+
+
+def killed_in_users(side, monkeypatch):
+    run = side.runner.run
+
+    def second_dies(request):
+        if request.playbook == "users.yml":
+            raise Killed
+        return run(request)
+
+    side.say("/ferry apply")
+    with monkeypatch.context() as m:
+        m.setattr(side.runner, "run", second_dies)
+        with pytest.raises(Killed):
+            side.one()
+
+
+def late_result(side, block):
+    """What a copy that lost its lease signs: this run only, without the batch it belonged to."""
+    marker = dict(run_id=block["run_id"], job=block["job"], inventory="homelab", sha=side.w.sha, playbook=block["playbook"],
+                  at=side.svc.clock() + 1, ok=True, ended=True, user="fixture")
+    side.svc.vcs.post_note(1, render.marker("apply", marker, side.svc.marker_key()))
+
+
+@pytest.mark.parametrize("selected", ["/ferry apply -p users", "/ferry apply"])
+def test_late_result_of_one_project_never_turns_the_inventory_green(side, monkeypatch, selected):
+    if selected == "/ferry apply":
+        killed_in_users(side, monkeypatch)
+    else:  # `site` was never applied
+        side.say(selected)
+        side.killed_at(monkeypatch, side.runner, "run")
+    side.restart()
+    [block] = side.svc.state.blocks()
+    late_result(side, block)
+    side.svc.inventory_blocks.reconcile()
+    assert side.svc.state.blocks() == [] and side.svc.state.safety_rows("late_status")
+    side.svc._recover_late_statuses()
+    assert side.svc.state.safety_rows("late_status") == []
+    state, description = side.statuses("ferry/apply: homelab")[-1]
+    assert state != "success" and "not applied" in description
+
+
+@pytest.mark.parametrize("killed_in", ["site", "users"])
+def test_batch_statuses_are_retried_before_the_job_closes(side, monkeypatch, killed_in):
+    if killed_in == "users":
+        killed_in_users(side, monkeypatch)
+    else:  # no project has a result: only the batch itself can end the status
+        side.say("/ferry apply")
+        side.killed_at(monkeypatch, side.runner, "run")
+    side.restart(recover=False)
+
+    def refused(*args, **kwargs):
+        error = OSError("status outage")
+        error.status = 502
+        raise error
+
+    with monkeypatch.context() as outage:
+        outage.setattr(side.svc.vcs, "set_status", refused)
+        side.svc.recover_acks()
+    assert side.svc.state.unfinished_jobs() and side.svc._unread
+    side.svc.recover_acks(only=side.svc._unread)
+    assert not side.svc.state.unfinished_jobs()
+    state, description = side.statuses("ferry/apply: homelab")[-1]
+    assert state not in ("running", "success") and killed_in in description
+
+
+def test_status_shows_each_project_while_it_runs(side):
+    """One job goes from project to project: "applying users" isn't a step back from the state after `site`."""
+    seen = []
+    run = side.runner.run
+
+    def watched(request):
+        seen.append(side.statuses("ferry/apply: homelab")[-1])
+        return run(request)
+
+    side.runner.run = watched
+    side.say("/ferry apply")
+    assert side.one()["ok"]
+    assert [description for _, description in seen] == ["running", "applying users"]
+    assert side.statuses("ferry/apply: homelab")[-1][0] == "success"

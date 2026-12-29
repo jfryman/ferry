@@ -62,7 +62,7 @@ class MemoryState:
 
     def safety_drop_change(self, kind: str, change: int) -> None:
         """Remove retired plan evidence only; never a block, running record, or release audit."""
-        if kind not in ("plan_hosts", "invalidated"):
+        if kind not in ("plan_hosts", "invalidated", "status_claim"):
             raise ValueError("not change-scoped plan evidence")
         with self._lock:
             for key, row in list(self._safety.items()):
@@ -132,6 +132,10 @@ class MemoryState:
             cur = self._heads.get(pr)
             return cur[1] if cur and cur[0] == sha else None
 
+
+    def known_heads(self) -> dict[int, str]:
+        with self._lock:
+            return {number: row[0] for number, row in self._heads.items()}
 
     def saw_pusher(self, pr: int, user: str, at: float) -> None:
         """A webhook said `user` pushed to PR `pr`. Their approvals of it won't count."""
@@ -314,7 +318,7 @@ class SQLiteState(MemoryState):
             db.execute("DELETE FROM inventory_safety WHERE kind = ? AND key = ?", (kind, key))
 
     def safety_drop_change(self, kind, change):
-        if kind not in ("plan_hosts", "invalidated"):
+        if kind not in ("plan_hosts", "invalidated", "status_claim"):
             raise ValueError("not change-scoped plan evidence")
         with closing(self._connect()) as db:
             rows = db.execute("SELECT key, row FROM inventory_safety WHERE kind = ?", (kind,)).fetchall()
@@ -382,6 +386,10 @@ class SQLiteState(MemoryState):
         with closing(self._connect()) as db:
             row = db.execute("SELECT at FROM heads WHERE pr = ? AND sha = ?", (pr, sha)).fetchone()
         return row[0] if row else None
+
+    def known_heads(self):
+        with closing(self._connect()) as db:
+            return dict(db.execute("SELECT pr, sha FROM heads"))
 
     def saw_pusher(self, pr, user, at):
         if not user:

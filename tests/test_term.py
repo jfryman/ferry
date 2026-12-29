@@ -12,13 +12,15 @@ from types import SimpleNamespace
 from pathlib import Path
 import queue, threading, time
 class Stub:
-    settings = SimpleNamespace(mode="webhook", request_timeout_seconds=10, max_connections=2, repo="demo", max_body_bytes=1024, audit_db=None, audit_port=0)
+    settings = SimpleNamespace(mode="webhook", request_timeout_seconds=10, max_connections=2, repo="demo", max_body_bytes=1024, audit_db=None, audit_url=None, audit_port=0)
     audit = live = runs = None
     _left, _left_unread = (), False
     _unread = _unclosed = ()
     _pages_left = False
     jobs = queue.Queue(1)
-    worker = Service.worker
+    worker, _work = Service.worker, Service._work
+    _intake_lock = Service._intake_lock
+    _intake = threading.local()
     stopping, _enqueue_mutex = threading.Event(), threading.Lock()
     state = SimpleNamespace(claim=lambda: True, release_claim=lambda: None)
     inventory_blocks = SimpleNamespace(recover=lambda **_: None)

@@ -255,3 +255,15 @@ def test_renewal_goes_on_when_no_thread_can_be_started(monkeypatch, caplog):
         state.renew()
     assert state.confirmed_at == before + 70
     assert "could not start" in caplog.text
+
+
+@pytest.mark.parametrize("code", ["InvalidAccessKeyId", "SignatureDoesNotMatch", "ExpiredToken"])
+def test_a_wrong_key_is_named_as_such(code):
+    store = FakeS3()
+
+    def refused():
+        raise StoreError("S3 access denied", 403, code)
+
+    store.versioning = refused
+    with pytest.raises(module.UnsafeStateBucket, match=f"refused the key .{code}."):
+        S3State(store, clock=Clock()).acquire(database())

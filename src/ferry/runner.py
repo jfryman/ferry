@@ -25,7 +25,8 @@ PLAYBOOK_DIR = Path(__file__).parent / "ansible" / "playbooks"
 # Set by job_credentials: the per-job credentials directory. For the runner only, never ansible's.
 CREDS_DIR_ENV = "FERRY_CREDS_DIR"
 # The service's own secrets, if given as environment variables: never inherited by ansible.
-SERVICE_SECRET_ENV = ("FERRY_WEBHOOK_SECRET", "FERRY_GITLAB_TOKEN", "FERRY_GITHUB_TOKEN", "FERRY_GITHUB_APP_KEY")
+SERVICE_SECRET_ENV = ("FERRY_WEBHOOK_SECRET", "FERRY_GITLAB_TOKEN", "FERRY_GITHUB_TOKEN", "FERRY_GITHUB_APP_KEY",
+                      "FERRY_S3_ACCESS_KEY_ID", "FERRY_S3_SECRET_KEY")
 
 
 class RunNotStarted(RuntimeError):
@@ -43,6 +44,18 @@ class RunRequest:
     extra_env: dict[str, str] = field(default_factory=dict)
     tags: str | None = None
     skip_tags: str | None = None
+    latest_start: float | None = None  # same-host suspend-aware clock; never passed to Ansible
+
+
+def check_latest_start(latest_start):
+    """Reject a suspended/queued dispatch immediately before Popen, not at receipt time."""
+    if latest_start is not None:
+        import math
+        from .s3state import continuous_clock
+        if not isinstance(latest_start, (int, float)) or not math.isfinite(latest_start):
+            raise RunNotStarted("invalid latest start time")
+        if continuous_clock()() >= latest_start:
+            raise RunNotStarted("apply start receipt expired; nothing started")
 
 
 class EventTail:
@@ -249,6 +262,7 @@ class AnsibleRunner:
                 # Every operation above precedes Popen; no task can have been dispatched.
                 raise RunNotStarted(str(error)) from error
             try:
+                check_latest_start(req.latest_start)
                 proc = subprocess.Popen(
                     self.command(req), cwd=self.repo_dir, env=env, stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT, text=True,

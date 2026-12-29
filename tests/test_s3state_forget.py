@@ -60,7 +60,7 @@ def test_forget_followup_and_preserve_other_records():
     assert store.get("followups/run/1").body == b"run:1"
 
 
-@pytest.mark.parametrize("key", ["lease", "state", "runs/", "runs/a/b", "followups/a/-1", "followups/a/01", None])
+@pytest.mark.parametrize("key", ["lease", "state", "runs/", "runs/a/b", "followups/a/-1", "followups/a/b!", None])
 def test_forget_cannot_discard_ownership_or_invalid_keys(key):
     store, clock, db, state = setup()
     store.fault = "before"
@@ -108,3 +108,14 @@ def test_flush_cannot_resurrect_a_forgotten_record(monkeypatch):
     assert "runs/b" not in calls, "flush sent a record after forgetting won its lock"
     assert "runs/b" not in state._records and "runs/b" not in state._ops
     assert flushing.error is None
+
+
+def test_forget_independently_identified_service_followup():
+    store, clock, db, state = setup()
+    store.fault = "before"
+    with pytest.raises(Away):
+        state.write_followup("run", "01SERVICE", b"pending")
+    state.forget_record("followups/run/01SERVICE")
+    assert not state._records and not state._ops
+    state.flush_results()
+    assert store.get("followups/run/01SERVICE") is None

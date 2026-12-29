@@ -6,24 +6,38 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Security
 
+- **Operator freezes survive S3 takeover**: `ferry switch` uses a separate conditional S3 object
+  in S3 mode. Applies, catch-up and operator credentials require a fresh readable switch;
+  local off files still take precedence. Grant read/write access to `switches`, without delete.
+
+- **S3 applies require fresh durable running evidence**: receipt checks precede dispatch,
+  configured certificates must cover the job limit, and operator issuance checks ownership
+  again before signing and returning credentials. Upgrade the executor with the service
+  to enforce the suspend-aware latest-start deadline; older executors ignore it.
+
 - **Releases name the exact current block** (#208): each block gets a fresh public eight-hex code.
   Copy `/ferry release INVENTORY CODE REASON`, or `ferry run --release INVENTORY --code CODE --reason TEXT`.
   Old comments and old codes cannot release a replacement block; existing authorization and recovery
   checks still apply. `/jobs` includes the code; metrics do not. API 9 advertises `run.release_code`.
+
 - **Stopped operator applies and interrupted Ansible block their inventory** (#208): finish now
   reports whether Ansible ended by itself, independently of task success (API 7, `run.ended`).
   After a task starts, the callback's final stats must have been read. Failed older-client finishes
   without `ended` block conservatively. Upgrade service, executor and CLI together.
+
+- **A plan made before a block was released isn't applied after it**, on any change for that
+  inventory: a task of the cut-off run may have changed hosts in between. Plan again.
 - **Cut-off applies quarantine their inventory**: service applies killed at the job limit or found
   unfinished after restart now block further comment, catch-up and operator applies before credentials.
   The block survives unlocks, change closure and history pruning. A human with inventory apply access
   must check the hosts and use `/ferry release INVENTORY CODE REASON` after the recorded limit; an exact
   signed clean late result may also clear it. Expired operator apply leases block too. Older unfinished
-  applies without a recorded limit require executor idle confirmation or an explicit human
-  `--unverified REASON` release. Failures proven to occur before Ansible starts do not block.
+  service applies without a recorded limit require executor idle confirmation or an explicit human
+  `--unverified REASON` release; operator runs without a limit require `--unverified`. Failures proven to occur before Ansible starts do not block.
   Releases are retried into the run's audit follow-ups, and retired safety evidence is bounded.
   Upgrade the service and executor
   together. See [the recovery runbook](docs/operations.md#inventory-blocked-after-a-cut-off-apply).
+
 - **S3 state requires a never-versioned bucket** (#210):
   state ownership requires `s3:GetBucketVersioning`; enabled and suspended
   versioning, including object lock, are refused. Live checks permanently close
@@ -37,6 +51,15 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   race eight writers as well as checking sequential conditions.
 
 ### Added
+
+- **S3-backed active/standby services**: initialize an empty namespace with `ferry s3-init`,
+  then run copies against the same state bucket and prefix. SQLite working copies are private
+  and disposable; there is no local-state fallback. Use a never-versioned state bucket and
+  a separate retained audit bucket. See [setup and operations](docs/s3.md).
+
+- **S3 audit storage is connected to service recovery**: sealed reports, a shared
+  bounded index and job pages survive takeover; node-local live output does not.
+  Pending audit records are named explicitly in comments and retried.
 
 - **Run-only services can release inventory blocks** (#208): use
   `ferry run --release INVENTORY --code CODE --reason TEXT` (optionally `--unverified`). The authenticated
@@ -56,24 +79,58 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   not invalidate its plans. Switching to or changing named-project configuration requires a new
   plan. Use `playbooks` or `playbook`, not both; entries in `playbooks` must be mappings rather
   than path strings.
+
+- **Webhook readiness probe**: `/readyz` on the webhook port matches admission, including
+  stopping, standby and unavailable S3 ownership. Use it for load-balancer routing;
+  `/healthz` remains liveness and still answers on a standby.
+
 - **S3 callers can bound unsaved audit memory** (#210): `forget_record(key)`
   discards a run or follow-up's local retained write without deleting remote
   records. Already-sent unresolved writes may still land; they remain create-only.
 
 ### Fixed
 
+- **An error no longer ends the worker**: it's logged and the next job runs. Before, ferry went on taking
+  comments without running anything.
+- **Post-enqueue publication failures keep deduplication intact**: redelivering the same
+  command cannot dispatch another apply, including after an ownership handoff.
+- **Delayed queued statuses cannot overwrite the same job's later status**:
+  durable status claims order queued before later publication, as well as newer job identities.
+- **Operator releases do not rely on an unenforced service timeout**: remote operator
+  runs require explicit `--unverified`, including older service-derived deadline rows.
+- **Legacy contextless jobs and pre-start save errors recover without changing local
+  status semantics**: rows without a change/commit do not require code-host lookup.
+
+
+- **Release replies name the evidence, not a host-safety guarantee**: job-limit expiry,
+  executor-idle confirmation, or an explicit unchecked release. Interrupted and limited
+  applies name the block and recovery command; tasks may still be running on the hosts.
+  Unauthorized release refusals do not disclose block details.
+
+
+- **Takeover ends the former owner's queued and running commit statuses**: unknown applies stay
+  failed, transient status failures retry before recovery closes the job, and exact clean late
+  evidence can correct only its unsuperseded inventory status. A human block release still needs
+  a new plan and does not report apply success.
+
 - **Local preparation failures do not quarantine an inventory** (#208): temporary-directory,
   callback-file and job-environment OS errors carry explicit pre-dispatch proof before `Popen`.
+
 - **Recovery limits are explicit** (#208): the runbook covers the missing watchdog after a local
   service kill, downgrades, 0.18.2 catch-up execution records, and the still-open remote-task scope.
+
 - **A cut-off apply names its block and recovery command** (#208): result comments, restart notices
   and job pages say how to release the inventory instead of suggesting an immediate apply retry.
+
 - **A blocked catch-up waits before retrying** (#208): pending hosts get the same retry delay as
   a locked inventory, rather than producing a failed history row on every scheduler tick.
+
 - **Releasing the same run twice keeps both explanations** (#208): a repeated block can be released
   again, and each release has its own retryable audit record, including during an audit-store outage.
+
 - **A reporting outage no longer quarantines a finished apply** (#208): ferry saves Ansible's
   ending before posting its result and retires running evidence only after that save succeeds.
+
 - **New applies are not mistaken for abandoned older jobs** (#208): their first running save
   includes dispatch tracking, and legacy recovery runs only at startup. No operator action needed.
 - **Imported playbooks with `..` paths target their own plays' hosts** (#191): import paths are
@@ -116,11 +173,37 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   Recovery preserves posted results, names projects without final results, and recomputes the
   inventory apply gate. An interrupted retry cannot reuse an older selected sibling's success;
   results marked `unsaved` keep the gate closed. Recovery never reruns Ansible.
+
+- **Healthy S3 saves no longer remove the owner from readiness**: HTTP admission
+  uses confirmed lease freshness while execution and certificate checks remain strict.
+  Webhook storage waits are bounded to eight seconds; an unconfirmed write returns 503,
+  with its delivery keys rolled back before admission resumes. Never-owned standbys
+  no longer warn that S3 is unavailable; failed established owners exit once without
+  a misleading startup traceback.
+
+- **Expired idle S3 owners exit even behind a hanging gateway** with one error reason
+  and a nonzero status. Health no longer advertises an unusable copy as active;
+  losing a standby lease race instead retries with a fresh identity.
+
+- **S3 readiness pauses trigger catch-up scans**, including refused deliveries and recovery
+  during an existing scan. Several pending requests share a scan without losing later requests.
+
+- **S3 recovery keeps completed work ahead of publication**: immutable dispatch evidence
+  precedes completion state and result comments; outages retry without killing Ansible.
+  Fenced copies archive their late result without updating state and exit nonzero.
+  Startup, takeover and storage recovery scan current open heads and known closures;
+  missed command comments must be repeated.
+
 - **S3 state refuses starts after an uncertain release** (#210): missing snapshot
   inputs are no longer created, WAL snapshots restore without sidecars, and an
   incompatible state is checked before claiming its lease. Confirmed save callers
   return independently of later saves; refused audit records do not block the
   remaining flush. Interrupted setup now explains safe recovery into a new bucket.
+
+- **S3 keys reload after authentication failures**: only the two S3 key sources reload
+  in the background, at most once per minute across state and audit transports,
+  including failed attempts. The pair changes atomically; unresolved writes keep
+  their original identity. Other startup secrets are unchanged.
 
 ## [0.19.0] - 2026-12-28
 
