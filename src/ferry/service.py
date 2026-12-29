@@ -1350,7 +1350,10 @@ class Service:
             self._intake.queued = True
         self.metrics.inc("ferry_jobs_queued_total", action=job.action)
         if job.ack:
-            self._queued_statuses(job)
+            try:
+                self._queued_statuses(job)
+            except Away:
+                log.warning("job %s is queued; S3 did not confirm its queued status", job.seq)
         if job.comment_id:
             try:
                 self.vcs.react(job.pr, job.comment_id, "eyes")
