@@ -384,8 +384,6 @@ class Service:
         self._job_red: Redactor | None = None  # the running job's redactor, for its error report
         self.inventory_blocks = InventoryBlocks(self)
         self._drift_recovery_pending = True
-        self._former_locks = None  # S3: (inventory, holder) of the scheduled runs' locks found at the takeover
-        self._former_until = 0.0
         self._drift_recovery_mutex = threading.Lock()
         self.runs = None
         if self.settings.run_oidc_issuer and self.settings.run_oidc_audience:
@@ -483,19 +481,10 @@ class Service:
         """
         persistence = getattr(self.state, "persistence", None)
         if persistence:
-            # A sidecar on this node cannot certify that a former node is idle, so time has to: the former owner
-            # starts nothing after its lease, and what it had started ends at the job limit. A catch-up that was
-            # cut off while it applied blocks its inventory besides, and that stays.
+            # A sidecar on this node cannot certify that a former node is idle. What a former owner had
+            # scheduled became a block at the takeover (InventoryBlocks._take_over), so nothing is left here.
             if not persistence.ready():
                 return
-            if self._former_locks is None:
-                self._former_locks = [(key, holder) for holder in SCHEDULED for key in self.locks.held(holder)]
-                self._former_until = self.clock() + self.settings.job_timeout_minutes * 60 + 300
-            if self._former_locks and self.clock() >= self._former_until:
-                for key, holder in self._former_locks:
-                    if self.locks.release(key, holder):
-                        log.info("released the %s lock on %s that a former owner left", holder, key)
-                self._former_locks = []
             self._drift_recovery_pending = False
             return
         with self._intake_lock(self._drift_recovery_mutex):

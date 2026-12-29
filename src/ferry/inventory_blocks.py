@@ -15,6 +15,8 @@ from .runner import RunNotStarted
 
 log = logging.getLogger(__name__)
 
+SCHEDULED_RUNS = {"drift": "drift run", "catchup": "catch-up"}  # who holds the lock: what a person reads
+
 
 def finished_block_reason(*, ended, timed_out=False):
     """Decide quarantine from Ansible's ending, not whether its tasks succeeded.
@@ -84,6 +86,25 @@ class InventoryBlocks:
         current = self.refusal(inventory)
         return [], why + (". " + current if current else ". The block is no longer current")
 
+    def _take_over(self):
+        """S3, before any work of this copy: what a former owner had scheduled may still run on its node.
+
+        Its lock would stay for good. Time proves nothing (a direct runner's limit is a timer in the ferry that
+        is gone), so the lock becomes a block: a person looks, then releases it. Both in one save.
+        """
+        with self.mutex, self.svc.state.persistence.mutation():
+            applying = {row["inventory"] for row in self.svc.state.safety_rows("running")}
+            for holder in SCHEDULED_RUNS:
+                for inventory in self.svc.locks.held(holder):
+                    # A catch-up that was applying has its own row: recover() makes that one block, or finds
+                    # its result. Nothing ran beside it.
+                    if inventory not in applying:
+                        lock = self.svc.locks.get(inventory)
+                        self._put(dict(run_id=f"{holder}-{uuid.uuid4().hex}", inventory=inventory, sha=lock.sha, pr=None,
+                                       job=None, hosts=[], started=lock.since, deadline=None, scheduled=holder),
+                                  "ferry ended while it ran")
+                    self.svc.locks.release(inventory, holder)
+
     @staticmethod
     def job_deadline(row):
         """Only service dispatches have an enforced job limit.
@@ -93,12 +114,22 @@ class InventoryBlocks:
         """
         return row.get("deadline") if row.get("pr") is not None else None
 
+    @staticmethod
+    def unwatched(row):
+        """Nothing is known to have ended this run at its job limit: without an executor the limit is a timer
+        inside the ferry that started it, and that one ended first."""
+        return (row.get("reason") == "ferry ended while it ran" and row.get("deadline") is not None
+                and row.get("pr") is not None and not row.get("executor"))
+
     def release_refusal(self, rows, *, unverified=False):
         """Caller holds mutex and has authorized a person/account for this inventory."""
         if not rows:
             return "inventory is not blocked"
         if any(self.job_deadline(r) is not None and self.svc.clock() < self.job_deadline(r) for r in rows):
             return "the cut-off run's job limit has not passed yet"
+        if any(r.get("scheduled") for r in rows) and not unverified:
+            return ("ferry can't tell whether that run still goes on, on the machine of the copy that started it; "
+                    "use --unverified REASON only after checking there and on the hosts")
         if any(self.job_deadline(r) is None for r in rows) and not unverified:
             if any(r.get("pr") is None for r in rows):
                 return ("the operator run has no job limit; its executor ran elsewhere and cannot be checked by ferry; "
@@ -116,6 +147,8 @@ class InventoryBlocks:
     def release_evidence(row):
         """Describe the persisted release gate without claiming that remote hosts are quiet."""
         evidence = row.get("evidence", "not checked by ferry")
+        if evidence == "job limit passed" and row.get("unwatched"):
+            evidence += ", but nothing enforced it after ferry ended: that Ansible itself ended wasn't checked"
         return f"{evidence}; ferry does not know whether tasks are still running on hosts"
 
     def release(self, row, who, reason, *, verified=True, evidence=None):
@@ -128,7 +161,7 @@ class InventoryBlocks:
             from .audit import new_run_id
             audit_id = new_run_id(self.svc.clock())
         entry = {**row, "release_id": uuid.uuid4().hex, "who": who, "at": self.svc.clock(), "reason": reason,
-                 "verified": verified, "audit_id": audit_id,
+                 "verified": verified, "audit_id": audit_id, "unwatched": self.unwatched(row),
                  "evidence": evidence or ("not checked by ferry" if not verified else
                               "job limit passed" if self.job_deadline(row) is not None else "executor idle")}
         # Before the release: whatever happens in between, no plan from before it is applied after it.
@@ -276,6 +309,8 @@ class InventoryBlocks:
         """Recover dispatch evidence at admission; scan pre-tracking jobs only at startup."""
         with self.mutex:
             if startup:
+                if getattr(self.svc.state, "persistence", None):
+                    self._take_over()
                 for row in self.svc.state.blocks():
                     if not isinstance(row.get("code"), str) or not re.fullmatch("[0-9a-f]{8}", row["code"]):
                         self.svc.state.block_put({**row, "code": self._new_code(row)})
@@ -447,10 +482,13 @@ class InventoryBlocks:
                     if getattr(self.svc.settings, "mode", "webhook") == "run-only" else
                     f"/ferry release {inventory} {row.get('code', 'CODE')} "
                     + ("--unverified " if row.get("pr") is None else "") + "REASON" for row in rows]
+        cut_off = " and a cut-off ".join(sorted({SCHEDULED_RUNS.get(row.get("scheduled"), "apply") for row in rows}))
         release = "uses " + " or ".join(f"`{command}`" for command in commands)
-        return (f"inventory {render.inline(inventory)} is blocked after a cut-off apply: " + "; ".join(details)
+        return (f"inventory {render.inline(inventory)} is blocked after a cut-off {cut_off}: " + "; ".join(details)
                 + f". Tasks may still be running on hosts. Check the hosts, then a person with apply access {release} after any recorded service job limit has passed."
                 + (f" {extra} more blocks are listed in /jobs." if extra else "")
+                + (" ferry ended before that run did, and without an executor nothing else enforces the job limit: check"
+                   " the machine it ran on for ansible-playbook too." if any(self.unwatched(r) for r in rows) else "")
                 + (f" Note: {certificate}." if certificate else ""))
 
     @contextmanager
@@ -471,6 +509,7 @@ class InventoryBlocks:
                        job=job.id if job else None, hosts=hosts, started=now,
                        deadline=now + limit if limit > 0 else None, audit_id=audit_id,
                        certificate_expires_at=certificate_expires_at,
+                       executor=bool(self.svc.settings.executor_socket),
                        **({"playbook": playbook} if playbook else {}))
             # This save must succeed before the runner can dispatch even one task.
             persistence = getattr(self.svc.state, "persistence", None)

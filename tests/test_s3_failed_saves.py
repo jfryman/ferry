@@ -11,7 +11,7 @@ import time
 import pytest
 
 from test_restart import Restartable, kind  # noqa: F401
-from test_s3serve_audit import AuditS3, configure
+from test_s3serve_audit import AuditS3, configure, snapshot
 from test_service import clean_run
 
 from ferry import render
@@ -48,6 +48,14 @@ def world(kind, repo, path):
 
     current.remote.save = counted
     return side, store, current
+
+
+def person(side):
+    """The commenter is a person's account: only those release a block."""
+    if side.gitlab:
+        side.w.gl.routes[("GET", "/users/1")] = dict(username=side.first, bot=False)
+    else:
+        side.w.gh.routes[("GET", f"/users/{side.first}")] = dict(login=side.first, type="User")
 
 
 def apply_with_failure(kind, repo, path, first, times):
@@ -203,32 +211,117 @@ def test_the_s3_key_stays_out_of_playbooks(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("holder", ["drift", "catchup"])
-def test_a_former_owners_scheduled_lock_ends_with_the_job_limit(kind, repo, tmp_path_factory, holder):  # noqa: F811
+def test_a_former_owners_scheduled_run_becomes_a_block(kind, repo, tmp_path_factory, holder):  # noqa: F811
+    """It may still go on, on the other node: no time and no restart lifts that, only a person."""
     side, store, current = world(kind, repo, tmp_path_factory.mktemp("world"))
-    svc, start = side.svc, side.svc.clock()
+    svc, blocks, start = side.svc, side.svc.inventory_blocks, side.svc.clock()
     now = [start]
     svc.clock = lambda: now[0]
-    svc.settings.job_timeout_minutes = 10
+    person(side)
     try:
         svc.locks.release_all(1)
-        # Taken long ago: what counts is that the former owner could still start a run until its lease was over.
-        assert svc.locks.try_acquire(Lock("homelab", holder, side.w.sha, "schedule", start - 9999)) is None
-        svc._former_locks = None
-        svc.recover_drift()
-        assert svc.locks.held(holder) == ["homelab"]  # it may still run on the other node
-        now[0] = start + 10 * 60 + 299
-        svc.recover_drift()
-        assert svc.locks.held(holder) == ["homelab"]
-        now[0] += 1
-        svc.recover_drift()
+        assert svc.locks.try_acquire(Lock("homelab", holder, side.w.sha, "schedule", start - 60)) is None
+        saves = store.saves
+        blocks._take_over()
+        assert store.saves == saves + 1  # never the one without the other
+        with snapshot(store) as saved:
+            assert saved.execute("SELECT count(*) FROM locks").fetchone() == (0,)
         assert svc.locks.held(holder) == []
-        # This copy's own run, however long: never taken away by its own recovery.
-        assert svc.locks.try_acquire(Lock("homelab", holder, side.w.sha, "schedule", start - 9999)) is None
-        now[0] += 9999
+        [row] = svc.state.blocks()
+        assert row["scheduled"] == holder and row["inventory"] == "homelab"
+        now[0] += 7 * 86400
         svc.recover_drift()
-        assert svc.locks.held(holder) == ["homelab"]
+        blocks.recover(startup=True)  # the next takeover
+        assert [r["code"] for r in svc.state.blocks()] == [row["code"]]
+        why = blocks.refusal("homelab")
+        assert ("cut-off drift run:" if holder == "drift" else "cut-off catch-up:") in why
+        assert f"/ferry release homelab {row['code']} --unverified REASON" in why
+        # An apply is refused before Ansible, a plan isn't.
+        now[0] = start + 1  # the comments below are from now, not a week old
+        plans = len(side.runner.requests)
+        assert side.say("/ferry apply homelab")[0] == 202
+        [result] = side.w.drain()
+        assert not result["ok"] and len(side.runner.requests) == plans
+        assert "is blocked after a cut-off" in side.bodies()[-1]
+        side.say("/ferry plan homelab")
+        side.w.drain()
+        assert side.runner.requests[-1].check and len(side.runner.requests) == plans + 1
+        # Only with the flag, and then the inventory is free.
+        side.say(f"/ferry release homelab {row['code']} looked at it")
+        assert "can't tell whether that run still goes on" in side.bodies()[-1] and svc.state.blocks() == [row]
+        side.say(f"/ferry release homelab {row['code']} --unverified looked at the other node")
+        assert svc.state.blocks() == []
+        assert svc.state.block_audit()[-1]["verified"] is False
     finally:
         svc.clock = lambda: start
+        current.release()
+
+
+TAKEOVER = """
+import os, signal, sys, threading, time
+from pathlib import Path
+from ferry.locks import Lock
+from ferry.service import serve
+from test_service import World
+from test_s3serve_recovery import attach
+from test_s3state import FakeS3
+root = Path(sys.argv[2])
+world = World(Path(sys.argv[1]), root / "world")
+current = attach(world, FakeS3())
+svc = world.svc
+svc.scan_changes = lambda: True
+assert svc.locks.try_acquire(Lock("homelab", "drift", world.sha, "schedule", 1.0)) is None
+def look():  # as soon as this copy takes work
+    while svc.standby or not current.ready():
+        time.sleep(.01)
+    (root / "seen").write_text(f"{[r['scheduled'] for r in svc.state.blocks()]} {svc.locks.held('drift')}")
+    os.kill(os.getpid(), signal.SIGTERM)
+svc.standby = True
+threading.Thread(target=look, daemon=True).start()
+serve(svc, "127.0.0.1", 0)
+"""
+
+
+def test_serve_blocks_what_a_former_drift_run_may_still_touch(repo, tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": str(root / "src") + os.pathsep + str(root / "tests")}
+    run = subprocess.run([sys.executable, "-c", TAKEOVER, str(repo), str(tmp_path)], cwd=root, env=env, timeout=60,
+                         capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr[-3000:]
+    assert (tmp_path / "seen").read_text() == "['drift'] []"
+
+
+def test_a_catch_up_cut_off_while_applying_is_one_block(kind, repo, tmp_path_factory):  # noqa: F811
+    side, store, current = world(kind, repo, tmp_path_factory.mktemp("world"))
+    svc = side.svc
+    try:
+        svc.locks.release_all(1)
+        assert svc.locks.try_acquire(Lock("homelab", "catchup", side.w.sha, "schedule", svc.clock())) is None
+        svc.state.safety_put("running", "cutoff", dict(run_id="cutoff", inventory="homelab", sha=side.w.sha, pr=1,
+                                                       job=None, hosts=["ntp-1"], started=svc.clock(), deadline=None))
+        svc.inventory_blocks.recover(startup=True)
+        assert [row["run_id"] for row in svc.state.blocks()] == ["cutoff"]
+        assert svc.locks.held("catchup") == []
+    finally:
+        current.release()
+
+
+@pytest.mark.parametrize("executor", [False, True])
+def test_a_passed_job_limit_is_no_claim_that_ansible_ended(kind, repo, tmp_path_factory, executor):  # noqa: F811
+    """Without an executor nobody enforces the limit of a ferry that was killed. The answer has to say so."""
+    side, store, current = world(kind, repo, tmp_path_factory.mktemp("world"))
+    svc = side.svc
+    person(side)
+    try:
+        svc.state.safety_put("running", "cutoff", dict(run_id="cutoff", inventory="homelab", sha=side.w.sha, pr=1, job=1,
+            hosts=["ntp-1"], started=svc.clock() - 99, deadline=svc.clock() - 1, executor=executor))
+        why = svc.inventory_blocks.refusal("homelab")
+        assert ("check the machine it ran on for ansible-playbook" in why) is not executor
+        [row] = svc.state.blocks()
+        side.say(f"/ferry release homelab {row['code']} looked at it")
+        assert svc.state.blocks() == []
+        assert ("that Ansible itself ended wasn't checked" in side.bodies()[-1]) is not executor
+    finally:
         current.release()
 
 
