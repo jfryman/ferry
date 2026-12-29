@@ -72,7 +72,8 @@ def test_a_failed_access_check_can_be_redelivered(side, monkeypatch, what, resta
     event = side.event(what)
     with side.failing(monkeypatch, "can_apply"):
         failed = side.send(event)
-    assert (failed[1].startswith("refused") if side.gitlab else failed is None) and side.svc.jobs.empty()
+    assert failed == (202, "refused: access check timed out or unavailable") and side.svc.jobs.empty()
+    assert "/ferry plan" in side.said[-1]["body"] if what == "opened" else "comment again" in side.said[-1]["body"]
     if restarted:
         side.restart()
     assert side.send(event) == PLANNED
@@ -81,18 +82,11 @@ def test_a_failed_access_check_can_be_redelivered(side, monkeypatch, what, resta
 
 
 def test_a_failure_after_the_access_check_can_be_redelivered(side, monkeypatch):
-    """On GitLab the delivery may have been answered by then: ferry says so on the MR, and a resend works."""
+    """The delivery was answered long ago: ferry says so on the change, and a resend works."""
     event = side.event("/ferry plan")
-    answers = []
-    side.svc._intake.respond = lambda *a: answers.append(a)
     with side.failing(monkeypatch, "get_change_request"):
         failed = side.send(event)
-    if side.gitlab:
-        assert answers == [(202, "received")] and failed == (202, "intake failed")
-        assert "could not confirm" in side.said[-1]["body"]
-    else:
-        assert failed is None
-    side.svc._intake.respond = None
+    assert failed == (202, "intake failed") and "could not confirm" in side.said[-1]["body"]
     assert side.send(event) == PLANNED and side.send(event) == (200, "duplicate delivery")
 
 
@@ -144,7 +138,7 @@ def test_a_refusal_is_final_even_if_the_reply_fails(side, monkeypatch, what, why
 def test_a_failed_help_reply_can_be_redelivered(side, monkeypatch):
     event = side.event("/ferry help")
     with side.failing(monkeypatch, "post_note"):
-        assert side.send(event) is None
+        assert side.send(event) == (202, "intake failed")
     assert side.send(event) == (202, "help posted") and len(side.said) == 1
 
 
@@ -154,7 +148,7 @@ def test_a_failure_behind_the_queue_is_no_second_job(side, monkeypatch):
     with monkeypatch.context() as m:
         m.setattr(side.svc.metrics, "inc", side.down)
         failed = side.send(event)
-    assert failed in (None, (202, "intake failed")) and side.svc.jobs.qsize() == 1
+    assert failed == (202, "intake failed") and side.svc.jobs.qsize() == 1
     assert side.send(event) == (200, "duplicate delivery")
     assert side.send(event, key="d2") == (200, "duplicate delivery")
     assert side.svc.jobs.qsize() == 1
@@ -197,7 +191,7 @@ def test_copies_that_race_for_the_file_run_once(side):
 
 def test_a_state_that_cannot_forget_still_reports_the_failure(side, monkeypatch, caplog):
     event = side.event("/ferry plan")
-    monkeypatch.setattr(side.svc.state, "forget", side.down)
+    monkeypatch.setattr(side.svc.state, "intake_drop", side.down)
     with side.failing(monkeypatch, "get_change_request", "post_note"):
-        side.send(event)
-    assert "couldn't forget a delivery that failed" in caplog.text
+        assert side.send(event) == (202, "intake failed")
+    assert "sending it again will be a duplicate" in caplog.text

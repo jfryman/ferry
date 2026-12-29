@@ -144,7 +144,8 @@ constant time. The webhook must therefore use HTTPS. Deliveries for another proj
   was for. ferry counts an approval only if its `approved_at` is at or after the moment the head
   arrived (the merge request diff version whose head is the current SHA). On a GitLab that does not
   report `approved_at`, approvals count only if the project removes approvals when commits are
-  added. Otherwise none count, and the service logs why.
+  added. Otherwise none count, and the service logs why. ferry can't name
+  [older approvals](serve.md#webhook-intake) after a push there.
 - **Mergeability** comes from `detailed_merge_status`. `unchecked`, `checking` and `preparing` mean
   GitLab has not decided yet: the apply is refused, and you retry. A pending or failed merge
   request pipeline (`ci_still_running`, `ci_must_pass`) also refuses in the service. The CI driver

@@ -23,8 +23,8 @@ every setting see the [configuration reference](configuration.md#ferry-serve).
 
 ## Request flow
 
-The diagram shows GitHub. On GitLab, the response is **202 received**, not confirmation
-that a job was queued. See [Webhook intake](#webhook-intake).
+The response **202 received** means that ferry has saved the event, not that a job was queued: the
+comment on the change says that. See [Webhook intake](#webhook-intake).
 
 ```mermaid
 sequenceDiagram
@@ -34,8 +34,10 @@ sequenceDiagram
     participant X as ferry executor
     participant H as Hosts
     V->>S: POST /webhook
-    S->>S: verify, dedupe, check age and access
-    S-->>V: 202 queued
+    S->>S: verify, dedupe, check age, save
+    S-->>V: 202 received
+    Note over S: one intake thread, in order
+    S->>V: check access and the head, post "queued"
     Note over S: one worker, one job at a time
     S->>V: fetch default branch and change head
     S->>S: read ferry.yaml from the default branch
@@ -48,8 +50,9 @@ sequenceDiagram
     S->>V: plan or apply comment
 ```
 
-The webhook handler only decides and enqueues, so it answers within the code host's timeout. One
-worker thread runs the jobs in order.
+The webhook handler asks the code host nothing, so it answers at once however slow the code host's API
+is. One intake thread checks the events and queues the jobs in the order they came. One worker thread
+runs the jobs in order.
 
 ## What you deploy
 
@@ -185,14 +188,14 @@ the help text with what ferry did not understand. Help replies are limited to on
 10 minutes.
 
 **Access is checked before a job exists.** A command from someone without write access is refused
-in the webhook handler. It costs no job credential.
+before it reaches the queue. It costs no job credential.
 
 ## Progress on the change
 
 As soon as ferry queues a plan, an apply or a `/ferry unlock`, it posts one comment on the change
 (the ack), and edits that same comment as the job goes:
 
-1. `⏳ ferry plan: homelab @ abc12345 queued (job 42)`, within a second or two of the webhook.
+1. `⏳ ferry plan: homelab @ abc12345 queued (job 42)`, usually within a second or two of the webhook.
    The job number is its id in `GET /jobs` once it finishes.
 2. `⚙️ ... running (job 42)`, when the worker starts it.
 3. The full result: the plan or apply comment, or the refusal (not approved, locked, the head
@@ -204,7 +207,7 @@ on, the same for the whole job. The result links the record.
 
 The comment that asked for the job also gets an 👀 reaction (GitHub) or award emoji (GitLab). With
 [commit statuses](#commit-statuses) on, `ferry/plan: <inventory>` and `ferry/apply: <inventory>`
-say `queued` and then `running` at the same moments.
+say `running` when the job starts, and `queued` before that if another job is ahead of it.
 
 A job writes a new comment instead when:
 
@@ -219,7 +222,8 @@ An automatic plan of a change into a branch ferry doesn't handle gets no ack, as
 comment. An automatic plan that ends up not running (the change moved on, or automatic plans were
 switched off while it waited) edits its ack to say so.
 
-**Restarts.** The queue is in memory. When the service starts, it reads the comments of each change whose
+**Restarts.** Events that ferry answered and had not queued yet are saved and handled after the restart
+([webhook intake](#webhook-intake)). The queue itself is in memory. When the service starts, it reads the comments of each change whose
 job the last run didn't finish, and says what it knows:
 
 | On the change | What ferry does |
@@ -373,19 +377,21 @@ Git fetches have their own timeout (`FERRY_GIT_TIMEOUT_SECONDS`, default 300).
 
 ## Webhook intake
 
-**GitLab timing.** The handler allows four seconds in total for access checks, including
-identifying the bot or looking up an MR author and checking a different pusher. If access
-cannot be established in time, ferry answers with a refusal (HTTP 202), queues nothing
-and tries to post the reason. A late lookup cannot start a job. Comment again to retry.
+**The answer.** ferry checks a delivery without calling the code host, saves what it needs of the event in
+the state file, and answers **202 received**. Then it asks the code host: who wrote the comment, may they do
+that, is the head still the one they meant. So a slow API delays the ack, never the answer, and the webhook
+isn't disabled for timeouts. Look for the ack or the refusal on the change; the webhook's log shows only
+that ferry has the event. Events that need nothing more get their reason in the answer (`202 not a ferry
+command`, `202 draft: not planned`).
 
-For an authorized request, ferry answers before checking a command against the live MR,
-posting the ack or sending statuses. Look for the ack or refusal on the MR. A full queue
-at admission still returns 503. If the queue fills after the response, ferry tries to
-post a refusal instead. If ferry is killed between the answer and the ack, or GitLab stays down after
-receipt, the MR says nothing: no ack within a minute means comment again (check the job history first).
-GitLab does not send a failed delivery again by itself.
+**After a kill or a restart**, ferry handles what it had answered and not dealt with, once: a job's first
+row in the state file and the end of its saved event are one write. If ferry was away for longer than
+`FERRY_WEBHOOK_MAX_AGE_MINUTES`, it runs nothing and says so on the change, except for a close or merge,
+whose locks it still frees.
 
-An automatic plan whose access check timed out leaves a note on the MR too, with the command to run.
+**When the code host can't be reached**, ferry tries the event again every few seconds for up to
+`FERRY_WEBHOOK_MAX_AGE_MINUTES`. If the check fails but a comment can be posted, ferry says on the change that
+nothing was queued.
 
 **Authentication.** GitHub deliveries are verified by HMAC signature. GitLab deliveries carry the
 secret token in a header, compared in constant time.
@@ -404,12 +410,10 @@ Execution follows project YAML order across inventories, then inventory order wi
 See [named playbook projects](concepts.md#named-playbook-projects) for scope rules and limits,
 lock retention, first-project-only drift and the exclusion of named projects from catch-up tracking.
 
-**Redeliveries.** If ferry fails while it handles a delivery and no job was queued (the code host's API was
-down during the access check, for example), it forgets the delivery. Redeliver it from the webhook's page
-on the code host while the event is younger than `FERRY_WEBHOOK_MAX_AGE_MINUTES`, or comment again. This
-also holds on GitLab, where ferry may have answered 202 before the failure: the note on the MR tells you.
-If ferry is killed at that moment, the delivery still counts as seen: comment again. A comment that ferry
-has refused stays refused, also when the reply couldn't be posted (the log has it then).
+**Redeliveries.** If ferry fails while it handles an event and no job was queued (the access check got an
+error, for example), it says so on the change and forgets the delivery. Comment again, or redeliver it from
+the webhook's page on the code host while the event is younger than `FERRY_WEBHOOK_MAX_AGE_MINUTES`. A
+comment that ferry has refused stays refused, also when the reply couldn't be posted (the log has it then).
 
 **Repeated plans.** While a plan is queued or running, another request for the same change
 and head with identical playbook, limit, tags and skip-tags shares it. A whole-change plan covers a single
@@ -427,6 +431,12 @@ locks. Timestamps more than 5 minutes in the future, and events with no readable
 refused too. The cost: a manual redelivery more than 10 minutes late is refused. Comment again
 instead.
 
+**Older approvals.** After a push, ferry tells everyone whose approval was for an older commit, by name and in
+one comment per head, that it no longer counts. It says nothing where approving again would not help: for the
+author and whoever pushed, for people without access, where no approval is needed, and where
+`apply.keep_approval_on_same_diff` keeps the approval of an unchanged diff.
+`FERRY_DISABLE_STALE_APPROVAL_NOTE=1` switches it off. The comment changes no gate.
+
 **Limits.**
 
 | Limit | Value |
@@ -434,7 +444,7 @@ instead.
 | Request body | `FERRY_MAX_BODY_BYTES`, default 1 MiB. Larger bodies get 413. Chunked bodies get 411. |
 | Socket read and write timeout | 15 seconds |
 | Concurrent connections | 32 |
-| Queued jobs | 50. Beyond that, webhooks get 503 and the delivery can be retried. |
+| Queued jobs, with the answered events that may become one | 50. Beyond that, webhooks get 503 and the delivery can be retried. |
 
 Refused deliveries are counted in `ferry_webhook_rejected_total` by reason. See
 [Operations](operations.md#metrics).
@@ -650,8 +660,9 @@ idle signal. Check operator `ferry run` processes separately.
 On SIGTERM (`docker stop`, a rolling update, a drained node) ferry lets the job that is running finish
 and report, then exits. A second SIGTERM changes nothing. In the meantime:
 
-- **Queued jobs don't start.** Their acks say so at once, with the command to comment again. Nothing is
-  replayed after the restart, except the unlock of a change that was closed or merged.
+- **Queued jobs don't start.** Their acks say so at once, with the command to comment again. They are not
+  replayed after the restart, except the unlock of a change that was closed or merged. A command that ferry
+  had answered but not acked yet is not lost: the next start handles it.
 - **Webhooks get 503.** A push or comment in that time is not acted on, and neither GitHub nor GitLab
   sends it again by itself. Comment again once ferry is back.
 - **Everything else keeps answering:** health, metrics, audit and live pages, and the lease renewals of

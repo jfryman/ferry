@@ -28,6 +28,7 @@ class Stub:
     def open_stores(self): pass
     def recover_acks(self): pass
     recover_unlocks = recover_acks
+    inbox = SimpleNamespace(recover=lambda: None, join=lambda: None)
     def recover_drift(self): pass
     def drift_scheduler(self, stop): pass
     catchup_scheduler = drift_scheduler

@@ -23,7 +23,8 @@ Code host APIs, OpenBao and the metrics endpoint are written against the standar
 |---|---|
 | `src/ferry/engine.py` | Plan, apply, drift, unlock. No CI or HTTP knowledge. |
 | `src/ferry/cli.py` | The CLI and the GitLab CI driver. Builds the service from the environment. |
-| `src/ferry/service.py`, `gitlab_service.py` | `ferry serve`: webhook intake, queue, worker |
+| `src/ferry/service.py`, `gitlab_service.py` | `ferry serve`: webhooks, queue, worker |
+| `src/ferry/intake.py` | Answered webhooks until their job is queued |
 | `src/ferry/vcs/` | The backends: `github.py`, `github_protection.py`, `gitlab.py`, and the `VCSBackend` interface in `base.py` |
 | `src/ferry/locks.py`, `state.py` | Lock stores, and the service's state file |
 | `src/ferry/runs.py`, `run_identity.py`, `operator.py` | `ferry run`: the API, identity verification, the client |

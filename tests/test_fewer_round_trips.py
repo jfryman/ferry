@@ -202,7 +202,8 @@ def test_an_apply_behind_main_rebases_and_the_new_head_is_planned(repo, tmp_path
     assert w.deliver("Merge Request Hook", w.mr_event("update", oldrev=old, user=BOT)) == (202, "plan queued")
     [p] = w.drain()
     assert p["ok"] and p["sha"] == w.sha[:12]
-    assert f"`{w.sha[:8]}`" in w.notes[-1]["body"] and "ferry:plan" in w.notes[-1]["body"]
+    note = [n["body"] for n in w.notes if "ferry:stale-approval" not in n["body"]][-1]
+    assert f"`{w.sha[:8]}`" in note and "ferry:plan" in note
 
 
 def test_a_plan_behind_main_rebases_instead_of_planning_the_stale_branch(repo, tmp_path):

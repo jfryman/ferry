@@ -26,7 +26,7 @@ Check the code host's webhook delivery log for the response ferry gave.
 | `202 not this service's repo` | The delivery is for another repository | Point the webhook at the right service |
 | `202 draft: not planned` | Draft changes are not planned automatically | Mark it ready, or comment `/ferry plan` |
 | `202 fork PRs are not planned` | Changes from forks are not planned automatically | Someone with write access comments `/ferry plan` after reading it |
-| `202 waiting for /ferry plan` | The author or pusher has no write access. ferry posted a note. | Someone with write access comments `/ferry plan` |
+| `202 received` | ferry saved the event and handles it next. The change says what came of it: the ack, a refusal, or a note that the author or pusher has no write access. | Read the change. With nothing there after a minute, check the service log and the code host's API. |
 | `202 autoplan disabled` | The autoplan switch is off | `/ferry plan`, or switch it on |
 | `202 not a ferry command` | The comment does not start with `/ferry` | The command must be at the start of the first line |
 | `202 stale event ...` | The event is older than 10 minutes | Do not redeliver. Comment or push again. |
@@ -110,7 +110,9 @@ Rebase or merge the base branch into the change, then plan again. Apply will ref
 cleanly, and ferry stops at the first one. Fix it and apply again, or name the inventory.
 
 **A new approval is needed after every push.** That is intended. Approvals count only for the
-current head.
+current head. ferry names the reviewers whose approval was for an older commit in a comment after the push,
+also while the code host still shows the change as approved (`FERRY_DISABLE_STALE_APPROVAL_NOTE=1`
+switches the comment off).
 
 **Comments and statuses have no link to follow.** There is no page without audit storage: set
 `FERRY_AUDIT_DB` and `FERRY_AUDIT_URL` ([audit pages](audit.md)). With both set, the log has

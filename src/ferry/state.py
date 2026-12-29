@@ -17,7 +17,7 @@ import os
 import sqlite3
 import threading
 from collections import OrderedDict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 DELIVERY_TTL = 7 * 24 * 3600  # GitHub and GitLab let a person redeliver for days
@@ -47,6 +47,8 @@ class MemoryState:
         self._deferred: dict[tuple[str, str], dict] = {}  # (inventory, host) -> pending catch-up (#154)
         self._applied: dict[str, dict] = {}  # inventory -> the last commit ferry applied cleanly (#154)
         self._safety: dict[tuple[str, str], dict] = {}
+        self._intake: dict[int, dict] = {}  # webhooks that were answered but not handled yet (#93)
+        self._next_intake = 1
 
     def safety_put(self, kind: str, key: str, row: dict) -> None:
         with self._lock:
@@ -110,6 +112,40 @@ class MemoryState:
             for k in keys:
                 self._seen.pop(k, None)
 
+    # ---- webhooks answered, not handled yet (#93, #137) --------------------------------------------
+    # A row is what ferry needs of one event (service._Todo), saved in one step with the delivery's keys before the
+    # code host hears "received". It goes in one step with the job's first row, or when the event is dealt with.
+
+    def intake_put(self, keys: list[str], comment: str, now: float, rows: list[dict]) -> list[int] | str:
+        """Record the delivery and its rows: their ids. Or what was seen before, and nothing is added:
+        "delivery", or "comment" (another delivery of the same comment; its keys are recorded too)."""
+        if not self.first_sight(keys, now):
+            return "delivery"
+        if comment and not self.first_sight([comment], now):
+            return "comment"
+        ids = []
+        with self._lock:
+            for row in rows:
+                ids.append(self._next_intake)
+                self._intake[self._next_intake] = json.loads(json.dumps(row))
+                self._next_intake += 1
+        return ids
+
+    def intake_rows(self) -> list[tuple[int, dict]]:
+        """What was answered and never dealt with, oldest first."""
+        with self._lock:
+            return sorted((i, dict(row)) for i, row in self._intake.items())
+
+    def intake_set(self, row_id: int, row: dict) -> None:
+        with self._lock:
+            if row_id in self._intake:
+                self._intake[row_id] = json.loads(json.dumps(row))
+
+    def intake_drop(self, row_id: int, forget: list[str] = ()) -> None:
+        """Dealt with. `forget`: it failed, so these keys may come again."""
+        with self._lock:
+            self._intake.pop(row_id, None)
+        self.forget(list(forget))
 
     def claim(self) -> bool:
         return True  # in memory: nobody else can use it
@@ -143,10 +179,12 @@ class MemoryState:
         with self._lock:
             return set(self._pushers.get(pr, set()))
 
-    def record_job(self, job: dict) -> int:
+    def record_job(self, job: dict, intake: int = 0) -> int:
         """Append a job (JOB_FIELDS only), keeping the newest job_history finished ones. An unfinished one is
-        never dropped: it says what runs, and a restart needs it (#194)."""
+        never dropped: it says what runs, and a restart needs it (#194). `intake`: the row of the webhook that
+        asked for it, dropped in the same step, so a kill leaves one of the two and never both (#93)."""
         with self._lock:
+            self._intake.pop(intake, None)
             row = {f: job.get(f) for f in JOB_FIELDS}
             row["id"] = self._next_job
             self._next_job += 1
@@ -155,9 +193,9 @@ class MemoryState:
             self._jobs = [j for j in self._jobs if j["id"] not in old]
             return row["id"]
 
-    def open_job(self, job: dict) -> int:
+    def open_job(self, job: dict, intake: int = 0) -> int:
         """A job that was just queued (#89): a row with result "queued", finished by update_job."""
-        return self.record_job({**job, "result": "queued"})
+        return self.record_job({**job, "result": "queued"}, intake)
 
     def update_job(self, job_id: int, fields: dict) -> None:
         """Set fields (JOB_FIELDS, and "ack": the ack comment's id) of an opened job. LookupError if there is
@@ -259,6 +297,7 @@ class SQLiteState(MemoryState):
             # Safety records are deliberately outside bounded job history and change locks.
             db.execute("CREATE TABLE IF NOT EXISTS inventory_safety (kind TEXT NOT NULL, key TEXT NOT NULL,"
                        " row TEXT NOT NULL, PRIMARY KEY (kind, key))")
+            db.execute("CREATE TABLE IF NOT EXISTS intake (id INTEGER PRIMARY KEY AUTOINCREMENT, row TEXT NOT NULL)")
 
         with closing(self._connect()) as db:
             existing = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
@@ -342,19 +381,28 @@ class SQLiteState(MemoryState):
         keys = [k for k in keys if k]
         if not keys:
             return True
+        with self._step() as db:
+            return self._sight(db, keys, now)
+
+    @staticmethod
+    def _sight(db, keys, now):
+        db.execute("DELETE FROM deliveries WHERE seen < ?", (now - DELIVERY_TTL,))
+        marks = ",".join("?" * len(keys))
+        if db.execute(f"SELECT 1 FROM deliveries WHERE key IN ({marks}) LIMIT 1", keys).fetchone():
+            return False
+        db.executemany("INSERT INTO deliveries (key, seen) VALUES (?, ?)", [(k, now) for k in keys])
+        db.execute("DELETE FROM deliveries WHERE key IN (SELECT key FROM deliveries"
+                   " ORDER BY seen DESC LIMIT -1 OFFSET ?)", (DELIVERY_MAX_ROWS,))
+        return True
+
+    @contextmanager
+    def _step(self):
+        """One transaction: all of it is saved, or nothing."""
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
-                db.execute("DELETE FROM deliveries WHERE seen < ?", (now - DELIVERY_TTL,))
-                marks = ",".join("?" * len(keys))
-                if db.execute(f"SELECT 1 FROM deliveries WHERE key IN ({marks}) LIMIT 1", keys).fetchone():
-                    db.execute("ROLLBACK")
-                    return False
-                db.executemany("INSERT INTO deliveries (key, seen) VALUES (?, ?)", [(k, now) for k in keys])
-                db.execute("DELETE FROM deliveries WHERE key IN (SELECT key FROM deliveries"
-                           " ORDER BY seen DESC LIMIT -1 OFFSET ?)", (DELIVERY_MAX_ROWS,))
+                yield db
                 db.execute("COMMIT")
-                return True
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
@@ -362,6 +410,29 @@ class SQLiteState(MemoryState):
     def forget(self, keys):
         with closing(self._connect()) as db:
             db.executemany("DELETE FROM deliveries WHERE key = ?", [(k,) for k in keys if k])
+
+    def intake_put(self, keys, comment, now, rows):
+        keys = [k for k in keys if k]
+        with self._step() as db:
+            if keys and not self._sight(db, keys, now):
+                return "delivery"
+            if comment and not self._sight(db, [comment], now):
+                return "comment"
+            return [db.execute("INSERT INTO intake (row) VALUES (?)", (json.dumps(row, sort_keys=True),)).lastrowid
+                    for row in rows]
+
+    def intake_rows(self):
+        with closing(self._connect()) as db:
+            return [(i, json.loads(row)) for i, row in db.execute("SELECT id, row FROM intake ORDER BY id")]
+
+    def intake_set(self, row_id, row):
+        with closing(self._connect()) as db:
+            db.execute("UPDATE intake SET row = ? WHERE id = ?", (json.dumps(row, sort_keys=True), row_id))
+
+    def intake_drop(self, row_id, forget=()):
+        with self._step() as db:
+            db.execute("DELETE FROM intake WHERE id = ?", (row_id,))
+            db.executemany("DELETE FROM deliveries WHERE key = ?", [(k,) for k in forget if k])
 
     def saw_head(self, pr, sha, at):
         with closing(self._connect()) as db:
@@ -394,9 +465,10 @@ class SQLiteState(MemoryState):
         with closing(self._connect()) as db:
             return {r[0] for r in db.execute("SELECT user FROM pushers WHERE pr = ?", (pr,))}
 
-    def record_job(self, job):
+    def record_job(self, job, intake=0):
         cols = JOB_FIELDS[1:]
-        with closing(self._connect()) as db:
+        with self._step() as db:
+            db.execute("DELETE FROM intake WHERE id = ?", (intake,))
             cur = db.execute(f"INSERT INTO jobs ({', '.join(chr(34) + c + chr(34) for c in cols)}) VALUES ({', '.join('?' * len(cols))})",
                              [json.dumps(job.get(c)) if c == "counts" and job.get(c) is not None else job.get(c) for c in cols])
             db.execute("DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE result IS NULL OR result NOT IN (?, ?)"

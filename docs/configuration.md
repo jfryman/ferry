@@ -247,6 +247,7 @@ Each entry in `inventories`:
 |---|---|---|
 | `FERRY_WEBHOOK_MAX_AGE_MINUTES` | `10` | Refuse events whose own timestamps are older |
 | `FERRY_MAX_BODY_BYTES` | `1048576` | Larger request bodies get 413 |
+| `FERRY_DISABLE_STALE_APPROVAL_NOTE` | off | `1`: no comment after a push to people whose approval was for an [older commit](serve.md#webhook-intake) |
 
 ### Switches
 

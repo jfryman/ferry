@@ -37,7 +37,7 @@ Start a persistent `podman system service --time=0` and export `CONTAINER_HOST` 
 |---|---|
 | A new apply gate, or a change to one | `src/ferry/engine.py` (`apply_checks`, `_apply_blockers`), tests in `tests/test_engine.py` |
 | Lock behaviour | `src/ferry/engine.py` (`_lock_conflict`), `src/ferry/locks.py`, `tests/test_locks.py` |
-| Webhook intake, comment commands, the queue | `src/ferry/service.py` (GitHub and shared), `src/ferry/gitlab_service.py`, `src/ferry/webhook.py` (command regexes) |
+| Webhook intake, comment commands, the queue | `src/ferry/service.py` (GitHub and shared: `_screen*` before the answer, `_act` after it), `src/ferry/gitlab_service.py`, `src/ferry/intake.py` (what was answered, until its job is queued), `src/ferry/webhook.py` (command regexes) |
 | A code host API call | `src/ferry/vcs/github.py`, `src/ferry/vcs/gitlab.py`. The interface is `src/ferry/vcs/base.py`. |
 | GitHub branch protection and rulesets | `src/ferry/vcs/github_protection.py` |
 | A `ferry.yaml` key | `src/ferry/config.py`, then [docs/configuration.md](docs/configuration.md) |
@@ -98,7 +98,8 @@ Do not break these. If a task seems to require it, stop and ask.
 
 15. Under `ferry serve`, `ferry.yaml` is read from the default branch, never from the change.
 16. Service settings come from the environment or the switch directory, never from the repository.
-17. Write access is checked in the webhook handler, before a job is queued. Apply gates run before
+17. Write access is checked on the intake thread, before a job is queued. The webhook handler itself never
+    calls the code host. Apply gates run before
     credentials are minted, and again after.
 18. The executor never receives the service's environment or secrets. Jobs get only their own
     environment and credential files.

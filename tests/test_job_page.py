@@ -241,7 +241,7 @@ def test_one_link_from_the_first_comment_to_the_record(watched, action):
     job, record = f"{BASE}/runs/job/{pid}", f"{BASE}/runs/{rid}"
     for name, state, url in w.linked_statuses():
         assert url == (record if state in ("success", "failure", "failed") else job), (name, state)
-    assert {s for _, s, _ in w.linked_statuses()} >= {"pending", "success"}
+    assert {s for _, s, _ in w.linked_statuses()} >= {"running" if w.gitlab else "pending", "success"}
 
 
 def test_the_first_failure_is_one_more_edit(watched):

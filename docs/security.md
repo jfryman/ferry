@@ -172,7 +172,7 @@ repository admin) can't forge a record: the HMAC still has to match. Acks carry 
 
 ### Unauthorized users spend credentials
 
-Write access is checked in the webhook handler, before a job exists. All apply gates run before
+Write access is checked by the webhook intake, before a job exists. All apply gates run before
 any credential is minted, so a refused apply costs no OpenBao login and no certificate
 ([#13](https://github.com/jfryman/ferry/issues/13)).
 

@@ -317,11 +317,20 @@ class GitHubBackend:
         commit doesn't count: the change it approved isn't the one being applied.
         """
         head = self._pr(cr_id)["head"]["sha"]
+        return sorted(u for u, commit in self._approvals(cr_id).items() if commit == head)
+
+    def _approvals(self, cr_id: int) -> dict[str, str | None]:
+        """{user: the commit they approved} of everyone whose latest decisive review approves."""
         latest: dict[str, dict] = {}
         for rv in self.client.paged(f"{self._r}/pulls/{cr_id}/reviews"):
             if rv.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED") and rv.get("user"):
                 latest[rv["user"]["login"]] = rv  # reviews come oldest first
-        return sorted(u for u, rv in latest.items() if rv["state"] == "APPROVED" and rv.get("commit_id") == head)
+        return {u: rv.get("commit_id") for u, rv in latest.items() if rv["state"] == "APPROVED"}
+
+    def stale_approvers(self, cr_id: int, sha: str, same_diff: bool = False) -> list[str]:
+        """Who approved another commit than `sha` (#87). One dismissed by GitHub on the push isn't shown as an
+        approval any more, so it isn't one here."""
+        return sorted(u for u, commit in self._approvals(cr_id).items() if commit != sha)
 
     def list_notes(self, cr_id: int) -> list[Note]:
         comments = self.client.paged(f"{self._r}/issues/{cr_id}/comments")

@@ -302,7 +302,9 @@ def test_http_endpoints(world):
             "X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "http-1", "X-Hub-Signature-256": sign(body),
             "Content-Type": "application/json"})
         with urllib.request.urlopen(req) as resp:
-            assert resp.status == 202 and b"plan queued" in resp.read()
+            assert resp.status == 202 and resp.read() == b"received\n"  # the rest is the intake thread's (#93)
+        with world.svc.jobs.not_empty:
+            assert world.svc.jobs.not_empty.wait_for(lambda: world.svc.jobs.queue, 5)
         with urllib.request.urlopen(f"{base}/healthz") as resp:
             health = json.loads(resp.read())
             assert health["ok"] and health["queued"] == 1
@@ -1277,8 +1279,8 @@ def test_plan_and_apply_move_their_statuses(world):
     world.reviews.append({"user": {"login": "james"}, "state": "APPROVED", "commit_id": world.sha})
     world.deliver("issue_comment", world.comment_event("/ferry apply"))
     world.drain()
-    assert states(posted, "ferry/apply: homelab") == [  # queued and running as the ack says (#89)
-        ("pending", "planned; not applied yet"), ("pending", "queued"), ("pending", "running"),
+    assert states(posted, "ferry/apply: homelab") == [  # nothing was ahead of it, so "queued" isn't posted (#137)
+        ("pending", "planned; not applied yet"), ("pending", "running"),
         ("success", "applied by james")]
 
 
@@ -1679,7 +1681,9 @@ def test_queued_statuses_for_known_inventories(world):
     world.deliver("pull_request", world.pr_event())  # the first job: ferry doesn't know the inventories yet
     world.drain()
     world.deliver("issue_comment", world.comment_event("/ferry plan"))
-    assert states(posted, "ferry/plan: homelab")[-1] == ("pending", "queued")
+    assert states(posted, "ferry/plan: homelab")[-1][0] == "success"  # the worker says "running" at once (#137)
+    world.deliver("issue_comment", world.comment_event("/ferry plan --tags x"))
+    assert states(posted, "ferry/plan: homelab")[-1] == ("pending", "queued")  # behind another job
     world.deliver("issue_comment", world.comment_event("/ferry plan nope"))  # not an inventory: no status
     assert not states(posted, "ferry/plan: nope")
 

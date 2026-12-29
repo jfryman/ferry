@@ -97,8 +97,8 @@ class Workspace:
     def _tok(self) -> str | None:
         return self._token() if self._token else None
 
-    def main(self, branch: str) -> tuple[Path, str]:
-        dest = self.root / "main"
+    def main(self, branch: str, into: str = "main") -> tuple[Path, str]:
+        dest = self.root / into
         return dest, fetch_commit(self.remote, f"refs/heads/{branch}", None, dest, self._tok(), self.git_user,
                                   self.git_timeout)
 

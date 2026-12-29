@@ -188,6 +188,8 @@ SERVE_HELP = """Run ferry as an Atlantis-style service. Settings come from the e
   FERRY_ALLOW_COMMANDS           plan,apply (default): comment commands this ferry takes; `plan`
                                  alone makes it plan-only
   FERRY_DISABLE_AUTOPLAN         1: plan only on `/ferry plan`, never on push
+  FERRY_DISABLE_STALE_APPROVAL_NOTE
+                                 1: after a push, don't tell people whose approval was for an older commit
   FERRY_AUDIT_DB                 audit pages (#152): append-only SQLite file for every plan/apply's
                                  record (on persistent storage; unset: no audit pages)
   FERRY_AUDIT_URL                base URL comments link to: <url>/runs/<id> (required with FERRY_AUDIT_DB)
@@ -400,6 +402,7 @@ def _build_service(vcs: str | None = None):
                   allow_commands=_allow_commands(), disable_autoplan=_env("FERRY_DISABLE_AUTOPLAN") in ("1", "true", "yes"),
                   switch_dir=_switch_dir(),
                   commit_status=_env("FERRY_COMMIT_STATUS") in ("1", "true", "yes"),
+                  stale_approval_note=_env("FERRY_DISABLE_STALE_APPROVAL_NOTE") not in ("1", "true", "yes"),
                   **_audit_settings())
     if common["galaxy"] not in ("install", "skip"):
         sys.exit("ferry serve: FERRY_GALAXY must be install or skip")

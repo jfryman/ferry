@@ -38,6 +38,10 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Added
 
+- **Reviewers hear when a push made their approval stale** (#87): one comment per head names everyone whose
+  approval was for an older commit, also where GitLab still shows the change as approved. No gate changes.
+  On by default; `FERRY_DISABLE_STALE_APPROVAL_NOTE=1` switches it off.
+
 - **Run-only services can release inventory blocks** (#208): use
   `ferry run --release INVENTORY --code CODE --reason TEXT` (optionally `--unverified`). The authenticated
   operator needs the inventory's run access; deadlines, idle checks and release audit are shared
@@ -59,6 +63,17 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 - **S3 callers can bound unsaved audit memory** (#210): `forget_record(key)`
   discards a run or follow-up's local retained write without deleting remote
   records. Already-sent unresolved writes may still land; they remain create-only.
+
+### Changed
+
+- **Webhooks are answered at once, on GitHub and GitLab** (#93): ferry saves the event, answers `202 received` and
+  then asks the code host, so a slow API can't time out or disable the webhook. An event that was answered
+  survives a kill or a restart and is handled once. The answer no longer says what became of a command: read the
+  change. If you alert on the text of webhook responses, use `ferry_webhook_rejected_total` instead. No setting.
+
+- **Fewer calls to the code host, and no four-second limit on GitLab** (#137): a slow access check no longer refuses
+  a command, and a plan that reaches no host makes 9 calls instead of 15 on GitHub and 12 instead of 18 on GitLab
+  (one inventory). The `queued` commit status is posted only when another job is ahead.
 
 ### Fixed
 

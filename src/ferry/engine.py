@@ -552,7 +552,10 @@ class Engine:
 
     def release_unused_lock(self, cr_id: int, sha: str, inventory: str) -> None:
         """A no-host plan gives back only this change's lock, never an apply's or a sibling's."""
-        if self.locks is None or self._has_applied(cr_id, inventory):
+        held = self.locks.get(inventory) if self.locks is not None else None
+        if held is None or held.holder != cr_id:  # as after most such plans: no comment has to be read (#137)
+            return
+        if self._has_applied(cr_id, inventory):
             return
         current = [self.latest_plan(cr_id, inventory, p.name) for p in self.cfg.projects(inventory)]
         if not any(plan and plan.get("sha") == sha and not matched_no_hosts(plan) for plan in current):
@@ -565,10 +568,15 @@ class Engine:
 
     def plan(self, cr_id: int, sha: str, user: str, inventory: str | None = None,
              limit: str | None = None, tags: str | None = None,
-             skip_tags: str | None = None, resolved: tuple | None = None, playbook: str | None = None) -> Outcome:
+             skip_tags: str | None = None, resolved: tuple | None = None,
+             files: list[str] | None = None, unreached=None,
+             playbook: str | None = None) -> Outcome:
         """Check-mode run of the change's scope. `limit` (#102, `/ferry plan --limit`): an Ansible
         pattern that narrows it; the hosts it leaves out are listed as excluded, not run.
         `resolved`: (patterns, hosts) from `reaches_hosts`, used when the patterns are still these.
+        `files`: the change's files, if the job read them. `unreached`: the change as the job read it, given
+        when `reaches_hosts` said no: such a plan takes no lock and nothing is applied from it, so it isn't
+        read again (#137).
         `playbook` (`/ferry plan -p`): one named project, or the first/default project when omitted."""
         assert self.vcs is not None
         inv = self.cfg.inventory(inventory)
@@ -589,7 +597,7 @@ class Engine:
             return self._refuse("plan", cr_id, inv.name, sha, [bad])
         # A closed or merged MR never sends another close event, so a lock it took would never be
         # released, and nobody can merge what the plan is for: refuse, as for apply.
-        cr = self.vcs.get_change_request(cr_id)
+        cr = unreached if unreached is not None else self.vcs.get_change_request(cr_id)
         if not cr.open:
             return self._refuse("plan", cr_id, inv.name, sha, [f"MR is {cr.state}: ferry only plans open MRs"])
         base = self.base_reason(cr)
@@ -599,13 +607,12 @@ class Engine:
         if violations:
             return self._refuse("plan", cr_id, inv.name, sha, ["policy check failed:"] + violations)
         with tracing.span("ferry.scope", {"ferry.inventory": inv.name}) as scope_span:
-            files = self.vcs.changed_files(cr_id)
+            files = self.vcs.changed_files(cr_id) if files is None else files
             if not self.cfg.playbooks and self.config_from_default_branch:
                 for notice in self.project_notices(cr_id, inv.name, files):
                     self._post(cr_id, self.red.text(notice))
             sc = self.scope_for(files, inv.name, playbook)
-            behind, behind_why = self.divergence(cr)
-            warnings = [behind_why + "; ferry will refuse to apply it until then"] if behind_why else []
+            warnings, behind = [], 0
             if sc.everything and sc.narrow:
                 # #120: the plays' host patterns, resolved by Ansible against this inventory. Before the
                 # lock: an inventory they don't reach is out of scope and must not wait on anyone.
@@ -618,6 +625,10 @@ class Engine:
                                     "so it planned every host")
                 elif not hosts:
                     sc.resolved_empty = True
+            if not sc.empty:  # with no host there is nothing to apply, however far behind the change is
+                behind, behind_why = self.divergence(cr)
+                if behind_why:
+                    warnings.insert(0, behind_why + "; ferry will refuse to apply it until then")
             scope_span.set_attributes({"ferry.scope.everything": bool(sc.everything), "ferry.scope.empty": bool(sc.empty),
                                        "ferry.changed_files": len(files)})
         meta = {
@@ -641,6 +652,8 @@ class Engine:
             meta["resolved_empty"], meta["narrow"] = True, sc.narrow
         if sc.empty:
             return self._noop_plan(cr_id, inv.name, sha, sc, meta, warnings)
+        if unreached is not None:  # it does reach hosts after all: then every check is made afresh
+            return self.plan(cr_id, sha, user, inventory, limit, tags, skip_tags, playbook=playbook)
         conflict = self._lock_conflict(inv.name, cr_id, sha, user)
         if conflict:
             return self._refuse("plan", cr_id, inv.name, sha, [conflict])
