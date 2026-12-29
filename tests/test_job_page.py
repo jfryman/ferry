@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import threading
+import time
 
 import pytest
 from test_catchup import applied, plan_with_deferred
@@ -57,16 +58,30 @@ class Watched(Restartable):
         return r.status, r.headers, r
 
     def page(self, pid, headers=AUTH):
-        status, head, r = self.get(f"/runs/job/{pid}", headers)
-        return status, r.read().decode() if status != 302 else head["Location"]
+        """(status, html) of a job's page; ("run", the run's own address) while it shows a run, live or recorded."""
+        status, _, r = self.get(f"/runs/job/{pid}", headers)
+        html = r.read().decode()
+        run = re.search(r'<main id=main data-run="(\w+)"', html)
+        return ("run", f"/audit/runs/{run[1]}") if status == 200 and run else (status, html)
 
     def text(self, pid):
         """What a reader sees of a job's page."""
         status, html = self.page(pid)
         assert status == 200, (status, html)
+        return self.seen(html)
+
+    @staticmethod
+    def seen(html):
         html = html.split("<body>")[1].split("<details id=details>")
         text = re.sub(r"</?code>|<[^>]+>", lambda m: "" if "code" in m[0] else " ", html[0] + html[1].split("</details>", 1)[1])
         return " ".join(html_mod.unescape(text).split())
+
+    def turn(self):
+        """One turn of the worker, when it is time to ask again. No job comes in."""
+        now = self.svc.clock() + self.svc.REREAD_SECONDS + 1
+        self.svc.clock = lambda: now
+        self.svc.jobs.put(None)
+        self.svc.worker(threading.Event())
 
     def link(self, n=-1):
         """The job's page that comment `n` links to."""
@@ -108,7 +123,7 @@ class Watched(Restartable):
     def agree(self, pid, *words):
         """The page of an ended job says what its comments and its statuses say. `words` stand on it too."""
         where = self.page(pid)
-        page = where[1] if where[0] == 302 else self.text(pid)
+        page = where[1] if where[0] == "run" else self.text(pid)
         html = where[1]
         said = [b for b in self.bodies() if f"/runs/job/{pid}" in b]
         for body in said:  # what a restart or a stop told the change, word for word
@@ -134,6 +149,41 @@ class Watched(Restartable):
 
     def ended(self, pid):
         return self.svc.live.job(pid).ended is not None
+
+
+class Reader:
+    """A browser that opens a job's link and stays: it goes where it is sent, and asks that address again at
+    every change, as live.js does (`location`)."""
+
+    def __init__(self, w, pid):
+        self.w, self.at = w, f"/runs/job/{pid}"
+        self.look()
+
+    def look(self):
+        for _ in range(5):
+            status, head, r = self.w.get(self.at)
+            self.html = r.read().decode()
+            if status != 302:
+                break
+            self.at = head["Location"].removeprefix("/audit")
+        assert status == 200, (self.at, status)
+        return self.w.seen(self.html)
+
+    def click(self, text):
+        self.at = re.search(rf'<a href="/audit([^"]+)">{text}</a>', self.html)[1]
+        return self.look()
+
+    def shows_run(self):
+        run = re.search(r'<main id=main data-run="(\w+)"', self.html)
+        return run and run[1]
+
+    def stream(self, job=False):
+        """The events that live.js reads next: the run's while one is in view, then (`job`) the job's."""
+        main = dict(re.findall(r'data-(\w+)="([^"]*)"', self.html.split("<main ")[1].split(">")[0]))
+        path = f"/runs/{main['run']}" if "run" in main and not job else f"/runs/job/{main['job']}"
+        status, _, r = self.w.get(f"{path}/events?after={0 if job else main['seq']}")
+        assert status == 200
+        return parse_sse(r.read().decode())
 
 
 def plain(text):
@@ -179,10 +229,10 @@ def test_one_link_from_the_first_comment_to_the_record(watched, action):
     assert w.one()["ok"]
     [(comment, (status, where))] = during
     assert "running" in comment and JOB_LINK.findall(comment) == [pid] and not RUN_LINK.findall(comment)
-    assert status == 302
+    assert status == "run"
     rid = where.rsplit("/", 1)[1]
     assert where == f"/audit/runs/{rid}"
-    assert w.page(pid) == (302, where)  # and it stays there: that is the record now
+    assert w.page(pid) == ("run", where)  # and it stays there: that is the record now
     assert w.svc.audit.store.get(rid).intact
     assert RUN_LINK.findall(w.said[-1]["body"])[0] == rid and not JOB_LINK.search(w.said[-1]["body"])
     # as before #198: one comment, edited when the job starts, when the run starts, and with the result
@@ -220,7 +270,7 @@ def test_several_inventories_get_an_overview_that_leads_to_each(watched):
     assert JOB_LINK.findall(c1) == JOB_LINK.findall(c2) == [pid]
     assert "Planning · ferry plan: 2 inventories" in t1 and "homelab ▶ Planning since" in t1
     assert "prod ◌ waiting" in t1 and "prod ▶ Planning since" in t2
-    [live1], [first, live2] = (re.findall(r'href="/audit/runs/([0-9A-Z]{26})"', h) for h in (h1, h2))
+    [live1], [first, live2] = (re.findall(r'href="/audit/runs/(?:job/[0-9A-Z]{26}/)?([0-9A-Z]{26})"', h) for h in (h1, h2))
     assert live1 == first and "record" in t2.split("homelab")[1].split("prod")[0]
     text, html = w.text(pid), w.page(pid)[1]
     assert "✅ Done" in text and "◌" not in text and "▶" not in text
@@ -392,7 +442,7 @@ def test_a_restart_in_the_middle(watched):
     with pytest.raises(Killed):
         w.one()
     w.restart()
-    assert w.page(done) == (302, f"/audit/runs/{RUN_LINK.search(record).group(1)}")
+    assert w.page(done) == ("run", f"/audit/runs/{RUN_LINK.search(record).group(1)}")
     assert "⚠️ Interrupted" in w.text(cut) and "may have stopped part-way" in w.text(cut)
     assert "Nothing ran: comment /ferry plan to run it" in w.text(queued) and "queued 08:00:00 UTC" in w.text(queued)
     for pid, n in ((cut, 1), (queued, 2)):
@@ -528,7 +578,7 @@ def test_a_result_found_again(watched, monkeypatch, two, where):
     if two:
         assert "✅ Done" in page and "◌" not in page and "no record" not in page
     else:
-        assert w.page(pid) == (302, f"/audit/runs/{result}")
+        assert w.page(pid) == ("run", f"/audit/runs/{result}")
     assert [(s, u) for n, s, u in w.linked_statuses() if n == f"ferry/{action}: {last}"][-1] == (
         "success", f"{BASE}/runs/{result}")
 
@@ -689,7 +739,212 @@ def test_the_first_automatic_plan_into_a_configured_branch(watched, repo, killed
     pid = w.linked_statuses()[0][2].rsplit("/", 1)[1]
     w.restart()
     w.agree(pid, *(["⚠️ Interrupted", "may have stopped part-way"] if killed else []))
-    assert killed or w.page(pid)[0] == 302
+    assert killed or w.page(pid)[0] == "run"
+
+
+# ---- who follows a job from its first link sees how the *job* ends, not only its run ------------------------
+
+def not_saved(w, monkeypatch, two=False):
+    """An apply is queued of which not everything will be saved. Its page."""
+    w.planned()
+    w.say("/ferry apply")
+    monkeypatch.setattr(w.svc.state, "applied_put", disk_full)
+    return w.link()
+
+
+def deferring(two):
+    return [clean_run(), clean_run(), applied("ntp-1")] if two else [plan_with_deferred(), applied("ntp-1")]
+
+
+NOT_SAVED = ("Not all of it was saved", "Not saved. Ansible ran, but ferry couldn't write", "comment /ferry apply homelab again")
+
+
+@pytest.mark.parametrize("two", [False, True])
+@pytest.mark.parametrize("opened", ["before", "during", "after"])
+def test_a_reader_of_an_apply_that_wasnt_saved(watched, monkeypatch, opened, two):
+    w = watched(two=two, runs=deferring(two))
+    pid = not_saved(w, monkeypatch)
+    readers = [Reader(w, pid)] if opened == "before" else []
+
+    def look():
+        if opened == "during":
+            readers.append(Reader(w, pid))
+        for r in readers:
+            r.look()
+            if two:
+                assert "homelab ▶ Applying since" in w.seen(r.html)
+                r.click("follow the run")
+                assert f'<a href="/audit/runs/job/{pid}">ferry apply: 2 inventories</a>' in r.html
+            assert r.shows_run() and "Applying" in w.seen(r.html)
+    w.on_run(look)
+    assert w.one()["result"] == "error"
+    for r in readers or [Reader(w, pid)]:
+        text = r.look()
+        for words in NOT_SAVED + (("prod ⏭️ not run",) if two else ()):
+            assert words in text, (words, r.at, text[:300])
+        assert not r.shows_run()
+        r.click("record" if two else "The record of its run")
+        assert r.shows_run() and "applied" in w.seen(r.html)  # the record itself says what it always did
+
+
+@pytest.mark.parametrize("unreadable", [None, "unfinished_jobs", "jobs"])
+@pytest.mark.parametrize("two", [False, True])
+def test_the_same_reader_after_a_restart(watched, monkeypatch, two, unreadable):
+    """ferry is killed before the page's end is saved; then the state file can't be read for a while."""
+    w = watched(two=two, runs=deferring(two))
+    readers = []
+
+    def look():
+        readers.append(Reader(w, pid))
+        if two:
+            readers[0].click("follow the run")
+    with monkeypatch.context() as m:
+        pid = not_saved(w, m)
+        w.on_run(look)
+        w.killed_at(m, w.svc, "_end_page")
+    [r] = readers
+    w.restart(recover=False)
+    with monkeypatch.context() as m:
+        if unreadable:
+            m.setattr(w.svc.state, unreadable, disk_full)
+        w.svc.recover_acks()
+        w.svc.live.recover()
+        if unreadable == "unfinished_jobs":
+            assert "◌ Checking" in r.look() and not r.shows_run()
+    if unreadable:
+        w.turn()
+    text = r.look()
+    for words in NOT_SAVED:
+        assert words in text, (words, r.at, text[:300])
+
+
+@pytest.mark.parametrize("action", ["plan", "apply"])
+@pytest.mark.parametrize("two", [False, True])
+@pytest.mark.parametrize("recorded", [False, True])
+def test_a_reader_of_a_job_that_was_cut_off(watched, monkeypatch, action, two, recorded):
+    """In the run, or (`recorded`) after its record was stored and before the change was told."""
+    w = watched(two=two)
+    if action == "apply":
+        w.planned()
+    w.say(f"/ferry {action}")
+    pid, readers = w.link(), []
+
+    def look():
+        if not readers:
+            readers.append(Reader(w, pid))
+            if two:
+                readers[0].click("follow the run")
+            if not recorded:
+                raise Killed
+    w.on_run(look)
+    if recorded:
+        def die(*a, **kw):
+            readers[0].look()
+            raise Killed
+        monkeypatch.setattr(render, f"{action}_comment", die)
+    with pytest.raises(Killed):
+        w.one()
+    monkeypatch.undo()
+    [r] = readers
+    assert "✅" not in r.look().split("Steps")[0].split("Inventories")[0], r.at
+    w.restart()
+    text = r.look()
+    assert "⚠️ Interrupted" in text and "may have stopped part-way" in text, (r.at, text[:300])
+    assert not r.shows_run()
+
+
+def test_a_reader_of_a_run_after_which_the_rest_didnt_run(watched):
+    w = watched(two=True, runs=[clean_run(), clean_run(), failed_run()])
+    w.planned()
+    w.say("/ferry apply")
+    pid, readers = w.link(), []
+
+    def look():
+        readers.append(Reader(w, pid))
+        readers[0].click("follow the run")
+    w.on_run(look)
+    w.one()
+    text = readers[0].look()
+    assert "❌ Failed" in text and "prod ⏭️ not run homelab didn't apply cleanly" in text
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_what_an_open_page_is_told_between_the_run_and_the_end_of_its_job(watched, monkeypatch, saved):
+    """The run's stream ends with the seal. The page asks for the job's then, and that one has the job's end."""
+    w = watched(runs=[plan_with_deferred(), applied("ntp-1")])
+    w.planned()
+    w.say("/ferry apply")
+    pid, readers, got = w.link(), [], []
+    w.on_run(lambda: readers.append(Reader(w, pid)))
+    real, threads = w.svc.state.applied_put, []
+
+    def put(*a):
+        [r] = readers
+        assert r.stream()[-1][1] == "seal"
+        assert "⏳ Finishing" in Reader(w, pid).look()  # who opens the link now
+        threads.append(threading.Thread(target=lambda: got.append(r.stream(job=True))))
+        threads[0].start()
+        for _ in range(500):  # until it is connected
+            if w.svc.live.job(pid).subscribers:
+                break
+            time.sleep(0.01)
+        return real(*a) if saved else disk_full()
+    monkeypatch.setattr(w.svc.state, "applied_put", put)
+    w.one()
+    for t in threads:
+        t.join(10)
+    [events] = got
+    assert "Finishing" in events[0][2] and events[-1][1] == ("move" if saved else "end")
+    text = readers[0].look()
+    assert ("verified" in text) == saved and ("Not saved." in text) != saved
+    assert w.svc.live.subscribers == 0
+
+
+def test_a_run_by_its_own_address_is_as_before(watched, monkeypatch):
+    """From an older comment or the list of a change's runs: no job on it, live or recorded."""
+    w = watched(runs=[plan_with_deferred(), applied("ntp-1")])
+    pid = not_saved(w, monkeypatch)
+    seen = []
+
+    def look():
+        rid = Reader(w, pid).shows_run()
+        status, _, r = w.get(f"/runs/{rid}")
+        seen.append((rid, status, r.read().decode()))
+    w.on_run(look)
+    w.one()
+    [(rid, status, live)] = seen
+    assert status == 200 and f'data-run="{rid}"' in live and "data-live=1" in live
+    assert "data-job" not in live and "/runs/job/" not in live
+    status, _, r = w.get(f"/runs/{rid}")
+    html = r.read().decode()
+    assert status == 200 and "data-sealed=1" in html and "/runs/job/" not in html
+    # Another run's id under the job's address is no way to that run: it shows the job.
+    status, _, r = w.get(f"/runs/job/{pid}/01KCRB6T0M0000000000000000")
+    assert status == 200 and "Not saved." in w.seen(r.read().decode())
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("cut", [False, True])
+def test_a_run_that_is_over_always_says_so(watched, restarted, cut):
+    """A page loaded, or a stream resumed, at the run's last word would else ask again for ever."""
+    w = watched()
+    w.say("/ferry plan")
+    pid, seen = w.link(), []
+
+    def look():
+        seen.append(Reader(w, pid).shows_run())
+        if cut:
+            raise Killed
+    w.on_run(look)
+    if cut:
+        with pytest.raises(Killed):
+            w.one()
+    else:
+        w.one()
+    if restarted or cut:
+        w.restart()
+    _, _, r = w.get(f"/runs/{seen[0]}/events?after=9999")
+    assert [e for _, e, _ in parse_sse(r.read().decode())] == ["end" if cut else "seal"]
 
 
 # ---- a job that stays open for now ------------------------------------------------------------------------
@@ -726,7 +981,7 @@ def test_a_change_that_cant_be_read_or_told_yet(watched, monkeypatch, broken, ra
     assert "Checking" in events[0][2] and events[-1][1] == ("move" if ran else "end")
     assert w.ended(pid) and w.rows == ["ok" if ran else "error"]
     w.agree(pid, *([] if ran else ["⚠️ Interrupted", "may have stopped part-way"]))
-    assert (w.page(pid)[0] == 302) == ran
+    assert (w.page(pid)[0] == "run") == ran
 
 
 def test_an_overview_whose_change_cant_be_read_yet(watched, monkeypatch):
@@ -813,7 +1068,7 @@ def test_an_own_job_whose_end_couldnt_be_saved_keeps_its_page(watched, monkeypat
         assert w.one()["ok"]
     where = w.page(pid)
     w.svc.recover_acks()
-    assert where[0] == 302 and w.page(pid) == where and w.rows == ["running"]
+    assert where[0] == "run" and w.page(pid) == where and w.rows == ["running"]
     w.svc._close_rows()
     assert w.rows == ["ok"] and w.page(pid) == where
 
@@ -840,7 +1095,7 @@ def test_a_page_whose_end_couldnt_be_saved(watched, monkeypatch, two):
         assert "✅ Done" in text and PAGE_LOST in text and "prod ◌ not known" in text
         assert RUN_LINK.search(w.bodies()[0]).group(1) in w.page(pid)[1]
     else:
-        assert w.page(pid) == ended and ended[0] == 302
+        assert w.page(pid) == ended and ended[0] == "run"
 
 
 def test_pages_that_couldnt_be_closed_at_the_start_are_closed_later(watched, monkeypatch):
@@ -862,6 +1117,52 @@ def test_pages_that_couldnt_be_closed_at_the_start_are_closed_later(watched, mon
     assert w.ended(pid) and PAGE_LOST in w.text(pid)
 
 
+@pytest.mark.parametrize("two", [False, True])
+@pytest.mark.parametrize("read,after", [("jobs", 0), ("unfinished_jobs", 0), ("unfinished_jobs", 1)])
+def test_a_state_file_that_cant_be_read_for_a_page_is_read_again(watched, monkeypatch, read, after, two):
+    """No job is open, only a page. `after`: how many reads still go well (the first is the one for the comments)."""
+    w = watched(two=two)
+    w.say("/ferry plan")
+    pid, save = w.link(), w.svc.audit.store.live_job_save
+    monkeypatch.setattr(w.svc.audit.store, "live_job_save", lambda p, s: disk_full() if s["ended"] else save(p, s))
+    assert w.one()["ok"] and w.rows == ["ok"]
+    monkeypatch.undo()
+    w.restart(recover=False)
+    calls, real = [], getattr(w.svc.state, read)
+
+    def broken(*a):
+        calls.append(1)
+        return real(*a) if len(calls) <= after else disk_full()
+    with monkeypatch.context() as m:
+        m.setattr(w.svc.state, read, broken)
+        w.svc.recover_acks()
+        assert "◌ Checking" in w.text(pid) and not w.ended(pid)
+        w.turn()  # still broken: it stays, and is asked again
+        assert "◌ Checking" in w.text(pid)
+    w.turn()
+    assert w.ended(pid) and not w.svc._pages_left
+    assert "✅ Done" in w.text(pid) if two else w.page(pid)[0] == "run"
+
+
+def test_a_page_that_isnt_taken_over_yet_isnt_asked_for_without_end(watched, monkeypatch):
+    """The audit file couldn't be read at the start: its browsers wait (503) until the worker has it."""
+    w = watched()
+    w.say("/ferry plan")
+    pid = w.link()
+    dies_in_run(w)
+    w.restart(recover=False)
+    with monkeypatch.context() as m:
+        m.setattr(w.svc.audit.store, "live_jobs_of", disk_full)
+        m.setattr(w.svc.audit.store, "live_jobs_unended", disk_full)
+        w.svc.recover_acks()
+        status, head, _ = w.get(f"/runs/job/{pid}/events?after=1")
+        assert status == 503 and head["Retry-After"]
+    w.turn()
+    assert w.ended(pid)
+    _, _, r = w.get(f"/runs/job/{pid}/events?after=1")
+    assert parse_sse(r.read().decode())[-1][1] == "end"
+
+
 def test_a_page_that_isnt_saved_yet_is_kept_and_saved_later(watched, monkeypatch):
     w = watched()
     w.say("/ferry plan")
@@ -881,7 +1182,7 @@ def test_a_verdict_that_cant_be_read_doesnt_leave_the_page_running(watched, monk
     pid = w.link()
     monkeypatch.setattr(w.svc.audit.store, "verdict", disk_full)
     assert w.one()["ok"]
-    assert w.ended(pid) and w.page(pid)[0] == 302
+    assert w.ended(pid) and w.page(pid)[0] == "run"
 
 
 def test_a_page_of_a_newer_job_is_not_closed_by_an_older_row(watched, monkeypatch):
@@ -920,7 +1221,7 @@ def test_two_pages_with_one_number_and_a_closed_row(watched):
     new = w.link()
     assert w.one()["ok"]
     w.restart()
-    assert "ferry restarted before this job finished." in w.text(old) and w.page(new)[0] == 302
+    assert "ferry restarted before this job finished." in w.text(old) and w.page(new)[0] == "run"
 
 
 @pytest.mark.parametrize("two", [False, True])
@@ -1049,6 +1350,21 @@ def test_job_pages_count_against_the_viewer_caps(tmp_path):
 
 
 # ---- without it -----------------------------------------------------------------------------------------
+
+
+def test_past_the_caps_a_browser_is_told_to_come_back(watched):
+    w = watched()
+    w.say("/ferry plan")
+    pid, seen = w.link(), []
+    w.svc.live.total = 0
+
+    def ask(path):
+        status, head, r = w.get(path + "/events")
+        seen.append((status, head["Retry-After"], r.read().decode()))
+    ask(f"/runs/job/{pid}")
+    w.on_run(lambda: ask(f"/runs/{Reader(w, pid).shows_run()}"))
+    w.one()
+    assert seen == [(503, "30", "too many live viewers on this ferry\n")] * 2 and w.svc.live.subscribers == 0
 
 
 def test_audit_off_changes_nothing(watched):

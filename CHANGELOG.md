@@ -8,8 +8,8 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 - **One link per plan and apply, from the first comment on** (#198): with audit pages on, the "queued"
   comment already links a page that says how many jobs are ahead, then what ferry prepares, then shows
-  the run, and leads to its record. It moves on by itself. Several inventories get an overview that
-  leads to each. A job that is refused, fails, has nothing to plan or is cut off by a restart ends there with
+  the run, and then how the job ended: the run's record, or what that doesn't say. It moves on by itself,
+  under one address. Several inventories get an overview that leads to each. A job that is refused, fails, has nothing to plan or is cut off by a restart ends there with
   the reason its comment gives. The page is `<FERRY_AUDIT_URL>/runs/job/<id>`, behind the same login as
   the records; a proxy that lets `/runs/` through needs no change. After a restart it says what the comment
   says. While the change can't be read or told yet, the page says that its comment may be out of date.

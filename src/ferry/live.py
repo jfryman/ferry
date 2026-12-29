@@ -540,6 +540,11 @@ class LiveRun:
         self.events_in = 0
         self.variant_text: dict[tuple[str, str], str] = {}
 
+    @property
+    def over(self) -> bool:
+        """Its last patch is on its way or out. `ended` comes a moment later, when that is written down."""
+        return self.ended is not None or self.sealed is not None or bool(self.end_word)
+
     # -- producer --
 
     def feed(self, ev: dict) -> None:
@@ -678,7 +683,7 @@ class LiveRun:
                 return
             self._cancel_timer()
             now = self.hub.clock()
-            self.end_word = word
+            self.end_word = word or "Ended"
             self._emit("end", {"op": "end", "word": word, "reason": self.red.text(reason) or "",
                                "html": render_bar(self, now)})
             self._publish()
@@ -858,11 +863,14 @@ class LiveHub:
 
     def job_stream(self, pid: str, last: int = 0):
         """SSE frames for a job's page after version `last`: the current state at every change, heartbeats
-        while quiet. `move` tells the page to fetch itself again: it leads to a run now, or the job ended
+        while quiet. `move` tells the page to fetch itself again: it shows a run now, or the job ended
         in an earlier process."""
         with self._lock:
             page = self.jobs.get(pid)
         if page is None:
+            state = self.store.live_job_get(pid)
+            if state is not None and state["ended"] is None:  # not taken over yet (Service._recover_pages)
+                raise TooMany("ferry restarted and doesn't know yet how this job ended")
             yield sse(None, "move", "{}")
             return
         self.acquire(page)
@@ -901,21 +909,23 @@ class LiveHub:
 
     def stream(self, rid: str, last: int = 0):
         """SSE frames (bytes) for run `rid` after sequence `last`: replay, then the tail, heartbeats while
-        quiet, and the end. A run no longer in memory is replayed from its log, then closed."""
+        quiet, and the end. A run no longer in memory is replayed from its log, then closed. A run that is over
+        always says so, also to a viewer who has all of its log: else the browser would ask again for ever."""
         run = self.get(rid)
         if run is None:
             row = self.store.live_get(rid)
             if row is None:
                 return
+            name = ""
             for seq, body in self.store.live_events(rid, last):
                 try:
                     d = json.loads(body)
                 except ValueError:
                     continue
-                yield sse(seq, d.get("e") or "patch", d.get("d") or "{}")
-            if row.get("outcome") == "interrupted":
-                yield sse(None, "end", json.dumps({"op": "end", "word": "Interrupted",
-                                                   "reason": "ferry restarted while this run ran"}))
+                name = d.get("e") or "patch"
+                yield sse(seq, name, d.get("d") or "{}")
+            if name not in ("seal", "end"):
+                yield self._last_word(rid, row)
             return
         self.acquire(run)
         try:
@@ -926,19 +936,33 @@ class LiveHub:
                     yield sse(s, d.get("e"), d.get("d"))
                     seq = s
             yield b"retry: 3000\n\n"
+            name = ""
             while True:
                 batch = run.wait_after(seq, self.heartbeat)
                 if batch:
+                    name = batch[-1][1]
                     yield b"".join(frame for _, _, _, frame in batch)
                     seq = batch[-1][0]
                     if run.ended is None and self.gap:
                         time.sleep(self.gap)  # one wake per viewer per gap, however busy the run
                     continue
                 if run.ended is not None and seq >= run.seq:
+                    if name not in ("seal", "end"):
+                        yield run.log[-1][3]
                     return
                 yield b": hb\n\n"
         finally:
             self.release(run)
+
+
+    def _last_word(self, rid: str, row: dict) -> bytes:
+        """The end of an earlier run whose log has none after what the viewer saw."""
+        verdict = self.store.verdict(rid)
+        if verdict is not None:  # killed between the record and the seal
+            return sse(None, "seal", json.dumps({"op": "seal", "verdict": verdict}))
+        cut = row.get("outcome") in (None, "interrupted")
+        return sse(None, "end", json.dumps({"op": "end", "word": "Interrupted" if cut else "Ended",
+                                            "reason": "ferry restarted while this run ran" if cut else ""}))
 
 
 def sse(seq: int | None, event: str, data: str) -> bytes:
@@ -1000,9 +1024,15 @@ def _details_rows(run: LiveRun, base: str) -> str:
     return "<table class=hdr>" + "".join(f"<tr><td>{k}</td><td>{v}</td></tr>" for k, v in rows) + "</table>"
 
 
-def render_live_page(run: LiveRun, base: str, page) -> str:
+def render_live_page(run: LiveRun, base: str, page, job=None) -> str:
     """The page of a run still going: the same sections as its audit page, filling in. `page`: the
-    audit page wrapper (audit._page)."""
+    audit page wrapper (audit._page). `job`: the JobPage it is shown on (#198), whose end comes after the run's."""
+    of = back = ""
+    if job is not None:
+        from .job_page import what
+        of = f' data-job="{_e(job.id)}"'
+        if len(job.state["invs"]) > 1:
+            back = f'<p id=overview>Part of <a href="{_e(base)}/runs/job/{_e(job.id)}">{_e(what(job))}</a></p>'
     with run._lock:
         now = run.hub.clock()
         m = run.model
@@ -1018,8 +1048,8 @@ def render_live_page(run: LiveRun, base: str, page) -> str:
             changes.append(row.replace(f'<div id="chb-{ch.id}"></div>', f'<div id="chb-{ch.id}">{variants}</div>'))
         none = "" if m.items else "<p id=ux-none>Nothing so far.</p>"
         title = run._title()
-        body = (f'<main id=main data-run="{_e(run.id)}" data-seq="{seq}" data-base="{_e(base)}" data-live=1>'
-                f'{render_bar(run, now)}'
+        body = (f'<main id=main data-run="{_e(run.id)}"{of} data-seq="{seq}" data-base="{_e(base)}" data-live=1>'
+                f'{render_bar(run, now)}{back}'
                 f'<details id=details><summary>Run details</summary>{_details_rows(run, base)}</details>'
                 f'<h2 id=rollup>Roll-up</h2>{so_far(m)}{render_board(m)}'
                 f'<h3 id=unexpected>Unexpected</h3>{none}<div id=ux-bad>{"".join(items["bad"])}</div>'

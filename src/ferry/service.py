@@ -1292,8 +1292,9 @@ class Service:
             try:
                 waiting = {r["id"]: r for r in self.state.unfinished_jobs()}
                 closed = {r["id"]: r for r in self.state.jobs(self.state.job_history)}
-            except Exception:  # recover_acks said so, and asks again
-                waiting = closed = None
+            except Exception:  # which jobs are open isn't known: no page is closed, and the worker asks again
+                log.exception("couldn't read the jobs of %d open job page(s): trying again later", len(left))
+                self._pages_left, waiting, closed = True, None, None
             for p in left:
                 page, s = self.live.adopt_job(p["id"], self.audit.base_path), p["state"]
                 number = s["job"]
@@ -2542,9 +2543,9 @@ def _audit_get(handler, service: Service, path: str, query: dict) -> None:
     m = re.fullmatch(r"/runs/([0-9A-Z]{26})/events", path)
     if m:
         return _live_events(handler, service, m.group(1), query, who)
-    m = re.fullmatch(r"/runs/job/([0-9A-Z]{26})(/events)?", path)
+    m = re.fullmatch(r"/runs/job/([0-9A-Z]{26})(?:/(events|[0-9A-Z]{26}))?", path)
     if m:
-        return _job_page(handler, service, m.group(1), bool(m.group(2)), query, who)
+        return _job_page(handler, service, m.group(1), m.group(2), query, who)
     if path in ("/runs", "/runs/"):
         repo = (query.get("repo") or [None])[0] or None
         raw = (query.get("change") or query.get("pr") or query.get("mr") or [""])[0]
@@ -2586,27 +2587,40 @@ def _audit_get(handler, service: Service, path: str, query: dict) -> None:
         name = f"ferry-{rec.get('action', 'run')}-{stored.id}-{part}"
         return handler._send_bytes(200, text.encode(), "text/plain; charset=utf-8",
                                    {"Content-Disposition": f'inline; filename="{name}"'})
-    page = audit_mod.render_run(stored, base, service.audit.store.followups(stored.id),
+    _send_record(handler, service, stored)
+
+
+def _send_record(handler, service: Service, stored) -> None:
+    from . import audit as audit_mod
+    page = audit_mod.render_run(stored, service.audit.base_path, service.audit.store.followups(stored.id),
                                 live=service.audit.store.live_get(stored.id))
     handler._send_bytes(200 if stored.intact else 409, page.encode(), "text/html; charset=utf-8")
 
 
-def _job_page(handler, service: Service, pid: str, events: bool, query: dict, who: str) -> None:
-    """GET /runs/job/<id> (#198): what a job waits for, prepares or ended with. While its only inventory
-    runs, and once that run is recorded, it leads to the run's page. /events: its stream."""
+def _job_page(handler, service: Service, pid: str, part: str | None, query: dict, who: str) -> None:
+    """GET /runs/job/<id> (#198): what a job waits for, prepares or ended with. Its only run, live or recorded,
+    is shown here and not redirected to: this address is what the browser asks again, and the run's own doesn't
+    know how the job ends. `part`: "events", its stream; a run's id, that run while it is live, else the job."""
     from . import audit as audit_mod
     from .job_page import render_job_page
+    from .live import render_live_page
     hub = getattr(service, 'live', None)
     page = hub.job(pid, service.audit.base_path) if hub is not None else None
     if page is None:
         return handler._send(404, "not found")
-    if events:
+    if part == "events":
         last = _last_event(handler, query)
         return _stream(handler, service, hub.job_stream(pid, last), f"job page {pid} followed by {who} after {last}")
-    rid = page.target()
-    if rid:
-        return handler._send_bytes(302, b"", "text/plain", {"Location": f"{service.audit.base_path}/runs/{rid}"})
-    log.info("job page %s read by %s", pid, who)
+    with page.cond:
+        rid, over = page.target(part), page.ended is not None
+    run = hub.get(rid) if rid and not over else None
+    stored = service.audit.store.get(rid) if rid and over else None
+    log.info("job page %s%s read by %s", pid, f" with run {rid}" if rid else "", who)
+    if run is not None:
+        return handler._send_bytes(200, render_live_page(run, page.base, audit_mod._page, page).encode(),
+                                   "text/html; charset=utf-8")
+    if stored is not None:
+        return _send_record(handler, service, stored)
     handler._send_bytes(200, render_job_page(page, audit_mod._page).encode(), "text/html; charset=utf-8")
 
 
@@ -2622,7 +2636,7 @@ def _live_events(handler, service: Service, rid: str, query: dict, who: str) -> 
     """GET /runs/<id>/events (#156): the run's stream as server-sent events. Resumes after Last-Event-ID
     (or ?after=N, the page's snapshot), heartbeats every 15 s, ends with the seal. A stream holds its
     connection open, so it gives back its general connection slot and counts against the live caps."""
-    from .live import TooMany, sse
+    from .live import sse
     hub = getattr(service, 'live', None)
     if hub is None:
         return handler._send(404, "not found")
@@ -2641,6 +2655,7 @@ def _live_events(handler, service: Service, rid: str, query: dict, who: str) -> 
 
 def _stream(handler, service: Service, frames, what: str) -> None:
     """Send server-sent events until they end, ferry stops or the browser goes away."""
+    from .live import TooMany
     try:
         first = next(frames)
     except TooMany as e:

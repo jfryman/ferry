@@ -25,22 +25,25 @@ Every plan and apply has **one link that works from its first comment on** (#198
 Live: https://ferry.example/runs/job/01KCRB6T0M… (this job from here to its audit record)
 ```
 
-What is behind it, in this order. The page moves on by itself, without a reload:
+What is behind it, in this order. The page moves on by itself, without a reload, and the address stays the
+same: whoever opened it, at any time, also sees how the *job* ends, not only its run:
 
 | While the job | The link shows |
 |---|---|
 | waits | How many jobs are ahead of it, and how many of those run. Never whose they are. |
 | prepares | The step it is at: checkouts, collections, apply gates, hosts and lock, credentials |
-| runs | The [live view](#while-the-run-happens-the-live-view) of the run |
-| has ended | The run's record |
+| runs | The [live view](#while-the-run-happens-the-live-view) of the run. When Ansible is done it stays in view, under "Finishing", until the job is over |
+| has ended | The run's record, if that says it all; else what happened, with a link to the record |
 
 - **Several inventories** get an overview instead of the last two: one line for each, with its state and
-  a link to its run, then to its record.
+  a link to its run, then to its record. A run opened from there (`/runs/job/<id>/<run>`) gives way to the
+  overview when it is over.
 - **A job that ends without a run** (refused, an error while preparing, nothing to plan, skipped, stopped)
   ends on this page with the reason that the change's comment gives, and no more than that.
 - **After a restart** the link still answers, and says what the change's comment says: the result that was
   already out, or that the job may have stopped part-way. While ferry can't read the comments or can't write
-  one, the page shows "Checking": the comment may be out of date then. ferry tries again every minute.
+  one, or can't read its state file, the page shows "Checking": the comment may be out of date then. ferry tries
+  again every minute.
 - **An apply of which [not everything could be saved](serve.md#commit-statuses)** ends on this page, with the
   comment's text and a link to the record. The record alone says only how Ansible ended.
 - A job's id is as random as a run's (80 bits), and its page sits behind the same login and groups.

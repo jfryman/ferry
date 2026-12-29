@@ -599,12 +599,19 @@ the audit record. Design: docs/design/live-run-view.md (with its "As built" list
 
 One link from the first comment on needs an address before there is a run. The run id stays late (above): a
 refused run would else need a page where a record belongs. So the job has its own page, `/runs/job/<ULID>`,
-and `JobPage.target` leads to the run while the job has one inventory, live or recorded.
+and `JobPage.target` names the run to show on it while the job has one inventory, live or recorded.
 
 - **Under `/runs/`**, so that a proxy rule and the login for the records cover it. Not `/jobs`: that path is
   the unauthenticated history.
-- **A redirect, not a copy of the run's page:** a fresh request gets 302 to `/runs/<id>`; an open page fetches its
-  own address again and swaps `#main`, as the seal does. One renderer for each page, one address for each record.
+- **The run is shown under the job's address, no redirect** (review of #204): a browser asks its own address again at
+  every change, and `/runs/<id>` knows how Ansible ended, not how the job did. With the 302 of the first version who
+  opened the link during an apply stayed on a green record when ferry then couldn't save the rest. Same renderers;
+  `/runs/<id>` itself is as it was. Not chosen: the run's address with the job in it (`?job=`), a second thing for
+  every reload, stream and link to carry. Only a run opened from an overview has one, `/runs/job/<id>/<run>`, and it
+  becomes the overview when the run is over: the job goes on there.
+- **A job's record shows only once the job is over.** Between the seal and that, `live.js` keeps the run in view under
+  the job's bar and listens to the job's stream. A run that is over always gets a last word on its stream (`seal` or
+  `end`), or a browser that has all of the log would ask again for ever.
 - **State is one JSON row** (`live_jobs`), rewritten at every step, in the audit database: the page has to answer
   after a restart, and the state file's job rows are pruned and their numbers start again when it is lost. A
   row is found by number *and* the time the job's row was opened, action, change and commit. It is outside
@@ -619,8 +626,10 @@ and `JobPage.target` leads to the run while the job has one inventory, live or r
   changes nothing.
 - **`_recover_pages` closes what is left:** a page whose job's row is closed lost only its own end, so it takes the
   row's result and points to the comment. A row counts only if it isn't older than the page and no newer page has
-  its number: an older copy of the state file must not close a newer job's page.
-- **The link waits for an apply's `ran()`** (#194): the record is stored before ferry knows whether it can save the
+  its number: an older copy of the state file must not close a newer job's page. Every read there that fails sets
+  `_pages_left`, for the worker to ask again: `_unread` is empty when only a page is open. A page not taken over yet
+  answers its stream with 503, so its browsers wait.
+- **The page waits for an apply's `ran()`** (#194): the record is stored before ferry knows whether it can save the
   rest. For an apply that couldn't, the page and its status stay on the job, since the record alone reads as success.
 - **The stream sends the whole small page at every change,** not patches from a log: the last state is all a
   late viewer needs. Same caps, same slot handling as a run's stream. Its version starts at the clock's seconds in a

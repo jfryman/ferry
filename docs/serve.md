@@ -487,7 +487,7 @@ The service has one listener, plus an optional second one for [audit pages](audi
 | `/metrics` | GET | None | Prometheus metrics |
 | `/jobs` | GET | None | Active service jobs and history, `?limit=N` for history (default 50, at most 200) |
 | `/runs/{id}` | GET | Forward-auth proxy header | An [audit page](audit.md) (with `FERRY_AUDIT_DB`); `/runs/{id}/record.json`, `events.jsonl`, `output.txt` |
-| `/runs/job/{id}` | GET | Forward-auth proxy header | [One plan or apply](audit.md#from-the-first-comment-on-the-jobs-page) from the queue on; leads to its run |
+| `/runs/job/{id}` | GET | Forward-auth proxy header | [One plan or apply](audit.md#from-the-first-comment-on-the-jobs-page) from the queue to its end, with its run; `/runs/job/{id}/{run}`: one run of several, while it goes on |
 | `/runs?repo=&pr=` | GET | Forward-auth proxy header | Every recorded run of a change |
 
 **`/healthz`, `/metrics` and `/jobs` are unauthenticated.** They contain no secrets and no error

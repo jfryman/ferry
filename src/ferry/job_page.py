@@ -2,8 +2,9 @@
 
 A run has a page only once ansible starts (live.py): before that there is no run id, and a job may never
 get one. The job's page covers the rest: what the job waits for, what it prepares, why it ended without
-a run. While its only inventory runs, and once that run is recorded, the link leads to the run's page
-(`JobPage.target`); a job over several inventories keeps an overview that leads to each.
+a run. While its only inventory runs, and once the job is over and recorded, the run stands on this page
+(`JobPage.target`): nobody is sent to the run's own address, which doesn't know how the job ends. A job over
+several inventories keeps an overview; a run opened from it stands at `/runs/job/<id>/<run>` while it goes on.
 
 The state is one small JSON document per job, next to the live runs in the audit database, saved at every
 change: after a restart the link still answers. A browser follows it over the same stream and the same
@@ -162,18 +163,19 @@ class JobPage:
             i = self._inv(inv)
             return i["run"] if i is not None and i["state"] == "record" else None
 
-    def target(self) -> str | None:
-        """The run whose page is this job's page now: its only inventory's, live or recorded. None while
-        there is no run, for several inventories, and when the job has more to say than the record."""
+    def target(self, chosen: str | None = None) -> str | None:
+        """The run that this page shows now. Live: its only inventory's, or the one `chosen` on the overview.
+        Its record only once the job is over: before, the job may still end in another way than Ansible did (what
+        an apply leaves for later can't be saved, the change can't be told, ferry is killed). None when there is
+        no run, and when the job has more to say than the record."""
         with self.cond:
-            if len(self.state["invs"]) != 1 or self.state["held"] or self.state["note"]:
+            s, invs = self.state, self.state["invs"]
+            if s["held"] or s["note"]:
                 return None
-            [i] = self.state["invs"]
-            if i["state"] == "running":
-                # An apply's record is stored before what it leaves for later: if that fails, the page says so.
-                run, plan = self.hub.get(i["run"]), self.state["action"] == "plan"
-                return i["run"] if run is not None and (run.ended is None or plan and run.sealed is not None) else None
-            return i["run"] if i["state"] == "record" and self.state.get("outcome") in (None, "ok", "failed") else None
+            if self.ended is None:
+                return next((i["run"] for i in invs if (len(invs) == 1 or i["run"] == chosen) and _live(self, i)), None)
+            told = len(invs) == 1 and invs[0]["state"] == "record" and s["outcome"] in ("ok", "failed")
+            return invs[0]["run"] if told else None
 
     def frame(self, last: int) -> tuple[int, bytes, bool]:
         """(version, the event-stream bytes a viewer at version `last` needs, whether that was the end)."""
@@ -224,18 +226,22 @@ def _clock(at) -> str:
     return time.strftime("%H:%M:%S UTC", time.gmtime(float(at)))
 
 
+def _live(page: JobPage, i: dict):
+    """The LiveRun of an inventory that Ansible works on now, or None."""
+    run = page.hub.get(i["run"]) if i["state"] == "running" else None
+    return run if run is not None and not run.over else None
+
+
 def _live_run(page: JobPage):
     """(inventory, LiveRun) of the run going on now, or None."""
-    for i in page.state["invs"]:
-        run = page.hub.get(i["run"]) if i["state"] == "running" else None
-        if run is not None and run.ended is None:
-            return i["name"], run
-    return None
+    return next(((i["name"], run) for i in page.state["invs"] if (run := _live(page, i))), None)
 
 
 def _finishing(page: JobPage) -> bool:
-    """Ansible is done with an inventory, and its result isn't out yet."""
-    return any(i["state"] == "running" for i in page.state["invs"]) and _live_run(page) is None
+    """Ansible is done, with an inventory whose result isn't out yet or with all of them, and the job isn't over."""
+    invs = page.state["invs"]
+    return _live_run(page) is None and (any(i["state"] == "running" for i in invs) or
+                                        any(i["run"] for i in invs) and all(i["state"] not in OPEN for i in invs))
 
 
 def _nothing(page: JobPage) -> bool:
@@ -259,7 +265,7 @@ def word(page: JobPage) -> str:
     return f"▶ {STATE_WORD.get(live[1].state, live[1].state)}" if live else "⏳ Finishing" if _finishing(page) else "⚙️ Preparing"
 
 
-def _what(page: JobPage) -> str:
+def what(page: JobPage) -> str:
     s = page.state
     if len(s["invs"]) == 1:
         where = f": {s['invs'][0]['name']}"
@@ -269,7 +275,7 @@ def _what(page: JobPage) -> str:
 
 
 def title(page: JobPage) -> str:
-    return f"{word(page)}: {_what(page)}"
+    return f"{word(page)}: {what(page)}"
 
 
 def _jobs(n: int) -> str:
@@ -305,7 +311,7 @@ def render_bar(page: JobPage, now: float) -> str:
     since = s["started"] or s["opened"]
     clock = "" if s["ended"] is not None or s["held"] else f" · <span data-tick=elapsed>{_e(duration(now - since))}</span>"
     return (f'<div id=bar class=bar data-started="{since:.3f}" data-now="{now:.3f}">'
-            f'<div class=l1><strong class=st>{_e(word(page))}</strong> · {_e(_what(page))}{clock}</div>'
+            f'<div class=l1><strong class=st>{_e(word(page))}</strong> · {_e(what(page))}{clock}</div>'
             f'<div class=l2>{_now_line(page)}</div></div>')
 
 
@@ -318,10 +324,12 @@ def _inv_row(page: JobPage, i: dict) -> str:
     if page.state["held"] and i["state"] in OPEN:
         return "<td>◌ not known yet</td><td></td>"
     if i["state"] == "running":
-        run = page.hub.get(i["run"])
-        live = run is not None and run.ended is None
-        what = (f"▶ {_e(STATE_WORD.get(run.state, run.state))} since {_e(_clock(run.started))}" if live else "ending")
-        return f"<td>{what}</td><td>{_run_link(page, i, 'follow the run') if live else ''}</td>"
+        run = _live(page, i)
+        if run is None:
+            return "<td>ending</td><td></td>"
+        # Under the job's address: when the run is over, its reader is back on this overview (#198).
+        return (f"<td>▶ {_e(STATE_WORD.get(run.state, run.state))} since {_e(_clock(run.started))}</td>"
+                f'<td><a href="{_e(page.base)}/runs/job/{_e(page.id)}/{_e(run.id)}">follow the run</a></td>')
     if i["state"] == "record":
         return f"<td>{_inline_md(i['verdict'])}</td><td>{_run_link(page, i, 'record')}</td>"
     why = "".join(f"<li>{_md(r)}</li>" for r in i["reasons"])
