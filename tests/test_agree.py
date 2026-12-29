@@ -15,6 +15,7 @@ from ferry import render
 from ferry.engine import Engine
 from ferry.locks import new_lock
 from ferry.service import AUTO_PASS
+from ferry.state import SQLiteState
 from ferry.vcs.base import Note
 from ferry.vcs.github import GitHubError
 from ferry.workspace import CheckoutError
@@ -640,3 +641,42 @@ def test_a_newer_plan_that_changed_nothing_passes_the_apply(repo, tmp_path, monk
     w.host.down.clear()
     w.svc.recover_acks()
     assert w.host.says(PLAN) == ("success", "plan is clean") and w.host.says(APPLY) == ("success", AUTO_PASS)
+
+
+@pytest.mark.parametrize("page", [True, False], ids=["has_a_page", "has_none"])
+@pytest.mark.parametrize("result", ["signed", "refused"])
+def test_a_page_from_before_the_state_file_was_lost_is_never_linked(watched, monkeypatch, tmp_path, result, page):  # noqa: F811
+    """The job numbers began again, and the pages of the old ones are still there."""
+    w = watched()
+    for _ in range(2):
+        w.planned()
+    old = {w.link(-1), w.link(-2)} if "/runs/job/" in w.said[-1]["body"] else {
+        p for n in (1, 2) for p, _ in w.svc.audit.store.live_jobs_of(n)}
+    old |= {w.svc.live.job(p).state["invs"][0]["run"] for p in old}
+    assert len(old) == 4
+    w.db = tmp_path / "new.db"
+    w.svc.state = SQLiteState(w.db)
+    later = w.svc.clock() + 100
+    w.svc.clock = lambda: later
+    w.svc.state.saw_head(1, w.w.sha, later - 120)
+    w.say("/ferry plan")
+    w.killed_at(monkeypatch, w.runner, "run")
+    unread(w, monkeypatch)
+    with monkeypatch.context() as m:
+        if not page:
+            m.setattr(type(w.svc.live), "open_job", raises(OSError("disk full")))
+        w.say("/ferry plan")
+        newer = w.link() if page else None
+        if result == "signed":
+            assert away(w, m)["ok"]
+        else:
+            policy(w, m)
+            w.host.down["POST"] = 502
+            assert not w.one()["ok"]
+    assert w.rows == ["running", "ok" if result == "signed" else "refused"]
+    w.host.down.clear()
+    w.svc.recover_acks()
+    assert w.host.says(PLAN)[1] == ("plan is clean" if result == "signed" else "plan refused")
+    url = w.host.held[PLAN]["target_url"]
+    assert of(w, PLAN, newer) if page else url is None
+    assert not url or url.rsplit("/", 1)[1] not in old

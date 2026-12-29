@@ -767,7 +767,9 @@ and inventory must match too.
 - **A finished job that couldn't post its status (`_finished_after`).** The status still says "running", and an older
   job that was cut off must not take it for its own. Leaving it would hold a GitLab pipeline for good, so it ends as
   the finished job did: by its signed result, or without one by its row, and then never green. Only a job that ran to
-  its end counts (its row has `seconds`). Not covered: such a status with no older job left to recover. While ferry
+  its end counts (its row has `seconds`). Its page is known by the record in the signed result, else by a start
+  within the job's run: job numbers begin again when the state file is lost, and the old pages stay. In doubt the
+  status has no link. Not covered: such a status with no older job left to recover. While ferry
   runs, statuses stay best effort (#29).
 - **Not covered:** a refusal and "nothing to apply" carry no marker, so their jobs are recorded as `error`.
 

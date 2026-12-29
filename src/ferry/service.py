@@ -1264,18 +1264,32 @@ class Service:
         red = self._job_red or Redactor(values=list(self.startup_secret_values))
         self._page(job, "end", result["result"], red.text(why))
 
-    def _find_page(self, job: Job, finished: bool = False) -> None:
+    def _find_page(self, job: Job) -> None:
         """The page of a job from before a restart (`job.sha` is the state file's short one). Job numbers start
-        again when the state file is lost: the time its row was opened must match too. A `finished` job's row has
-        the time it started instead, never before that: then the newest page counts."""
+        again when the state file is lost: the time its row was opened must match too."""
+        self._adopt_page(job, lambda page: page["row"] == job.opened)
+
+    def _find_finished_page(self, job: Job, row: dict) -> None:
+        """The page of a job that finished: its row has the time it started, not when it was opened. The page has the
+        record that the signed result names; without one, it was started while the job ran. Else no page: one from
+        before the state file was lost may have the same number."""
+        rid = ((row["signed"] or {}).get("audit") or {}).get("id")
+        if rid:
+            self._adopt_page(job, lambda page: any(i["run"] == rid for i in page["invs"]))
+        elif row.get("seconds") is not None:  # rounded to a tenth
+            end = row["started"] + row["seconds"] + 0.1
+            self._adopt_page(job, lambda page: row["started"] <= (page.get("started") or 0) <= end)
+
+    def _adopt_page(self, job: Job, its) -> None:
+        """The one page with job's number, action, change and commit that `its` knows as the job's. Two: neither."""
         if self.live is None or self.audit is None or not job.id:
             return
         try:
-            for pid, page in self.audit.store.live_jobs_of(job.id):
-                if (page["action"], page["change"]) == (job.action, job.pr) and str(page["sha"]).startswith(job.sha) \
-                        and (page["row"] == job.opened or finished and page["row"] <= job.opened):
-                    job.page = self.live.adopt_job(pid, self.audit.base_path)
-                    return
+            found = [pid for pid, page in self.audit.store.live_jobs_of(job.id)
+                     if (page["action"], page["change"]) == (job.action, job.pr)
+                     and str(page["sha"]).startswith(job.sha) and its(page)]
+            if len(found) == 1:
+                job.page = self.live.adopt_job(found[0], self.audit.base_path)
         except Exception:
             log.exception("couldn't find the page of job %s", job.id)
 
@@ -1686,7 +1700,7 @@ class Service:
         """End a status as the finished job of `row` did, which couldn't post it. Under _enqueue_mutex."""
         job = Job(row["action"], row["pr"], row["sha"], row["user"] or "", inventory=row["inventory"], id=row["id"],
                   opened=row["started"])
-        self._find_page(job, finished=True)
+        self._find_finished_page(job, row)
         mine, self._current = self._current, job  # the status links that job
         try:
             m = row["signed"]
