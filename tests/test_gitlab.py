@@ -343,6 +343,29 @@ def test_set_status_posts_an_external_commit_status(gl):
         be.set_status("a" * 40, "ferry/plan: homelab", "running", "planning")
 
 
+def test_a_status_gitlab_wont_change_is_logged(gl, caplog):
+    """GitLab's own answer to pending on pending, with another text and link (#212). It took neither."""
+    fake, client, be = gl
+    fake.routes[("POST", "/projects/infra%2Fansible/statuses/" + "a" * 40)] = lambda u, d: (400, {
+        "message": 'Cannot transition status via :enqueue from :pending (Reason(s): Status cannot transition via "enqueue")'})
+    caplog.set_level("INFO", "ferry")
+    be.set_status("a" * 40, "ferry/apply: homelab", "pending", "queued", "https://x/2")
+    [line] = [r.getMessage() for r in caplog.records]
+    assert "ferry/apply: homelab of aaaaaaaa" in line and "'pending'" in line and "https://x" not in line
+
+
+def test_unfinished_statuses(gl):
+    fake, client, be = gl
+    fake.routes[("GET", "/user")] = {"username": "ferry-bot"}
+    rows = [{"sha": "a" * 40, "name": n, "status": s, "description": d, "author": {"username": who}} for n, s, d, who in (
+        ("ferry/plan: a", "running", "running", "ferry-bot"), ("ferry/apply: a", "pending", None, "ferry-bot"),
+        ("ferry/plan: b", "success", "plan is clean", "ferry-bot"), ("ferry/plan: c", "running", "running", "mallory"))]
+    fake.routes[("GET", f"/projects/infra%2Fansible/repository/commits/{'a' * 12}/statuses")] = rows
+    assert be.unfinished_statuses("a" * 12) == [
+        {"sha": "a" * 40, "name": "ferry/plan: a", "state": "running", "description": "running"},
+        {"sha": "a" * 40, "name": "ferry/apply: a", "state": "pending", "description": ""}]
+
+
 OWN = {"author": {"username": "ferry-bot"}}
 
 

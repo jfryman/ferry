@@ -10,7 +10,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 
 import pytest
-from fakes import FakeRunner
+from fakes import CommitStatuses, FakeRunner
 from test_gitlab import API, FakeGitLab
 from test_service import clean_run, git
 
@@ -859,34 +859,26 @@ def test_gitlab_statuses_and_no_self_deadlock(world):
 
 def gitlab_statuses(world):
     """GitLab's state machine for external statuses: what it refuses, ferry's status keeps."""
-    held, posted = {}, []
-
-    def handler(u, d):
-        now, new = held.get(d["name"]), d["state"]
-        if now in ("pending", "running") and (new == now or (now, new) == ("running", "pending")):
-            return 400, {"message": f"Cannot transition status via :enqueue from :{now}"}
-        held[d["name"]] = new
-        posted.append(d)
-        return 201, d
-    world.gl.routes[("POST", f"{P}/statuses/{world.sha}")] = handler
+    host = CommitStatuses(True, BOT)
+    host.route(world.gl.routes, P, world.sha)
     world.svc.settings.commit_status = True
-    return held, posted
+    return host
 
 
 def test_gitlab_a_refused_apply_never_stays_running(world):
     """#117: GitLab refuses running -> pending, so "not applied" used to leave the status running."""
-    held, posted = gitlab_statuses(world)
+    host = gitlab_statuses(world)
     world.deliver("Merge Request Hook", world.mr_event())
     world.drain()
-    assert held["ferry/apply: homelab"] == "pending"
+    assert host.says("ferry/apply: homelab")[0] == "pending"
     result, reasons = apply_reasons(world, "refused-1")  # no approval
     assert not result["ok"] and reasons
-    assert held["ferry/apply: homelab"] == "failed"
-    assert posted[-1]["description"] == f"refused: {reasons[0]}"[:140]
+    assert host.says("ferry/apply: homelab")[0] == "failed"
+    assert host.taken[-1]["description"] == f"refused: {reasons[0]}"[:140]
     world.approved_by = [{"user": {"username": "alice"}, "approved_at": APPROVED_AFTER_HEAD}]
     result, reasons = apply_reasons(world, "applied-1")  # a later apply still turns it green
     assert result["ok"], reasons
-    assert held["ferry/apply: homelab"] == "success"
+    assert host.says("ferry/apply: homelab")[0] == "success"
 
 
 # ---- /ferry unlock, /ferry help, notes that don't parse (#30) ------------------------------------
@@ -1139,7 +1131,7 @@ def test_gitlab_policy_refusal_preserves_locks_and_skips_credentials(repo, tmp_p
     w.locks.try_acquire(new_lock("edge", 99, "d" * 40, "gone"))  # missing MR
     assert w.locks.get("lab") is None
     minted = count_credentials_gl(monkeypatch)
-    held, posted = gitlab_statuses(w)
+    host = gitlab_statuses(w)
     with monkeypatch.context() as policy:
         policy.setattr(Engine, "policy_check", lambda self: ["static policy violation"])
         w.deliver("Merge Request Hook", w.mr_event())
@@ -1149,8 +1141,7 @@ def test_gitlab_policy_refusal_preserves_locks_and_skips_credentials(repo, tmp_p
     for inv, result in plan["inventories"].items():
         assert not result["ok"] and result["reasons"][0] == "policy check failed:"
         assert any("policy check failed" in n["body"] and f"`{inv}`" in n["body"] for n in w.notes)
-        assert held[f"ferry/plan: {inv}"] == "failed"
-        assert any(s["name"] == f"ferry/plan: {inv}" and s["description"] == "plan refused" for s in posted)
+        assert host.says(f"ferry/plan: {inv}") == ("failed", "plan refused")
     assert w.locks.get("homelab").holder == 7
     assert w.locks.get("edge").holder == 99
     assert w.locks.get("lab") is None

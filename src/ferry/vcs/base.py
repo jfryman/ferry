@@ -19,6 +19,12 @@ def is_not_found(error: BaseException) -> bool:
     return isinstance(error, NotFound) or getattr(error, "status", None) in (404, 410)
 
 
+def worth_retrying(error: BaseException) -> bool:
+    """Whether the same call may be taken later: no answer, a 5xx or a rate limit. Any other 4xx is an answer."""
+    status = getattr(error, "status", None) or 0
+    return not 400 <= status < 500 or status in (408, 429)
+
+
 @dataclass
 class ChangeRequest:
     """A merge request / pull request."""
@@ -69,7 +75,12 @@ class VCSBackend(Protocol):
         ...
 
     def set_status(self, sha: str, name: str, state: str, description: str, url: str | None = None) -> None:
-        """Commit status on `sha` (#29). state: pending | running | success | failure."""
+        """Commit status on `sha` (#29). state: pending | running | success | failure | error | canceled."""
+        ...
+
+    def unfinished_statuses(self, sha: str) -> list[dict]:
+        """The statuses on a commit (`sha` may be shortened) that are pending or running, the newest of each
+        name: the full `sha`, `name`, `state`, `description`. GitLab: only those of ferry's own account."""
         ...
 
     def changed_files(self, cr_id: int) -> list[str]: ...

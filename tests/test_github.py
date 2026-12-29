@@ -433,6 +433,19 @@ def test_set_status_posts_a_commit_status():
     assert d2["state"] == "failure" and len(d2["description"]) <= 140 and "target_url" not in d2
 
 
+def test_unfinished_statuses():
+    fake = FakeGitHub()
+    be = GitHubBackend(GitHubClient("tok", transport=fake), "acme/ansible", bot_login="b[bot]")
+    rows = [{"context": f"ci/{i}", "state": "success", "description": "ok"} for i in range(100)]
+    rows += [{"context": "ferry/plan: a", "state": "pending", "description": "running"},
+             {"context": "ferry/apply: a", "state": "pending", "description": None}]
+    fake.routes[("GET", f"{R}/commits/{'a' * 12}/status")] = lambda q, d: (200, {
+        "sha": "a" * 40, "statuses": rows[100 * (int(q["page"][0]) - 1):][:100]})
+    assert be.unfinished_statuses("a" * 12) == [
+        {"sha": "a" * 40, "name": "ferry/plan: a", "state": "pending", "description": "running"},
+        {"sha": "a" * 40, "name": "ferry/apply: a", "state": "pending", "description": ""}]
+
+
 def test_ferrys_own_required_status_does_not_block_its_apply():
     """#29 x #8: `ferry/apply: homelab` required by a ruleset, pending because ferry hasn't applied."""
     from ferry.vcs.base import ChangeRequest

@@ -751,8 +751,15 @@ and inventory must match too.
   doesn't pass such a plan.
 - **Results of 0.18.2 and earlier** name no job. They count only on the job's own ack, and end the job only
   if it named one inventory or `ferry.yaml` has one.
-- **Not covered:** a refusal and "nothing to apply" carry no marker, so their jobs are recorded as `error`;
-  statuses of inventories without a result stay as the kill left them.
+- **Statuses without a result (#202): ask the code host, don't keep a list.** The row doesn't name the statuses a
+  job set, and a list in it would be one more save that can fail before each post. The host knows which still say
+  "running" or "queued", also for rows of older versions, and gives the full commit (the row has 12 characters).
+  With one worker, such a status belongs to the job that was cut off, unless a job of this process or a later
+  unfinished row covers the inventory; the look at those and the write are under `_enqueue_mutex`. A link isn't
+  needed to tell, so it works without audit pages. "planned; not applied yet" is a plan's word and stays. A run
+  becomes `error`, not `canceled`: hosts may have been touched. Written after the comment and before the row
+  closes: no answer from the host delays the comment, and an open row brings the next try.
+- **Not covered:** a refusal and "nothing to apply" carry no marker, so their jobs are recorded as `error`.
 
 ## No run without its row (#197)
 "Nothing ran" after a restart is only as true as the last write. So `_start_ack` saves `running` first, and

@@ -110,6 +110,8 @@ class Watched(Restartable):
         """A new service on the same files, and the same code host."""
         s = self.svc
         self.w.locks = SQLiteLocks(self.db)
+        if s.audit is None:  # pages=False
+            return super().restart(recover)
         s.audit.store.close()
         self.svc = self.w.svc = type(s)(
             settings=s.settings, vcs=s.vcs, locks=self.w.locks, workspace=s.workspace, secret=s.secret,
@@ -129,6 +131,8 @@ class Watched(Restartable):
         for body in said:  # what a restart or a stop told the change, word for word
             note = body.split("\n\n", 1)[1].split("Details: ")[0]
             assert "queued" not in body.splitlines()[0] and "running" not in body.splitlines()[0]
+            if " not run\n\n" in body and "ferry stops" in note:  # a line for each inventory there
+                note = note.split(", and ferry stops")[0]
             if "in the comment below" not in note:
                 assert plain(note) in page, (note, page)
         number = self.svc.live.job(pid).state["job"]
@@ -138,6 +142,8 @@ class Watched(Restartable):
                 assert f'/audit/runs/{marker[1]["audit"]["id"]}' in html
         for word in words:
             assert word in page, (word, page)
+        for name, s in self.host.held.items():
+            assert pid not in (s["target_url"] or "") or s["description"] not in ("queued", "running"), (name, s)
         last = {}
         for name, state, url in self.linked_statuses():
             last[name] = (state, url)
@@ -241,7 +247,8 @@ def test_one_link_from_the_first_comment_to_the_record(watched, action):
     job, record = f"{BASE}/runs/job/{pid}", f"{BASE}/runs/{rid}"
     for name, state, url in w.linked_statuses():
         assert url == (record if state in ("success", "failure", "failed") else job), (name, state)
-    assert {s for _, s, _ in w.linked_statuses()} >= {"pending", "success"}
+    # GitLab keeps the status of the plan while an apply waits (#212)
+    assert {s for _, s, _ in w.linked_statuses()} >= ({"success"} if (w.gitlab and action == "apply") else {"pending", "success"})
 
 
 def test_the_first_failure_is_one_more_edit(watched):
@@ -350,7 +357,8 @@ def test_a_locked_inventory_says_who_holds_it(watched):
     w.say("/ferry plan")
     pid = w.link()
     w.one()
-    said = w.said[-1]["body"].split("not run\n\n")[1]
+    said, _, link = w.said[-1]["body"].split("not run\n\n")[1].partition("\n\n")
+    assert link == f"Details: {BASE}/runs/job/{pid}"
     assert "⛔ Refused" in w.text(pid) and re.sub(r"[`*]", "", said) in w.text(pid)
 
 
@@ -695,7 +703,7 @@ def test_a_job_that_couldnt_be_saved_and_so_didnt_start(watched, monkeypatch, ac
         assert w.linked_statuses()[-1][1:] == ("failed" if w.gitlab else "error", f"{BASE}/runs/job/{pid}")
         before = w.bodies()
         if "Nothing ran against the hosts" in page:
-            assert plain(before[-1].split("not run\n\n")[1]) in page and "It never started" in page
+            assert plain(before[-1].split("not run\n\n")[1].split("\n\nDetails: ")[0]) in page and "It never started" in page
         else:
             assert audit_too and PAGE_LOST in page
         w.restart()

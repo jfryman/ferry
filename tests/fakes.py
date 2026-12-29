@@ -124,3 +124,51 @@ def resolve_run(limit_hosts, scope_hosts, rc=0):
     return ([ev_result("localhost", "ferry_resolve_limit", "ok",
                        msg={"limit": list(limit_hosts), "scope": list(scope_hosts)}),
              ev_stats(localhost=stats())], rc)
+
+
+class CommitStatuses:
+    """The commit statuses of one commit, as the code host keeps them. GitHub takes every one. GitLab has a state
+    machine: a status that is pending or running can't go to pending again, nor from running to running, and what
+    it refuses changes neither state, text nor link. Its answer is the real one (#212)."""
+
+    def __init__(self, gitlab, author, taken=None):
+        self.gitlab, self.author, self.held = gitlab, author, {}
+        self.taken = [] if taken is None else taken  # the posts that counted, in order
+        self.refused = []
+        self.down = {}  # method -> the HTTP status it fails with
+
+    def post(self, sha, data):
+        if self.down.get("POST"):
+            return self.down["POST"], {"message": "down"}
+        name, new = data["name" if self.gitlab else "context"], data["state"]
+        now = self.held.get(name, {}).get("state")
+        event = {"pending": "enqueue", "running": "run"}.get(new)
+        if self.gitlab and event and (now == "running" or now == new):
+            self.refused.append(data)
+            return 400, {"message": f"Cannot transition status via :{event} from :{now} "
+                                    f"(Reason(s): Status cannot transition via \"{event}\")"}
+        self.taken.append(data)
+        self.held[name] = {"sha": sha, "state": new, "description": data["description"],
+                           "target_url": data.get("target_url"), "author": self.author}
+        return 201, data
+
+    def get(self, sha):
+        if self.down.get("GET"):
+            return self.down["GET"], {"message": "down"}
+        if self.gitlab:
+            return 200, [{"sha": sha, "name": n, "status": s["state"], "description": s["description"],
+                          "target_url": s["target_url"], "author": {"username": s["author"]}}
+                         for n, s in self.held.items()]
+        return 200, {"sha": sha, "statuses": [{"context": n, **{k: s[k] for k in ("state", "description", "target_url")}}
+                                              for n, s in self.held.items()]}
+
+    def route(self, routes, project, sha):
+        """Answer for `sha` below `project` (a path). To read them, a shortened commit does."""
+        routes[("POST", f"{project}/statuses/{sha}")] = lambda q, d: self.post(sha, d)
+        for ref in (sha, sha[:12]):
+            routes[("GET", f"{project}/repository/commits/{ref}/statuses" if self.gitlab else
+                    f"{project}/commits/{ref}/status")] = lambda q, d: self.get(sha)
+
+    def says(self, name):
+        s = self.held[name]
+        return s["state"], s["description"]

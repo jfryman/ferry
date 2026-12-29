@@ -66,7 +66,7 @@ from . import __version__
 from .metrics import RESULTS, Metrics, reject_reason
 from .results import RunResult
 from .state import MemoryState
-from .vcs.base import Note, is_not_found
+from .vcs.base import Note, is_not_found, worth_retrying
 from .vcs.github import GitHubBackend
 from .webhook import classify_command, command_groups, command_options
 from .galaxy import collections_path as galaxy_path
@@ -556,23 +556,23 @@ class Service:
 
     # ---- commit statuses (#29) ----------------------------------------------------------------
 
-    def _status(self, sha: str, kind: str, inv: str, state: str, description: str) -> None:
-        """Best effort: a status that can't be posted never fails the job."""
+    def _status(self, sha: str, kind: str, inv: str, state: str, description: str) -> bool:
+        """Best effort: a status that can't be posted never fails the job. False: it is worth another try."""
         if not self.settings.commit_status or self._status_off or not sha:
-            return
+            return True
         key = (sha, kind, inv)
         if state == "running":
             if key in self._running:  # already says so
-                return
+                return True
             self._running[key] = kind
         else:
             self._running.pop(key, None)
-        self._post_status(sha, kind, inv, state, description, self._current)
+        return self._post_status(sha, kind, inv, state, description, self._current)
 
     def _post_status(self, sha: str, kind: str, inv: str, state: str, description: str,
-                     job: Job | None = None) -> None:
+                     job: Job | None = None) -> bool:
         if not self.settings.commit_status or self._status_off or not sha:
-            return
+            return True
         try:
             with tracing.span("ferry.status", {"ferry.status.kind": kind, "ferry.inventory": inv,
                                                "ferry.status.state": state}):
@@ -586,6 +586,8 @@ class Service:
                             "write\" (Developer on GitLab); not trying again until restart", code)
             else:
                 log.warning("couldn't post commit status ferry/%s: %s (%s)", kind, inv, type(e).__name__)
+                return not worth_retrying(e)
+        return True
 
     def _plan_status(self, sha: str, inv: str, out, rules=None, pr: int = 0) -> None:
         if out.ok and out.extra.get("noop"):
@@ -1000,8 +1002,8 @@ class Service:
             status, _ = self._enqueue(ask, change_url=ask.share_url)
             if status >= 500:
                 why = "ferry is stopping" if self.stopping.is_set() else "the queue is full"
-                self._report_not_run(ask, f"The plan that covered this request didn't run, and {why}. "
-                                          "Comment again in a few minutes.")
+                self._report_not_run(ask, self._linked(job, "The plan that covered this request didn't run, and "
+                                                            f"{why}. Comment again in a few minutes."))
 
     def _enqueue(self, job: Job, *, change_url: str = "") -> tuple[int, str]:
         with self._enqueue_mutex:  # the only producer section: a job and its ack go in in the same order
@@ -1327,11 +1329,26 @@ class Service:
             job.ack = 0
             return False
 
+    def _linked(self, job: Job, body: str) -> str:
+        """`body` with the link of the job's page (#211), if nothing ran: a refusal, an error, nothing to plan.
+        What ran links its record. A signed marker stays the last line."""
+        if job.page is None:
+            return body
+        link = f"Details: {self.audit.job_url(job.page.id)}"
+        signed = render.trusted_marker(body, self.marker_key())
+        if signed is None:
+            return f"{body}\n\n{link}"
+        if not signed[1].get("noop"):
+            return body
+        text, _, marker = body.rstrip().rpartition("\n")
+        return f"{text.rstrip()}\n\n{link}\n\n{marker}"
+
     def _post_result(self, job: Job, cr_id: int, body: str):
         """What a running job says on its change: the first result replaces the ack, unless a comment
         posted since the ack would then be newer than it (see _fence). Everything else, and an edit
         the code host refuses, is a new comment."""
         if cr_id == job.pr:
+            body = self._linked(job, body)
             job.answered = True  # before the post: whoever reads it and asks again gets a new plan
         if cr_id == job.pr and job.ack and not job.ack_used and job.seq > self._fence.get(cr_id, 0):
             if self._edit_ack(job, body):
@@ -1495,6 +1512,7 @@ class Service:
             log.warning("job %s (%s for #%s) didn't finish before the restart", job.id, job.action, job.pr)
         if job.action == "apply":
             self._say_untracked(job, [m for _, m in done], notes)
+        self._end_statuses(job, row["result"] == "running", [m for _, m in done], notes)
         self.state.update_job(job.id, fields)
 
     def _results_of(self, job: Job, opened: float, notes: list[Note]) -> list[tuple[Note, dict]]:
@@ -1562,6 +1580,46 @@ class Service:
                 self._plan_status(sha, inv, Outcome(bool(m.get("clean")), "plan", run=RunResult(0), extra=m), rules,
                                   job.pr)
 
+    def _end_statuses(self, job: Job, ran: bool, markers: list[dict], notes: list[Note]) -> None:
+        """The commit statuses that still say "queued" or "running" for a job that a restart cut off (#202). Its
+        row doesn't name them, so the code host is asked. One worker runs one job at a time: what still says so
+        is this job's, unless a job of this process or a later one that was cut off too covers it. Last, before
+        the row closes: if the code host can't be reached, the row stays open for the next try."""
+        if not self.settings.commit_status or self._status_off or job.action not in COMMANDS or not job.sha:
+            return
+        prefix = f"ferry/{job.action}: "
+        try:
+            left = [(st, st["name"].removeprefix(prefix)) for st in self.vcs.unfinished_statuses(job.sha)
+                    if st["name"].startswith(prefix)]
+        except Exception as e:
+            log.warning("couldn't read the commit statuses of job %s (%s)", job.id, type(e).__name__)
+            if worth_retrying(e):
+                raise
+            return
+        said = {inv: m for m in markers for inv in [m["inventory"], *(m.get("not_run") or [])]}
+        later = [r for r in self.state.unfinished_jobs()
+                 if r["id"] > job.id and r["action"] == job.action and r["sha"] == job.sha]
+        told = True
+        for st, inv in left:
+            running = st["state"] == "running" or st["description"] == "running"
+            if not (running or st["description"] == "queued") or job.inventory not in (None, inv):
+                continue  # "planned; not applied yet" is a plan's word, and still true
+            if any(r["inventory"] in (None, inv) and (r["result"] == "running" or not running) for r in later):
+                continue
+            with self._enqueue_mutex:  # as in _recover_statuses: no job is queued between the look and the write
+                if any(j.action == job.action and j.sha.startswith(job.sha) and j.inventory in (None, inv)
+                       for j in self._pending.values()):
+                    continue
+                if inv in said and not self._newer(job, said[inv], inv, notes):
+                    continue  # _recover_statuses has just set it
+                if not (ran or running):
+                    told &= self._status(st["sha"], job.action, inv, "canceled", "ferry stopped before this ran")
+                else:  # an apply may have changed hosts: never green, and not "canceled" either
+                    told &= self._status(st["sha"], job.action, inv, "error", "ferry restarted while this ran" + (
+                        ": it may have stopped part-way" if job.action == "apply" else ""))
+        if not told:
+            raise RuntimeError("the code host didn't take a commit status")
+
     def _newer(self, job: Job, m: dict, inv: str, notes: list[Note]) -> bool:
         """Whether something newer than job's result `m` is known of `inv`: a signed comment, a later job in the
         history (a refusal is signed by nothing), or one that waits or runs now. Call it, and write, under
@@ -1596,7 +1654,7 @@ class Service:
                 names = [name for name in names if not self._newer(job, m, name, notes)]
                 body = self._not_run_body(names, m["stopped_by"], self._stopped_why(m))
                 if names and body.splitlines()[:1] not in after:
-                    self.vcs.post_note(job.pr, body)
+                    self.vcs.post_note(job.pr, self._linked(job, body))
 
     def _say_once(self, pr: int, body: str, notes: list[Note]) -> None:
         """A new comment, unless an earlier try at closing the same job already posted it."""
@@ -1633,7 +1691,7 @@ class Service:
             self._say_once(job.pr, body, notes)
         except Exception as e:
             log.warning("couldn't tell #%s that job %s stopped (%s)", job.pr, job.id, type(e).__name__)
-            if not 400 <= (getattr(e, "status", None) or 0) < 500 or e.status in (408, 429):
+            if worth_retrying(e):
                 raise  # not an answer to this comment: the row stays open, and it is said later
         self._page(job, "restarted", note)
 

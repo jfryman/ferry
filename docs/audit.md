@@ -39,7 +39,8 @@ same: whoever opened it, at any time, also sees how the *job* ends, not only its
   a link to its run, then to its record. A run opened from there (`/runs/job/<id>/<run>`) gives way to the
   overview when it is over.
 - **A job that ends without a run** (refused, an error while preparing, nothing to plan, skipped, stopped)
-  ends on this page with the reason that the change's comment gives, and no more than that.
+  ends on this page with the reason that the change's comment gives, and no more than that. That comment
+  links the page ("Details: ...") as the first one did.
 - **After a restart** the link still answers, and says what the change's comment says: the result that was
   already out, or that the job may have stopped part-way. While ferry can't read the comments or can't write
   one, or can't read its state file, the page shows "Checking": the comment may be out of date then. ferry tries
