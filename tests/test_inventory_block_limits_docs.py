@@ -8,3 +8,12 @@ def test_runbook_names_recovery_limits_without_claiming_remote_quiet():
                    "lost connection mid-task", "timeout:", "async", "open decision"]:
         assert phrase in text
     assert "does not prove the hosts are quiet" in text
+
+
+def test_operator_finish_docs_match_completion_contract():
+    text = (Path(__file__).resolve().parents[1] / "docs/run.md").read_text()
+    text = " ".join(text.split())
+    assert "`ended` (boolean)" in text
+    assert "only with `ended=true`" in text
+    assert "legacy failed finish without `ended`" in text
+    assert "does not itself create a block" not in text
