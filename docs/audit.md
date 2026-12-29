@@ -241,3 +241,21 @@ marker key, or `None`. It never substitutes a waiting local record. The block
 reconciler must additionally check the exact run, job, inventory, commit, clean
 outcome and positive evidence that Ansible ended by itself before releasing a
 block. A timeout flag being false alone is not sufficient completion evidence.
+
+### S3 job pages and local live output
+
+The shared database uses #204's `live_jobs` shape and method names:
+`live_job_begin`, `live_job_save`, `live_job_get`, `live_jobs_of`, and
+`live_jobs_unended`. Every change is persisted before return. All open job pages
+remain; only the newest 500 ended pages remain. Job numbers may be reused, so
+`live_jobs_of` returns every matching page in newest-first order. On takeover,
+load open pages and close each with the same words posted to the change; the
+adapter never invents an outcome or posts on an earlier owner's behalf.
+
+Live-run metadata also survives takeover. Event output is local to the process,
+not part of shared state, and is lost with the node. Job notes and run metadata
+carry that explicit notice. Existing SQLite behavior is unchanged.
+
+Completed live-stream replay expires with the corresponding metadata (newest
+500 completed runs); open streams remain available. This avoids retaining every
+completed run's output for the lifetime of the process.

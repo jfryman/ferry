@@ -764,6 +764,8 @@ def render_run(stored: Stored, base: str = "", followups: list[dict] | None = No
         integrity += '<br><span class=bad>Oldest available version shown; additional versions or a delete marker exist.</span>'
     if stored.storage_status != "stored":
         integrity += '<br><span class=bad>Audit record is not stored yet.</span>' if stored.storage_status == "pending" else '<br><span class=bad>Pending audit record was dropped after the spool limit.</span>'
+    if live and (live.get("meta") or {}).get("output_notice"):
+        integrity += '<br><span class=bad>' + _e(live["meta"]["output_notice"]) + '</span>'
     res = rec.get("result") or {}
     change = rec.get("change")
     change_cell = _e(f"#{change}" if change is not None else "")

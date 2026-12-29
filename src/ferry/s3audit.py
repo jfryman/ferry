@@ -42,6 +42,7 @@ class S3Audit:
         self.key = None
         self._dirty = False
         self._followups = OrderedDict()
+        self._events = {}
 
     def bind(self, *, database, key):
         if self._database is not None:
@@ -59,6 +60,13 @@ class S3Audit:
                     body BLOB NOT NULL, at REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS s3_audit_dropped (
                     id TEXT PRIMARY KEY, run_id TEXT NOT NULL, kind TEXT NOT NULL, sha256 TEXT, at REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS live_jobs (
+                    id TEXT PRIMARY KEY, job INTEGER, opened REAL NOT NULL, ended REAL, state TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS live_jobs_job ON live_jobs (job, opened);
+                CREATE INDEX IF NOT EXISTS live_jobs_ended ON live_jobs (ended);
+                CREATE TABLE IF NOT EXISTS live_runs (
+                    id TEXT PRIMARY KEY, repo TEXT, change INTEGER, action TEXT, inventory TEXT,
+                    scope TEXT, started REAL NOT NULL, ended REAL, outcome TEXT, meta TEXT NOT NULL DEFAULT '{}');
             """)
         return self
 
@@ -349,6 +357,128 @@ class S3Audit:
                         db.execute("UPDATE s3_audit_index SET stored=1 WHERE id=?", (row["run_id"],))
                     db.commit()
                 self._persist()
+
+    OUTPUT_NOTICE = "Live Ansible output stays local and is lost with the node."
+
+    def _bound(self):
+        if self._database is None:
+            raise RuntimeError("S3 audit bind required")
+
+    def _job_state(self, state):
+        state = dict(state)
+        note = state.get("note") or ""
+        if self.OUTPUT_NOTICE not in note:
+            state["note"] = (note + "\n\n" + self.OUTPUT_NOTICE).strip()
+        return state
+
+    def live_job_begin(self, pid, state):
+        self._id(pid)
+        state = self._job_state(state)
+        with self._lock, self._connection() as db:
+            db.execute("INSERT INTO live_jobs (id,job,opened,state) VALUES (?,?,?,?)",
+                       (pid, state.get("job"), state["opened"], json.dumps(state, sort_keys=True)))
+            db.commit()
+            self._persist()
+
+    def live_job_save(self, pid, state):
+        self._id(pid)
+        state = self._job_state(state)
+        with self._lock, self._connection() as db:
+            db.execute("UPDATE live_jobs SET job=?,ended=?,state=? WHERE id=?",
+                       (state.get("job"), state.get("ended"), json.dumps(state, sort_keys=True), pid))
+            db.execute("DELETE FROM live_jobs WHERE ended IS NOT NULL AND id NOT IN"
+                       " (SELECT id FROM live_jobs WHERE ended IS NOT NULL ORDER BY ended DESC,rowid DESC LIMIT 500)")
+            db.commit()
+            self._persist()
+
+    def live_job_get(self, pid):
+        self._bound()
+        if not RUN_ID_RE.fullmatch(pid or ""):
+            return None
+        with self._connection() as db:
+            row = db.execute("SELECT state FROM live_jobs WHERE id=?", (pid,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def live_jobs_of(self, job):
+        with self._connection() as db:
+            rows = db.execute("SELECT id,state FROM live_jobs WHERE job=? ORDER BY opened DESC,rowid DESC", (job,)).fetchall()
+        return [(pid, json.loads(state)) for pid, state in rows]
+
+    def live_jobs_unended(self):
+        with self._connection() as db:
+            rows = db.execute("SELECT id,state FROM live_jobs WHERE ended IS NULL ORDER BY opened").fetchall()
+        return [dict(id=pid, state=json.loads(state)) for pid, state in rows]
+
+    def verdict(self, rid):
+        stored = self.get(rid)
+        return None if stored is None else (stored.record().get("result") or {}).get("verdict", "")
+
+    def live_begin(self, rid, *, repo, change, action, inventory, scope, started, meta=None):
+        self._id(rid)
+        meta = {**(meta or {}), "output_notice": self.OUTPUT_NOTICE}
+        with self._lock, self._connection() as db:
+            db.execute("INSERT INTO live_runs (id,repo,change,action,inventory,scope,started,meta) VALUES (?,?,?,?,?,?,?,?)",
+                       (rid, repo, change, action, inventory, scope, started, json.dumps(meta, sort_keys=True)))
+            db.commit()
+            self._persist()
+
+    def live_end(self, rid, ended, outcome, meta=None):
+        self._id(rid)
+        with self._lock, self._connection() as db:
+            if meta is None:
+                db.execute("UPDATE live_runs SET ended=?,outcome=? WHERE id=? AND ended IS NULL", (ended, outcome, rid))
+            else:
+                meta = {**meta, "output_notice": self.OUTPUT_NOTICE}
+                db.execute("UPDATE live_runs SET ended=?,outcome=?,meta=? WHERE id=? AND ended IS NULL",
+                           (ended, outcome, json.dumps(meta, sort_keys=True), rid))
+            db.execute("DELETE FROM live_runs WHERE ended IS NOT NULL AND id NOT IN"
+                       " (SELECT id FROM live_runs WHERE ended IS NOT NULL ORDER BY ended DESC,rowid DESC LIMIT 500)")
+            # Keep replay for retained completed runs, never streams whose
+            # metadata has expired. Open streams remain available to subscribers.
+            retained = {row[0] for row in db.execute("SELECT id FROM live_runs")}
+            for expired in self._events.keys() - retained:
+                del self._events[expired]
+            db.commit()
+            self._persist()
+
+    @staticmethod
+    def _live_row(row):
+        value = dict(row)
+        try:
+            value["meta"] = json.loads(value["meta"] or "{}")
+        except ValueError:
+            value["meta"] = {}
+        return value
+
+    def live_get(self, rid):
+        self._bound()
+        if not RUN_ID_RE.fullmatch(rid or ""):
+            return None
+        with self._connection() as db:
+            row = db.execute("SELECT * FROM live_runs WHERE id=?", (rid,)).fetchone()
+        return self._live_row(row) if row else None
+
+    def live_unended(self):
+        with self._connection() as db:
+            rows = db.execute("SELECT * FROM live_runs WHERE ended IS NULL ORDER BY started DESC").fetchall()
+        return [self._live_row(row) for row in rows]
+
+    def live_history(self, action, inventory, scope, limit=5):
+        with self._connection() as db:
+            rows = db.execute("SELECT * FROM live_runs WHERE action=? AND inventory=? AND scope=?"
+                              " AND outcome='sealed' AND ended IS NOT NULL ORDER BY ended DESC LIMIT ?",
+                              (action, inventory, scope, limit)).fetchall()
+        return [self._live_row(row) for row in rows]
+
+    def live_append(self, rid, rows):
+        self._id(rid)
+        with self._lock:
+            self._events.setdefault(rid, []).extend(rows)
+
+    def live_events(self, rid, after=0, limit=100000):
+        self._id(rid)
+        with self._lock:
+            return [row for row in self._events.get(rid, []) if row[0] > after][:limit]
 
     def close(self):
         if self._database is None:
