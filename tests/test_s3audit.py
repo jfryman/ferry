@@ -16,6 +16,9 @@ class State:
         self.away = False
         self.events = []
 
+    def forget_record(self, key):
+        pass
+
     def write_run(self, rid, body):
         self.events.append("remote")
         if self.away:
@@ -441,3 +444,35 @@ def test_late_result_rejects_unsigned_and_wrong_seal(env):
     assert audit.late_result(row["id"]) is None
     audit.key = None
     assert audit.late_result(row["id"]) is None
+
+
+@pytest.mark.parametrize("kind", ["run", "followup"])
+def test_spool_eviction_forgets_real_module_transport_bodies(tmp_path, kind):
+    from test_s3state import setup
+    store, clock, db, remote = setup()
+    audit = S3Audit(remote, lambda: None, clock).bind(database=tmp_path / "audit.db", key=b"key")
+    store.away = True
+    parent = record()["id"]
+    for number in range(75):
+        if kind == "run":
+            audit.put(record(number))
+        else:
+            audit.add_followup(parent, dict(at=number, note="pending"))
+        assert len(remote._records) <= audit.PENDING_LIMIT
+        assert len(remote._ops) <= audit.PENDING_LIMIT
+    with audit._connection() as connection:
+        rows = connection.execute("SELECT * FROM s3_audit_pending").fetchall()
+    expected = {f"runs/{r['run_id']}" if r["kind"] == "run" else
+                f"followups/{r['run_id']}/{r['id']}" for r in rows}
+    assert set(remote._records) == expected
+    huge = "x" * (audit.PENDING_BYTES + 1)
+    if kind == "run":
+        row = record(100)
+        row["rollup"] = huge
+        assert not audit.put(row).stored
+    else:
+        assert not audit.add_followup(parent, dict(at=100, note=huge)).stored
+    assert set(remote._records) == expected
+    store.away = False
+    audit.flush()
+    assert not remote._records and not remote._ops

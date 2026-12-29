@@ -160,6 +160,8 @@ class S3Audit:
                    " ORDER BY at DESC, seq DESC LIMIT ?)", (self.INDEX_LIMIT,))
 
     def _drop(self, db, identifier, kind, rid, body):
+        key = f"runs/{rid}" if kind == "run" else f"followups/{rid}/{identifier}"
+        self.state.forget_record(key)
         if kind == "followup":
             db.execute("INSERT OR REPLACE INTO s3_audit_dropped VALUES (?,?,?,?,?)",
                        (identifier, rid, kind, digest(body), self.clock()))
@@ -172,7 +174,7 @@ class S3Audit:
         if len(body) > self.PENDING_BYTES:
             self._drop(db, identifier, kind, rid, body)
             db.commit()
-            return
+            return False
         db.execute("INSERT OR IGNORE INTO s3_audit_pending VALUES (?,?,?,?,?)",
                    (identifier, kind, rid, body, self.clock()))
         while True:
@@ -182,7 +184,9 @@ class S3Audit:
             row = db.execute("SELECT * FROM s3_audit_pending ORDER BY at,rowid LIMIT 1").fetchone()
             self._drop(db, row["id"], row["kind"], row["run_id"], row["body"])
             db.execute("DELETE FROM s3_audit_pending WHERE id=?", (row["id"],))
+        retained = db.execute("SELECT 1 FROM s3_audit_pending WHERE id=?", (identifier,)).fetchone() is not None
         db.commit()
+        return retained
 
     def put(self, record):
         rid = self._id(str(record.get("id") or ""))
@@ -210,8 +214,10 @@ class S3Audit:
                         raise AuditExists(rid)
             with self._connection() as db:
                 self._index(db, record, sha, len(canonical(record)), False)
-                self._spool(db, rid, "run", rid, body)
+                retained = self._spool(db, rid, "run", rid, body)
             self._persist()
+            if not retained:
+                return PutResult(rid, sha, False)
             stored = True
             try:
                 self.state.write_run(rid, body)
@@ -283,9 +289,11 @@ class S3Audit:
             identifier = new_run_id(self.clock())
             result = PutResult(identifier, digest(canonical(entry)), False)
             with self._connection() as db:
-                self._spool(db, identifier, "followup", run_id, body)
+                retained = self._spool(db, identifier, "followup", run_id, body)
             self._receipt(operation, result)
             self._persist()
+            if not retained:
+                return result
             stored = True
             try:
                 self.state.write_followup(run_id, identifier, body)
