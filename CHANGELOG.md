@@ -35,7 +35,24 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   with comment releases. API 9 advertises `run.release_code` only in run-only mode. Upgrade service first;
   webhook services still require `/ferry release` on an open change.
 
+### Changed
+
+- **An applier refuses a plan that uses something it doesn't know** (#116): a plan record now lists what an
+  apply must understand (`needs`: `tags`, `limit`, `deferred`), and a ferry that misses one refuses with its
+  name instead of applying more than was planned. Plans without a selection and plans made by 0.19.0 or older
+  work as before. 0.19.0 and older don't read the list: before you go back to one of them, plan open changes
+  again without the newer feature. See [Upgrade](docs/operations.md#upgrade).
+
 ### Fixed
+
+- **A plan or drift run killed at the time limit says so first** (#165): the comment, the audit page, the
+  commit status and the `job done` line give the limit, the task it was in and the hosts that had not finished
+  it. If Ansible itself breaks off while every host looks ok, its exit code is the reason. A scheduled drift
+  job that was killed is now `failed` in `ferry_jobs_total`; it was `ok`.
+
+- **An update of ferry no longer blames `ferry.yaml`** (#81): a new key with a default leaves open plans
+  valid. If a new version does read the same file differently, the refusal says that ferry was updated and to
+  plan again. Plans made by 0.18.2 and 0.19.0 stay valid.
 
 - **Local preparation failures do not quarantine an inventory** (#208): temporary-directory,
   callback-file and job-environment OS errors carry explicit pre-dispatch proof before `Popen`.

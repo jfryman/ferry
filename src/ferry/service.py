@@ -144,7 +144,7 @@ def job_result(result: dict) -> str:
     if result.get("ok"):
         return "ok"
     outcomes = list((result.get("inventories") or {}).values())
-    if outcomes and all(o["ok"] or o.get("reasons") for o in outcomes):
+    if outcomes and all(o["ok"] or o.get("reasons") and not o.get("ran") for o in outcomes):
         return "refused"
     return "failed"
 
@@ -606,7 +606,9 @@ class Service:
             else:
                 self._status(sha, "apply", inv, "pending", "planned; not applied yet")
         else:
-            self._status(sha, "plan", inv, "failure", "plan is not clean" if out.run is not None else "plan refused")
+            self._status(sha, "plan", inv, "failure", "plan refused" if out.run is None else
+                         "plan was cut off at the time limit" if (out.extra or {}).get("killed_at_limit") else
+                         "plan is not clean")
 
     def _still_head(self, pr: int, sha: str) -> bool:
         """Whether sha is still the change's head (a plan of an older head is never auto-passed).
@@ -2204,7 +2206,9 @@ class Service:
                             self._apply_status(job.sha, inv, out, job.user)
                         if out.extra:
                             selections[inv] = {k: out.extra.get(k) for k in ("tags", "skip_tags")}
-                        outcomes[inv] = {**ended(inv, out.ok), "reasons": out.reasons, **selections.get(inv, {})}
+                        # A run that ended badly may have reasons too (#165): `ran` keeps it "failed", not "refused".
+                        outcomes[inv] = {**ended(inv, out.ok), "reasons": out.reasons,
+                                         **({"ran": True} if out.run is not None and out.reasons else {}), **selections.get(inv, {})}
                         if job.action == "apply" and not out.ok:
                             culprit, why = inv, ("was refused" if out.run is None else
                                                  self._stopped_why({**out.extra, "stopped_by": inv}))
@@ -2258,7 +2262,7 @@ class Service:
         self._learn(cfg)
         host_env = host_key_env(known_hosts(cfg, main_dir)[0])
         env = {**self._collections(main_dir), **host_env}
-        results = {}
+        results, cut = {}, False
         for inv in cfg.inventories:
             held = self.locks.try_acquire(Lock(inv.name, "drift", sha, "schedule", self.clock()))
             if held:
@@ -2274,10 +2278,13 @@ class Service:
                     eng = Engine(cfg, main_dir, self._runner(cfg, main_dir, job_env, red), redactor=red, clock=self.clock)
                     out = eng.drift(sha, inv.name, write_report=self.settings.drift_write_report,
                                     out_dir=self.workspace.root / "drift" / inv.name)
-                    results[inv.name] = out.extra
+                    results[inv.name] = {**({"reasons": out.reasons} if out.reasons else {}), **out.extra}
+                    cut = cut or out.run.timed_out
+                    for reason in out.reasons:
+                        log.warning("drift of %s: %s", inv.name, reason)
             finally:
                 self.locks.release(inv.name, "drift")
-        return {"ok": True, "sha": sha[:12], "drift": results}
+        return {"ok": not cut, "sha": sha[:12], "drift": results}
 
     # ---- catch-up of deferred hosts (#154) --------------------------------------------------------
     # An apply that skipped hosts a guard deferred leaves them behind the change. ferry tracks them

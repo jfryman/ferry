@@ -87,6 +87,39 @@ class RunResult:
         """host -> {"reasons": [...], "until": str | None}, for the hosts a guard deferred."""
         return {n: h.deferred for n, h in sorted(self.hosts.items()) if h.deferred}
 
+    @property
+    def unanswered(self) -> tuple[str | None, list[str]]:
+        """Where a run that was cut off stood: the last task it started, and the hosts that hadn't answered it
+        (#165). A host that had failed or was unreachable before isn't waited for. After the final stats:
+        (None, []). The names are Ansible's: redact and escape them."""
+        hosts: set[str] = set()
+        gone: set[str] = set()
+        waiting: set[str] = set()
+        task = None
+        for ev in self.events:
+            kind, name = ev.get("type"), str(ev.get("task") or "")
+            if kind == "stats":
+                return None, []
+            if kind == "play":
+                if isinstance(ev.get("hosts"), list):
+                    hosts = {str(h) for h in ev["hosts"]}
+                task, waiting = None, hosts - gone
+            elif kind == "task":
+                task, waiting = name, hosts - gone
+            elif kind == "result":
+                host = str(ev.get("host"))
+                hosts.add(host)
+                if ev.get("status") in ("failed", "unreachable"):
+                    gone.add(host)
+                    waiting.discard(host)
+                    continue
+                gone.discard(host)  # a rescue goes on with a failed host
+                # With the `free` strategy an answer can be to an earlier task. A templated name differs
+                # between a task's start and its results, so there any answer counts.
+                if task is None or name == task or "{{" in name + task:
+                    waiting.discard(host)
+        return task, sorted(waiting)
+
     def totals(self) -> dict[str, int]:
         out = {"hosts": len(self.hosts), "changed": 0, "failed": 0, "unreachable": 0, "blocked": 0, "deferred": 0,
                "ok": 0}

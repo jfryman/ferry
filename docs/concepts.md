@@ -51,7 +51,7 @@ ferry posts the result as a comment: [the report](#the-report) (by change, outli
 record** (called the marker in the code).
 
 The plan record holds the inventory, the commit, the `--limit`, whether the plan was clean, a
-digest of `ferry.yaml`, and the time. Apply reads it back. It is trusted only when:
+digest of `ferry.yaml`, the ferry version, and the time. Apply reads it back. It is trusted only when:
 
 - it is the last line of a comment posted by ferry's own account, and
 - under `ferry serve`, it carries a valid HMAC. The key is derived from the webhook secret, which
@@ -59,8 +59,21 @@ digest of `ferry.yaml`, and the time. Apply reads it back. It is trusted only wh
 
 Markers anywhere else, or in anyone else's comments, are ignored.
 
+A record also names what an apply must understand to run no more than was planned, in `needs`:
+
+| Name | The plan used |
+|---|---|
+| `tags` | `--tags` or `--skip-tags` |
+| `limit` | `--limit` |
+| `deferred` | [deferred hosts](#deferred-hosts), which the apply skips |
+
+A ferry that doesn't know a name refuses the apply and says which one. A plan that uses none of them has no
+`needs`. ferry 0.19.0 and older neither write nor read the list: see [Upgrade](operations.md#upgrade).
+
 A plan is **clean** when Ansible exited normally and no host failed, was unreachable or was
-[blocked](#busy-hosts).
+[blocked](#busy-hosts). A plan that ferry killed at the [time limit](configuration.md#core) is not clean
+either, even if every host was ok so far. Its comment starts with the limit, the task it was in and the hosts
+that had not finished that task.
 
 ### The report
 
@@ -178,7 +191,9 @@ gates run twice: once before any credential is minted, and again with the creden
 - The newest plan record for this inventory is for the head commit.
 - It is clean (`apply.require_clean_plan`, on by default).
 - It is younger than `apply.max_plan_age_hours` (24 by default).
-- It was made under the same `ferry.yaml` (the config digest matches).
+- It was made under the same `ferry.yaml` (the config digest matches). Comments and `report` don't count, nor
+  does a key that a newer ferry added, while it has its default.
+- This ferry knows everything the plan [needs](#plan).
 - The scope computed now equals the scope that was planned.
 - No `/ferry unlock` came after it.
 - The policy checks still pass.

@@ -14,7 +14,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import limits as limits_mod, policy, render, report as report_mod, scope as scope_mod, tracing
+from . import __version__, limits as limits_mod, policy, render, report as report_mod, scope as scope_mod, tracing
 from .config import Config
 from .locks import LockStore, new_lock
 from .results import RunResult
@@ -437,8 +437,11 @@ class Engine:
             "everything": sc.everything,
             "noop": sc.empty,
             "config": self.cfg.digest(),
+            "ferry": __version__,
             "at": self.clock(),
         }
+        if self.cfg.file_digest:
+            meta["config_file"] = self.cfg.file_digest
         for key, value in (("tags", tags), ("skip_tags", skip_tags)):
             if value is not None:
                 meta[key] = value
@@ -486,6 +489,8 @@ class Engine:
             return self._noop_plan(cr_id, inv.name, sha, sc, meta, warnings)
         meta["clean"] = run.clean
         meta["counts"] = run.counts()
+        if run.timed_out:
+            meta["killed_at_limit"] = True
         if self.plan_observer:
             self.plan_observer(inv.name, sha, cr_id, sorted(run.hosts))
         if run.deferred:
@@ -503,7 +508,8 @@ class Engine:
                                    trace_id=tracing.trace_id(), **self._apply_how(),
                                    **self._report("plan", cr, inv.name, sha, sc, run, user, meta, live=live))
         self._post(cr_id, body)
-        return Outcome(run.clean, "plan", run=run, note_body=body, extra=meta)
+        why = report_mod.why_unclean(run, self.red, plain=True)
+        return Outcome(run.clean, "plan", [f"plan is not clean: {why}"] if why else [], run=run, note_body=body, extra=meta)
 
     def _noop_plan(self, cr_id: int, inventory: str, sha: str, sc, meta: dict, warnings: list[str]) -> Outcome:
         meta["clean"] = True
@@ -605,6 +611,8 @@ class Engine:
             plan = None
         elif plan is None:
             reasons.append("no ferry plan on this MR yet")
+        elif render.plan_problem(plan):  # #116: nothing else in it can be judged then
+            reasons.append(render.plan_problem(plan))
         else:
             if self.plan_guard:
                 stale = self.plan_guard(cr_id, inventory, plan)
@@ -613,13 +621,16 @@ class Engine:
             if plan.get("sha") != cr.head_sha:
                 reasons.append(f"latest plan is for `{str(plan.get('sha'))[:8]}`, not the MR head `{cr.head_sha[:8]}`: re-run the plan")
             if plan.get("config") != self.cfg.digest():
-                reasons.append("effective config changed since the plan (ferry.yaml or upgrade defaults): re-run the plan")
+                reasons.append(render.config_changed(plan, self.cfg.file_digest))
             deferred = plan.get("deferred") if isinstance(plan.get("deferred"), dict) else {}
             if deferred and len(deferred) >= int((plan.get("counts") or {}).get("hosts", 0) or 0):
                 # #154: nothing left to apply; ansible would refuse an empty limit anyway.
                 reasons.append(f"every planned host is deferred ({', '.join(f'`{h}`' for h in sorted(deferred))}): "
                                "plan again once they're free")
-            if rules.require_clean_plan and not plan.get("clean"):
+            if rules.require_clean_plan and not plan.get("clean") and plan.get("killed_at_limit") is True:
+                reasons.append("latest plan was not clean: it was cut off at the time limit. Its comment names the hosts "
+                               "that had not finished; re-run the plan")
+            elif rules.require_clean_plan and not plan.get("clean"):
                 reasons.append("latest plan was not clean (failed, unreachable or blocked hosts); if a host "
                                "is down on purpose, plan without it: `/ferry plan --limit 'all:!HOST'`")
             if "user_limit" in plan and not plan.get("noop") and not isinstance(plan.get("run_limit"), str):
@@ -864,8 +875,10 @@ class Engine:
             finally:
                 Path(vars_file).unlink(missing_ok=True)
         drifted = [n for n, s in summary.items() if s["changed"]]
-        ok = run.rc in (0, 2) and not any(s["state"] in ("failed", "unreachable") for s in summary.values())
-        return Outcome(ok, "drift", run=run, extra={"drifted": drifted, "hosts": summary, "report_rc": report_rc})
+        ok = (run.rc in (0, 2) and not run.timed_out
+              and not any(s["state"] in ("failed", "unreachable") for s in summary.values()))
+        why = report_mod.why_unclean(run, self.red, plain=True)
+        return Outcome(ok, "drift", [f"drift run is not complete: {why}"] if why else [], run=run, extra={"drifted": drifted, "hosts": summary, "report_rc": report_rc})
 
 
 def matched_no_hosts(plan: dict) -> bool:
@@ -887,7 +900,9 @@ def unchanged(plan: dict) -> bool:
     if not plan.get("clean") or plan.get("noop"):
         return False
     # What a deferred host would change isn't known, and only an apply notes it for catch-up (#154).
-    if plan.get("deferred") or any(k in plan for k in ("user_limit", "run_limit", "tags", "skip_tags", "behind")):
+    if render.plan_problem(plan) or plan.get("deferred"):
+        return False
+    if any(k in plan for k in ("user_limit", "run_limit", "tags", "skip_tags", "behind")):
         return False
     counts = plan.get("counts")
     if not isinstance(counts, dict):
@@ -901,7 +916,7 @@ def nothing_to_apply(plan: dict | None, sha: str, config_digest: str, auto_pass_
     """True if the latest plan is of this head and this ferry.yaml and matched no hosts (#117), or, with
     apply.auto_pass_unchanged, changed nothing (`unchanged`): a bare apply skips that inventory instead
     of checking (and refusing) it. Anything older is checked."""
-    return (isinstance(plan, dict) and plan.get("sha") == sha and plan.get("config") == config_digest
+    return (isinstance(plan, dict) and not render.plan_problem(plan) and plan.get("sha") == sha and plan.get("config") == config_digest
             and (matched_no_hosts(plan) or (auto_pass_unchanged and unchanged(plan))))
 
 

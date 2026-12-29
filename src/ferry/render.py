@@ -7,6 +7,7 @@ import hmac
 import json
 import re
 
+from . import __version__
 from . import report as report_mod
 from .results import RunResult
 from .sanitize import Redactor
@@ -63,6 +64,65 @@ def trusted_marker(body: str, key: bytes | None = None) -> tuple[str, dict] | No
         if not isinstance(mac, str) or not hmac.compare_digest(mac, _mac(m.group(1), data, key)):
             return None
     return m.group(1), data
+
+
+# The plan record (the "plan" marker) and what an apply must understand of it (#116).
+PLAN_VERSION = 1
+# Feature -> the record's keys that hold it. Each makes an apply do less than the change's whole scope, so an
+# applier that doesn't know one would do more than was planned.
+PLAN_FEATURES = {
+    "tags": ("tags", "skip_tags"),
+    "limit": ("user_limit", "run_limit"),
+    "deferred": ("deferred", "apply_limit"),
+}
+# Keys an applier may not know and still apply no more than was planned.
+PLAN_FACTS = frozenset((
+    "v", "inventory", "sha", "limit", "everything", "noop", "resolved_empty", "narrow", "behind", "config",
+    "config_file", "ferry", "at", "clean", "counts", "killed_at_limit", "audit", "job", "end", "not_run",
+    "stopped_by", "needs", "mac"))
+_FEATURE_RE = re.compile(r"\A[a-z0-9_-]{1,40}\Z")
+_VERSION_RE = re.compile(r"\A[0-9A-Za-z.+-]{1,40}\Z")
+
+
+def plan_needs(meta: dict) -> list[str]:
+    """The features this plan uses. A key in neither table counts as a feature that no ferry knows, this one
+    included: whoever adds a key has to say which it is, or its plans can't be applied."""
+    feature = {key: name for name, keys in PLAN_FEATURES.items() for key in keys}
+    return sorted({feature.get(key, key) for key in meta if key not in PLAN_FACTS})
+
+
+def plan_problem(plan: dict) -> str | None:
+    """Why this ferry can't apply that plan as it was planned, or None. A record without `needs` is from a
+    ferry before the list, or uses no feature."""
+    v, needs = plan.get("v", 1), plan.get("needs", [])
+    if type(v) is not int or v < 1:
+        return "latest plan's record can't be read: re-run the plan"
+    if v > PLAN_VERSION:
+        return (f"the latest plan's record has version {v}, and this ferry ({__version__}) reads up to "
+                f"{PLAN_VERSION}: update ferry, or re-run the plan")
+    if not isinstance(needs, list) or not all(isinstance(n, str) and _FEATURE_RE.match(n) for n in needs):
+        return "latest plan's list of needed features can't be read: re-run the plan"
+    unknown = [n for n in needs if n not in PLAN_FEATURES]
+    if unknown:
+        return (f"the latest plan uses {', '.join(f'`{n}`' for n in unknown[:10])}, which this ferry "
+                f"({__version__}) doesn't know: update ferry, or re-run the plan")
+    for n in needs:
+        if not any(isinstance(plan.get(key), str) for key in PLAN_FEATURES[n]):
+            return f"latest plan's `{n}` can't be read: re-run the plan"
+    return None
+
+
+def config_changed(plan: dict, file_digest: str) -> str:
+    """The refusal of a plan that was made under another effective config (#81): who changed, ferry.yaml or ferry."""
+    said = plan.get("config_file")
+    if not isinstance(said, str) or not file_digest:  # 0.19.0 and older didn't note what the file said
+        return "effective config changed since the plan (ferry.yaml or upgrade defaults): re-run the plan"
+    if said != file_digest:
+        return "ferry.yaml changed since the plan: re-run the plan"
+    by = plan.get("ferry")
+    by = by if isinstance(by, str) and _VERSION_RE.match(by) else "another version"
+    return (f"ferry was updated since the plan (made by {by}, this is {__version__}) and reads the same "
+            "ferry.yaml differently: re-run the plan")
 
 
 def neutralize(text: str) -> str:
@@ -151,24 +211,6 @@ def _excluded_line(excluded, red: Redactor) -> str:
             f"them): {names}{more}")
 
 
-# Last line the runner/executor append when they kill a job (not host-controlled log text).
-_JOB_TIMEOUT_LINE_RE = re.compile(r"ferry: killed after (\d+)s \(job timeout\)")
-
-
-def _job_timeout_seconds(run: RunResult) -> str | None:
-    """Duration from the runner timeout marker when this plan already has host results and ansible's
-    rc is neither success nor "hosts failed" (0/2). None otherwise, so a normal plan, a no-host
-    failure, and any other log that merely mentions the marker stay as they are. The rest of
-    log_tail is never returned: it is untrusted."""
-    if run.rc in (0, 2) or not run.hosts:
-        return None
-    lines = (run.log_tail or "").splitlines()
-    if not lines:
-        return None
-    m = _JOB_TIMEOUT_LINE_RE.fullmatch(lines[-1].strip())
-    return m.group(1) if m else None
-
-
 def plan_comment(
     inventory: str, sha: str, scope: Scope, run: RunResult | None, meta: dict, red: Redactor,
     max_chars: int, job_url: str = "", apply_how: str = "run the manual `ferry:apply` job in this MR's pipeline",
@@ -181,6 +223,9 @@ def plan_comment(
     link to the full report when one was published. `budget`: the comment's size target (defaults to
     max_chars); the trusted marker on the last line is never cut."""
     head = f"### ferry plan: `{inventory}` @ `{sha[:8]}`" + task_selection(meta, red)
+    why = report_mod.why_unclean(run, red) if run is not None else None
+    if why:
+        head += f"\n\n{'⏱️' if report_mod.cut_off(run) is not None else '⚠️'} {why}"
     for w in warnings:
         head += f"\n\n> ⚠️ {neutralize(red.text(w))}"
     foot = (
@@ -191,7 +236,8 @@ def plan_comment(
     if job_url:
         foot += f" [plan job]({job_url})"
     foot += _trace_line(trace_id)
-    tail = foot + "\n\n" + marker("plan", meta, marker_key)
+    needs = plan_needs(meta)
+    tail = foot + "\n\n" + marker("plan", {**meta, "needs": needs} if needs else meta, marker_key)
     limit = meta.get("user_limit")
     limit_md = f", limited to {_limit_code(limit, red)}" if isinstance(limit, str) else ""
     if run is None:
@@ -205,12 +251,8 @@ def plan_comment(
     if excl:
         head += "\n\n" + _excluded_line(excl, red)
     if run.rc not in (0, 2) and not run.hosts:
-        head += "\n\nansible-playbook failed before any host ran:\n\n" + _fence((red.text(run.log_tail) or "")[-2000:])
-    else:
-        timed = _job_timeout_seconds(run)
-        if timed is not None:
-            # Partial host results still render below. Only the timeout and its duration — never the log.
-            head += f"\n\n⏱️ **Job timed out after {timed}s.**"
+        what = "No host had answered yet" if run.timed_out else "ansible-playbook failed before any host ran"
+        head += f"\n\n{what}:\n\n" + _fence((red.text(run.log_tail) or "")[-2000:])
     scope_md = report_mod.scope_line(scope, red, limit_md)
     limit_chars = min(budget or max_chars, max_chars)
     body = report_mod.comment(rep, head, "", limit_chars - len(tail), red, scope_md, report_link, "plan", audit_link)

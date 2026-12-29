@@ -417,13 +417,62 @@ def _hosts(hosts: list[str], red: Redactor, limit: int = 6) -> str:
     return ", ".join(shown) + (f" +{more} more" if more > 0 else "")
 
 
+# Last line the runner/executor append when they kill a job (not host-controlled log text).
+_JOB_TIMEOUT_LINE_RE = re.compile(r"ferry: killed after (\d+)s \(job timeout\)")
+
+
+def cut_off(run: RunResult) -> str | None:
+    """The time limit in seconds if ferry killed this run at it, else None ("" if the limit isn't known).
+    Only a runner that doesn't say `timed_out` is judged by the log's last line, and then only with host
+    results and an exit code that is neither success nor "hosts failed" (0/2). The rest of log_tail is
+    never returned: it is untrusted."""
+    if not run.timed_out and (run.rc in (0, 2) or not run.hosts):
+        return None
+    lines = (run.log_tail or "").splitlines()
+    m = _JOB_TIMEOUT_LINE_RE.fullmatch(lines[-1].strip()) if lines else None
+    return m.group(1) if m else "" if run.timed_out else None
+
+
+def why_unclean(run: RunResult, red: Redactor, plain: bool = False) -> str | None:
+    """Why a run isn't clean when its hosts don't show it (#165): cut off at the time limit, or Ansible died.
+    None if it is clean or a host's own state says it. `plain`: for a log line, without markdown."""
+    if run.clean:
+        return None
+    name = (lambda s: " ".join(red.text(s).split())) if plain else (lambda s: code(red.text(s)))
+    seconds = cut_off(run)
+    if seconds is not None:
+        text = f"Job timed out after {seconds}s" if seconds else "Job timed out"
+        text = (text if plain else f"**{text}.**").rstrip(".") + (": " if plain else " ")
+        text += "ferry killed it at the time limit, so it is not complete."
+        task, hosts = run.unanswered
+        if task is not None:
+            text += f" It was in task {name(task)}."
+        if hosts:
+            shown = ", ".join(name(h) for h in hosts[:20])
+            text += (f" {len(hosts)} host(s) had not finished it: " if task is not None else
+                     f" {len(hosts)} host(s) had not finished: ") + shown
+            text += f" +{len(hosts) - 20} more." if len(hosts) > 20 else "."
+        return text
+    if not run.hosts or any(h.state not in ("ok", "changed", "deferred") for h in run.hosts.values()):
+        return None
+    if run.rc < 0:
+        how = f"ansible-playbook was killed (signal {-run.rc})"
+    elif run.rc not in (0, 2):
+        how = f"ansible-playbook ended with exit code {run.rc}"
+    else:
+        how = "Ansible's final results are missing"
+    return f"No host failed, but {how}, so it may not be complete. The job's log has the output."
+
+
 def verdict(report: Report, action: str = "plan") -> str:
     run = report.run
     t = run.totals()
     distinct = sum(1 for c in report.changes if c.status == "changed")
     tasks = sum(len(v.hosts) for c in report.changes if c.status == "changed" for v in c.variants)
     if action == "plan":
-        head = "**✅ plan is clean**" if run.clean else "**❌ plan is not clean** (apply will be refused)"
+        head = ("**✅ plan is clean**" if run.clean else
+                "**❌ plan is not clean** (apply will be refused)" if cut_off(run) is None else
+                "**❌ plan is not clean: it was cut off at the time limit** (apply will be refused)")
     else:
         head = "**✅ applied**" if run.clean else "**❌ apply had failures**"
     parts = [head, f"{t['changed']}/{t['hosts']} hosts change", f"{distinct} distinct changes ({tasks} task results)"]
@@ -664,6 +713,9 @@ def full(report: Report, title: str, red: Redactor, scope: Scope | None = None, 
     Markdown (for a GitHub check run); `plain`: no escaping, for a downloaded file."""
     esc = (lambda s: " ".join(str(s or "").split())) if plain else inline
     out = [f"# {esc(title)}", verdict(report, action)]
+    why = why_unclean(report.run, red, plain) if action == "plan" else None
+    if why:
+        out.append(why)
     if report.members:
         out.append("Classes: " + ", ".join(f"{esc(c)} {len(h)}" for c, h in sorted(report.members.items())))
     out.append(f"Expected ({report.expect.source}): " + (

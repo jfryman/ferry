@@ -795,6 +795,8 @@ def main(argv: list[str] | None = None) -> int:
         eng = build_engine(args, need_vcs=False)
         sha = args.sha or _env("CI_COMMIT_SHA") or "unknown"
         out = eng.drift(sha, args.inventory, write_report=not args.no_report, out_dir=args.out)
+        for r in out.reasons:
+            print(f"ferry drift: {r}", file=sys.stderr)
         print(json.dumps(out.extra, indent=2, sort_keys=True))
         return 0 if out.ok else 1
 
