@@ -710,3 +710,23 @@ port. It answers 200 only while webhook admission is open; stopping, standby, or
 unavailable S3 ownership answers 503 with the same fixed words as webhook intake.
 Neither endpoint exposes storage errors. Route webhooks only to ready copies: GitHub
 and GitLab do not automatically deliver a refused webhook again.
+
+### S3 apply dispatch
+
+S3 applies save per-inventory running evidence (run id, job limit and signed certificate
+expiry) before dispatch. A configured SSH certificate must cover the whole job limit.
+The service checks a fresh save receipt immediately before dispatch, renewing and saving
+again at most twice if needed. Failure proven to precede Ansible does not quarantine
+the inventory. Plans require current ownership too. Operator credentials are checked
+for current ownership before signing and before return, including a fresh issuance
+receipt after the active row is saved.
+
+Upgrade the executor with the service: requests carry `latest_start`, a same-machine
+suspend-aware clock deadline checked immediately before Ansible starts. An older
+executor ignores this field and cannot enforce the paused-dispatch guard. This does
+not fence tasks already sent to hosts or revoke established SSH sessions.
+
+A dispatch fenced before Ansible starts leaves its previously saved running evidence
+untouched: the new owner conservatively blocks that inventory during recovery.
+When storage alone disappears before dispatch, refusal removes the local running row;
+a confirmed save by the same owner retires it without creating a cut-off block.

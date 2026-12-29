@@ -77,6 +77,7 @@ class Engine:
         apply_context=None,
         plan_guard=None,
         plan_observer=None,
+        start_guard=None,
     ):
         self.cfg = cfg
         self.repo = Path(repo_dir)
@@ -112,6 +113,7 @@ class Engine:
         self.apply_context = apply_context
         self.plan_guard = plan_guard
         self.plan_observer = plan_observer
+        self.start_guard = start_guard
 
     # ---- helpers -------------------------------------------------------------------------------
 
@@ -159,8 +161,10 @@ class Engine:
             log.warning("live page for %s %s not started: %s", action, inventory, type(e).__name__)
             return None
 
-    def _run(self, req: RunRequest, live) -> RunResult:
+    def _run(self, req: RunRequest, live, execution=None) -> RunResult:
         """runner.run, feeding the live page as ansible writes its events (#156)."""
+        if self.start_guard is not None:
+            self.start_guard(req, execution)
         streams = live is not None and hasattr(self.runner, "on_event")
         if streams:
             self.runner.on_event = live.feed
@@ -718,7 +722,7 @@ class Engine:
 
     def _apply_run_result(self, cr_id, inv, sha, user, plan, run_limit, live, ran, execution):
         run = self._run(RunRequest(self.cfg.playbook, inv.path, run_limit, check=False, diff=True,
-                                   tags=plan.get("tags"), skip_tags=plan.get("skip_tags")), live)
+                                   tags=plan.get("tags"), skip_tags=plan.get("skip_tags")), live, execution)
         execution.get("record_result", lambda result: None)(run)
         execution["result"] = run
         meta = {"v": 1, "inventory": inv.name, "sha": sha, "limit": plan.get("limit"), "ok": run.clean,
@@ -787,7 +791,7 @@ class Engine:
                                         user, exp, live, execution)
 
     def _catchup_result(self, inv, inventory, sha, hosts, limit, check, change, catchup_of, user, exp, live, execution):
-        run = self._run(RunRequest(self.cfg.playbook, inv.path, limit, check=check, diff=True), live)
+        run = self._run(RunRequest(self.cfg.playbook, inv.path, limit, check=check, diff=True), live, execution)
         execution.get("record_result", lambda result: None)(run)
         execution["result"] = run
         rid = None

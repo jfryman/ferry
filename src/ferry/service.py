@@ -36,6 +36,7 @@ after the decision (the queue, the worker, the engine) is shared.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import hmac
 import json
@@ -1828,8 +1829,42 @@ class Service:
                       apply_guard=self.inventory_blocks.refusal,
                       plan_guard=self.inventory_blocks.plan_refusal,
                       plan_observer=self.inventory_blocks.planned,
-                      apply_context=lambda *args, **meta: self.inventory_blocks.execution(*args, job=job,
-                          certificate_expires_at=self._certificate_end(env), **meta))
+                      apply_context=lambda *args, **meta: self._execution(*args, job=job, env=env, **meta),
+                      start_guard=self._start_guard)
+
+    def _start_guard(self, request, execution=None):
+        persistence = getattr(self.state, "persistence", None)
+        if persistence:
+            from .s3state import Fenced
+            from .runner import RunNotStarted
+            try:
+                persistence.start(request, execution)
+            except Fenced as error:
+                persistence.failure = error
+                raise
+            except RunNotStarted:
+                # Cleanup is local if the store is away; the next confirmed save retires it.
+                persistence.local.refused_start = True
+                raise
+
+    @contextmanager
+    def _execution(self, *args, env, **meta):
+        persistence = getattr(self.state, "persistence", None)
+        end = self._certificate_end(env)
+        if persistence:
+            persistence.require_ready()
+            if self.bao is not None and (end is None or end < self.clock() + self.settings.job_timeout_minutes * 60):
+                from .runner import RunNotStarted
+                raise RunNotStarted("SSH certificate does not cover the job limit")
+        try:
+            with self.inventory_blocks.execution(*args, certificate_expires_at=end, **meta) as execution:
+                if persistence:
+                    # execution() has saved the running row, run id, limit and certificate end.
+                    execution["receipt"] = persistence.receipt
+                yield execution
+        finally:
+            if persistence:
+                persistence.local.refused_start = False
 
     @staticmethod
     def _certificate_end(env):
@@ -2315,8 +2350,8 @@ class Service:
                              clock=self.clock, audit=self.audit,
                              live=JobLive(self, None) if self.live is not None else None,
                              apply_guard=self.inventory_blocks.refusal,
-                             apply_context=lambda *args, **meta: self.inventory_blocks.execution(*args,
-                                 certificate_expires_at=self._certificate_end(job_env), **meta))
+                             apply_context=lambda *args, **meta: self._execution(*args, env=job_env, **meta),
+                             start_guard=self._start_guard)
                 by_run: dict = {}
                 for r in rows:
                     by_run.setdefault((r.get("run_id"), r.get("pr")), []).append(r)

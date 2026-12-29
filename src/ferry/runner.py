@@ -43,6 +43,18 @@ class RunRequest:
     extra_env: dict[str, str] = field(default_factory=dict)
     tags: str | None = None
     skip_tags: str | None = None
+    latest_start: float | None = None  # same-host suspend-aware clock; never passed to Ansible
+
+
+def check_latest_start(latest_start):
+    """Reject a suspended/queued dispatch immediately before Popen, not at receipt time."""
+    if latest_start is not None:
+        import math
+        from .s3state import continuous_clock
+        if not isinstance(latest_start, (int, float)) or not math.isfinite(latest_start):
+            raise RunNotStarted("invalid latest start time")
+        if continuous_clock()() >= latest_start:
+            raise RunNotStarted("apply start receipt expired; nothing started")
 
 
 class EventTail:
@@ -197,6 +209,7 @@ class AnsibleRunner:
             env.update(ferry_ansible_env(env, str(events)))
             env.update(self.job_env(req))
             try:
+                check_latest_start(req.latest_start)
                 proc = subprocess.Popen(
                     self.command(req), cwd=self.repo_dir, env=env, stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT, text=True,

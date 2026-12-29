@@ -6,6 +6,11 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Security
 
+- **S3 applies require fresh durable running evidence**: receipt checks precede dispatch,
+  configured certificates must cover the job limit, and operator issuance checks ownership
+  again before signing and returning credentials. Upgrade the executor with the service
+  to enforce the suspend-aware latest-start deadline; older executors ignore it.
+
 - **Cut-off applies quarantine their inventory**: service applies killed at the job limit or found
   unfinished after restart now block further comment, catch-up and operator applies before credentials.
   The block survives unlocks, change closure and history pruning. A human with inventory apply access

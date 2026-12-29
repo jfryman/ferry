@@ -12,6 +12,7 @@ from pathlib import Path
 import tempfile
 import threading
 
+from .runner import RunNotStarted
 from .locks import SQLiteLocks
 from .s3state import Away, Fenced, InvalidState, S3State
 from .s3store import S3Store
@@ -148,12 +149,18 @@ class Persistence:
     @contextmanager
     def mutation(self):
         with self.mutex:
+            if self.failure:
+                raise self.failure
             depth = getattr(self.local, 'depth', 0)
             self.local.depth = depth + 1
             try:
                 yield
                 if depth == 0:
-                    self.persist()
+                    try:
+                        self.persist()
+                    except Away:
+                        if not getattr(self.local, "refused_start", False):
+                            raise
             finally:
                 self.local.depth = depth
 
@@ -222,6 +229,31 @@ class Persistence:
         # Per-inventory running evidence is recovered into blocks before admission.
         # Unfinished plans and unrelated inventories do not need a global delay.
         self.persist()
+
+    def require_ready(self):
+        if not self.ready():
+            raise RunNotStarted("S3 ownership unavailable; nothing started")
+
+    def start(self, request, execution=None):
+        """Guard the exact running snapshot immediately before dispatch, at most three saves."""
+        if request.check:
+            self.require_ready()
+            return
+        if not execution or "receipt" not in execution:
+            raise RunNotStarted("apply has no saved running evidence")
+        receipt = execution["receipt"]
+        for attempt in range(3):
+            if self.remote.may_start_apply(receipt):
+                # The executor shares this machine's clock, not a remote wall clock.
+                request.latest_start = receipt.started + self.remote.START_WINDOW
+                return
+            if attempt < 2:
+                try:
+                    self.remote.renew()
+                    receipt = self.persist()
+                except Away:
+                    break
+        raise RunNotStarted("apply start receipt unavailable; nothing started")
 
     def ready(self):
         return self.claimed and self.remote.may_start()

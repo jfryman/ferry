@@ -875,3 +875,22 @@ def test_block_created_between_guard_and_lock_refuses_before_credentials(api, mo
     assert first['run_id'] in body['error']
     assert api.bao.mock_calls == []
     assert len(api.svc.state.blocks()) == 1
+
+
+@pytest.mark.parametrize('when', ['before-sign', 'before-return'])
+def test_s3_admission_is_rechecked_before_signing_and_credential_return(api, when):
+    calls = []
+    ready = [True]
+    persistence = SimpleNamespace(ready=lambda: ready[0], operator_connection=lambda: sqlite3.connect(
+        api.locks.path, timeout=30, isolation_level=None), receipt=object(), start=lambda *args: calls.append('return'))
+    api.svc.state.persistence = persistence
+    if when == 'before-sign':
+        api.bao.login.side_effect = lambda: ready.__setitem__(0, False) or 'token'
+    else:
+        api.bao.sign_ssh_key.side_effect = lambda *args, **kw: ready.__setitem__(0, False) or certificate(NOW+180)
+    status, reply = api.request()
+    assert status == 503
+    assert 'certificate' not in reply and 'vault_password' not in reply
+    if when == 'before-sign':
+        api.bao.sign_ssh_key.assert_not_called()
+    assert calls == []
