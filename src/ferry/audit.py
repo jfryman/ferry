@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
-from .results import asked_lines, diff_paths, render_diff
+from .results import asked_lines, bound_asked, diff_paths, render_diff
 from .sanitize import MASK, Redactor
 
 RECORD_VERSION = 1
@@ -74,10 +74,10 @@ def _sanitized_event(ev: dict, red: Redactor) -> dict:
     """An event as stored: diffs of sensitive paths replaced, no_log results without msg/diff, then
     every string redacted (credential values, patterns)."""
     ev = dict(ev)
+    bound_asked(ev)
     if ev.get("type") == "result":
         if ev.get("no_log"):
             ev.pop("diff", None)
-            ev.pop("asked", None)
             ev["msg"] = None
         elif isinstance(ev.get("diff"), list):
             target = ev.get("target") if isinstance(ev.get("target"), str) else None
@@ -89,8 +89,6 @@ def _sanitized_event(ev: dict, red: Redactor) -> dict:
                 else:
                     kept.append(d)
             ev["diff"] = kept
-        if "asked" in ev:
-            ev["asked"] = asked_lines(ev)
     text = red.text(json.dumps(ev, sort_keys=True, ensure_ascii=False)) or "{}"
     try:
         return json.loads(text)

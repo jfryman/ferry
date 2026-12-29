@@ -8,12 +8,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from ferry import report
+from ferry import render, report
 from ferry.audit import _sanitized_event, task_results
 from ferry.galaxy import _reason
 from ferry.results import parse_events
 from ferry.runner import AnsibleRunner, RunRequest
 from ferry.sanitize import Redactor
+from ferry.scope import Scope
 
 RED = Redactor()
 needs_ansible = pytest.mark.skipif(shutil.which("ansible-playbook") is None, reason="ansible-playbook not installed")
@@ -140,6 +141,10 @@ def test_a_called_url_shows_its_host_only(action, url, shown):
     ({"repo": "https://u:S3/CR@example.com/r.git"}, None),  # where the user part ends isn't clear: nothing
     ({"repo": "https://u:S3?CR@example.com/r.git"}, None),
     ({"repo": "https://a.com/x https://u:S3CR@b.com/y"}, "git repo=https://a.com/x https://b.com/y"),
+    ({"repo": "u:S3CR@example.com:r.git"}, "git repo=example.com:r.git"),
+    ({"repo": "u:S3CR@example.com:r.git?k=S3CR"}, None),
+    ({"repo": "S3CR@example.com"}, None),
+    ({"repo": "/srv/git//r.git"}, "git repo=/srv/git//r.git"),
     ({"repo": "VALUE_SPECIFIED_IN_NO_LOG_PARAMETER"}, None)])
 def test_addresses(args, line):
     pytest.importorskip("ansible")
@@ -161,7 +166,12 @@ def test_programs(args, program):
 @pytest.mark.parametrize("module, args, line", [
     ("systemd", {"name": "agent@web.service", "state": "restarted"}, "systemd name=agent@web.service state=restarted"),
     ("apt", {"package": ["curl", "https://u:S3CR@e.com/a.deb?k=S3CR"], "state": "present"}, "apt name=curl,https://e.com/a.deb state=present"),
-    ("pip", {"name": ["git+https://S3CR@e.com/x@v1"], "state": "present"}, "pip state=present")])
+    ("pip", {"name": ["git+https://S3CR@e.com/x@v1"], "state": "present"}, "pip state=present"),
+    # Never under another name: left out rather than cut.
+    ("unarchive", {"src": "archive@2026.tar.gz", "dest": "/opt"}, "unarchive dest=/opt"),
+    ("unarchive", {"src": "/tmp/a#1.tar", "dest": "/opt//x"}, "unarchive dest=/opt//x"),
+    ("mount", {"src": "LABEL=root@node", "path": "/mnt"}, "mount path=/mnt"),
+    ("mount", {"src": "nas:/export", "path": "/mnt"}, "mount src=nas:/export path=/mnt")])
 def test_names_can_be_addresses(module, args, line):
     pytest.importorskip("ansible")
     from ferry.ansible.callback_plugins.ferry_events import _asked
@@ -194,16 +204,52 @@ def test_targets_still_tell_hosts_apart():
     assert fingerprints(asked=1) == fingerprints() and len(fingerprints()) == 2
 
 
-def test_failures_keep_their_place_in_a_short_comment():
-    failure = "FAILURE_DETAIL_" + "x" * 286
-    lines = [event("web01", "Broken", status="failed", changed=False, msg=failure)]
-    for budget in range(1200, 6000, 100):
-        def comment(*more):
-            _, rep = built(*lines, *(event("web01", f"Restart {i}", action="service", **dict(more)) for i in range(8)))
-            return report.comment(rep, "h", "", budget, RED, "")
-        plain, asked = comment(), comment(("asked", ["service name=x state=restarted"]))
-        assert (failure in asked) == (failure in plain), budget
+def test_each_variant_has_its_own_lines():
+    """One task that ran twice on a host, for two targets and once under no_log."""
+    _, rep = built(event("web01", target="/a", asked=["get_url dest=/a"]), event("web01", target="/b", asked=["get_url dest=/b"]),
+                   event("web01", no_log=True, asked=["get_url dest=/c"]))
+    assert {(v.note, v.more) for v in rep.changes[0].variants} == {
+        ("changed; no diff from this module (`/a`)", "- `get_url dest=/a`"),
+        ("changed; no diff from this module (`/b`)", "- `get_url dest=/b`"),
+        ("no_log task: changed, details hidden.", "")}
+
+
+def without_asked(lines):
+    return [json.dumps({k: v for k, v in json.loads(line).items() if k != "asked"}) for line in lines]
+
+
+@pytest.mark.parametrize("final", [False, True])
+def test_the_new_lines_displace_nothing(final):
+    """At every size: each failure message and each diff that is shown without them is shown with them."""
+    failures = [f"FAILURE_{i}_" + "x" * 250 for i in range(2)]
+    diffs = [{"before": "", "after": f"DIFF_{i}_" + "y" * n + "\n"} for i, n in enumerate((60, 400, 900))]
+    lines = [event(f"web0{i}", f"Broken {i}", status="failed", changed=False, msg=m) for i, m in enumerate(failures)]
+    lines += [event("web01", f"Write {i}", role="app", diff=[d]) for i, d in enumerate(diffs)]
+    lines += [event("web01", f"Restart {i}", role=role, action="service", asked=[f"service name=ASKED{i} state=restarted"])
+              for i, role in enumerate(("app", "app", "other", "other", "other"))]
+    scope = Scope(everything=True, reasons=[], roles={"app"}, hosts=set())
+
+    def comment(events, budget):
+        run = parse_events(events, "BUSY")
+        rep = report.build(run, scope, [], RED)
+        if final:
+            meta = {"v": 1, "inventory": "lab", "sha": "a" * 40, "clean": run.clean}
+            return render.plan_comment("lab", "a" * 40, scope, run, meta, RED, 60000, rep=rep, report_link="", budget=budget)
+        return report.comment(rep, "h", "", budget, RED, "")
+
+    complete = 0
+    for budget in range(1200, 7000, 50):
+        plain, asked = comment(without_asked(lines), budget), comment(lines, budget)
+        for part in ("FAILURE_0_", "FAILURE_1_", "DIFF_0_", "DIFF_1_", "DIFF_2_"):
+            assert (part in asked) == (part in plain), (budget, part)
         assert len(asked) <= max(budget, len(plain)), budget
+        shown = sum(f"ASKED{i} " in asked for i in range(5))
+        complete += shown == 5
+        if "is only in the full report" in asked:
+            assert f"_{5 - shown} more task(s) without a diff" in asked
+        elif shown < 5:
+            assert budget - len(asked) < 700, budget
+    assert complete > 20
 
 
 def test_what_was_asked_can_differ_by_host():
@@ -241,6 +287,10 @@ def test_an_events_file_with_too_much_content_is_cut():
     run, _ = built(json.dumps(ev))
     for asked in (run.changes[0].asked, _sanitized_event(ev, RED)["asked"], task_results([ev], RED)[0]["asked"]):
         assert len(asked) == 21 and max(map(len, asked)) == 300
+    assert run.events[0]["asked"] == run.changes[0].asked
+    elsewhere = {"type": "task", "task": "x", "asked": ["x" * 1000]}
+    assert "asked" not in _sanitized_event(elsewhere, RED)
+    assert "asked" not in built(event("web01"), json.dumps(elsewhere))[0].events[1]
 
 
 def test_markup_from_the_events_file_stays_text():
@@ -276,3 +326,4 @@ def test_galaxy_says_the_reason_first():
     # Nothing but the error lines, and no address with a user part.
     assert _reason("[ERROR]: from https://u:S3CR@e.com/x and https://e.com/y?t=S3CR (x)\n" + "z" * 900) == \
         "[ERROR]: from (address hidden) and https://e.com/y (x)"
+    assert "S3CR" not in _reason("[ERROR]: u:S3CR@e.com:repo.git\n" + "z" * 900)

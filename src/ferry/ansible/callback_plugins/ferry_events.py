@@ -111,13 +111,19 @@ _ASKED_MAX, _ASKED_ITEMS = 300, 20
 
 
 def _address(word):
-    """A URL or a `host:path` without its user part, query and fragment. None when it isn't clear where those end."""
+    """A URL or a `user@host:path` without its user part, query and fragment; other words as they are. None when it
+    isn't clear where those end, so that nothing is shown under a wrong name."""
+    if "//" not in word:
+        remote = re.fullmatch(r"[^/@\s]+@([^/@\s:]+:[^@\s?#]*)", word)
+        return remote[1] if remote else None if re.search(r"[@?#]", word) else word
     head, rest = re.match(r"((?:[\w+.-]+:)?//)?(.*)", word).groups()
+    if head is None:  # a path with a double slash
+        return None if re.search(r"[@?#]", word) else word
     kept = re.split(r"[?#]", rest)[0]
     if "@" in rest[len(kept):]:
         return None
     kept = re.sub(r"^[^/@]*@", "", kept)
-    return None if "@" in kept else (head or "") + kept
+    return None if "@" in kept else head + kept
 
 
 def _shown(value, address=False):

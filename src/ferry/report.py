@@ -331,10 +331,9 @@ def build(run: RunResult, scope: Scope | None, classes: list[str], red: Redactor
         members.setdefault(c, []).append(h)
 
     changes: dict[tuple, Change] = {}
-    # Per change: raw fingerprint -> [raw text, masked text, note, hosts]. Hosts with the very same
+    # Per change: raw fingerprint -> [raw text, masked text, note, hosts, its results]. Hosts with the very same
     # diff share a variant; hosts whose diffs differ only by their own names are merged after.
     raw: dict[tuple, dict[str, list]] = {}
-    silent: dict[tuple, list[TaskChange]] = {}  # (change key, host) -> its results without a diff
     by_host: dict[str, list[tuple[str, TaskChange]]] = {}
     for c in run.changes:
         if c.status == "deferred":
@@ -347,30 +346,31 @@ def build(run: RunResult, scope: Scope | None, classes: list[str], red: Redactor
             raw[key] = {}
         text, note = _diff_text(c, red)
         fp = hashlib.sha256(f"{note}\0{text}".encode()).hexdigest()[:12]
-        entry = raw[key].setdefault(fp, [text, _mask_host(text, host), note, []])
+        entry = raw[key].setdefault(fp, [text, _mask_host(text, host), note, [], []])
         if c.host not in entry[3]:
             entry[3].append(c.host)
-        if not text and c.status == "changed":
-            silent.setdefault((key, c.host), []).append(c)
+        entry[4].append(c)
         by_host.setdefault(c.host, []).append((changes[key].id, c))
     out = []
     for key, ch in changes.items():
         merged: dict[str, Variant] = {}
-        for fp, (text, masked, note, hosts) in raw[key].items():
+        results: dict[int, list[TaskChange]] = {}  # of each variant
+        for fp, (text, masked, note, hosts, own) in raw[key].items():
             if masked != text and len(hosts) == 1:  # host-specific: compare without the host's name
                 mfp = "m" + hashlib.sha256(f"{note}\0{masked}".encode()).hexdigest()[:11]
                 v = merged.setdefault(mfp, Variant(mfp, masked, note=note))
             else:
                 v = merged.setdefault(fp, Variant(fp, text, note=note))
             v.hosts.extend(h for h in hosts if h not in v.hosts)
+            results.setdefault(id(v), []).extend(own)
         # A masked variant that ended up with one host shows that host's own text.
         for mfp, v in list(merged.items()):
             if mfp.startswith("m") and len(v.hosts) == 1:
                 fp0 = next(f for f, e in raw[key].items() if e[3] == v.hosts)
                 v.text, v.fp = raw[key][fp0][0], fp0
         for v in merged.values():
-            if not v.text:
-                v.more = _more([c for h in v.hosts for c in silent.get((key, h), [])], red)
+            if not v.text and ch.status == "changed":
+                v.more = _more(results[id(v)], red)
         ch.variants = sorted(merged.values(), key=lambda v: (-len(v.hosts), v.fp))
         out.append(ch)
 
@@ -551,25 +551,34 @@ class _Block:
     extra: str = ""  # below the body, once every body that fits is in
 
 
-def _fit(blocks: list[_Block], budget: int, summary_of) -> tuple[list[str], int]:
-    """Every block's line is kept; drill-downs are added smallest first while the budget allows.
-    Returns the rendered blocks in their order and how many drill-downs were left out."""
+_LEFT_OUT = "_{} more task(s) without a diff: what they were asked to do is only in the full report._"
+
+
+def _fit(blocks: list[_Block], budget: int, summary_of, extra: int = 0) -> tuple[list[str], int, int, int]:
+    """Every block's line is kept; drill-downs are added smallest first while the budget allows. The blocks' extras
+    never compete with those: they are added the same way within `extra` characters of their own.
+    Returns the rendered blocks in their order, how many drill-downs were left out, the characters that extras took,
+    and how many extras were left out."""
     used = sum(len(b.line) + 2 for b in blocks)
-    with_body = set()
+    bodies = {}
     for b in sorted((b for b in blocks if b.body), key=lambda b: len(b.body)):
         cost = len(_details(summary_of(b), b.body)) - len(b.line)
         if used + cost <= budget:
             used += cost
-            with_body.add(b.order)
-    bodies = {b.order: b.body for b in blocks if b.order in with_body}
-    for b in sorted((b for b in blocks if b.extra and bool(b.body) == (b.order in with_body)), key=lambda b: len(b.extra)):
-        full = "\n\n".join(x for x in (b.body, b.extra) if x)
-        cost = len(_details(summary_of(b), full)) - len(_details(summary_of(b), b.body) if b.body else b.line)
-        if used + cost <= budget:
-            used += cost
+            bodies[b.order] = b.body
+    left = sum(1 for b in blocks if b.body and b.order not in bodies)
+    grew = missing = 0
+    for b in sorted((b for b in blocks if b.extra), key=lambda b: len(b.extra)):
+        shown = bodies.get(b.order, "")
+        full = "\n\n".join(x for x in (shown, b.extra) if x)
+        cost = len(_details(summary_of(b), full)) - len(_details(summary_of(b), shown) if shown else b.line)
+        if grew + cost <= extra:
+            grew += cost
             bodies[b.order] = full
+        else:
+            missing += 1
     out = [_details(summary_of(b), bodies[b.order]) if b.order in bodies else b.line for b in blocks]
-    return out, sum(1 for b in blocks if b.body and b.order not in with_body)
+    return out, left, grew, missing
 
 
 def _strip_md_line(line: str) -> str:
@@ -594,7 +603,19 @@ def _change_line(ch: Change, report: Report, red: Redactor) -> tuple[str, str]:
 def comment(report: Report, head: str, tail: str, budget: int, red: Redactor, scope_md: str,
             report_link: str = "", action: str = "plan", audit_link: str = "") -> str:
     """The short comment: verdict, Unexpected first, the deduped expected changes (collapsed),
-    cohorts, scope, the link to the full report. Within `budget` characters, tail included."""
+    cohorts, scope, the link to the full report. Within `budget` characters, tail included.
+
+    What tasks without a diff were asked to do comes last: it only gets the room that the rest leaves."""
+    rest = (report, head, tail, budget, red, scope_md, report_link, action, audit_link)
+    text = _comment(*rest)
+    spare = budget - len(text)
+    return _comment(*rest, extra=spare) if spare > 0 and any(v.more for ch in report.changes for v in ch.variants) else text
+
+
+def _comment(report: Report, head: str, tail: str, budget: int, red: Redactor, scope_md: str,
+             report_link: str, action: str, audit_link: str, extra: int = 0) -> str:
+    extra -= len(_LEFT_OUT) + 8  # for the line that says how many were left out
+    left_out = 0
     top = [head, verdict(report, action)]
     cl = _class_line(report)
     if cl:
@@ -620,8 +641,9 @@ def comment(report: Report, head: str, tail: str, budget: int, red: Redactor, sc
             else:
                 body = _noted(item.note, "") if item.note and not item.text else ""
             blocks.append(_Block("- " + _item_line(item, report, red), body, i, "" if item.text else item.more))
-        rendered, left = _fit(blocks, room // 2 if len(report.changes) > len(report.items) else room,
-                              lambda b: _strip_md_line(b.line))
+        rendered, left, grew, missing = _fit(blocks, room // 2 if len(report.changes) > len(report.items) else room,
+                                             lambda b: _strip_md_line(b.line), extra)
+        extra, left_out, room = extra - grew, left_out + missing, room + grew  # the diffs below keep their room
         unexpected = "#### ⚠️ Unexpected\n\n" + "\n\n".join(rendered)
         if left:
             unexpected += f"\n\n_{left} diff(s) only in the full report._"
@@ -645,7 +667,8 @@ def comment(report: Report, head: str, tail: str, budget: int, red: Redactor, sc
                 blocks.append(_Block(line, body, n, "" if main.text else main.more))
                 n += 1
         overhead = 200 + sum(len(f"**{code(r or 'tasks')}** ({k})\n\n") + 2 * k for r, _, k in lines_by_role)
-        rendered, left = _fit(blocks, max(room - overhead, 0), lambda b: _strip_md_line(b.line))
+        rendered, left, _, missing = _fit(blocks, max(room - overhead, 0), lambda b: _strip_md_line(b.line), extra)
+        left_out += missing
         parts = []
         for role, start, k in lines_by_role:
             parts.append(f"**{code(role or 'tasks')}** ({k})\n\n" + "\n\n".join(rendered[start:start + k]))
@@ -654,6 +677,8 @@ def comment(report: Report, head: str, tail: str, budget: int, red: Redactor, sc
         if left:
             body += f"\n\n_{left} diff(s) only in the full report._"
         sections.append(_details(f"✔ As expected: {len(expected)} distinct changes, {total} task results", body))
+    if left_out and extra > 0:
+        sections.append(_LEFT_OUT.format(left_out))
 
     text = "\n\n".join(top) + "\n\n" + "\n\n".join(sections)
     text += "\n\n" + "\n\n".join(x for x in (cohorts, scope_md, link) if x)
