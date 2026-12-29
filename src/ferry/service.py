@@ -200,6 +200,7 @@ class Job:
     share_url: str = ""  # a retry can itself share another plan
     tags: str | None = None
     skip_tags: str | None = None
+    playbook: str | None = None  # `/ferry plan --playbook PATH`; None is ferry.yaml's default
     # For the job's trace (#134), in epoch ns: when its webhook arrived and when it was queued.
     received_ns: int = 0
     queued_ns: int = 0
@@ -225,6 +226,13 @@ class _JobVCS:
         return getattr(self._svc.vcs, name)
 
     def post_note(self, cr_id: int, body: str):
+        marker = render.trusted_marker(body, self._svc.marker_key())
+        if marker and marker[0] == "apply_start":
+            # Attempt records must survive ack/error/restart edits, so never put one in an ack.
+            note = self._svc.vcs.post_note(cr_id, body)
+            # A final result must be newer than its start record, never an edit of an older ack.
+            self._svc._fence[cr_id] = self._svc._seq
+            return note
         return self._svc._post_result(self._job, cr_id, body)
 
 
@@ -591,7 +599,11 @@ class Service:
                 log.warning("couldn't post commit status ferry/%s: %s (%s)", kind, inv, type(e).__name__)
 
     def _plan_status(self, sha: str, inv: str, out, rules=None, pr: int = 0) -> None:
-        if out.ok and out.extra.get("noop"):
+        extra = (out.extra or {}).get("playbook")
+        if out.ok and extra:  # says nothing about the default playbook: `ferry/apply` never passes on it
+            self._status(sha, "plan", inv, "success", f"plan of {extra} is clean"[:140])
+            self._status(sha, "apply", inv, "pending", f"only {extra} planned; the default playbook isn't"[:140])
+        elif out.ok and out.extra.get("noop"):
             self._status(sha, "plan", inv, "success", "no host is affected")
             self._status(sha, "apply", inv, "success", "nothing to apply")
         elif out.ok and matched_no_hosts(out.extra or {}):  # #117: an empty inventory blocks nothing
@@ -639,7 +651,7 @@ class Service:
         for (sha, kind, inv) in list(self._running):
             self._status(sha, kind, inv, "canceled", f"rebased onto {cr.target_branch}"[:140])
         auto = self.switches()["autoplan"]
-        then = ("ferry plans the new head now" if auto else
+        then = ("ferry plans the new head now (automatic playbooks only; request manual playbooks again)" if auto else
                 "automatic plans are off: comment `/ferry plan` to plan the new head")
         if job.action == "apply":
             then += ("; your `/ferry apply` didn't run: apply again once the new plan is in "
@@ -656,8 +668,17 @@ class Service:
             return {"ok": False, "rebased": new[:12], "inventories": {"*": {"ok": False, "reasons": [why]}}}
         return {"ok": False, "skipped": True, "rebased": new[:12], "error": why}
 
-    def _apply_status(self, sha: str, inv: str, out, user: str) -> None:
-        if out.ok:
+    def _apply_status(self, sha: str, inv: str, out, user: str, *, pr: int | None = None,
+                      engine: Engine | None = None) -> None:
+        if engine is not None and engine.cfg.playbooks and pr is not None:
+            self._project_apply_status(engine, pr, sha, inv)
+            return
+        extra = (out.extra or {}).get("playbook")
+        if out.ok and extra:
+            # `ferry/apply` can gate the merge, and it means the default playbook. Fail it, not pending:
+            # GitLab refuses running -> pending (#117).
+            self._status(sha, "apply", inv, "failure", f"only {extra} applied; plan the default playbook next"[:140])
+        elif out.ok:
             self._status(sha, "apply", inv, "success", f"applied by {user}"[:140])
         elif out.run is not None and out.extra.get("ok") and out.extra.get("unsaved") is not None:
             self._status(sha, "apply", inv, "failure", "applied, but not all of it was saved: see the comment")
@@ -665,6 +686,13 @@ class Service:
             self._status(sha, "apply", inv, "failure", "apply had failures")
         else:
             self._refused_status(sha, inv, out.reasons)
+
+    def _project_apply_status(self, engine: Engine, pr: int, sha: str, inv: str, files=None) -> bool:
+        """A named result never supplies an inventory status by itself, including after restart."""
+        complete, missing = engine.project_gate(pr, sha, inv, files=files)
+        description = "all affected playbooks applied or unchanged" if complete else "not applied: " + ", ".join(missing)
+        self._status(sha, "apply", inv, "success" if complete else "failure", description[:140])
+        return complete
 
     def _refused_status(self, sha: str, inv: str, reasons: list[str]) -> None:
         """A refused apply ends its status, with the comment's reason (#117). Never back to pending:
@@ -918,6 +946,11 @@ class Service:
         if bad_tags:
             self._say_refused(number, bad_tags)
             return 202, f"{action} refused: bad tags"
+        playbook = opts.get("playbook")
+        bad_playbook = self._playbook_refusal(action, playbook)
+        if bad_playbook:
+            self.vcs.post_note(number, bad_playbook)
+            return 202, f"{action} refused: bad --playbook"
         user = p["comment"]["user"]["login"]
         bad_limit = self._limit_refusal(action, limit)
         if bad_limit:  # before anything else: costs nothing, and says why
@@ -939,7 +972,8 @@ class Service:
         if sha is None:
             return 202, f"{action} refused: the head isn't the one commented on"
         return self._enqueue(Job(action, number, sha, user, inventory, delivery, pinned=True,
-                                 comment_id=p["comment"]["id"], limit=limit, tags=tags, skip_tags=skip_tags),
+                                 comment_id=p["comment"]["id"], limit=limit, tags=tags, skip_tags=skip_tags,
+                                 playbook=playbook),
                              change_url=cr.web_url)
 
     def _tags_refusal(self, action, tags, skip_tags):
@@ -954,6 +988,17 @@ class Service:
                 validate_tags(value)
             except ValueError as e:
                 return f"`/ferry plan` didn't run: invalid `{flag}`: {e}."
+        return None
+
+    def _playbook_refusal(self, action: str, playbook: str | None) -> str | None:
+        """What to say to a `--playbook` ferry won't take, or None. Whether ferry.yaml lists it is checked
+        in the job, before any lock or credential."""
+        if playbook is None:
+            return None
+        import re
+        bad = None if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}", playbook) else "must be a playbook name"
+        if bad:
+            return f"`/ferry plan` didn't run: `--playbook` {bad}. Got: {render.inline(playbook[:120])}"
         return None
 
     def _limit_refusal(self, action: str, limit: str | None) -> str | None:
@@ -1025,7 +1070,8 @@ class Service:
             if (other.action == "plan" and other.sha == job.sha and other.ack
                     and not other.answered
                     and (not other.inventory or other.inventory == job.inventory)
-                    and (other.limit, other.tags, other.skip_tags) == (job.limit, job.tags, job.skip_tags)):
+                    and (other.limit, other.tags, other.skip_tags, other.playbook)
+                    == (job.limit, job.tags, job.skip_tags, job.playbook)):
                 return other
             break
         return None
@@ -1115,7 +1161,7 @@ class Service:
                     else f"Details: {url}")
             note = f"{note}\n\n{link}" if note else link
         return render.ack_comment(job.action, job.inventory, job.sha, state, job.id or None, note,
-                                  limit=job.limit, tags=job.tags, skip_tags=job.skip_tags)
+                                  limit=job.limit, tags=job.tags, skip_tags=job.skip_tags, playbook=job.playbook)
 
     def _live_note(self, job: Job) -> str:
         """The ack's lines while a run is live (#156): its page, since when, the usual time, the first
@@ -1525,6 +1571,10 @@ class Service:
         ack = next((n for n in notes if n.id == job.ack), None)
         shows = render.ack_state(ack.body) if ack else None
         done = self._results_of(job, float(row["started"] or 0), notes)
+        batch = self._project_batch(job, float(row["started"] or 0), notes, done)
+        if batch is not None:
+            self._recover_project_job(job, shows, done, batch, notes)
+            return
         for note, m in done:
             self._settle(job, m["inventory"], bool(m.get("clean" if job.action == "plan" else "ok")), [],
                          Outcome(True, job.action, run=None if m.get("noop") else RunResult(0), extra=m))
@@ -1576,6 +1626,109 @@ class Service:
             self._say_untracked(job, [m for _, m in done], notes)
         self.state.update_job(job.id, fields)
 
+    def _project_batch(self, job: Job, opened: float, notes: list[Note], done) -> dict | None:
+        """Only signed metadata from this job identifies its selected inventory/project pairs."""
+        for note in notes:
+            kind, meta = render.trusted_marker(note.body, self.marker_key()) or (None, {})
+            if (kind == "project_batch" and meta.get("job") == job.id and meta.get("action") == job.action
+                    and isinstance(meta.get("at"), (float, int)) and meta["at"] >= opened
+                    and job.sha and str(meta.get("sha") or "").startswith(job.sha)):
+                return meta
+        # A signed result carries the same selection if its separate batch comment is unavailable.
+        return next((meta for _, meta in done if meta.get("projects") and meta.get("playbook")), None)
+
+    @staticmethod
+    def _project_pairs(meta: dict, key: str = "projects") -> list[tuple[str, str]]:
+        return [(item["inventory"], item["playbook"]) for item in meta.get(key, [])
+                if isinstance(item, dict) and isinstance(item.get("inventory"), str)
+                and isinstance(item.get("playbook"), str)]
+
+    def _recover_project_job(self, job: Job, shows, done, batch: dict, notes: list[Note]) -> None:
+        """Close a named batch only after accounting for every selected project; never execute it."""
+        expected = self._project_pairs(batch)
+        finished = {(meta.get("inventory"), meta.get("playbook")) for _, meta in done}
+        named = {pair for _, meta in done for pair in self._project_pairs(meta, "not_run_projects")}
+        # Skipped nothing-to-apply pairs are signed together with the batch selection.
+        accounted = finished | named | set(self._project_pairs(batch, "completed_projects"))
+        end = self._ended(job, [meta for _, meta in done]) if set(expected) <= accounted else None
+        page_results = {}
+        for _, meta in done:
+            self._recover_statuses(job, meta, notes)
+            inv = meta["inventory"]
+            previous = page_results.get(inv)
+            ok_key = "clean" if job.action == "plan" else "ok"
+            # Execution beats a noop; a failed or unsaved execution beats a clean sibling.
+            priority = (bool(meta.get("audit")), not meta.get(ok_key) or meta.get("unsaved") is not None)
+            if previous is None or priority >= (
+                    bool(previous.get("audit")), not previous.get(ok_key) or previous.get("unsaved") is not None):
+                page_results[inv] = meta
+        for inv, meta in page_results.items():
+            self._settle(job, inv, bool(meta.get("clean" if job.action == "plan" else "ok")),
+                         meta.get("reasons", []), Outcome(True, job.action,
+                         run=RunResult(0) if meta.get("audit") else None, extra=meta))
+        missing = [pair for pair in expected if pair not in finished
+                   and pair not in self._project_pairs(batch, "completed_projects")]
+        reference = {**batch, "at": max([batch["at"], *[meta["at"] for _, meta in done]])}
+        if missing and self.settings.commit_status:
+            # An inventory with no result is still part of this interrupted batch.
+            self._recover_project_statuses(job, reference, notes, batch_wide=True)
+        recovery_note = ""
+        with self._enqueue_mutex:
+            if missing:
+                pending = [f"{inv}/{name}" for inv, name in missing if not self._newer(job, reference, inv, notes)]
+                if pending:
+                    names = ", ".join(render.inline(name) for name in pending)
+                    blocked = [self.inventory_blocks.refusal(inv) for inv in sorted({inv for inv, _ in missing})
+                               ] if job.action == "apply" else []
+                    recovery_note = (f"{names}: no final result for this job; ferry may have stopped part-way. "
+                                     + (" ".join(filter(None, blocked)) or "Plan and apply those projects again."))
+                    self._say_once(job.pr, f"### ferry {job.action}: projects not run to completion\n\n"
+                                   + recovery_note, notes)
+        if shows in ("queued", "running"):
+            self._edit_ack(job, self._ack_body(job, "done" if end else "stopped",
+                           "The results are in the comments below." if end else
+                           "ferry restarted before every selected project reported a result; see the comments below."))
+        self.state.update_job(job.id, {"result": end or "error"})
+        self._page(job, "end", end or "interrupted", recovery_note, note=recovery_note)
+
+    def _recover_project_statuses(self, job: Job, meta: dict, notes: list[Note], *, batch_wide=False) -> None:
+        """Use current trusted configuration and the change's code, without credentials or a runner."""
+        main, _ = self.workspace.main(self.settings.default_branch)
+        cfg = config_mod.load(main / "ferry.yaml")
+        if not cfg.playbooks:
+            return
+        sha = meta["sha"]
+        try:
+            checkout = self.workspace.pull_request(job.pr, sha)
+        except CheckoutError:
+            # A pushed-away ref cannot be recovered, but the interrupted job still needs
+            # its comment and closing row. Network failures at the same head remain retryable.
+            if self.vcs.get_change_request(job.pr).head_sha != sha:
+                return
+            raise
+        try:
+            engine = Engine(cfg, checkout, _NoRunner(), self.vcs, self.locks, clock=self.clock,
+                            default_branch=self.settings.default_branch, marker_key=self.marker_key(),
+                            config_from_default_branch=True)
+            invs = ([meta["inventory"]] if not batch_wide and meta.get("inventory") in [inv.name for inv in cfg.inventories]
+                    else list(dict.fromkeys(inv for inv, _ in self._project_pairs(meta))))
+            for inv in invs:
+                with self._enqueue_mutex:
+                    if self._newer(job, meta, inv, notes):
+                        continue
+                    if job.action == "plan":
+                        name = None if batch_wide else meta.get("playbook")
+                        if name:
+                            self._status(sha, "plan", f"{inv}/{name}",
+                                         "success" if meta.get("clean") else "failure", "recovered project result")
+                        complete, missing = engine.project_plan_gate(job.pr, sha, inv)
+                        self._status(sha, "plan", inv, "success" if complete else "failure",
+                                     "affected automatic playbooks planned" if complete else "missing or failed: " + ", ".join(missing))
+                    outcome = Outcome(bool(meta.get("ok")), job.action, extra=meta)
+                    self._apply_status(sha, inv, outcome, str(meta.get("user")), pr=job.pr, engine=engine)
+        finally:
+            self.workspace.discard(checkout)
+
     def _results_of(self, job: Job, opened: float, notes: list[Note]) -> list[tuple[Note, dict]]:
         """The results job got out: signed by this ferry, of its action, commit and inventory, and naming
         the job. `at` rules out a job of the same number from before the state file was lost."""
@@ -1618,6 +1771,9 @@ class Service:
     def _recover_statuses(self, job: Job, m: dict, notes: list[Note]) -> None:
         """The commit statuses a posted result stands for, unless something newer was said since."""
         if not self.settings.commit_status or job.action not in COMMANDS:
+            return
+        if m.get("playbook") and m.get("projects"):
+            self._recover_project_statuses(job, m, notes)
             return
         inv, sha = m["inventory"], m["sha"]
         if job.action == "apply":
@@ -1896,7 +2052,7 @@ class Service:
                                   trigger="schedule" if job.action in SCHEDULED else "webhook")
             row = {"action": job.action, "pr": job.pr or None, "sha": job.sha[:12] or None,
                    "user": job.user or None, "inventory": job.inventory, "limit": job.limit,
-                   "tags": job.tags, "skip_tags": job.skip_tags,
+                   "tags": job.tags, "skip_tags": job.skip_tags, "playbook": job.playbook,
                    "result": result["result"], "started": started, "seconds": result["seconds"],
                    "trigger": "schedule" if job.action in SCHEDULED else "webhook",
                    "trace_id": tracing.trace_id()}
@@ -2053,6 +2209,12 @@ class Service:
         # it's known, and nothing goes on that isn't saved as running (#197).
         if not job.saved:
             self._start_ack(job)
+        try:
+            if job.playbook is not None:
+                job.playbook = cfg.select_playbook(job.playbook)
+        except ValueError as e:  # before the checkout, the lock and any credential
+            self._report_not_run(job, f"`--playbook` {render.inline(job.playbook[:120])}: {e}.")
+            return {"ok": False, "reasons": [str(e)]}
         self._page(job, "inventories", [job.inventory] if job.inventory else [i.name for i in cfg.inventories])
         rebased = self._auto_rebase(cfg, cr, job)
         if rebased is not None:
@@ -2064,6 +2226,8 @@ class Service:
             if self.settings.galaxy != "skip" and (checkout / "requirements.yml").is_file():
                 self._page(job, "step", "Installing the collections of requirements.yml")
             env = {**self._collections(checkout), **host_env}
+            if cfg.playbooks:
+                return self._projects_plan_or_apply(job, cfg, checkout, env)
             invs = [job.inventory] if job.inventory else [i.name for i in cfg.inventories]
             outcomes: dict = {}
             resolved: dict = {}
@@ -2130,7 +2294,7 @@ class Service:
                         out = pre.apply_precheck(job.pr, job.sha, job.user, inv)
                     if out is None:
                         planned[inv] = plan
-                        selections[inv] = {k: plan.get(k) for k in ("tags", "skip_tags")}
+                        selections[inv] = {k: plan.get(k) for k in ("tags", "skip_tags", "playbook")}
                     if out is not None:
                         outcomes[inv] = {"ok": False, "reasons": out.reasons}
                         self._settle(job, inv, False, out.reasons)
@@ -2165,9 +2329,9 @@ class Service:
                 for inv in todo:
                     self._page(job, "step", f"Working out the hosts of {inv} and taking its lock")
                     with tracing.span("ferry.reach", {"ferry.inventory": inv}) as reach_span:
-                        if pre.scope_for(files, inv).narrow and isinstance(pre.runner, _NoRunner):
+                        if pre.scope_for(files, inv, job.playbook).narrow and isinstance(pre.runner, _NoRunner):
                             pre.runner = self._runner(cfg, checkout, env, self._redactor(cfg, env))  # no credentials
-                        reaches, resolved[inv] = pre.reaches_hosts(job.pr, inv, files)
+                        reaches, resolved[inv] = pre.reaches_hosts(job.pr, inv, files, job.playbook)
                         reach_span.set_attribute("ferry.reach.hosts", bool(reaches))
                     if not reaches:
                         continue
@@ -2189,7 +2353,8 @@ class Service:
                         self._page(job, "step", f"Starting {inv}")
                         if job.action == "plan":
                             out = eng.plan(job.pr, job.sha, job.user, inv, limit=job.limit,
-                                           tags=job.tags, skip_tags=job.skip_tags, resolved=resolved.get(inv))
+                                           tags=job.tags, skip_tags=job.skip_tags, resolved=resolved.get(inv),
+                                           playbook=job.playbook)
                             if out.run is None and not out.ok and not out.extra and inv in fresh_locks:
                                 # Refused before it ran (policy, limit, ...): there is no plan to apply,
                                 # so the lock this plan took must not hold the inventory (#154 spike).
@@ -2203,7 +2368,7 @@ class Service:
                             self._settle(job, inv, out.ok, out.reasons, out)
                             self._apply_status(job.sha, inv, out, job.user)
                         if out.extra:
-                            selections[inv] = {k: out.extra.get(k) for k in ("tags", "skip_tags")}
+                            selections[inv] = {k: out.extra.get(k) for k in ("tags", "skip_tags", "playbook")}
                         outcomes[inv] = {**ended(inv, out.ok), "reasons": out.reasons, **selections.get(inv, {})}
                         if job.action == "apply" and not out.ok:
                             culprit, why = inv, ("was refused" if out.run is None else
@@ -2220,10 +2385,233 @@ class Service:
             if selections and all(s == next(iter(selections.values())) for s in selections.values()):
                 selection = next(iter(selections.values()))
                 job.tags, job.skip_tags = selection["tags"], selection["skip_tags"]
+                job.playbook = selection["playbook"]
             return {"ok": all(o["ok"] for o in outcomes.values()),
                     "inventories": {inv: outcomes[inv] for inv in invs}}
         finally:
             self.workspace.discard(checkout)
+
+    def _projects_plan_or_apply(self, job: Job, cfg, checkout: Path, env: dict) -> dict:
+        """Named playbooks share inventory locks but never plan records or completion state."""
+        invs = [job.inventory] if job.inventory else [i.name for i in cfg.inventories]
+        pre = Engine(cfg, checkout, _NoRunner(), _JobVCS(self, job), self.locks,
+                     self._redactor(cfg, env), clock=self.clock,
+                     default_branch=self.settings.default_branch, marker_key=self.marker_key(),
+                     pushers=self.state.pushers, config_from_default_branch=True)
+        pairs = []
+        outcomes = {}
+        page_outcomes = {}
+        plans = {}
+        resolved = {}
+        failed_inventories = set()
+        files = self.vcs.changed_files(job.pr)
+        try:
+            for inv in invs:
+                # A named project bound to another inventory is omitted from a bare inventory loop.
+                if job.playbook is not None and job.inventory is None:
+                    if job.playbook not in [p.name for p in cfg.projects(inv)]:
+                        continue
+                if job.action == "plan":
+                    for notice in pre.project_notices(job.pr, inv, files):
+                        self._post_result(job, job.pr, pre.red.text(notice))
+                targets = pre.project_targets(job.pr, inv, job.playbook, autoplan=job.action == "plan", files=files)
+                if job.action == "apply" and job.playbook is None:
+                    affected = targets
+                    targets = pre.project_apply_targets(job.pr, job.sha, inv, files=files)
+                    omitted = [name for name in affected if name not in targets]
+                    if omitted:
+                        commands = ", ".join(f"`/ferry plan {inv} -p {name}`" for name in omitted)
+                        notice = ("### ferry: manual playbooks not applied\n\n"
+                                  "No trusted current-HEAD plan; the apply gate stays closed: " + commands + ".")
+                        self._post_result(job, job.pr, pre.red.text(notice))
+                pairs.extend((inv, name) for name in targets)
+                if job.action == "plan" and job.playbook is None:
+                    omitted = set(pre.project_targets(job.pr, inv)) - set(targets)
+                    if omitted:
+                        commands = ", ".join(f"`/ferry plan {inv} -p {name}`" for name in sorted(omitted))
+                        notice = ("### ferry: manual playbooks affected\n\n"
+                                  "Not planned automatically; the apply gate stays closed: " + commands + ".")
+                        self._post_result(job, job.pr, pre.red.text(notice))
+            # Project YAML order is primary, including across inventory boundaries.
+            order = {project.name: index for index, project in enumerate(cfg.projects())}
+            pairs.sort(key=lambda pair: order[pair[1]])
+            bare = pre.bare_apply_reason(job.inventory) if job.action == "apply" else None
+            if bare:
+                self._report_not_run(job, bare)
+                for inv in invs:
+                    self._refused_status(job.sha, inv, [bare])
+                return {"ok": False, "reasons": [bare]}
+        except (ValueError, KeyError) as exc:
+            self._report_not_run(job, str(exc))
+            return {"ok": False, "reasons": [str(exc)]}
+
+        def update_gate(engine, inv):
+            done, missing = engine.project_gate(job.pr, job.sha, inv, files=files)
+            if inv in failed_inventories:
+                self._status(job.sha, "apply", inv, "failure", "a project failed or was refused")
+                return False
+            description = "all affected playbooks applied or unchanged" if done else "not applied: " + ", ".join(missing)
+            # GitLab cannot transition running back to pending. A partial apply is a failed gate.
+            state = "success" if done else ("failure" if job.action == "apply" else "pending")
+            self._status(job.sha, "apply", inv, state, description[:140])
+            return done
+
+        all_pairs = list(pairs)
+        selection = [{"inventory": inv, "playbook": name} for inv, name in all_pairs]
+
+        def report_not_run(pending, reason):
+            for pending_inv, pending_name in pending:
+                notice = (f"Project {render.inline(pending_inv)}/{render.inline(pending_name)} not run: "
+                          f"{reason}.")
+                self._post_result(job, job.pr, pre.red.text(notice))
+
+        if job.action == "apply" and job.inventory is None and job.playbook is None:
+            for inv, name in pairs:
+                plan = pre.latest_plan(job.pr, inv, name)
+                _, missing = pre.project_gate(job.pr, job.sha, inv, files=files)
+                if (name not in missing and nothing_to_apply(
+                        plan, job.sha, cfg.digest(), cfg.apply_for(inv).auto_pass_unchanged)):
+                    outcomes[inv, name] = {"ok": True, "reasons": ["nothing to apply"], "skipped": True}
+            pairs = [pair for pair in pairs if pair not in outcomes]
+        if job.action == "apply":
+            for inv, name in pairs:
+                plan = pre.latest_plan(job.pr, inv, name)
+                out = pre.apply_precheck(job.pr, job.sha, job.user, inv, playbook=name)
+                if out is not None:
+                    self._refused_status(job.sha, inv, out.reasons)
+                    report_not_run([pair for pair in pairs if pair != (inv, name)], "another project failed prechecks")
+                    return {"ok": False, "inventories": {inv: {"ok": False, "reasons": out.reasons}}}
+                plans[inv, name] = plan
+            for inv, name in pairs:
+                if plans[inv, name].get("noop"):
+                    continue
+                reason = pre._lock_conflict(inv, job.pr, job.sha, job.user)
+                if reason:
+                    self._refused_status(job.sha, inv, [reason])
+                    self._report_not_run(job, reason)
+                    return {"ok": False, "reasons": [reason]}
+        else:
+            violations = pre.policy_check()
+            if violations:
+                self._report_not_run(job, "Policy check failed: " + "; ".join(violations))
+                for inv in invs:
+                    self._status(job.sha, "plan", inv, "failure", "policy check failed")
+                    self._status(job.sha, "apply", inv, "failure", "policy check failed")
+                return {"ok": False, "reasons": violations}
+            for inv, name in pairs:
+                if pre.scope_for(files, inv, name).narrow and isinstance(pre.runner, _NoRunner):
+                    pre.runner = self._runner(cfg, checkout, env, self._redactor(cfg, env))
+                reaches, resolved[inv, name] = pre.reaches_hosts(job.pr, inv, files, name)
+                if reaches:
+                    reason = pre._lock_conflict(inv, job.pr, job.sha, job.user)
+                    if reason:
+                        self._report_not_run(job, reason)
+                        return {"ok": False, "reasons": [reason]}
+
+        batch = {"job": job.id, "action": job.action, "sha": job.sha, "at": self.clock(),
+                 "projects": selection,
+                 "completed_projects": [{"inventory": inv, "playbook": name} for inv, name in outcomes]}
+        if pairs:
+            # Keep the selection separate from the editable ack, before any host credentials exist.
+            self.vcs.post_note(job.pr, "### ferry: selected projects\n\n" +
+                               render.marker("project_batch", batch, self.marker_key()))
+            with job_credentials(self.bao, self.settings.ssh_user) as creds:
+                eng = self._engine(cfg, checkout, {**env, **creds}, job)
+                if job.action == "apply":
+                    # Recheck the entire batch after credential minting, before its first run.
+                    for inv, name in pairs:
+                        out = eng.apply_precheck(job.pr, job.sha, job.user, inv, playbook=name)
+                        if out is not None or eng.latest_plan(job.pr, inv, name) != plans[inv, name]:
+                            reasons = out.reasons if out else ["latest plan changed since the apply precheck"]
+                            self._refused_status(job.sha, inv, reasons)
+                            report_not_run([pair for pair in pairs if pair != (inv, name)],
+                                           "another project's apply precheck failed")
+                            return {"ok": False, "reasons": reasons}
+                for index, (inv, name) in enumerate(pairs):
+                    eng.stamp = self._project_stamp(job, inv, name, all_pairs, outcomes, batch)
+                    if job.action == "plan":
+                        out = eng.plan(job.pr, job.sha, job.user, inv, limit=job.limit,
+                                       tags=job.tags, skip_tags=job.skip_tags,
+                                       resolved=resolved.get((inv, name)), playbook=name)
+                        self._status(job.sha, "plan", f"{inv}/{name}", "success" if out.ok else "failure",
+                                     "plan is clean" if out.ok else "plan failed or refused")
+                    else:
+                        self._status(job.sha, "apply", inv, "running", f"applying {name}")
+                        out = eng.apply(job.pr, job.sha, job.user, inv,
+                                        expected_plan=plans[inv, name], playbook=name)
+                        # Named projects are deliberately not catch-up tracked: a default-playbook
+                        # catch-up could execute different code on the deferred hosts.
+                    if out.extra.get("job") != job.id:
+                        # Refusals and no-host applies have no run marker on the legacy path.
+                        # A named batch must account for each before a later result ends the job.
+                        meta = {"inventory": inv, "playbook": name, "sha": job.sha, "at": self.clock(),
+                                "clean" if job.action == "plan" else "ok": out.ok, "reasons": out.reasons,
+                                **eng.stamp(inv, out.ok)}
+                        if job.action == "apply" and out.ok:
+                            meta.update(config=plans[inv, name].get("config"),
+                                        plan_digest=eng._plan_digest(plans[inv, name]))
+                        state = "nothing to apply" if out.ok else "not run"
+                        self._post_result(job, job.pr,
+                                          f"### ferry {job.action}: {render.inline(inv)}/{render.inline(name)} {state}\n\n" +
+                                          render.marker(job.action, meta, self.marker_key()))
+                    outcomes[inv, name] = {"ok": out.ok, "reasons": out.reasons,
+                                           **({"unsaved": True} if out.extra.get("unsaved") is not None else {})}
+                    previous = page_outcomes.get(inv)
+                    # Match recovery: never hide a failed execution behind a clean sibling.
+                    priority = (out.run is not None, not out.ok or out.extra.get("unsaved") is not None)
+                    if previous is None or priority >= (
+                            previous.run is not None, not previous.ok or previous.extra.get("unsaved") is not None):
+                        page_outcomes[inv] = out
+                    if not out.ok:
+                        failed_inventories.add(inv)
+                    update_gate(eng, inv)
+                    if not out.ok and job.action == "apply":
+                        report_not_run(pairs[index + 1:], f"{render.inline(inv)}/{render.inline(name)} failed")
+                        break
+        if job.action == "plan":
+            for inv in invs:
+                # No-host batches may release only before this change has applied anything,
+                # and never while a sibling has a current nonempty signed plan.
+                pre.release_unused_lock(job.pr, job.sha, inv)
+        for inv, out in page_outcomes.items():
+            self._settle(job, inv, out.ok, out.reasons, out)
+        gates = {inv: update_gate(pre, inv) for inv in invs}
+        result = {inv: {"ok": all(outcomes.get((inv, name), {"ok": False})["ok"]
+                                 for target_inv, name in all_pairs if target_inv == inv),
+                        "reasons": [f"{name}: {reason}"
+                                    for target_inv, name in all_pairs if target_inv == inv
+                                    for reason in outcomes.get((inv, name), {
+                                        "reasons": ["not run after earlier failure"]})["reasons"]],
+                        **({"unsaved": True} if any(out.get("unsaved") for (target, _), out in outcomes.items()
+                                                    if target == inv) else {}),
+                        "playbooks": {name: outcomes.get((inv, name), {"ok": False, "reasons": ["not run after earlier failure"]})
+                                      for target_inv, name in all_pairs if target_inv == inv}}
+                  for inv in invs}
+        for inv in invs:
+            if job.action == "plan":
+                clean, missing = pre.project_plan_gate(job.pr, job.sha, inv, files=files)
+                clean = clean and inv not in failed_inventories
+                self._status(job.sha, "plan", inv, "success" if clean else "failure",
+                             "affected automatic playbooks planned" if clean else "missing or failed: " + ", ".join(missing))
+        return {"ok": all(v["ok"] for v in result.values()), "inventories": result,
+                "complete": all(gates.values())}
+
+    @staticmethod
+    def _project_stamp(job: Job, inv: str, name: str, selected, outcomes, batch):
+        """Stamp a project before posting, so a kill after that post has no unfinished-result gap."""
+        def stamp(inventory: str, ok: bool) -> dict:
+            rest = [pair for pair in selected if pair not in outcomes and pair != (inv, name)]
+            meta = {"job": job.id, "projects": batch["projects"],
+                    "completed_projects": batch["completed_projects"]}
+            stopped = job.action == "apply" and not ok
+            if not rest or stopped:
+                prior_ok = all(outcome["ok"] for outcome in outcomes.values())
+                meta["end"] = "ok" if ok and prior_ok and not rest else "failed"
+                if stopped and rest:
+                    meta["not_run_projects"] = [{"inventory": target, "playbook": project}
+                                                for target, project in rest]
+            return meta
+        return stamp
 
     @staticmethod
     def _not_run_body(skipped: list[str], culprit: str, why: str) -> str:
@@ -2301,7 +2689,7 @@ class Service:
         """After an apply: add the hosts it skipped (the plan deferred them) or that deferred during it, drop
         pending hosts it just applied cleanly (covered), and remember what it applied. Returns None once all
         of that is saved, else the hosts that catch-up may miss (#194): it stops at the first failure."""
-        if out.run is None:
+        if out.run is None or "playbook" in plan:
             return None
         now = self.clock()
         tree = self._tree(checkout)
@@ -2468,6 +2856,14 @@ class Service:
         with tracing.span("ferry.checkout", {"ferry.checkout.ref": "default_branch"}):
             main_dir, sha = self.workspace.main(self.settings.default_branch)
         cfg = config_mod.load(main_dir / "ferry.yaml")
+        if cfg.playbooks:
+            # Legacy pending rows have no playbook identity. A named first project may differ
+            # from the playbook that deferred them, so retire them without running anything.
+            for row in rows:
+                self.state.defer_drop(inv, row["host"])
+                self._followup(row, "superseded", [row["host"]], sha,
+                               note="named project configuration: re-plan deferred hosts explicitly")
+            return {"ok": True, "skipped": "named projects require explicit deferred-host plans"}
         self._learn(cfg)
         if inv not in [i.name for i in cfg.inventories]:
             for r in rows:
