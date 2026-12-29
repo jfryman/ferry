@@ -5,6 +5,7 @@ same database. A pending result is explicit: callers must inspect result.stored
 and say the audit record is not stored yet. Never edit that comment afterwards.
 """
 from contextlib import closing
+from collections import OrderedDict
 from dataclasses import dataclass
 import hmac
 import json
@@ -40,7 +41,7 @@ class S3Audit:
         self._lock = threading.RLock()
         self.key = None
         self._dirty = False
-        self._puts, self._followups = {}, {}
+        self._followups = OrderedDict()
 
     def bind(self, *, database, key):
         if self._database is not None:
@@ -109,18 +110,29 @@ class S3Audit:
         db.execute("DELETE FROM s3_audit_index WHERE seq NOT IN (SELECT seq FROM s3_audit_index"
                    " ORDER BY at DESC, seq DESC LIMIT ?)", (self.INDEX_LIMIT,))
 
+    def _drop(self, db, identifier, kind, rid, body):
+        if kind == "followup":
+            db.execute("INSERT OR REPLACE INTO s3_audit_dropped VALUES (?,?,?,?,?)",
+                       (identifier, rid, kind, digest(body), self.clock()))
+            db.execute("DELETE FROM s3_audit_dropped WHERE id NOT IN"
+                       " (SELECT id FROM s3_audit_dropped ORDER BY at DESC,rowid DESC LIMIT 500)")
+        log.warning("pending audit record dropped after spool limit: %s", rid)
+
     def _spool(self, db, identifier, kind, rid, body):
+        # An oversized entry must not evict the useful waiting records.
+        if len(body) > self.PENDING_BYTES:
+            self._drop(db, identifier, kind, rid, body)
+            db.commit()
+            return
         db.execute("INSERT OR IGNORE INTO s3_audit_pending VALUES (?,?,?,?,?)",
                    (identifier, kind, rid, body, self.clock()))
         while True:
             count, size = db.execute("SELECT COUNT(*), COALESCE(SUM(LENGTH(body)),0) FROM s3_audit_pending").fetchone()
             if count <= self.PENDING_LIMIT and size <= self.PENDING_BYTES:
                 break
-            row = db.execute("SELECT * FROM s3_audit_pending ORDER BY at,id LIMIT 1").fetchone()
-            db.execute("INSERT OR REPLACE INTO s3_audit_dropped VALUES (?,?,?,?,?)",
-                       (row["id"], row["run_id"], row["kind"], digest(row["body"]), self.clock()))
+            row = db.execute("SELECT * FROM s3_audit_pending ORDER BY at,rowid LIMIT 1").fetchone()
+            self._drop(db, row["id"], row["kind"], row["run_id"], row["body"])
             db.execute("DELETE FROM s3_audit_pending WHERE id=?", (row["id"],))
-            log.warning("pending audit record dropped after spool limit: %s", row["run_id"])
         db.commit()
 
     def put(self, record):
@@ -128,30 +140,28 @@ class S3Audit:
         body = self._envelope(rid, record)
         sha = digest(canonical(record))
         with self._lock:
-            if rid in self._puts:
-                previous_hash, result = self._puts[rid]
-                if previous_hash != digest(body):
-                    raise AuditExists(rid)
-                self._persist()
-                del self._puts[rid]
-                return result
             with self._connection() as db:
                 existing = db.execute("SELECT * FROM s3_audit_index WHERE id=?", (rid,)).fetchone()
                 pending = db.execute("SELECT body FROM s3_audit_pending WHERE id=?", (rid,)).fetchone()
-                if existing or pending:
-                    raise AuditExists(rid)
-            try:
-                existing_remote = self.state.read_run(rid)
-            except Away:
-                existing_remote = None
-            if existing_remote is not None:
+            if existing and existing["sha256"] != sha:
                 raise AuditExists(rid)
-            # State comes first: a crash during remote delivery must leave a
-            # recoverable pending body, not merely an unindexed remote object.
+            if pending and self._stored(rid, pending["body"]).sha256 != sha:
+                raise AuditExists(rid)
+            if existing and existing["stored"]:
+                self._persist()
+                return PutResult(rid, sha, True)
+            if not existing and not pending:
+                try:
+                    remote = self.state.read_run(rid)
+                except Away:
+                    remote = None
+                if remote:
+                    stored = self._stored(rid, remote.body)
+                    if not stored.intact or stored.sha256 != sha:
+                        raise AuditExists(rid)
             with self._connection() as db:
                 self._index(db, record, sha, len(canonical(record)), False)
                 self._spool(db, rid, "run", rid, body)
-            self._puts[rid] = digest(body), PutResult(rid, sha, False)
             self._persist()
             stored = True
             try:
@@ -163,11 +173,8 @@ class S3Audit:
                 if stored:
                     db.execute("DELETE FROM s3_audit_pending WHERE id=?", (rid,))
                 db.commit()
-            result = PutResult(rid, sha, stored)
-            self._puts[rid] = digest(body), result
             self._persist()
-            del self._puts[rid]
-            return result
+            return PutResult(rid, sha, stored)
 
     def get(self, rid):
         self._id(rid)
@@ -182,7 +189,7 @@ class S3Audit:
             return self._stored(rid, record.body, versions=record.versions, delete_marker=record.delete_marker)
         with self._connection() as db:
             pending = db.execute("SELECT body FROM s3_audit_pending WHERE id=? AND kind='run'", (rid,)).fetchone()
-            dropped = db.execute("SELECT 1 FROM s3_audit_dropped WHERE id=? AND kind='run'", (rid,)).fetchone()
+            dropped = db.execute("SELECT 1 FROM s3_audit_index WHERE id=? AND stored=0", (rid,)).fetchone()
         if pending:
             return self._stored(rid, pending["body"], status="pending")
         if dropped:
@@ -207,6 +214,13 @@ class S3Audit:
         with self._connection() as db:
             return [dict(row) for row in db.execute(query + " ORDER BY at DESC,seq DESC LIMIT ?", args)]
 
+    def _receipt(self, operation, result):
+        self._followups[operation] = result
+        self._followups.move_to_end(operation)
+        # After 200 receipts a repeat can write the same harmless note twice.
+        while len(self._followups) > 200:
+            self._followups.popitem(last=False)
+
     def add_followup(self, run_id, entry):
         self._id(run_id)
         body = self._envelope(run_id, entry)
@@ -215,13 +229,13 @@ class S3Audit:
             if operation in self._followups:
                 result = self._followups[operation]
                 self._persist()
-                del self._followups[operation]
+                self._followups.move_to_end(operation)
                 return result
             identifier = new_run_id(self.clock())
             result = PutResult(identifier, digest(canonical(entry)), False)
             with self._connection() as db:
                 self._spool(db, identifier, "followup", run_id, body)
-            self._followups[operation] = result
+            self._receipt(operation, result)
             self._persist()
             stored = True
             try:
@@ -233,9 +247,8 @@ class S3Audit:
                     db.execute("DELETE FROM s3_audit_pending WHERE id=?", (identifier,))
                     db.commit()
             result = PutResult(identifier, digest(canonical(entry)), stored)
-            self._followups[operation] = result
+            self._receipt(operation, result)
             self._persist()
-            del self._followups[operation]
             return result
 
     def followups(self, run_id):
@@ -265,6 +278,10 @@ class S3Audit:
                                                note="Audit follow-up dropped after pending spool limit."))
         if unavailable and not entries:
             raise Away()
+        if unavailable:
+            for entry in entries.values():
+                entry["incomplete"] = True
+                entry["note"] = entry.get("note", "") + " Audit store unavailable; other follow-ups may be missing."
         return sorted(entries.values(), key=lambda entry: entry.get("at", 0))
 
     def deliver(self, record):

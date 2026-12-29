@@ -211,8 +211,9 @@ oldest surviving S3 version and checked with the same SHA-256/HMAC rules as
 SQLite. Pages warn about multiple versions or a delete marker. Pending records
 are limited to the newest 50 entries and 5 MiB together, including pending
 follow-ups. Overflow drops the oldest pending entry, logs its run id, and leaves
-a loss notice on its page. Loss-notice metadata is currently retained without a
-cap; it contains identifiers, hashes and times, not record bodies.
+a loss notice on its page while its index row remains. An entry larger than
+5 MiB is not queued and does not evict other waiting entries. Follow-up loss
+notices retain only the newest 500 entries.
 
 Follow-ups use independently unique time-sortable object IDs rather than a state
 counter, so old and new owners can deliver them without reusing a number. Their
@@ -223,6 +224,7 @@ The local disposable audit lab checks Ceph 20.2.4 and 19.2.3. A versioned 19.2.3
 bucket accepts repeated create-only writes; the adapter uses the state module's
 oldest-version protection rather than treating a PUT success as immutability.
 
-Unfinished operation receipts retain hashes and result identities, not payload
-copies. Their metadata is also currently uncapped; a retention policy for these
-receipts and dropped-record notices is required before service activation.
+Run puts are idempotent by record hash without in-memory receipts. Follow-up
+receipts retain only the newest 200 hashes and result identities in memory;
+a repeated note after eviction may be written twice, harmlessly. If the audit
+store is unavailable, follow-up pages warn that other entries may be missing.

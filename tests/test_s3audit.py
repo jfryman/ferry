@@ -65,8 +65,7 @@ def test_remote_and_index_are_saved_before_success(env):
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT stored FROM s3_audit_index").fetchone() == (1,)
     assert audit.get(row["id"]).record() == row
-    with pytest.raises(AuditExists):
-        audit.put(row)
+    assert audit.put(row).stored is True
 
 
 def test_all_operations_require_bind():
@@ -263,8 +262,7 @@ def test_duplicate_is_refused_after_index_eviction(env):
     first = record(1)
     audit.put(first)
     audit.put(record(2))
-    with pytest.raises(AuditExists):
-        audit.put(first)
+    assert audit.put(first).stored is True
 
 
 def test_malformed_remote_envelope_is_corrupt_not_server_error(env):
@@ -333,11 +331,64 @@ def test_failed_persistence_retains_only_hash_receipts_outside_bounded_spool(env
         count, size = db.execute("SELECT COUNT(*),SUM(LENGTH(body)) FROM s3_audit_pending").fetchone()
     assert count <= 50 and size <= audit.PENDING_BYTES
     if kind == "run":
-        assert all(isinstance(value[0], str) and len(value[0]) == 64 for value in audit._puts.values())
+        assert not hasattr(audit, "_puts")
     else:
         assert all(isinstance(key[1], str) and len(key[1]) == 64 for key in audit._followups)
     audit.persist = lambda: None
     audit.flush()
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT COUNT(*) FROM s3_audit_pending").fetchone() == (0,)
-    assert all(not isinstance(value, bytes) for value in audit._puts.values())
+    assert len(audit._followups) <= 200
+
+
+def test_ten_thousand_offline_puts_leave_bounded_database(env):
+    audit, state, path = env
+    state.away = True
+    first = None
+    for number in range(10000):
+        row = record(number)
+        first = first or row
+        assert audit.put(row).stored is False
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT COUNT(*) FROM s3_audit_index").fetchone()[0] == 2000
+        assert db.execute("SELECT COUNT(*) FROM s3_audit_pending").fetchone()[0] == 50
+        assert db.execute("SELECT COUNT(*) FROM s3_audit_dropped").fetchone()[0] == 0
+    state.away = False
+    audit.flush()
+    assert len(state.runs) == 50
+    assert path.stat().st_size < 2 * 1024 * 1024
+    print("10,000 offline puts, recovered database bytes:", path.stat().st_size)
+
+
+def test_oversized_entry_keeps_other_pending_records(env):
+    audit, state, path = env
+    state.away = True
+    small = record()
+    audit.put(small)
+    huge = record(2)
+    huge["rollup"] = "x" * audit.PENDING_BYTES
+    assert audit.put(huge).stored is False
+    assert audit.get(small["id"]).storage_status == "pending"
+    assert audit.get(huge["id"]).storage_status == "dropped"
+
+
+def test_followup_metadata_caps_and_incomplete_warning(env):
+    audit, state, path = env
+    state.away = True
+    rid = record()["id"]
+    audit.PENDING_LIMIT = 1
+    for number in range(710):
+        audit.add_followup(rid, dict(at=number))
+    assert len(audit._followups) == 200
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT COUNT(*) FROM s3_audit_dropped").fetchone()[0] == 500
+    assert all(entry["incomplete"] for entry in audit.followups(rid))
+    assert all("others" in entry["note"] or "other follow-ups" in entry["note"] for entry in audit.followups(rid))
+
+
+def test_same_id_different_record_hash_is_refused(env):
+    audit, state, path = env
+    row = record()
+    audit.put(row)
+    with pytest.raises(AuditExists):
+        audit.put(dict(row, rollup="changed"))
