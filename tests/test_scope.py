@@ -57,3 +57,40 @@ def test_unknown_files_are_everything(repo):
 def test_complex_host_pattern_widens(repo):
     (repo / "playbooks/printers.yml").write_text("- hosts: 'printers:&canary'\n  roles: [klipper_extras]\n")
     assert scope(repo, "roles/klipper_extras/tasks/main.yml").everything
+
+
+def test_tagged_play_and_role_files_keep_static_role_usage(repo):
+    (repo / "site.yml").write_text("- import_playbook: playbooks/printers.yml\n")
+    (repo / "playbooks/printers.yml").write_text(
+        "- hosts: printers\n  vars: {secret: !vault ciphertext, setting: !unsafe '{{ literal }}'}\n"
+        "  vars_files: [settings.yml]\n  roles: [klipper_extras]\n")
+    assert scope(repo, "roles/moonraker_common/tasks/main.yml").patterns == {"printers"}
+
+
+def test_broken_import_widens_role_and_playbook_scope(repo):
+    (repo / "site.yml").write_text("- import_playbook: playbooks/printers.yml\n")
+    (repo / "playbooks/printers.yml").write_text("- hosts: [\n")
+    for changed in ("playbooks/printers.yml", "roles/klipper_extras/tasks/main.yml"):
+        sc = scope(repo, changed)
+        assert sc.everything and sc.narrow is None
+        assert any("could not inspect" in reason and "playbooks/printers.yml" in reason
+                   for _, reason in sc.reasons)
+
+
+def test_role_named_by_vars_file_cannot_be_proven_unused(repo):
+    (repo / "site.yml").write_text(
+        "- hosts: printers\n  vars_files: [roles-to-run.yml]\n  roles: ['{{ chosen_role }}']\n")
+    (repo / "roles-to-run.yml").write_text("chosen_role: klipper_extras\n")
+    assert scope(repo, "roles/klipper_extras/tasks/main.yml").everything
+
+
+def test_base_only_graph_failure_cannot_be_green(repo, tmp_path):
+    import shutil
+
+    base = tmp_path / "base-copy"
+    shutil.copytree(repo, base, ignore=shutil.ignore_patterns("base-copy"))
+    (base / "playbooks/printers.yml").write_bytes(b"\xff")
+    sc = compute(repo, ["roles/klipper_extras/tasks/main.yml"], "inventories/homelab",
+                 "site.yml", [], base_repo=base)
+    assert sc.everything and sc.narrow is None
+    assert any("could not inspect base role usage" in reason for _, reason in sc.reasons)

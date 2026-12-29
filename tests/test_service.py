@@ -1960,3 +1960,63 @@ def test_jobs_active_and_restart(world, http, monkeypatch, tmp_path):
     assert len(snapshot()["active"]) == 1
     svc.tell_waiting()
     assert snapshot()["active"] == []
+
+
+@pytest.mark.parametrize("failure", ["conflict", "credentials"])
+@pytest.mark.parametrize("already_held", [False, True])
+def test_early_plan_releases_only_its_own_locks(repo, tmp_path, monkeypatch, failure, already_held):
+    from ferry.locks import new_lock
+
+    config = repo / "ferry.yaml"
+    config.write_text(config.read_text().replace(
+        "  - {name: homelab, path: inventories/homelab}",
+        "  - {name: homelab, path: inventories/homelab}\n"
+        "  - {name: second, path: inventories/homelab}"))
+    w = World(repo, tmp_path / "two-inventory")
+    if already_held:
+        original = new_lock("homelab", 1, "old-sha", "previous")
+        assert w.svc.locks.try_acquire(original) is None
+    if failure == "conflict":
+        other = new_lock("second", "run:other", "other-sha", "operator")
+        assert w.svc.locks.try_acquire(other) is None
+    else:
+        def no_credentials(*args, **kwargs):
+            raise RuntimeError("test credentials failed")
+        monkeypatch.setattr("ferry.service.job_credentials", no_credentials)
+
+    w.deliver("pull_request", w.pr_event())
+    w.drain()
+    assert not w.runner.requests
+    if failure == "conflict":
+        assert w.svc.locks.get("second") == other
+        assert any("locked by an operator run" in c["body"] for c in w.comments)
+    else:
+        assert w.svc.locks.get("second") is None
+        assert any("test credentials failed" in c["body"] for c in w.comments)
+    if already_held:
+        assert w.svc.locks.get("homelab") == original
+    else:
+        different = new_lock("homelab", 2, "other-sha", "other")
+        assert w.svc.locks.try_acquire(different) is None
+
+
+def test_restart_cleans_only_durable_provisional_plan_locks(world, tmp_path):
+    from ferry.locks import SQLiteLocks, new_lock
+    from ferry.state import SQLiteState
+
+    path = tmp_path / "state-and-locks.db"
+    world.svc.state = SQLiteState(path)
+    world.svc.locks = SQLiteLocks(path)
+    world.svc.state.saw_head(1, world.sha, NOW - 120)
+    world.deliver("issue_comment", world.comment_event("/ferry plan"))
+    world.svc.state.update_job(1, {"result": "running"})
+    original = new_lock("prior", 1, "previous-sha", "prior")
+    world.svc.locks.try_acquire(original)
+    world.svc.locks.try_plan_acquire(new_lock("homelab", 1, world.sha, "pip"), 1)
+    world.svc.state = SQLiteState(path)
+    world.svc.locks = SQLiteLocks(path)
+    world.svc._pending.clear()
+    world.svc.recover_acks()
+    assert world.svc.locks.get("prior") == original
+    assert world.svc.locks.try_acquire(new_lock("homelab", 2, "different-sha", "different")) is None
+    assert any("restarted while this job ran" in c["body"] for c in world.comments)

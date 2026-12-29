@@ -77,6 +77,8 @@ class Engine:
         apply_context=None,
         plan_guard=None,
         plan_observer=None,
+        scope_base=None,
+        plan_job=None,
     ):
         self.cfg = cfg
         self.repo = Path(repo_dir)
@@ -112,6 +114,8 @@ class Engine:
         self.apply_context = apply_context
         self.plan_guard = plan_guard
         self.plan_observer = plan_observer
+        self.scope_base = scope_base
+        self.plan_job = plan_job
 
     # ---- helpers -------------------------------------------------------------------------------
 
@@ -119,7 +123,7 @@ class Engine:
         inv = self.cfg.inventory(inventory)
         return scope_mod.compute(
             self.repo, files, inv.path, self.cfg.playbook, self.cfg.scope.ignore, self.cfg.scope.roles_dir,
-            inert=self._inert_files(files),
+            inert=self._inert_files(files), base_repo=self.scope_base,
         )
 
     CONFIG_FILE = "ferry.yaml"
@@ -315,7 +319,9 @@ class Engine:
         if self.locks is None:
             return None
         lock = new_lock(inventory, cr_id, sha, user)
-        held = self.locks.try_acquire(lock)
+        acquire = self.locks.try_acquire if self.plan_job is None else (
+            lambda lock: self.locks.try_plan_acquire(lock, self.plan_job))
+        held = acquire(lock)
         if held is None or held.holder == cr_id:
             return None
         # Stale if the holder MR isn't open any more: take it over. Only a definite answer counts:
@@ -340,7 +346,7 @@ class Engine:
                 stale = True
         if stale:
             self.locks.release(inventory, held.holder)
-            if self.locks.try_acquire(lock) is None:
+            if acquire(lock) is None:
                 return None
         return f"inventory `{inventory}` is locked by !{held.holder} (since {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(held.since))}); merge or close it first"
 
@@ -473,6 +479,10 @@ class Engine:
 
     def _plan_run(self, cr_id, cr, inv, sha, user, sc, meta, warnings, run_limit, excluded, limit, tags, skip_tags,
                   live) -> Outcome:
+        if self.plan_job is not None and self.locks is not None:
+            # From this point an executor may still be running if the service dies.
+            # Only pre-execution locks are eligible for automatic cleanup.
+            self.locks.keep_plan_lock(inv.name, self.plan_job)
         run = self._run(RunRequest(self.cfg.playbook, inv.path, run_limit, check=True, diff=True,
                                    tags=tags, skip_tags=skip_tags), live)
         if (limit is None and not sc.everything and sc.patterns and not run.hosts

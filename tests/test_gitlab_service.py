@@ -1167,3 +1167,34 @@ def test_gitlab_policy_refusal_preserves_locks_and_skips_credentials(repo, tmp_p
     assert minted and w.locks.get("lab").holder == 2
     assert w.locks.get("homelab").holder == 7
     assert w.locks.get("edge").holder == 99
+
+
+def test_gitlab_plan_conflict_leaves_earlier_inventory_free(repo, tmp_path):
+    from ferry.locks import new_lock
+
+    cfg = repo / "ferry.yaml"
+    cfg.write_text(cfg.read_text().replace(
+        "  - {name: homelab, path: inventories/homelab}",
+        "  - {name: homelab, path: inventories/homelab}\n"
+        "  - {name: second, path: inventories/homelab}"))
+    w = World(repo, tmp_path / "two-inventory")
+    other = new_lock("second", "run:other", "other-sha", "operator")
+    assert w.locks.try_acquire(other) is None
+    w.deliver("Merge Request Hook", w.mr_event())
+    w.drain()
+    assert any("locked by an operator run" in n["body"] for n in w.notes)
+    assert not w.runner.requests
+    assert w.locks.get("second") == other
+    assert w.locks.try_acquire(new_lock("homelab", 2, "new-sha", "other")) is None
+
+
+def test_gitlab_scope_renders_unreadable_playbook_reason(repo, tmp_path):
+    role_file = "roles/unused/tasks/main.yml"
+    (repo / "site.yml").write_text("- import_playbook: playbooks/not-present.yml\n")
+    w = World(repo, tmp_path / "broken-import", runs=(clean_run(),))
+    w.gl.routes[("GET", f"{MR}/diffs")] = [{"old_path": role_file, "new_path": role_file}]
+    w.deliver("Merge Request Hook", w.mr_event())
+    w.drain()
+    assert w.runner.requests and w.runner.requests[0].limit is None
+    assert any("could not inspect head role usage in playbooks/not-present.yml" in n["body"]
+               for n in w.notes)

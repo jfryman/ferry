@@ -4,6 +4,13 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+### Fixed
+
+- Scope inspects tagged Ansible YAML without decrypting it, and unreadable role/playbook graphs widen
+  the plan to every host instead of yielding a no-op (#207).
+- A multi-inventory service plan that stops before execution returns only the locks it acquired;
+  SQLite records provisional ownership so a restart can clean up the same locks (#186).
+
 ### Security
 
 - **Releases name the exact current block** (#208): each block gets a fresh public eight-hex code.
