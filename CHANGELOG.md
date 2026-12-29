@@ -57,6 +57,9 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **A blocked catch-up waits before retrying** (#208): pending hosts get the same retry delay as
+  a locked inventory, rather than producing a failed history row on every scheduler tick.
+
 - **Releasing the same run twice keeps both explanations** (#208): a repeated block can be released
   again, and each release has its own retryable audit record, including during an audit-store outage.
 

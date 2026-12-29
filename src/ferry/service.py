@@ -2433,9 +2433,18 @@ class Service:
             with self._catchup_mutex:
                 self._catchup_queued.discard(inv)
 
+    def _postpone_blocked_catchup(self, inv):
+        now = self.clock()
+        retry = now + max(60.0, self.settings.catchup_interval_minutes * 60)
+        for row in self.state.defer_rows(inv):
+            if row.get("state") == "pending" and float(row.get("next_check") or 0) <= now:
+                row["next_check"] = retry
+                self.state.defer_put(row)
+
     def _catchup_run(self, inv: str) -> dict:
         blocked = self.inventory_blocks.refusal(inv)
         if blocked:
+            self._postpone_blocked_catchup(inv)
             return {"ok": False, "skipped": "inventory blocked", "reasons": [blocked]}
         now = self.clock()
         rows = [r for r in self.state.defer_rows(inv)
@@ -2487,6 +2496,7 @@ class Service:
         try:
             blocked = self.inventory_blocks.refusal(inv)
             if blocked:
+                self._postpone_blocked_catchup(inv)
                 return {"ok": False, "skipped": "inventory blocked", "reasons": [blocked]}
             host_env = host_key_env(known_hosts(cfg, main_dir)[0])
             env = {**self._collections(main_dir), **host_env}

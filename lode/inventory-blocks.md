@@ -52,3 +52,6 @@ unawaited `async` remain an open quarantine-scope decision; see the runbook's kn
 
 Every release has a distinct `release_id` and audit event key. Reblocking the same run never
 overwrites a pending or archived explanation of an earlier release; both follow-ups are retried.
+
+A blocked due catch-up moves pending hosts' `next_check` by the configured retry interval
+(at least 60 seconds), as a locked inventory does. It does not flood history on every tick.
