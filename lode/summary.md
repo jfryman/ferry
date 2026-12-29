@@ -7,11 +7,13 @@ Atlantis-style plan/apply/drift for Ansible. The engine is independent of any on
 from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook service
 (`ferry serve`) for a GitHub App or a GitLab project.
 
-## State (0.20.0; per-release detail in CHANGELOG.md)
+## State (0.21.0; per-release detail in CHANGELOG.md)
 
 - S3 service mode uses shared ownership and snapshots, private disposable SQLite
   working copies, immutable audit objects and shared operator switches. Local-state
   mode remains available. Setup and operations: [S3 guide](../docs/s3.md).
+- The first start on S3 sets up the empty state (0.21.0), only where nothing of an installation is there; a lost
+  state is refused. A refusal or an outage never counts as empty. `ferry s3-init` stays for doing it by hand.
 - Cut-off applies keep durable per-inventory blocks with exact-block release codes.
   Takeover ends former queued/running statuses; unknown applies stay failed. Exact
   clean late evidence corrects only unsuperseded statuses; human release needs a new plan.

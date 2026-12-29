@@ -1,10 +1,11 @@
 """S3 ownership and SQLite snapshots, independent of service schema and lifecycle.
 
-Each process uses a new instance. initialize() is explicit; missing state is
-never local-file fallback. Pass a database path or a function OPENING a fresh
-SQLite connection: commit before queueing save(), never share connections among
-threads. All callers of an instance save the same database. Probe precedes setup
-or takeover. Renew every ten seconds, independently of state saves.
+Each process uses a new instance. acquire() never creates a missing state; only
+initialize() does, for a first start or by hand. There is no local-file fallback.
+Pass a database path or a function OPENING a fresh SQLite connection: commit
+before queueing save(), never share connections among threads. All callers of an
+instance save the same database. Probe precedes setup or takeover. Renew every
+ten seconds, independently of state saves.
 
 Supported clocks count suspend, with rates between .9 and 1.1 local seconds per
 real second. Owner validity is 40 local seconds from the FIRST send of a confirmed
@@ -462,8 +463,8 @@ class S3State:
         return zlib.compress(_encode(dict(value, version=1, writer=self.owner,
             database=base64.b64encode(raw).decode("ascii"))))
 
-    def initialize(self, database):
-        """Create-only setup; partial setup requires explicit operator recovery."""
+    def initialize(self, database, only_lease=False):
+        """Create-only setup. only_lease: found_at_start() saw a state that no copy ever owned."""
         with self._lock("state"), self._lock("lease"):
             self._alive()
             self._check_state_bucket()
@@ -471,10 +472,36 @@ class S3State:
                 self.probe()
             for key, body in (("state", self._body(_snapshot(database))),
                               ("lease", self._body(released=True))):
+                if only_lease and key == "state":
+                    continue
                 result, _ = self._write(key, body)
                 if isinstance(result, Lost):
                     self._fence("setup")
             self._confirm_state_bucket()
+
+    def found_at_start(self):
+        """What a first start finds: "lease", "new", "unowned", or a list of what speaks against a new installation.
+
+        "new": nothing that ferry writes is there. "unowned": a setup that ended between its two objects. A copy
+        needs the lease to own a state, and its first save then raises the epoch, so epoch 0 was never owned.
+        Only an answer that something isn't there counts as empty: a refusal or an outage is Away.
+        """
+        if self._read("lease") is not None:
+            return "lease"
+        state = self._read("state")
+        found = [] if state is None or _decode(state.body)[0]["epoch"] == 0 else ["state"]
+        if self._read("switches") is not None:
+            found.append("switches")
+        try:
+            found += [prefix for prefix in ("runs/", "followups/") if self.run_store.list(prefix)]
+            found += self.store.other_leases()
+        except StoreError as error:
+            if error.code == "NoSuchBucket":
+                raise ValueError("S3 audit bucket missing (NoSuchBucket); create the configured bucket") from None
+            raise Away("denied" if error.status in (401, 403) else "unavailable") from None
+        if found and self._read("lease") is not None:
+            return "lease"  # Another copy set up and started while this one was looking.
+        return found or ("new" if state is None else "unowned")
 
     def acquire(self, database):
         """Claim, fence and restore; a restoration error terminates this instance."""

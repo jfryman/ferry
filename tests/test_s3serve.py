@@ -21,10 +21,6 @@ def initialized(store):
 def test_explicit_setup_and_private_copy(tmp_path, monkeypatch):
     monkeypatch.setenv('FERRY_WORKDIR', str(tmp_path))
     store = FakeS3()
-    first = owner(store)
-    with pytest.raises(ValueError, match='s3-init'):
-        first.claim()
-    first.release()
     initialized(store)
     with pytest.raises(ValueError, match='existing lease or state'):
         owner(store).initialize()

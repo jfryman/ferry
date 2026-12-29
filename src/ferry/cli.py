@@ -890,7 +890,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--no-host-key-checking", action="store_true",
                    help="throwaway lab only: don't check SSH host keys (separate from --insecure-http)")
 
-    sub.add_parser("s3-init", help="explicitly initialize empty S3 state and lease")
+    sub.add_parser("s3-init", help="set up an empty S3 state by hand (serve does it on its first start)")
     sub.add_parser("serve", help="webhook service (GitHub App or GitLab)", description=SERVE_HELP,
                    formatter_class=argparse.RawDescriptionHelpFormatter)
     sub.add_parser("executor", help="run serve's playbooks as a separate, unprivileged user",

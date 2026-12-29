@@ -100,7 +100,7 @@ ferry unlock     release the locks of merged merge requests (CI driver)
 ferry scope      print the --limit a set of changed files maps to
 ferry policy     run the static policy checks
 ferry serve      the webhook service (GitHub App or GitLab)
-ferry s3-init    initialize an empty S3 service namespace
+ferry s3-init    set up an empty S3 state by hand (serve does it on its first start)
 ferry executor   run the service's playbooks as a separate user
 ferry switch     switch applies or automatic plans off and on for a running service
 ferry run        an operator run through the service
