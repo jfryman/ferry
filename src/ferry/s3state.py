@@ -196,6 +196,8 @@ class S3State:
         # Lost can follow a successful, superseded write. Re-read; never infer
         # that its contents were absent. Keep this obligation across read errors.
         current = self._read(key)
+        if key not in self._lost:
+            return  # The other thread settled it while this read was under way.
         if current is None:
             self._fenced = True
             raise InvalidState()
@@ -324,6 +326,10 @@ class S3State:
                             self._observed = (lease.etag, now)
                         if not value["released"] and now - self._observed[1] < self.LENGTH:
                             return False
+                        state = self._read("state")
+                        if state is None:
+                            raise InvalidState()
+                        _decode(state.body)  # Never hold a lease over a state this copy can't read.
                         self.epoch = value["epoch"] + 1
                     result, operation = self._write("lease", self._body(), lease.etag)
                     if isinstance(result, Lost):
@@ -421,8 +427,7 @@ class S3State:
                         self._receipt = Receipt(self, self.epoch, operation.started, target)
                         self._state_pending = False
                         self._condition.notify_all()
-                        if self._wanted[0] == target:
-                            return self._receipt
+                        return self._receipt  # A waiter goes on with what came later.
         except BaseException:
             self._failure = True
             self._state_pending = True
@@ -488,8 +493,14 @@ class S3State:
         self._record(f"followups/{self._id(run_id)}/{number}", body)
 
     def flush_results(self):
+        failed = None
         for key, body in list(self._records.items()):
-            self._record(key, body)
+            try:
+                self._record(key, body)
+            except InvalidState as error:
+                failed = error
+        if failed:
+            raise failed
 
     def _versions(self, key):
         try:
