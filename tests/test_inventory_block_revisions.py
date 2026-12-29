@@ -11,6 +11,7 @@ import pytest
 
 from ferry.audit import AuditSink, AuditStore, new_run_id
 from ferry.executor import Executor, ExecutorRunner
+from ferry.engine import Engine
 from ferry.inventory_blocks import InventoryBlocks
 from ferry.results import RunResult
 from ferry.runner import AnsibleRunner, RunRequest
@@ -184,6 +185,9 @@ def test_closed_cleanup_never_loses_a_block_or_revives_an_old_plan(world):
     manager = world.svc.inventory_blocks
     world.command("/ferry plan homelab")
     world.drain()
+    engine = Engine(world.svc._default_config(), Path('.'), world.runner, world.svc.vcs, world.locks,
+                    marker_key=world.svc.marker_key())
+    assert engine.latest_plan(1, "homelab") is not None
     row = cutoff(world)
     manager.put(row, "ferry ended while it ran")
     manager.planned("homelab", world.sha, 1, ["example-host"])
@@ -199,6 +203,7 @@ def test_closed_cleanup_never_loses_a_block_or_revives_an_old_plan(world):
     manager.maintain(closed=True)
     assert world.svc.state.safety_rows("plan_hosts") == []
     assert world.svc.state.safety_rows("invalidated") == []
+    assert engine.latest_plan(1, "homelab") is None
     cr.state = "opened" if world.svc.vcs_kind == "gitlab" else "open"
     world.svc.vcs.get_change_request = original_get
     world.svc.vcs.approvers = Mock(return_value=["example-reviewer"])
@@ -206,6 +211,10 @@ def test_closed_cleanup_never_loses_a_block_or_revives_an_old_plan(world):
     world.command("/ferry apply homelab", **({"cid": 902} if world.svc.vcs_kind == "github" else {"nid": 902}))
     world.drain()
     assert len(world.runner.requests) == before
+    world.command("/ferry plan homelab", **({"cid": 903} if world.svc.vcs_kind == "github" else {"nid": 903}))
+    world.drain()
+    assert len(world.runner.requests) == before + 1
+    assert engine.latest_plan(1, "homelab") is not None
 
 
 def test_automatic_clearing_writes_the_original_run_followup(world, tmp_path):
@@ -306,3 +315,16 @@ def test_a_release_during_timeout_reporting_is_not_undone(world):
         world.svc.inventory_blocks.release(row, "example-user", "checked finished execution")
         assert world.svc.state.blocks() == []
     assert world.svc.state.blocks() == []
+
+
+def test_replaced_audit_store_cannot_prune_unarchived_release(world, tmp_path):
+    store = AuditStore(tmp_path / "replacement-audit.db")
+    world.svc.audit = AuditSink(store, "https://example.test", "example/repo")
+    for index in range(201):
+        row = dict(run_id=f"run-{index}", inventory="homelab", at=NOW+index, who="example-user",
+                   reason="checked hosts", verified=True, audit_id=new_run_id(NOW+index), audit_saved=True)
+        world.svc.state.safety_put("release", row["run_id"], row)
+    world.svc.inventory_blocks.maintain()
+    oldest = next(r for r in world.svc.state.block_audit() if r["run_id"] == "run-0")
+    assert oldest["audit_saved"] is False
+    assert len(world.svc.state.block_audit()) == 201

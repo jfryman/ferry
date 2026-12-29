@@ -78,7 +78,7 @@ class InventoryBlocks:
                             row = {**row, "audit_id": audit_id}
                             self.svc.state.safety_put("release", row["run_id"], row)
                         event_id = "inventory-release:" + row["run_id"]
-                        if not any(f.get("event_id") == event_id for f in audit.store.followups(audit_id)):
+                        if not self._followup_saved(audit, row):
                             verified = row.get("verified", False)
                             audit.store.add_followup(audit_id, dict(event_id=event_id, at=row["at"],
                                 outcome="inventory_released", who=row["who"], reason=row.get("reason", ""),
@@ -92,9 +92,24 @@ class InventoryBlocks:
                                   key=lambda r: (r.get("at", 0), r["run_id"]), reverse=True)
                 for row in archived[200:]:
                     # The immutable audit store has the explanation; retain the newest 200 locally.
-                    self.svc.state.safety_drop("release", row["run_id"])
+                    try:
+                        if self._followup_saved(audit, row):
+                            self.svc.state.safety_drop("release", row["run_id"])
+                        else:
+                            # A restored/replaced audit store may not have this old acknowledgement.
+                            self.svc.state.safety_put("release", row["run_id"], {**row, "audit_saved": False})
+                    except Exception:
+                        log.warning("release %s retained: audit archive could not be checked", row["run_id"], exc_info=True)
             if closed:
                 self._retire_closed()
+
+    @staticmethod
+    def _followup_saved(audit, row):
+        return any(f.get("intact") is True
+                   and f.get("event_id") == "inventory-release:" + row["run_id"]
+                   and all(f.get(k) == row.get(k, False if k == "verified" else None)
+                           for k in ("who", "at", "reason", "verified"))
+                   for f in audit.store.followups(row["audit_id"]))
 
     def _retire_closed(self):
         rows = self.svc.state.safety_rows("plan_hosts") + self.svc.state.safety_rows("invalidated")
