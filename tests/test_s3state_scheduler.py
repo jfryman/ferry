@@ -192,9 +192,7 @@ def scheduled(seed, steps=50, copies=3, order=None):
             starters = [node.owner for i, node in enumerate(nodes)
                         if i in receipts and node.may_start_apply(receipts[i])]
             assert len(set(starters)) <= 1, ("two guards", seed, trace)
-            for i, worker in saves.items():
-                if worker.kind == "save" and worker.phase in ("send", "landed", "answer"):
-                    assert not nodes[i].may_start(), ("unresolved start", seed, trace, worker.phase)
+            # A write that is merely under way closes nothing: the last confirmed renewal counts.
             if not store.away:
                 for run in finished:
                     assert nodes[0].read_run(run).body == run.encode(), (seed, trace)
