@@ -387,6 +387,26 @@ apply status (success) so a required-status setup naming it keeps working.
 `apply.require_inventory` is no longer needed to work around an empty inventory. Service-only:
 no plan marker or API change, so older appliers are unaffected.
 
+## A selection that matches nothing settles nothing (#203, 2026-12-28)
+
+#117 read every clean plan with `counts.hosts == 0` as "nothing to apply". With `--tags TYPO` on plays
+without fact gathering that is an empty recap, so a typing error passed the merge gate. Now
+`matched_no_hosts` holds for `noop`, or for zero hosts without a selection; zero hosts or no task (marker
+`no_task`) with one is `matched_nothing`: apply status pending, and `apply_checks` refuses.
+- `noop` stays green with a selection: the scope comes from the changed files, and Ansible's "no hosts to
+  target" (#151) is the same with any tag. Holding it back would let an inventory the change doesn't
+  touch hold up the others again (#117). A wholly empty inventory planned with a selection is pending:
+  its empty recap looks like a typing error's.
+- Refused, not skipped with a note: a bare apply stops at the first inventory that doesn't apply, and
+  going on to production after staging matched nothing would turn that order round. It also closes the
+  case with fact gathering, where an approved apply ran nothing and ended as "applied".
+- Each named project records this evidence from its own playbook run, before the plan observer
+  records host evidence for that same project. The aggregate apply status still lists unapplied projects.
+- Fact gathering is told by the implicit task's name and action (`RunResult.ran_task`). Tasks tagged
+  `always` hide a mistyped tag; the callback doesn't report tags. Known gap.
+- Not decided here: a clean apply of a partial plan that did match sets `ferry/apply` to success, as
+  since #102 and #114, though the rest of the change was not applied.
+
 ## Fewer round trips: auto-pass unchanged, auto-rebase, same-diff approvals (2026-12-04)
 Three `apply` switches, off by default (a public tool keeps its old behaviour), on for the homelab
 repo. Asked for because 0-change applies, "N commits behind" refusals and rebases that dropped an

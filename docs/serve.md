@@ -446,8 +446,8 @@ inventory:
 
 | Status | pending | success | failure |
 |---|---|---|---|
-| `ferry/plan: <inventory>` | Queued or running | The plan is clean, no host is affected, or no host matched | Not clean, refused, or not run |
-| `ferry/apply: <inventory>` | Planned and not applied yet, queued, or running | Applied, or nothing to apply | The apply had failures, was refused (`refused: <reason>`), or didn't run (`not run: ...`, `canceled` on GitLab) |
+| `ferry/plan: <inventory>` | Queued or running | The plan is clean, no host is affected, no host matched, or no task matched the selection | Not clean, refused, or not run |
+| `ferry/apply: <inventory>` | Planned and not applied yet, planned with a selection that matched nothing, queued, or running | Applied, or nothing to apply | The apply had failures, was refused (`refused: <reason>`), or didn't run (`not run: ...`, `canceled` on GitLab) |
 
 With [audit pages](audit.md#from-the-first-comment-on-the-jobs-page) on, every status links its job's page, and a
 finished one the record of its inventory. "Applied, but not all of it was saved" links the job's page.
@@ -461,6 +461,11 @@ or an inventory with no hosts at all) gets `success: nothing to apply` when it i
 `/ferry apply` skips it instead of checking its apply rules. It is skipped only if that plan is of the
 head being applied and of the current `ferry.yaml`; otherwise it is checked as usual. Named
 (`/ferry apply <inventory>`), it is always checked.
+
+A plan with `--limit`, `--tags` or `--skip-tags` that reaches no host or runs no task is not that: the
+status stays `pending` ("no task matched, planned only with `--tags dns`; plan the whole change to see
+that nothing is left"), and an apply is refused. See
+[A selection that matches nothing](concepts.md#a-selection-that-matches-nothing).
 
 The `queued` status needs to know the inventories, so it starts after the first job has read
 `ferry.yaml` (or when the command names one).

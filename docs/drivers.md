@@ -109,6 +109,9 @@ Notes:
 
 - The plan comment tells the reader to run the manual `ferry:apply` job, so keep that job name.
 - With several inventories, pass `--inventory NAME` to each command.
+- A plan whose `--limit`, `--tags` or `--skip-tags` matched nothing prints the reason and exits 0; the
+  apply job is refused (exit 1) until a plan covers something. See
+  [A selection that matches nothing](concepts.md#a-selection-that-matches-nothing).
 - For named projects, `ferry plan -p NAME` / `--playbook NAME` explicitly selects a project even in
   `push` and `merge_request_event` pipelines. Those automatic plans ignore the `FERRY_PLAYBOOK`
   environment default, not an explicit command-line selection. Task-tag selectors are still

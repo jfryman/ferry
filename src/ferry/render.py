@@ -140,6 +140,27 @@ def task_selection(meta: dict, red: Redactor) -> str:
     return chosen + f"\n\n**Partial task selection:** tags: {tags}; skip-tags: {skip}. Apply uses exactly this selection."
 
 
+def partial_reason(meta: dict, red: Redactor) -> str:
+    """#203: why a plan with a selection that matched nothing doesn't settle the apply, in one sentence
+    for the commit status (at most 140 characters, `refused: ` included), a refusal and the CI log."""
+    chosen = " ".join(f"{flag} {red.text(meta[key])}" for flag, key in (
+        ("--limit", "user_limit"), ("--tags", "tags"), ("--skip-tags", "skip_tags")) if isinstance(meta.get(key), str))
+    chosen = re.sub(r"[`<>\s]+", " ", chosen)  # never there in a checked selection; keeps the code span whole
+    if len(chosen) > 40:
+        chosen = chosen[:39] + "…"
+    return f"no task matched, planned only with `{chosen}`; plan the whole change to see that nothing is left"
+
+
+def nothing_matched(meta: dict, red: Redactor) -> str:
+    """The plan comment's note for the same plan (#203)."""
+    chosen = [f"`--limit` {_limit_code(meta['user_limit'], red)}"] if isinstance(meta.get("user_limit"), str) else []
+    chosen += [f"`--{key.replace('_', '-')}` {_tags_code(meta[key], red)}" for key in ("tags", "skip_tags")
+               if isinstance(meta.get(key), str)]
+    return (f"**No task matched this selection:** {', '.join(chosen)}. The plan says nothing about the rest of the "
+            "change, and an apply of it is refused. Check the selection, or plan the whole change (no `--limit`, "
+            "`--tags` or `--skip-tags`) to see that nothing is left.")
+
+
 def _trace_line(trace_id: str | None) -> str:
     """The comment footer's trace id (#134): ferry's OpenTelemetry trace of the job, when tracing is on."""
     if not trace_id or not all(c in "0123456789abcdef" for c in trace_id):
@@ -186,6 +207,9 @@ def plan_comment(
     link to the full report when one was published. `budget`: the comment's size target (defaults to
     max_chars); the trusted marker on the last line is never cut."""
     head = f"### ferry plan: `{inventory}` @ `{sha[:8]}`" + task_selection(meta, red)
+    from .engine import matched_nothing
+    if matched_nothing(meta):
+        head += f"\n\n> ⚠️ {nothing_matched(meta, red)}"
     for w in warnings:
         head += f"\n\n> ⚠️ {neutralize(red.text(w))}"
     foot = (
@@ -203,6 +227,8 @@ def plan_comment(
         room = max(max_chars - len(head) - len(tail) - 200, 2000)
         scope_block = _scope_block(scope, red, budget=room // 5, limit=limit if isinstance(limit, str) else None)
         body = "Nothing to plan: no host is affected by this change."
+        if any(meta.get(k) is not None for k in ("user_limit", "tags", "skip_tags")):
+            body = "Nothing to plan: no host is affected by this change, whatever the selection."
         return _bounded("\n\n".join([head, scope_block, body]), tail, max_chars)
     if rep is None:
         rep = report_mod.build(run, scope, [], red)

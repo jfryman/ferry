@@ -62,6 +62,7 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **A filtered plan that matches nothing no longer passes the apply gate**; replan open changes that were last planned with a selection (#203).
 - **Local preparation failures do not quarantine an inventory** (#208): temporary-directory,
   callback-file and job-environment OS errors carry explicit pre-dispatch proof before `Popen`.
 - **Recovery limits are explicit** (#208): the runbook covers the missing watchdog after a local

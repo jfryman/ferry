@@ -87,6 +87,14 @@ class RunResult:
         """host -> {"reasons": [...], "until": str | None}, for the hosts a guard deferred."""
         return {n: h.deferred for n, h in sorted(self.hosts.items()) if h.deferred}
 
+    @property
+    def ran_task(self) -> bool:
+        """Whether any task ran (skipped by `when` counts), a play's own fact gathering aside: Ansible
+        gathers facts whatever `--tags` says, so a selection nothing matches still reaches hosts (#203)."""
+        return any(ev.get("type") in ("task", "result")
+                   and not (ev.get("task") == "Gathering Facts" and ev.get("action") in ("gather_facts", None))
+                   for ev in self.events)
+
     def totals(self) -> dict[str, int]:
         out = {"hosts": len(self.hosts), "changed": 0, "failed": 0, "unreachable": 0, "blocked": 0, "deferred": 0,
                "ok": 0}

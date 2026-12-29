@@ -75,6 +75,9 @@ from GitLab CI (`ferry plan|apply|drift|unlock`), or as a long-lived webhook ser
   Ansible against each inventory at plan time; an inventory it reaches no host in is out of scope
   (noop plan, no lock, `nothing to apply`). See [decisions](decisions.md).
 
+- Unreleased (#203): a plan whose `--limit`/`--tags`/`--skip-tags` matched nothing leaves apply pending and
+  is refused at apply; the scope's own "no host" stays `nothing to apply`. See [decisions](decisions.md).
+
 - 0.10.1 (#117): an apply that ends without applying ends its commit status (refused: failure with
   the reason; not run: canceled), never pending/running; a clean plan that matched no hosts sets apply
   `success: nothing to apply`, and a bare apply skips it. See [decisions](decisions.md).
