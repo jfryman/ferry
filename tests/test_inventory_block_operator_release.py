@@ -40,7 +40,7 @@ def test_run_only_release_refusals_keep_block(api, case):
     block(api, deadline=NOW+1 if case == "early" else None if case == "no-limit" else NOW-1)
     kwargs = {"reason": " "} if case == "blank" else {"unverified": "yes"} if case == "bad-unverified" else {}
     if case == "unauthorized":
-        status, _ = api.request("/api/runs/release", dict(inventory="homelab", reason="checked"),
+        status, _ = api.request("/api/runs/release", dict(inventory="homelab", code="b10c0001", reason="checked"),
                                 token=api.token({"sub": OTHER}))
     else:
         status, _ = release(api, **kwargs)
