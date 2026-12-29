@@ -701,13 +701,16 @@ class Persistence:
         if not execution or "receipt" not in execution:
             raise RunNotStarted("apply has no saved running evidence")
         receipt = execution["receipt"]
+        stopped_reason = None
         for attempt in range(3):
             if self.failure:
                 raise self.failure
             off = refusal()
             if off:
                 raise RunNotStarted(off)
-            if self.hindrance() in FOR_GOOD:  # no round can help; that read may have taken long
+            found = self.hindrance()
+            if found in FOR_GOOD:  # no round can help; that read may have taken long
+                stopped_reason = found
                 break
             if self.remote.may_start_apply(receipt):
                 # The executor shares this machine's clock, not a remote wall clock.
@@ -723,7 +726,7 @@ class Persistence:
                 break
         if self.failure:
             raise self.failure
-        found = self.hindrance()
+        found = stopped_reason or self.hindrance()
         self._refuse(found or "receipt", None if found else (
             f"S3 is too slow: a save and a look at the switches took more than {self.remote.START_WINDOW} seconds"))
 

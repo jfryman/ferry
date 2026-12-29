@@ -462,6 +462,16 @@ def test_a_store_too_slow_for_the_window_is_said(held):
     assert len(looks) == 3
 
 
+def test_a_hard_refusal_that_heals_still_names_why_the_guard_stopped(held, monkeypatch):
+    current, store = held
+    reasons = iter(["denied", None])
+    monkeypatch.setattr(current, "hindrance", lambda: next(reasons))
+    writes = len(store.writes)
+    with pytest.raises(RunNotStarted, match="S3 refuses ferry's key"):
+        current.start(APPLY(), stale(current), refusal=lambda: None)
+    assert len(store.writes) == writes
+
+
 @pytest.mark.parametrize("why", ["stop", "own lease", "taken over", "key refused", "versions"])
 @pytest.mark.parametrize("step", ["signing", "answering"])
 def test_an_operators_run_asks_once_more_after_its_slow_look(repo, tmp_path, monkeypatch, signer, step, why):  # noqa: F811
