@@ -46,6 +46,7 @@ Start a persistent `podman system service --time=0` and export `CONTAINER_HOST` 
 | Per-job credentials | `src/ferry/credentials.py` |
 | The executor and its protocol | `src/ferry/executor.py` |
 | Operator runs | `src/ferry/runs.py` (API), `src/ferry/run_identity.py` (JWT), `src/ferry/operator.py` (client) |
+| Moving the state into S3 and back | `src/ferry/s3move.py`, `tests/test_s3move.py`, `deploy/local/s3/move-process-lab.py` |
 | Metrics, job history | `src/ferry/metrics.py`, `src/ferry/state.py` |
 | Scope computation | `src/ferry/scope.py`, `tests/test_scope.py` |
 

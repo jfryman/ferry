@@ -35,6 +35,66 @@ UNFINISHED_FIELDS = ("id", "action", "pr", "sha", "user", "inventory", "limit", 
                      "reason", "result", "ack", "apply_tracked")
 
 
+# A state that `ferry s3-import` took to S3 leaves this text in place of the file, and this number in the
+# header of the old file it keeps. Neither may be started again: S3 has the state now (see s3move.py).
+MOVED = b"ferry: this state has moved\n"
+MOVED_ID = 0x46725333  # SQLite's application_id, which ferry sets nowhere else
+
+
+class StateMoved(RuntimeError):
+    """The state is no longer here. The text says where it is and what to do."""
+
+
+def moved_note(path: str | Path) -> dict | None:
+    """What a moved state left at `path`: the marker's fields, {} for an old file that was kept, else None.
+    Reads the bytes, not the database: serve asks before it opens one. Never call it while this process has
+    a SQLite lock on the file: closing any handle of a file drops the process's locks on it."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(16384)
+    except FileNotFoundError:
+        return None
+    if head.startswith(MOVED):
+        try:
+            note = json.loads(head[len(MOVED):].split(b"\n", 1)[0])
+            if isinstance(note, dict) and all(isinstance(note.get(k), str) for k in ("id", "to", "kept", "stage")):
+                return note
+        except ValueError:
+            pass
+        raise StateMoved(f"{path} says that its state has moved, but the rest of it can't be read")
+    if head.startswith(b"SQLite format 3\0") and int.from_bytes(head[68:72], "big") == MOVED_ID:
+        return {}
+    return None
+
+
+def refuse_moved(path: str | Path) -> None:
+    note = moved_note(path)
+    if note is None:
+        return
+    if not note:
+        raise StateMoved(f"{path} is the old copy of a state that moved to S3. Set the FERRY_S3_* settings and "
+                         "unset FERRY_LOCK_DB, or bring the state back with `ferry s3-export`")
+    if note["stage"] != "moved":
+        raise StateMoved(f"a move of {path} to {note['to']} was cut off. Run `ferry s3-import {path}` again")
+    raise StateMoved(f"the state of {path} moved to {note['to']}. Set the FERRY_S3_* settings and unset "
+                     f"FERRY_LOCK_DB, or bring it back with `ferry s3-export {path}`")
+
+
+def owner_lock(path: str | Path):
+    """The open, locked `<state file>.owner`, or None while another ferry has it. The kernel drops the lock
+    with the process, however it ends. Only contention is retryable; other lock failures are fatal."""
+    fh = open(f"{Path(path).resolve()}.owner", "a")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return None
+    except OSError:
+        fh.close()
+        raise
+    return fh
+
+
 class MemoryState:
     def __init__(self, job_history: int = JOB_HISTORY):
         self.job_history = max(1, job_history)
@@ -274,18 +334,17 @@ class SQLiteState(MemoryState):
                 db.execute('ALTER TABLE jobs ADD COLUMN "ack" INTEGER')
 
     def claim(self) -> bool:
-        """Whether this ferry is the one that runs jobs on this state file. The kernel drops the claim with
-        the process, however it ends. Only contention is retryable; other lock failures are fatal."""
+        """Whether this ferry is the one that runs jobs on this state file (see owner_lock). StateMoved if
+        the state went to S3: asked with the lock held, since a move may end while this ferry waits for it."""
         with self._claim_mutex:
             if self._claim is not None:
                 return True
-            fh = open(f"{self.path.resolve()}.owner", "a")
-            try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                fh.close()
+            fh = owner_lock(self.path)
+            if fh is None:
                 return False
-            except OSError:
+            try:
+                refuse_moved(self.path)
+            except BaseException:
                 fh.close()
                 raise
             self._claim = fh

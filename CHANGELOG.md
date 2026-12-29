@@ -24,6 +24,12 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Added
 
+- **A running service can move its state into S3 and back**: `ferry s3-import [FILE]` and
+  `ferry s3-export [FILE]` carry locks, open plans, deferred hosts, seen deliveries, inventory blocks and job
+  numbers over, compare every table with what the other side gives back, and leave the side they come from in a
+  state that no ferry starts on, also when they are interrupted. Stop ferry first. The bucket must never have had
+  versions. Audit pages don't move. See [Move to S3 and back](docs/operations.md#move-to-s3-and-back).
+
 - **Webhook readiness probe**: `/readyz` on the webhook port matches admission, including
   stopping, standby and unavailable S3 ownership. Use it for load-balancer routing;
   `/healthz` remains liveness and still answers on a standby.

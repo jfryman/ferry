@@ -26,6 +26,7 @@ Code host APIs, OpenBao and the metrics endpoint are written against the standar
 | `src/ferry/service.py`, `gitlab_service.py` | `ferry serve`: webhook intake, queue, worker |
 | `src/ferry/vcs/` | The backends: `github.py`, `github_protection.py`, `gitlab.py`, and the `VCSBackend` interface in `base.py` |
 | `src/ferry/locks.py`, `state.py` | Lock stores, and the service's state file |
+| `src/ferry/s3move.py` | `ferry s3-import` and `s3-export`: the state from its file into S3 and back |
 | `src/ferry/runs.py`, `run_identity.py`, `operator.py` | `ferry run`: the API, identity verification, the client |
 | `src/ferry/executor.py`, `runner.py`, `credentials.py`, `workspace.py`, `galaxy.py` | Running Ansible: the executor, per-job credentials, checkouts, collections |
 | `src/ferry/scope.py`, `policy.py`, `render.py`, `sanitize.py`, `results.py`, `metrics.py` | Scope, policy, comments, redaction, results, metrics |

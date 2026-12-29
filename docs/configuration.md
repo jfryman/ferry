@@ -354,6 +354,8 @@ Commands:
 | `ferry policy` | none |
 | `ferry serve` | none. Settings come from the environment. |
 | `ferry executor` | none. Settings come from the environment. |
+| `ferry s3-import [FILE]` | Moves a stopped service's state from FILE (default `FERRY_LOCK_DB`) into S3. Settings as `ferry serve`. See [Move to S3 and back](operations.md#move-to-s3-and-back). |
+| `ferry s3-export [FILE]` | Moves it back from S3 into FILE. |
 | `ferry switch [apply\|autoplan] [on\|off]` | `--reason TEXT`. With no arguments, shows the switches. |
 | `ferry run PLAYBOOK` | `-i`/`--inventory NAME`, `--limit PATTERN` (validated and resolved before credentials; requires `run.limit_checked`), `--skip-tags LIST` (requires `run.skip_tags`; same validation as tags), `--tags LIST` (validated comma-separated tag names; see run.md), `--apply`, `--reason TEXT`, `--service URL`, `--token-command CMD`, `--insecure-http`, `--no-host-key-checking`. See [`ferry run`](run.md#usage). |
 
@@ -417,7 +419,7 @@ The image's default `FERRY_LOCK_DB` may remain set if no file exists there.
 In S3 mode a nonexistent `FERRY_LOCK_DB` or `FERRY_AUDIT_DB` is ignored with an
 informational log. If a local file exists, startup refuses, naming the path:
 unset that setting or move the file away after preserving any needed state.
-It is not imported into S3. Startup refusals print one line and exit 1.
+It is not imported by itself: [`ferry s3-import`](operations.md#move-to-s3-and-back) does that. Startup refusals print one line and exit 1.
 
 `ferry switch` still uses files: `FERRY_SWITCH_DIR`, or the parent directory of
 `FERRY_LOCK_DB` (the image defaults to `/var/lib/ferry/state`). These switches

@@ -8,6 +8,8 @@
   ferry scope   FILE...                  print the --limit a set of changed files maps to
   ferry policy                           run the static policy checks
   ferry serve                            webhook service, GitHub App or GitLab (see `ferry serve --help`)
+  ferry s3-import [FILE]                 move a stopped service's state from its file into S3
+  ferry s3-export [FILE]                 and back from S3 into a file
   ferry executor                         run serve's playbooks as a separate, unprivileged user
   ferry switch  [apply|autoplan] [on|off]  switch applies or automatic plans off/on on a running service
   ferry run     PLAYBOOK -i INV [--apply] break-glass local run with a service-owned lock and
@@ -29,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import urllib.parse
 from pathlib import Path
@@ -36,7 +39,7 @@ from pathlib import Path
 from . import config as config_mod
 from .engine import Engine
 from .locks import GitLabTagLocks, SQLiteLocks
-from .state import SQLiteState
+from .state import SQLiteState, StateMoved
 from .runner import AnsibleRunner
 from .vcs.github import API as GITHUB_API
 from .vcs.github import GitHubBackend, GitHubClient
@@ -74,7 +77,11 @@ def build_engine(args, need_vcs: bool = True) -> Engine:
         vcs = GitHubBackend(client, repo_name, bot_login=_env("FERRY_GITHUB_BOT"),
                             own_checks=(_env("FERRY_GITHUB_OWN_CHECKS") or "").split(","))
         owner = SQLiteState(lock_db, deferred=True)
-        if not owner.claim():
+        try:
+            mine = owner.claim()
+        except StateMoved as error:
+            sys.exit(f"ferry: {error}")
+        if not mine:
             sys.exit("ferry: another ferry owns the state file")
         locks = SQLiteLocks(lock_db, owner=owner)
         locks.initialize()
@@ -443,6 +450,8 @@ def _service_stores(path):
     from .s3serve import configured, stores
     remote = configured(_env, _service_secret)
     if remote is not None:
+        from .s3move import refuse_moved_bucket
+        refuse_moved_bucket(remote)
         return stores(remote, int(_env("FERRY_JOB_HISTORY", "200")))
     state = SQLiteState(path, job_history=int(_env("FERRY_JOB_HISTORY", "200")), deferred=True)
     return {"state": state, "locks": SQLiteLocks(path, owner=state)}
@@ -624,6 +633,35 @@ def run_switch(args) -> int:
     return 0
 
 
+def run_s3_move(args) -> int:
+    """`ferry s3-import` and `ferry s3-export`: both sides at once, so the file's settings, which serve
+    refuses next to S3 ones, are read here and not passed on."""
+    from . import s3move
+    from .s3serve import configured
+    from .s3store import StoreError
+
+    def env(name, default=None):
+        return None if name in ("FERRY_LOCK_DB", "FERRY_AUDIT_DB") else _env(name, default)
+    try:
+        remote = configured(env, _service_secret)
+        if remote is None:
+            sys.exit(f"ferry {args.cmd}: set FERRY_S3_ENDPOINT and the other FERRY_S3_* settings")
+        if not args.file:
+            sys.exit(f"ferry {args.cmd}: name the state file, or set FERRY_LOCK_DB")
+        where = "/".join(x.strip("/") for x in (_env("FERRY_S3_ENDPOINT"), _env("FERRY_S3_STATE_BUCKET"),
+                                                _env("FERRY_S3_PREFIX", "")) if x.strip("/"))
+        if args.cmd == "s3-import":
+            s3move.import_state(args.file, remote, where, audit_db=_env("FERRY_AUDIT_DB"),
+                                switch_dir=_env("FERRY_SWITCH_DIR"))
+        else:
+            s3move.export_state(args.file, remote, where, switch_dir=_env("FERRY_SWITCH_DIR"))
+    except (ValueError, StoreError, StateMoved, s3move.MoveError) as error:
+        sys.exit(f"ferry {args.cmd}: {error}")
+    except (OSError, sqlite3.Error) as error:
+        sys.exit(f"ferry {args.cmd}: {error}. Mend that, then run this again")
+    return 0
+
+
 def _git_timeout() -> float:
     return float(_env("FERRY_GIT_TIMEOUT_SECONDS", "300"))
 
@@ -738,6 +776,11 @@ def main(argv: list[str] | None = None) -> int:
                    help="throwaway lab only: don't check SSH host keys (separate from --insecure-http)")
 
     sub.add_parser("s3-init", help="explicitly initialize empty S3 state and lease")
+    for name, what in (("s3-import", "move the state of a stopped ferry from its file into S3"),
+                       ("s3-export", "move the state of a stopped ferry from S3 back into a file")):
+        s = sub.add_parser(name, help=what, description=f"{what[0].upper()}{what[1:]}. The FERRY_S3_* settings are "
+                           "those of `ferry serve`. If it is interrupted, run it again. See docs/operations.md.")
+        s.add_argument("file", nargs="?", default=_env("FERRY_LOCK_DB"), help="the state file (default: FERRY_LOCK_DB)")
     sub.add_parser("serve", help="webhook service (GitHub App or GitLab)", description=SERVE_HELP,
                    formatter_class=argparse.RawDescriptionHelpFormatter)
     sub.add_parser("executor", help="run serve's playbooks as a separate, unprivileged user",
@@ -789,6 +832,9 @@ def main(argv: list[str] | None = None) -> int:
         print("S3 state initialized")
         return 0
 
+    if args.cmd in ("s3-import", "s3-export"):
+        return run_s3_move(args)
+
     if args.cmd == "serve":
         import signal
 
@@ -797,6 +843,8 @@ def main(argv: list[str] | None = None) -> int:
         host, _, port = (_env("FERRY_LISTEN", "0.0.0.0:8080")).rpartition(":")
         try:
             serve(build_service_with_retry(args.vcs), host or "0.0.0.0", int(port))
+        except StateMoved as error:
+            sys.exit(f"ferry serve: {error}")
         except (ValueError, RuntimeError) as error:
             if not _env("FERRY_S3_ENDPOINT"):
                 raise
