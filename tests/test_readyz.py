@@ -16,7 +16,8 @@ def test_readiness_matches_receive_and_keeps_liveness(repo, tmp_path, storage, c
     world = World(repo, tmp_path / 'world')
     service = world.svc
     if storage == 's3':
-        service.state.persistence = SimpleNamespace(ready=lambda: condition != 'unavailable', request_scan=lambda: None,
+        service.state.persistence = SimpleNamespace(ready=lambda: condition != 'unavailable', accepting=lambda: condition != 'unavailable',
+            intake=__import__('contextlib').nullcontext, request_scan=lambda: None,
             switch_values={name: {'on': True, 'reason': ''} for name in ('apply', 'autoplan')})
     service.standby = condition == 'standby'
     if condition == 'stopping':

@@ -134,7 +134,7 @@ class Runs:
         claims = None
         try:
             persistence = getattr(self.svc.state, 'persistence', None)
-            if self.svc.standby or (persistence and not persistence.ready()):
+            if self.svc.standby or (persistence and not persistence.accepting()):
                 raise RunError(503, "another ferry owns the state file, try again later")
             if len(body) > self.svc.settings.max_body_bytes:
                 raise RunError(413, 'body too large')
@@ -170,7 +170,7 @@ class Runs:
             self.svc.recover_drift()
             self.expire()
             if path == '/api/runs':
-                if self.svc.standby or (persistence and not persistence.ready()):
+                if self.svc.standby or (persistence and not persistence.accepting()):
                     raise RunError(503, "another ferry owns the state file, try again later")
                 if self.svc.stopping.is_set():  # leases and results of runs under way still count
                     raise RunError(503, 'ferry is stopping, try again later')

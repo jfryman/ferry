@@ -65,6 +65,13 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Fixed
 
+- **Healthy S3 saves no longer remove the owner from readiness**: HTTP admission
+  uses confirmed lease freshness while execution and certificate checks remain strict.
+  Webhook storage waits are bounded to eight seconds; an unconfirmed write returns 503,
+  with its delivery keys rolled back before admission resumes. Never-owned standbys
+  no longer warn that S3 is unavailable; failed established owners exit once without
+  a misleading startup traceback.
+
 - **S3 readiness pauses trigger catch-up scans**, including refused deliveries and recovery
   during an existing scan. Several pending requests share a scan without losing later requests.
 

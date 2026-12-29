@@ -368,6 +368,8 @@ def test_readiness_pause_without_away_requests_scan(repo, tmp_path, monkeypatch)
     assert current.ready()
     current.scanned(current.scan_ticket())
     monkeypatch.setattr(current.remote, 'may_start', lambda: False)
+    assert not current.ready()
+    monkeypatch.setattr(current, 'accepting', lambda: False)
     assert world.svc.receive({}, b'')[0] == 503
     assert current.scan_pending and not current.unavailable
     current.scanned(current.scan_ticket())
@@ -411,7 +413,7 @@ def test_readiness_probe_refusal_requests_survive_an_earlier_scan(repo, tmp_path
     current = attach(world, FakeS3())
     assert current.ready()
     ticket = current.scan_ticket()
-    monkeypatch.setattr(current.remote, 'may_start', lambda: False)
+    monkeypatch.setattr(current, 'accepting', lambda: False)
     server = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(world.svc))
     thread = threading.Thread(target=server.serve_forever)
     thread.start()

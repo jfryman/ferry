@@ -506,15 +506,24 @@ class Service:
             if persistence:
                 persistence.request_scan()
             return 503, STOPPING
-        if self.standby or (persistence and not persistence.ready()):
+        if self.standby or (persistence and not persistence.accepting()):
             if persistence:
                 persistence.request_scan()
             return 503, STANDBY
         return 200, "ready"
 
     def receive(self, headers, body: bytes, respond=None) -> tuple[int, str]:
+        persistence = getattr(self.state, "persistence", None)
+        if persistence:
+            with persistence.intake():
+                return self._receive(headers, body, respond)
+        return self._receive(headers, body, respond)
+
+    def _receive(self, headers, body: bytes, respond=None) -> tuple[int, str]:
         """The HTTP entry point: handle the delivery, and count it if it was refused."""
-        self._intake.respond = respond
+        # S3 acknowledgements must wait for the durable job/intake path. In
+        # particular GitLab's local-mode access-check early reply is not durable.
+        self._intake.respond = None if getattr(self.state, "persistence", None) else respond
         self._intake.t = tracing.now_ns()  # the job's trace starts here (#134)
         try:
             # Before the dedupe: a redelivery to the ferry that comes next must count.
@@ -739,7 +748,8 @@ class Service:
         live["ferry_standby"] = lambda: float(self.standby)
         persistence = getattr(self.state, "persistence", None)
         if persistence:
-            live["ferry_s3_unavailable"] = lambda: float(persistence.unavailable or not persistence.ready())
+            live["ferry_s3_unavailable"] = lambda: float(not persistence.accepting())
+            live["ferry_standby"] = lambda: float(self.standby or not persistence.accepting())
         live["ferry_inventory_blocks"] = lambda: float(len({r["inventory"] for r in self.state.blocks()}))
         if self.standby:
             live = {"ferry_standby": lambda: 1.0}
@@ -766,9 +776,8 @@ class Service:
         try:
             first = self.state.first_sight(keys, self.clock())
         except (Away, Fenced):
-            persistence = getattr(self.state, "persistence", None)
-            if persistence:
-                persistence.forget_local(keys)
+            # The state adapter rolls back only keys this invocation inserted.
+            # A timed-out duplicate or mutex waiter owns no old keys to remove.
             raise
         if not first:
             return 200, duplicate
@@ -783,13 +792,16 @@ class Service:
 
     def _forget(self, keys: list[str]) -> None:
         persistence = getattr(self.state, "persistence", None)
-        if persistence and not persistence.ready():
+        if persistence and not persistence.accepting():
             persistence.forget_local(keys)
             return
         if self._intake.queued:  # its job is in the queue, whatever failed after that
             return
         try:
             self.state.forget(keys)
+        except (Away, Fenced):
+            if persistence:
+                persistence.forget_local(keys)
         except Exception:
             log.exception("couldn't forget a delivery that failed: sending it again will be a duplicate")
 
@@ -3151,8 +3163,10 @@ def make_handler(service: Service, max_body: int | None = None):
                 # No error text here: it can name internal hosts and paths, and /healthz is unauthenticated.
                 last = {k: service.last_job[k] for k in ("job", "pr", "ok", "seconds") if k in service.last_job}
                 sw = service.switches()
-                self._send(200, json.dumps({"ok": True, "standby": service.standby,
-                                            "queued": None if service.standby else service.jobs.qsize(), "last_job": last,
+                persistence = getattr(service.state, "persistence", None)
+                standby = service.standby or bool(persistence and not persistence.accepting())
+                self._send(200, json.dumps({"ok": True, "standby": standby,
+                                            "queued": None if standby else service.jobs.qsize(), "last_job": last,
                                             "switches": {k: sw[k] for k in ("plan", "apply", "autoplan")}}))
             elif path == "/metrics":
                 self._send(200, service.render_metrics().rstrip("\n"), "text/plain; version=0.0.4; charset=utf-8")
@@ -3332,6 +3346,8 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
     background = []  # started threads only: joining any other raises
     stopper: threading.Thread | None = None
     startup_errors = []
+    ownership_reported = threading.Event()
+    ownership_mutex = threading.Lock()
 
     def recover():
         service.open_stores()
@@ -3393,12 +3409,25 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
 
     def give_up(what: str, error: Exception) -> None:
         """The worker can't work: stop, and let serve() raise."""
+        persistence = getattr(service.state, "persistence", None)
+        if persistence and persistence.failure and persistence.remote.confirmed_at is not None:
+            return ownership_failed(persistence)
         log.exception(what)
         startup_errors.append(error)
         # Not terminate(): that starts a thread, and running out of threads may be why we are here.
         stop.set()
         if httpd is not None:
             httpd.stop()  # fine from the worker: only the serving thread can't call it
+
+    def ownership_failed(persistence):
+        with ownership_mutex:
+            if not ownership_reported.is_set():
+                ownership_reported.set()
+                log.error('S3 owner stopped: %s', persistence.failure)
+                startup_errors.append(persistence.failure)
+        stop.set()
+        if httpd is not None:
+            httpd.stop()
 
     def finish():
         """The running job ends, however long the runtime lets it; the port stays open for operator
@@ -3436,10 +3465,7 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
             while not stop.wait(1):
                 persistence = getattr(service.state, "persistence", None)
                 if persistence and persistence.failure and getattr(service, "_active", None) is None:
-                    startup_errors.append(persistence.failure)
-                    stop.set()
-                    if httpd is not None:
-                        httpd.stop()
+                    ownership_failed(persistence)
                     return
                 if service.standby or (persistence and not persistence.ready()):
                     continue
@@ -3488,4 +3514,7 @@ def serve(service: Service, host: str = "0.0.0.0", port: int = 8080) -> None:
             signal.signal(signal.SIGTERM, previous)
         tracing.shutdown()
     if startup_errors:
+        persistence = getattr(service.state, "persistence", None)
+        if persistence and persistence.failure and persistence.remote.confirmed_at is not None:
+            raise SystemExit(1)
         raise RuntimeError("ferry couldn't start its work") from startup_errors[0]

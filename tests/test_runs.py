@@ -881,7 +881,7 @@ def test_block_created_between_guard_and_lock_refuses_before_credentials(api, mo
 def test_s3_admission_is_rechecked_before_signing_and_credential_return(api, when):
     calls = []
     ready = [True]
-    persistence = SimpleNamespace(ready=lambda: ready[0], operator_connection=lambda: sqlite3.connect(
+    persistence = SimpleNamespace(ready=lambda: ready[0], accepting=lambda: ready[0], operator_connection=lambda: sqlite3.connect(
         api.locks.path, timeout=30, isolation_level=None), receipt=object(), start=lambda *args: calls.append('return'),
         switch_values={name: {'on': True, 'reason': ''} for name in ('apply', 'autoplan')},
         refresh_switches=lambda: {name: {'on': True, 'reason': ''} for name in ('apply', 'autoplan')})
@@ -906,7 +906,7 @@ def test_s3_switch_is_fresh_before_signing_and_credential_return(api, when):
     def fresh():
         calls.append('read')
         return off if when == 'before-sign' or len(calls) == 2 else on
-    persistence = SimpleNamespace(ready=lambda: True, operator_connection=lambda: sqlite3.connect(
+    persistence = SimpleNamespace(ready=lambda: True, accepting=lambda: True, operator_connection=lambda: sqlite3.connect(
         api.locks.path, timeout=30, isolation_level=None), receipt=object(), start=lambda *args: None,
         switch_values=on, refresh_switches=fresh)
     api.svc.state.persistence = persistence

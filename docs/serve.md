@@ -718,6 +718,14 @@ unavailable S3 ownership answers 503 with the same fixed words as webhook intake
 Neither endpoint exposes storage errors. Route webhooks only to ready copies: GitHub
 and GitLab do not automatically deliver a refused webhook again.
 
+In S3 mode, a healthy state save or lease renewal does not make `/readyz` fail.
+Admission uses the freshness of the last confirmed own lease; the stricter
+execution and certificate guards still reject a pending ownership write.
+Webhook storage waits have an eight-second budget. A snapshot that cannot be
+confirmed in time produces 503, not a successful acknowledgement; rollback keys
+are flushed before admission reopens. A failed established owner exits with one
+error reason rather than a misleading startup traceback.
+
 ### S3 apply dispatch
 
 S3 applies save per-inventory running evidence (run id, job limit and signed certificate

@@ -15,6 +15,7 @@ from pathlib import Path
 import tempfile
 import threading
 import uuid
+import queue
 
 from .s3store import StoreError, Undecided, Written
 
@@ -63,6 +64,9 @@ class PrefixedStore:
 
     def object_lock(self):
         return self.store.object_lock()
+
+    def versioning(self):
+        return self.store.versioning()
 
 
 def configured(env, secret):
@@ -163,12 +167,27 @@ def mutations(*names):
 
 
 @mutations('safety_put', 'safety_drop', 'safety_drop_change', 'block_put', 'block_release',
-           'first_sight', 'forget', 'saw_head', 'saw_pusher', 'record_job', 'open_job', 'update_job',
+           'forget', 'saw_head', 'saw_pusher', 'record_job', 'open_job', 'update_job',
            'defer_put', 'defer_drop', 'applied_put')
 class S3ServiceState(SQLiteState):
     def __init__(self, persistence, history):
         self.persistence = persistence
         super().__init__(persistence.path, history, deferred=True)
+
+    def first_sight(self, keys, now):
+        persistence = self.persistence
+        with persistence._mutation_lock():
+            if not persistence.accepting():
+                raise Away()
+            first = SQLiteState.first_sight(self, keys, now)
+            if not first:
+                return False  # A duplicate changed no rows and owns no keys to undo.
+            try:
+                persistence.persist()
+            except (Away, Fenced):
+                persistence.forget_local(keys)
+                raise
+            return True
 
     def claim(self):
         return self.persistence.claim()
@@ -201,6 +220,9 @@ class Persistence:
         self.switch_mutex = threading.Lock()
         self.switch_values = None
         self.dirty = False
+        self.forgotten = queue.SimpleQueue()
+        self.rollback_lock = threading.Lock()
+        self.rollback_requested = self.rollback_applied = self.rollback_saved = 0
         self.unavailable = False
         self.scan_mutex = threading.Lock()
         self.scan_requested = 1
@@ -216,8 +238,60 @@ class Persistence:
         self.locks = S3ServiceLocks(self, self.state)
 
     @contextmanager
+    def intake(self):
+        """Code-host responses have an eight-second total storage-wait budget."""
+        previous = getattr(self.local, 'intake_deadline', None)
+        self.local.intake_deadline = time.monotonic() + 8
+        try:
+            yield
+        finally:
+            self.local.intake_deadline = previous
+
+    @contextmanager
+    def _mutation_lock(self):
+        deadline = getattr(self.local, 'intake_deadline', None)
+        if deadline is None:
+            self.mutex.acquire()
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self.mutex.acquire(timeout=max(0, remaining)):
+                self.away()
+                raise Away()
+        try:
+            yield
+        finally:
+            self.mutex.release()
+
+    def _save(self):
+        deadline = getattr(self.local, 'intake_deadline', None)
+        if deadline is None:
+            return self.remote.save(self.path)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Away()
+        done = threading.Event()
+        result = {}
+        def save():
+            try:
+                result['receipt'] = self.remote.save(self.path)
+            except BaseException as error:
+                result['error'] = error
+                if isinstance(error, Fenced):
+                    self.failure = error
+            finally:
+                done.set()
+        # The module retains every unresolved Save identity. A timed-out caller
+        # never confirms it; recovery later flushes rollback keys and saves again.
+        threading.Thread(target=save, name='ferry-s3-intake-save', daemon=True).start()
+        if not done.wait(remaining):
+            raise Away()
+        if 'error' in result:
+            raise result['error']
+        return result['receipt']
+
+    @contextmanager
     def mutation(self):
-        with self.mutex:
+        with self._mutation_lock():
             if self.failure:
                 raise self.failure
             depth = getattr(self.local, 'depth', 0)
@@ -237,19 +311,23 @@ class Persistence:
                 self.local.depth = depth
 
     def persist(self):
-        with self.mutex:
+        with self._mutation_lock():
             if self.failure:
                 raise self.failure
+            self._flush_forgotten()
+            ticket = self.rollback_applied
             self.dirty = True
             try:
-                self.receipt = self.remote.save(self.path)
+                self.receipt = self._save()
             except Away:
                 self.away()
                 raise
             except Fenced as error:
                 self.failure = error
                 raise
-            self.dirty = False
+            with self.rollback_lock:
+                self.rollback_saved = max(self.rollback_saved, ticket)
+                self.dirty = self.rollback_requested != self.rollback_saved
             return self.receipt
 
     def operator_connection(self):
@@ -319,7 +397,7 @@ class Persistence:
         while not self.stop.wait(1):
             try:
                 # acquire may already hold the lease while restoring a slow snapshot.
-                if self.remote.renew_due():
+                if self.remote.confirmed_at is not None and self.remote.renew_due():
                     self.remote.renew()
             except Away:
                 self.away()
@@ -329,9 +407,11 @@ class Persistence:
                 return
 
     def away(self):
-        if not self.unavailable:
+        with self.rollback_lock:
+            changed = not self.unavailable
+            self.unavailable = True
+        if changed:
             log.warning("S3 unavailable: new work refused; completed results wait for storage")
-        self.unavailable = True
         self.observe_ready(False)
 
     def _recover(self):
@@ -342,12 +422,18 @@ class Persistence:
             if not self.claimed:
                 continue
             try:
-                if self.dirty:
-                    self.persist()
-                if self.unavailable and not self.completing.is_set() and self.remote.may_start():
-                    self.unavailable = False
-                    self.request_scan()
-                    log.info("S3 available: durable state recovered; open-change scan pending")
+                with self.mutex:
+                    self._flush_forgotten()
+                    if self.dirty:
+                        self.persist()
+                    with self.rollback_lock:
+                        recovered = (self.unavailable and self.rollback_requested == self.rollback_saved
+                                     and not self.completing.is_set() and self.remote.may_start())
+                        if recovered:
+                            self.unavailable = False
+                    if recovered:
+                        self.request_scan()
+                        log.info("S3 available: durable state recovered; open-change scan pending")
                 self.ready()
             except Away:
                 continue
@@ -392,12 +478,26 @@ class Persistence:
         finally:
             self.completing.clear()
 
-    def forget_local(self, keys):
-        # Even an undecided seen-key PUT may arrive later. Resolve it before saving the
-        # key removal; the second delivery is harmless and the scan recovers lost pushes.
-        with self.mutex:
+    def _flush_forgotten(self):
+        while not self.forgotten.empty():
+            ticket, keys = self.forgotten.get_nowait()
             SQLiteState.forget(self.state, keys)
+            self.rollback_applied = ticket
             self.dirty = True
+
+    def forget_local(self, keys):
+        # Rollback must not wait behind the same hung snapshot that caused 503.
+        # Recovery flushes this queue before admission can reopen.
+        with self.rollback_lock:
+            self.rollback_requested += 1
+            self.forgotten.put((self.rollback_requested, keys))
+            self.unavailable = True
+            self.dirty = True
+        if self.mutex.acquire(blocking=False):
+            try:
+                self._flush_forgotten()
+            finally:
+                self.mutex.release()
 
     def recovered(self, service):
         """Remember old jobs before recovery; a different node's executor proves nothing."""
@@ -462,6 +562,15 @@ class Persistence:
                 self.scan_requested += 1
             self.was_ready = bool(ready)
         return ready
+
+    def accepting(self):
+        """Admission tolerates an in-flight save, but never an expired own lease."""
+        confirmed = self.remote.confirmed_at
+        with self.rollback_lock:
+            return bool(self.claimed and self.switch_values is not None and not self.failure
+                        and not self.unavailable and self.rollback_requested == self.rollback_saved
+                        and not self.remote.versioning_blocked and confirmed is not None
+                        and self.remote.clock() - confirmed < self.remote.VALID)
 
     def ready(self):
         return self.observe_ready(self.claimed and self.switch_values is not None
