@@ -288,6 +288,11 @@ class GitLabService(Service):
         iid = int(p["merge_request"]["iid"])
         action, inventory, named, limit = command_groups(m)
         opts = command_options(m)
+        try:
+            extra_vars = self._command_variables(action, opts)
+        except ValueError as exc:
+            self._say_refused(iid, str(exc))
+            return 202, f"{action} refused: bad extra variables"
         tags, skip_tags = opts.get("tags"), opts.get("skip-tags")
         bad_tags = self._tags_refusal(action, tags, skip_tags)
         if bad_tags:
@@ -316,7 +321,7 @@ class GitLabService(Service):
             return 202, f"{action} refused: the head isn't the one commented on"
         return self._enqueue(Job(action, iid, sha, user, inventory, delivery, pinned=True,
                                  comment_id=note["id"], limit=limit, tags=tags, skip_tags=skip_tags,
-                                 playbook=playbook),
+                                 playbook=playbook, extra_vars=extra_vars),
                              change_url=cr.web_url)
 
     def _head_since(self, number: int, sha: str) -> float | None:

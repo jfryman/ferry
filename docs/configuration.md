@@ -1,5 +1,75 @@
 # Configuration reference
 
+## Allowed extra variables
+
+Values are saved in ferry's state and shown on authenticated job and audit pages.
+They are also visible in change comments, so never use secrets.
+The unauthenticated `GET /jobs` representation contains only names that
+passed the trusted allowlist, never their values. Old rows without this data
+retain their existing representation.
+
+Extra variables require **named projects**: put `extra_vars: [app_apply_now]` on
+a `playbooks` entry, never at the top level. Missing or empty means none. To
+convert `playbook: site.yml` into one named project, replace that line with:
+
+```yaml
+playbooks:
+  - name: site
+    path: site.yml
+    extra_vars: [app_apply_now, app_label]
+```
+
+Names must be plain identifiers, not `ansible_*`, `ferry_*`, `__*`, Ansible magic
+variables, reserved play/task names or template helpers.
+The allowlist changes the effective configuration digest; plan again after changing
+it. Empty or absent lists preserve existing digests.
+
+With `ferry serve`, both code hosts accept:
+
+```text
+/ferry plan homelab -p site -e '{"app_apply_now": false}' --extra-vars app_label=preview
+/ferry apply homelab -p site
+```
+
+The first value is a boolean; `-e app_apply_now=false` instead supplies the **text**
+`"false"`, not a boolean, and can behave differently in Ansible conditions. The
+plan lists every value and its type at the top. Use JSON for booleans, numbers,
+arrays, objects and null. Repeat `-e`/`--extra-vars` for distinct names. Duplicate
+names, `@file`, non-finite numbers, template markers (`{{`, `{%`, `{#`), and
+`#jinja2:` headers (any case, anywhere in strings or keys) are refused recursively.
+Object keys starting with `__ansible` (any case) are refused at every depth because
+Ansible interprets them as JSON type tags. Input and encoded data are limited to
+4096 bytes and 20 levels of nesting. Quote the **entire** option value when it
+contains spaces: `-e 'app_label=two words'`, **not** `-e app_label='two words'`.
+Partial shell quoting is refused with a reply. No shell is involved.
+
+Never put a secret here: everyone who can read the change can read these values.
+Apply accepts no extra-variable option; it reuses exactly the signed plan's data,
+through a private temporary file rather than command arguments.
+A hard kill can leave the temporary file containing the values behind, inside a
+private directory with the file mode set to 0600.
+A playbook can print the values in results, errors or diffs.
+Removing a name
+from the default-branch allowlist requires replanning before apply.
+
+An extra-variable apply leaves the project and aggregate apply status incomplete,
+even when it changes nothing. Use a plain whole-project plan and apply, or enable
+`apply.auto_pass_unchanged` and obtain a plain clean unchanged plan. As with ordinary
+completion, a plain plan that matches no hosts clears the obligation even without
+auto-pass; for a named project no longer affected after a push, request that plain
+project plan explicitly. A partial `--limit`/`--tags` replan cannot clear it.
+
+Automatic plans, drift and catch-ups never inherit these values. These applies do
+not schedule deferred-host catch-up, like all named-project applies; plan those
+hosts explicitly. Existing legacy catch-up behavior is unchanged. Operator
+`ferry run`, standalone `ferry plan` and the legacy CI-trigger listener do not
+accept extra variables: only the service loads a trusted default-branch allowlist.
+
+Plain 0.23.0 plan records remain valid and are serialized as before. Variable-bearing
+plans use a configuration value 0.23.0's apply gate refuses, rather than silently
+dropping their data after downgrade. Remove the new allowlists before running an
+older config parser, then make fresh plain plans.
+
 ferry has two kinds of configuration:
 
 - **`ferry.yaml`**, in the config repository. It describes the repository: inventories, scope,

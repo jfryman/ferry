@@ -1,5 +1,12 @@
 # Concepts
 
+Only named projects accept extra variables, declared with the project-level
+[`extra_vars` allowlist](configuration.md#allowed-extra-variables).
+This is a data boundary, not a credential boundary: variables must never contain
+secrets. Text `NAME=VALUE` remains text; typed values require JSON. Template
+markers are refused recursively, including object keys. No file references are
+accepted. The total data limit is 4096 bytes, with at most 20 levels of nesting.
+
 This page defines the terms the rest of the documentation uses, and describes what ferry checks
 before it touches a host.
 

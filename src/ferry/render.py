@@ -40,7 +40,10 @@ def marker(kind: str, data: dict, key: bytes | None = None) -> str:
     the service can make, so a marker copied or forged into a comment never counts."""
     if key is not None:
         data = {**data, "mac": _mac(kind, data, key)}
-    return f"<!-- ferry:{kind} {json.dumps(data, sort_keys=True)} -->"
+    blob = json.dumps(data, sort_keys=True)
+    if "extra_vars" in data:
+        blob = blob.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+    return f"<!-- ferry:{kind} {blob} -->"
 
 
 def trusted_marker(body: str, key: bytes | None = None) -> tuple[str, dict] | None:
@@ -147,6 +150,17 @@ def _trace_line(trace_id: str | None) -> str:
     return f"\n\n<sub>trace `{trace_id}`</sub>"
 
 
+def variable_selection(meta: dict, red: Redactor) -> str:
+    if "extra_vars" not in meta:
+        return ""
+    from .extra_vars import typed
+    rows = "\n".join("- " + inline(red.text(line)) for line in typed(meta["extra_vars"]).splitlines())
+    return ("\n\n**Extra variables:**\n\n" + rows +
+            "\n\n**Project remains incomplete.** Run a plain plan and apply before merging. "
+            "This selection schedules no deferred-host catch-up; plan those hosts explicitly. "
+            "Never put secrets here; change readers can read these values.")
+
+
 def _excluded_line(excluded, red: Redactor) -> str:
     if not excluded:
         return ""
@@ -185,7 +199,7 @@ def plan_comment(
     """The plan comment (#146): verdict, Unexpected first, deduplicated changes, cohorts, scope, and a
     link to the full report when one was published. `budget`: the comment's size target (defaults to
     max_chars); the trusted marker on the last line is never cut."""
-    head = f"### ferry plan: `{inventory}` @ `{sha[:8]}`" + task_selection(meta, red)
+    head = f"### ferry plan: `{inventory}` @ `{sha[:8]}`" + variable_selection(meta, red) + task_selection(meta, red)
     for w in warnings:
         head += f"\n\n> ⚠️ {neutralize(red.text(w))}"
     foot = (
@@ -238,7 +252,7 @@ def apply_comment(inventory: str, sha: str, run: RunResult, meta: dict, red: Red
     unsaved = meta.get("unsaved")  # hosts, or None: all was saved
     word = ("❌ apply had failures" if not ok else "✅ applied" if unsaved is None else
             UNSAVED_WORD)
-    head = f"### ferry apply: `{inventory}` @ `{sha[:8]}` {word}"
+    head = f"### ferry apply: `{inventory}` @ `{sha[:8]}` {word}" + variable_selection(meta, red)
     if inventory_block:
         head += "\n\n⚠️ " + neutralize(red.text(inventory_block))
     if unsaved is not None:
@@ -340,6 +354,10 @@ HELP = """### ferry commands
   `--limit` takes an Ansible host pattern, e.g. `--limit 'all:!HOST'` to leave out a host that is
   down on purpose; the hosts it leaves out are listed as excluded.
   `--tags` selects tasks; `--skip-tags` skips tasks (comma-separated tag names).
+  `-e` / `--extra-vars NAME=TEXT` sets extra variables allowed by this project's `ferry.yaml`; never use secrets. Quote a JSON
+  object for booleans/numbers, e.g. `-e '{"app_apply_now":false}'`. Repeatable; no duplicate names.
+  Named projects only. For spaces quote the whole value: `-e 'msg=two words'`, not `-e msg='two words'`.
+  Values are visible to change readers. Extra-variable applies do not complete the project.
 - `/ferry apply [inventory] [--sha COMMIT] [-p NAME]`: apply reviewed plans once approved, with
   exactly each plan's playbook, limit, tags and skip-tags (to change selection, plan again).
   Without a project name, select all affected automatic projects and manual projects with trusted
