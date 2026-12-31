@@ -16,7 +16,8 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import limits as limits_mod, policy, render, report as report_mod, scope as scope_mod, tracing, why as why_mod
+from . import (extra_vars as variables, limits as limits_mod, policy, render, report as report_mod, scope as scope_mod,
+               tracing, why as why_mod)
 from .config import Config
 from .locks import LockStore, new_lock
 from .results import HostResult, RunResult
@@ -173,7 +174,7 @@ class Engine:
             log.warning("live page for %s %s not started: %s", action, inventory, type(e).__name__)
             return None
 
-    def _run(self, req: RunRequest, live, execution=None) -> RunResult:
+    def _run(self, req: RunRequest, live, execution=None, extra_vars=None) -> RunResult:
         """runner.run, feeding the live page as ansible writes its events (#156)."""
         if self.start_guard is not None:
             self.start_guard(req, execution)
@@ -181,7 +182,10 @@ class Engine:
         if streams:
             self.runner.on_event = live.feed
         try:
-            run = tracing.run(self.runner, req, redact=self.red.text)
+            with variables.data_file(extra_vars) as filename:
+                if filename is not None:
+                    req.extra_vars_file = filename
+                run = tracing.run(self.runner, req, redact=self.red.text)
         finally:
             if streams:
                 self.runner.on_event = None
@@ -283,6 +287,8 @@ class Engine:
                 record["execution"] = {key: meta.get(key) for key in ("run_id", "job", "inventory", "sha")}
                 record["execution"].update(inventory=inventory, sha=sha, job=execution_job)
                 record["deferred"] = run.deferred
+                if "extra_vars" in meta:
+                    record["extra_vars"] = self.red.text(variables.typed(meta["extra_vars"]))
                 receipt = self.audit.put(record)
                 rid, digest = receipt
         except Exception as e:  # noqa: BLE001 - the comment must still go out
@@ -493,19 +499,26 @@ class Engine:
         affected = self.project_targets(cr_id, inventory, files=files)
         for project in self.cfg.projects(inventory):
             identity = project.name
-            owed, plans = False, {}
+            owed, variable_owed, plans = False, False, {}
             for kind, data in markers:
                 if self._plan_identity(data) != identity:
                     continue
                 if kind == "plan":
                     plans[self._plan_digest(data)] = data
+                    if "extra_vars" in data:
+                        variable_owed = True
                     # user_limit is an explicit selector; limit alone is change-derived scope.
-                    full = not any(key in data for key in ("user_limit", "tags", "skip_tags"))
+                    full = not any(key in data for key in ("user_limit", "tags", "skip_tags", "extra_vars"))
                     if (full and not data.get("deferred") and data.get("sha") and data.get("config")
                             and nothing_to_apply(data, data["sha"], data["config"],
                                                  self.cfg.apply_for(inventory).auto_pass_unchanged)):
                         owed = False
+                        variable_owed = False
+                elif kind == "apply_start" and "extra_vars" in data:
+                    variable_owed = True
                 elif kind == "apply":
+                    if "extra_vars" in data:
+                        variable_owed = True
                     if data.get("skipped_deferred") or data.get("deferred"):
                         owed = True
                     else:
@@ -513,9 +526,10 @@ class Engine:
                         if (data.get("ok") and data.get("unsaved") is None and applied_plan and not applied_plan.get("deferred")
                                 and data.get("sha") == applied_plan.get("sha")
                                 and data.get("config") == applied_plan.get("config")
-                                and not any(key in applied_plan for key in ("user_limit", "tags", "skip_tags"))):
+                                and not any(key in applied_plan for key in ("user_limit", "tags", "skip_tags", "extra_vars"))):
                             owed = False
-            if identity not in affected and not owed:
+                            variable_owed = False
+            if identity not in affected and not owed and not variable_owed:
                 continue
             plan = self.latest_plan(cr_id, inventory, identity)
             done = nothing_to_apply(plan, sha, self.cfg.digest(),
@@ -536,8 +550,11 @@ class Engine:
                         done = bool(data.get("sha") == sha and data.get("ok") and data.get("unsaved") is None
                                     and data.get("plan_digest") == self._plan_digest(plan)
                                     and data.get("config") == plan.get("config")
-                                    and not data.get("skipped_deferred") and not data.get("deferred"))
-            if owed:
+                                    and not data.get("skipped_deferred") and not data.get("deferred")
+                                    and "extra_vars" not in data and "extra_vars" not in plan)
+            if variable_owed:
+                missing.append(f"extra variables used; plain plan and apply required: {identity or self.cfg.playbook}")
+            elif owed:
                 missing.append(f"{identity}: hosts were skipped: plan and apply it without --limit or --tags")
             elif not done:
                 missing.append(identity or self.cfg.playbook)
@@ -554,8 +571,8 @@ class Engine:
             plan = self.latest_plan(cr_id, inventory, identity)
             if not project.autoplan and (not plan or plan.get("sha") != sha):
                 continue
-            if not (plan and plan.get("sha") == sha and plan.get("config") == self.cfg.digest()
-                    and plan.get("clean")):
+            if not (plan and plan.get("sha") == sha and plan.get("config") == variables.config_digest(
+                    self.cfg.digest(), plan.get("extra_vars")) and plan.get("clean")):
                 missing.append(identity)
         return not missing, missing
 
@@ -594,7 +611,8 @@ class Engine:
 
     def plan(self, cr_id: int, sha: str, user: str, inventory: str | None = None,
              limit: str | None = None, tags: str | None = None,
-             skip_tags: str | None = None, resolved: tuple | None = None, playbook: str | None = None) -> Outcome:
+             skip_tags: str | None = None, resolved: tuple | None = None, playbook: str | None = None,
+             extra_vars: dict | None = None) -> Outcome:
         """Check-mode run of the change's scope. `limit` (#102, `/ferry plan --limit`): an Ansible
         pattern that narrows it; the hosts it leaves out are listed as excluded, not run.
         `resolved`: (patterns, hosts) from `reaches_hosts`, used when the patterns are still these.
@@ -611,6 +629,10 @@ class Engine:
         try:
             validate_tags(tags)
             validate_tags(skip_tags)
+            if extra_vars is not None and not self.cfg.playbooks:
+                raise ValueError(variables.NAMED_PROJECT_REQUIRED)
+            project = next(p for p in self.cfg.projects(inv.name) if p.name == playbook)
+            variables.validate(extra_vars, project.extra_vars)
         except ValueError as e:
             return self._refuse("plan", cr_id, inv.name, sha, [Why("bad_request", str(e))])
         bad = limits_mod.problem(limit)
@@ -656,10 +678,10 @@ class Engine:
             "limit": sc.limit,
             "everything": sc.everything,
             "noop": sc.empty,
-            "config": self.cfg.digest(),
+            "config": variables.config_digest(self.cfg.digest(), extra_vars),
             "at": self.clock(),
         }
-        for key, value in (("tags", tags), ("skip_tags", skip_tags), ("playbook", playbook)):
+        for key, value in (("tags", tags), ("skip_tags", skip_tags), ("playbook", playbook), ("extra_vars", extra_vars)):
             if value is not None:
                 meta[key] = value
         if limit is not None:
@@ -694,7 +716,7 @@ class Engine:
     def _plan_run(self, cr_id, cr, inv, sha, user, sc, meta, warnings, run_limit, excluded, limit, tags, skip_tags,
                   live) -> Outcome:
         run = self._run(RunRequest(self.cfg.playbook_path(meta.get("playbook")), inv.path, run_limit, check=True, diff=True,
-                                   tags=tags, skip_tags=skip_tags), live)
+                                   tags=tags, skip_tags=skip_tags), live, extra_vars=meta.get("extra_vars"))
         if (limit is None and not sc.everything and sc.patterns and not run.hosts
                 and NO_HOSTS_MARK in (run.log_tail or "")):
             # #151: the scope's plain patterns (groups/hosts from roles or vars) match no host in this
@@ -834,7 +856,7 @@ class Engine:
             if plan.get("sha") != cr.head_sha:
                 reasons.append(Why("plan_outdated", f"latest plan is for `{str(plan.get('sha'))[:8]}`, not the MR head "
                                    f"`{cr.head_sha[:8]}`: re-run the plan"))
-            if plan.get("config") != self.cfg.digest():
+            if plan.get("config") != variables.config_digest(self.cfg.digest(), plan.get("extra_vars")):
                 reasons.append(Why("plan_outdated", "effective config changed since the plan (ferry.yaml or upgrade "
                                    "defaults): re-run the plan"))
             deferred = plan.get("deferred") if isinstance(plan.get("deferred"), dict) else {}
@@ -853,6 +875,14 @@ class Engine:
                 validate_tags(plan.get("skip_tags"))
             except ValueError:
                 reasons.append(Why("plan_outdated", "latest plan's tags can't be read: re-run the plan"))
+            if "extra_vars" in plan:
+                try:
+                    project = next(p for p in self.cfg.projects(inventory) if p.name == playbook)
+                    if plan["extra_vars"] is None:
+                        raise ValueError("unreadable extra variables")
+                    variables.validate(plan["extra_vars"], project.extra_vars)
+                except (ValueError, StopIteration):
+                    reasons.append(Why("plan_outdated", "latest plan's extra variables can't be read or are not allowed: re-run the plan"))
             if "playbook" in plan and plan["playbook"] not in [p.name for p in self.cfg.projects()]:
                 reasons.append(Why("plan_outdated", "latest plan's playbook isn't in ferry.yaml's `playbooks`: re-run the plan"))
             age_h = (self.clock() - float(plan.get("at", 0))) / 3600
@@ -926,7 +956,8 @@ class Engine:
         if bare:
             return self._refuse("apply", cr_id, inv.name, sha, [bare])
         reasons, plan = self._apply_blockers(cr_id, sha, user, inv.name, playbook)
-        if expected_plan is not None and plan != expected_plan:
+        if expected_plan is not None and (plan != expected_plan or
+                variables.identity(plan.get("extra_vars")) != variables.identity(expected_plan.get("extra_vars"))):
             reasons.append(Why("plan_outdated", "latest plan changed since the apply precheck: re-run apply after reviewing "
                                "the new plan"))
         if reasons:
@@ -934,6 +965,7 @@ class Engine:
         assert plan is not None
         if plan.get("noop"):
             body = f"### ferry apply: `{inv.name}` @ `{sha[:8]}`\n\nNothing to apply: no host is affected."
+            body += render.variable_selection(plan, self.red)
             body += render.task_selection(plan, self.red)
             self._post(cr_id, body)
             return Outcome(True, "apply", note_body=body, extra=plan)
@@ -962,12 +994,16 @@ class Engine:
             # must invalidate an older success, even when no final result can be posted.
             attempt = {"inventory": inv.name, "playbook": plan.get("playbook"), "sha": sha,
                        "plan_digest": self._plan_digest(plan), "at": self.clock()}
+            if "extra_vars" in plan:
+                attempt["extra_vars"] = plan["extra_vars"]
             text = (f"### ferry apply: {render.inline(inv.name)} / "
                     f"{render.inline(str(plan.get('playbook')))} started\n\n"
                     "The inventory gate stays closed until this attempt finishes cleanly.")
             self._post(cr_id, self.red.text(text) + "\n\n" + render.marker("apply_start", attempt, self.marker_key))
         # Only now the running record: a comment that couldn't be posted must not leave a block behind.
         named = {"playbook": plan["playbook"]} if plan.get("playbook") else {}
+        if "extra_vars" in plan:
+            named["extra_vars"] = plan["extra_vars"]
         context = (self.apply_context(inv.name, sha, cr_id, [], audit_id=self._execution_audit_id(live), **named)
                    if self.apply_context else nullcontext({}))
         with context as execution:
@@ -975,7 +1011,8 @@ class Engine:
 
     def _apply_run_result(self, cr_id, inv, sha, user, plan, run_limit, live, ran, execution):
         run = self._run(RunRequest(self.cfg.playbook_path(plan.get("playbook")), inv.path, run_limit, check=False, diff=True,
-                                   tags=plan.get("tags"), skip_tags=plan.get("skip_tags")), live, execution)
+                                   tags=plan.get("tags"), skip_tags=plan.get("skip_tags")), live, execution,
+                        extra_vars=plan.get("extra_vars"))
         execution.get("record_result", lambda result: None)(run)
         execution["result"] = run
         meta = {"v": 1, "inventory": inv.name, "sha": sha, "limit": plan.get("limit"), "ok": run.clean,
@@ -989,7 +1026,7 @@ class Engine:
                 meta["_execution_job"] = execution.get("job")
         if execution.get("audit_id"):
             meta["_audit_id"] = execution["audit_id"]
-        for key in ("tags", "skip_tags", "playbook"):
+        for key in ("tags", "skip_tags", "playbook", "extra_vars"):
             if key in plan:
                 meta[key] = plan[key]
         if "user_limit" in plan:
@@ -1279,7 +1316,7 @@ def unchanged(plan: dict) -> bool:
     if not plan.get("clean") or plan.get("noop"):
         return False
     # What a deferred host would change isn't known, and only an apply notes it for catch-up (#154).
-    if plan.get("deferred") or any(k in plan for k in ("user_limit", "run_limit", "tags", "skip_tags", "behind")):
+    if plan.get("deferred") or any(k in plan for k in ("user_limit", "run_limit", "tags", "skip_tags", "behind", "extra_vars")):
         return False
     counts = plan.get("counts")
     if not isinstance(counts, dict):
@@ -1293,7 +1330,7 @@ def nothing_to_apply(plan: dict | None, sha: str, config_digest: str, auto_pass_
     """True if the latest plan is of this head and this ferry.yaml and matched no hosts (#117), or, with
     apply.auto_pass_unchanged, changed nothing (`unchanged`): a bare apply skips that inventory instead
     of checking (and refusing) it. Anything older is checked."""
-    return (isinstance(plan, dict) and plan.get("sha") == sha and plan.get("config") == config_digest
+    return (isinstance(plan, dict) and "extra_vars" not in plan and plan.get("sha") == sha and plan.get("config") == config_digest
             and (matched_no_hosts(plan) or (auto_pass_unchanged and unchanged(plan))))
 
 

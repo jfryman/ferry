@@ -25,8 +25,8 @@ from .vcs.gitlab import GitLabClient
 
 # Options may appear in any order. Keep raw values for validation/refusal by the services.
 _VALUE = r"('[^']*'|\"[^\"]*\"|[^\s'\"]+)"
-_OPTION = rf"(?:--(?:sha|limit|tags|skip-tags|playbook)[ =]|-p\s+){_VALUE}"
-_OPTION_VALUE = re.compile(r"(--(?:sha|limit|tags|skip-tags|playbook)|-p)(?:\s+|=)" + _VALUE)
+_OPTION = rf"(?:--(?:sha|limit|tags|skip-tags|playbook|extra-vars)[ =]|-(?:p|e)\s+){_VALUE}"
+_OPTION_VALUE = re.compile(r"(--(?:sha|limit|tags|skip-tags|playbook|extra-vars)|-p|-e)(?:\s+|=)" + _VALUE)
 COMMAND_RE = re.compile(r"^\s*/(?:ferry\s+)?(plan|apply)(?:\s+(?:-i\s+|--inventory[ =])?(?!-)([A-Za-z0-9_.-]+))?"
                         rf"((?:\s+{_OPTION})*)\s*$")
 # /ferry unlock [inventory] (#30): group 1 the inventory.
@@ -39,8 +39,14 @@ FERRY_PREFIX_RE = re.compile(r"^/ferry(?:\s|$)")
 def command_options(m) -> dict:
     """Unquoted options; duplicate options are syntax errors, not last-value-wins."""
     from .limits import unquote
-    return {("playbook" if name == "-p" else name[2:]): unquote(value)
-            for name, value in _OPTION_VALUE.findall(m.group(3))}
+    options = {}
+    for name, value in _OPTION_VALUE.findall(m.group(3)):
+        name = {"-p": "playbook", "-e": "extra-vars"}.get(name, name[2:])
+        if name == "extra-vars":
+            options.setdefault(name, []).append(unquote(value))
+        else:
+            options[name] = unquote(value)
+    return options
 
 
 def command_groups(m) -> tuple[str, str | None, str | None, str | None]:
@@ -51,7 +57,7 @@ def command_groups(m) -> tuple[str, str | None, str | None, str | None]:
 
 def valid_command_options(m) -> bool:
     names = [("playbook" if name == "-p" else name[2:])
-             for name, _ in _OPTION_VALUE.findall(m.group(3))]
+             for name, _ in _OPTION_VALUE.findall(m.group(3)) if name not in ("-e", "--extra-vars")]
     sha = command_options(m).get("sha")
     return (len(names) == len(set(names)) and
             (sha is None or re.fullmatch(r"[0-9a-fA-F]{7,40}", sha) is not None))
@@ -109,6 +115,8 @@ def parse_note_event(payload: dict, bot_username: str) -> Command | None:
         return None  # fork MRs never get the inventory's credentials
     action, inventory, _, limit = command_groups(m)
     opts = command_options(m)
+    if "extra-vars" in opts:
+        return None  # service-only: CI loads change-branch configuration, not the trusted allowlist
     tags, skip_tags, playbook = opts.get("tags"), opts.get("skip-tags"), opts.get("playbook")
     from .run_tags import validate_tags
     try:

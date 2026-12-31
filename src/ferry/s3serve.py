@@ -235,6 +235,7 @@ def mutations(*names):
     return decorate
 
 
+# Job mutations include private extra-variable data and its verified public names.
 @mutations('safety_put', 'safety_drop', 'safety_drop_change', 'block_put', 'block_release',
            'forget', 'saw_head', 'saw_pusher', 'record_job', 'open_job', 'update_job',
            'defer_put', 'defer_drop', 'applied_put')

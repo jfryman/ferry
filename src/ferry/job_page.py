@@ -107,6 +107,13 @@ class JobPage:
                 self.state["invs"] = [_new_inv(n) for n in names]
                 self._changed()
 
+    def variables(self, text: str) -> None:
+        """Typed, redacted extra variables from the request or the signed applied plan."""
+        with self.cond:
+            if self.ended is None:
+                self.state["extra_vars"] = text
+                self._changed()
+
     def run(self, inv: str, rid: str) -> None:
         with self.cond:
             i = self._inv(inv)
@@ -373,6 +380,7 @@ def _details(page: JobPage) -> str:
             *((name, _e(s[key])) for name, key in (("Limit", "limit"), ("Tags", "tags"), ("Skip-tags", "skip_tags"))
               if s.get(key)),
             ("Triggered by", _e(s.get("user"))),
+            *([("Extra variables", f'<pre>{_e(s["extra_vars"])}</pre>')] if s.get("extra_vars") else []),
             ("Queued", _e(time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(s["opened"]))))]
     return "<table class=hdr>" + "".join(f"<tr><td>{k}</td><td>{v}</td></tr>" for k, v in rows) + "</table>"
 
