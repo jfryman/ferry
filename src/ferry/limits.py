@@ -127,7 +127,7 @@ def resolve(runner, inventory_path: str, pattern: str, scope_patterns: list[str]
 MAX_PATTERNS = 8
 
 
-def resolve_hosts(runner, inventory_path: str, patterns: list[str]) -> list[str] | None:
+def resolve_hosts(runner, inventory_path: str, patterns: list[str], *, strict: bool = False) -> list[str] | None:
     """#120: the hosts a change's plays reach in an inventory: each pattern (a play's `hosts`, a
     group, a host) resolved on its own by Ansible's parser, in `runner`, then the union. Each on its
     own because Ansible applies `&` and `!` after every union in a pattern list. None when it can't
@@ -152,6 +152,9 @@ def resolve_hosts(runner, inventory_path: str, patterns: list[str]) -> list[str]
         if run.rc != 0 or not isinstance(value, dict):
             return None
         for key in ("limit", "scope"):
+            if strict and (key not in value or not isinstance(value[key], list)
+                           or any(not isinstance(h, str) or not h for h in value[key])):
+                return None
             found = value.get(key) or []
             if not isinstance(found, list):
                 return None
