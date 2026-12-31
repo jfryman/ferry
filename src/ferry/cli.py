@@ -203,7 +203,7 @@ SERVE_HELP = """Run ferry as an Atlantis-style service. Settings come from the e
                                  gets 503 and the page stays a snapshot
   FERRY_SWITCH_DIR               where `disable-apply` / `disable-autoplan` switch files live
                                  (default: FERRY_LOCK_DB's directory); see `ferry switch --help`
-  FERRY_JOB_TIMEOUT_MINUTES      kill a plan/apply/drift run after this long (0: no limit); keep it
+  FERRY_JOB_TIMEOUT_MINUTES      kill each Ansible invocation after this long (0: no limit); keep it
                                  below the certificate TTL
   FERRY_EXECUTOR_SOCKET          run playbooks in `ferry executor` (a separate user/container that
                                  can't read this service's secrets) instead of as this process

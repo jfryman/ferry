@@ -215,6 +215,33 @@ stream is behind the same access check as the pages.
 output. It grows with every run (a compressed record is a few KB to a few MB) and ferry never
 prunes it; that is the point. Archive and start a new file if it ever has to shrink.
 
+### Drift record volume
+
+Named-project service drift writes one audit record per enabled project/inventory pair per drift
+job, including failed and busy/deferred checks. Discovery and the final metrics report do not add
+records. Without named `playbooks`, drift recording is unchanged.
+
+For `P` enabled project/inventory pairs and `D` drift jobs per day, drift adds `P × D` records/day.
+Four projects bound to both of two inventories, checked hourly, add `4 × 2 × 24 = 192` records/day.
+The shared newest-2,000 S3 index then covers about `2000 / 192 = 10.4` days before any other traffic;
+with another 48 plan/apply records/day it covers `2000 / (192 + 48) = 8.3` days. The index is shared
+across action types: older apply entries as well as drift/plan entries can leave it sooner. Their
+S3 objects are not deleted; existing direct links still work. SQLite never prunes audit records,
+so its stored history remains complete but grows by the same additional volume. Size and back up
+the audit store accordingly; the index/retention policy is unchanged.
+
+During an S3 outage, these reports also share the 50-record / 5 MiB pending spool. At eight drift
+records/hour its count capacity fills in `50 / 8 = 6.25` hours before other traffic or the byte cap.
+Overflow drops the oldest pending body regardless of action, including an unuploaded apply report;
+this differs from removing an index entry for an object already stored in S3. The spool policy is
+unchanged.
+
+The service also keeps only 200 job-history rows, shared by drift, apply and operator jobs. Each
+drift job adds one aggregate row plus one row per enabled project/inventory pair. Eight pairs checked
+hourly add `(8 + 1) × 24 = 216` rows/day: the history covers only `200 / 216 × 24 = 22.2` hours
+before any other traffic. Locked-inventory skip rows add traffic too. Apply/operator rows leave this
+history sooner; the separate audit records follow their own storage rules above.
+
 ## When recording fails
 
 The comment still goes out, with "🔒 **Audit:** _not recorded (reason)_", and its marker has no

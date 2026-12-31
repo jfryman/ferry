@@ -3208,7 +3208,33 @@ class Service:
             host_env = host_key_env(known_hosts(cfg, main_dir)[0])
         env = {**self._collections(main_dir), **host_env}
         results = {}
+        job = self._current
+        if cfg.playbooks:
+            if job is not None and job.page is None and self.live is not None and self.audit is not None:
+                try:
+                    job.page = self.live.open_job(
+                        {"job": job.id, "row": job.opened, "action": "drift", "repo": self.audit.repo,
+                         "change": None, "sha": sha, "user": "schedule", "inventory": None}, self.audit.base_path)
+                except Exception:
+                    log.exception("couldn't open the drift job page")
+            self._page(job, "inventories", [f"{inv.name}/{p.name}" for inv in cfg.inventories
+                                            for p in cfg.projects(inv.name) if p.drift])
         for inv in cfg.inventories:
+            project_started = {}
+            def observed(project, out):
+                name = f"{inv.name}/{project}"
+                if out is None:
+                    project_started[project] = self.clock()
+                    self._page(job, "step", f"Checking drift: {name}")
+                    return
+                self.state.record_job({"action": "drift", "trigger": "schedule", "inventory": inv.name,
+                                       "playbook": project, "sha": sha, "started": project_started[project],
+                                       "seconds": round(self.clock() - project_started[project], 1),
+                                       "result": "ok" if out.ok else "failed", "cause": why_mod.of_outcome(out)})
+                rid = (out.extra.get("audit") or {}).get("id")
+                self._page(job, "settle", name, "record" if rid else "unrecorded", run=rid,
+                           reasons=[] if out.ok else [f"Drift check failed: {name}"],
+                           verdict="Drift checked" if out.ok else "Drift check failed")
             held = self.locks.try_acquire(Lock(inv.name, "drift", sha, "schedule", self.clock()))
             if held:
                 results[inv.name] = {"skipped": "inventory locked"}
@@ -3221,13 +3247,18 @@ class Service:
                     job_env = {**env, **creds}
                     red = self._redactor(cfg, job_env)
                     eng = Engine(cfg, main_dir, self._runner(cfg, main_dir, job_env, red), redactor=red, clock=self.clock,
-                                 start_guard=self._start_guard, finish_guard=self._finish_guard)
+                                 start_guard=self._start_guard, finish_guard=self._finish_guard,
+                                 audit=self.audit,
+                                 job_url=self.audit.job_url(job.page.id) if job and job.page else "")
                     out = eng.drift(sha, inv.name, write_report=self.settings.drift_write_report,
-                                    out_dir=self.workspace.root / "drift" / inv.name)
-                    results[inv.name] = out.extra
+                                    out_dir=self.workspace.root / "drift" / inv.name, observer=observed)
+                    results[inv.name] = {"ok": out.ok, **out.extra} if cfg.playbooks else out.extra
             finally:
                 self.locks.release(inv.name, "drift")
-        return {"ok": True, "sha": sha[:12], "drift": results}
+        if not cfg.playbooks:
+            return {"ok": True, "sha": sha[:12], "drift": results}
+        return {"ok": all(r.get("ok", True) for r in results.values()), "sha": sha[:12], "drift": results,
+                "cause": next((r.get("cause") for r in results.values() if not r.get("ok", True)), None)}
 
     # ---- catch-up of deferred hosts (#154) --------------------------------------------------------
     # An apply that skipped hosts a guard deferred leaves them behind the change. ferry tracks them

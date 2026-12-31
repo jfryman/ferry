@@ -29,6 +29,7 @@ class PlaybookConfig:
     path: str
     inventory: str | None = None
     autoplan: bool = True
+    drift: bool = True
 
 
 @dataclass
@@ -169,7 +170,7 @@ class SSHConfig:
 class Config:
     ssh: SSHConfig = field(default_factory=SSHConfig)
     playbook: str = "site.yml"
-    # Named projects replace the legacy single playbook; the first remains the drift default.
+    # Named projects replace the legacy single playbook; drift checks every enabled bound project.
     playbooks: list[PlaybookConfig] = field(default_factory=list)
     inventories: list[InventoryConfig] = field(
         default_factory=lambda: [InventoryConfig("default", "inventory")]
@@ -225,10 +226,13 @@ class Config:
 
     def digest(self) -> str:
         """Stable hash: a plan made under one config is not valid for an apply under another."""
-        # `report` only changes how results are shown (#146): a plan stays valid across it.
+        # Reporting and drift participation do not change a plan or apply.
         values = {k: v for k, v in asdict(self).items() if k != "report"}
         if not self.playbooks:
             values.pop("playbooks")  # preserve digests of legacy single-playbook plans
+        else:
+            for project in values["playbooks"]:
+                project.pop("drift")
         blob = json.dumps(values, sort_keys=True).encode()
         return hashlib.sha256(blob).hexdigest()[:16]
 
@@ -304,8 +308,8 @@ def load(path: str | Path) -> Config:
         raise ValueError("ferry.yaml: use playbooks or playbook, not both")
     projects = []
     for entry in cfg.playbooks:
-        if not isinstance(entry, dict) or set(entry) - {"name", "path", "inventory", "autoplan"}:
-            raise ValueError("ferry.yaml: playbooks entries must be named project mappings with name, path, inventory, autoplan")
+        if not isinstance(entry, dict) or set(entry) - {"name", "path", "inventory", "autoplan", "drift"}:
+            raise ValueError("ferry.yaml: playbooks entries must be named project mappings with name, path, inventory, autoplan, drift")
         name = entry.get("name")
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}", name):
             raise ValueError("ferry.yaml: playbooks name must be a plain project name")
@@ -317,6 +321,8 @@ def load(path: str | Path) -> Config:
             raise ValueError("ferry.yaml: playbooks inventory must name a configured inventory")
         if not isinstance(entry.get("autoplan", True), bool):
             raise ValueError("ferry.yaml: playbooks autoplan must be true or false")
+        if not isinstance(entry.get("drift", True), bool):
+            raise ValueError("ferry.yaml: playbooks drift must be true or false")
         projects.append(PlaybookConfig(**entry))
     if len({p.name for p in projects}) != len(projects):
         raise ValueError("ferry.yaml: playbooks names must be unique")

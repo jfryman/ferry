@@ -174,8 +174,8 @@ imported playbook reached through `..` now targets its own plays' hosts, not eve
   cannot hide an affected project. The gate cannot succeed if the change's head has moved.
 - Projects share the inventory lock. It remains held after apply until close, merge or explicit
   unlock; a no-host sibling plan cannot release a lock used by another project's plan or apply.
-- Drift checks only the **first** configured project's path (the legacy default in single-playbook
-  mode). Named projects, including that first project, are **not deferred-host/catch-up tracked**;
+- Drift checks every project bound to the inventory in YAML order, except projects with
+  `drift: false`. `autoplan: false` does not disable drift. Named projects are **not deferred-host/catch-up tracked**;
   a default-playbook catch-up must not execute different code for a named project's deferred hosts.
   Apply comments name skipped or deferred hosts, which keep that project/inventory incomplete
   across pushes and replans. See [deferred-host recovery](#deferred-hosts) below
@@ -414,12 +414,50 @@ which is the signal that the check did not run there.
 Every series carries an `inventory` label. The run also writes `drift.json` and `drift.prom`
 locally, with all hosts in one file, for CI artifacts.
 
-ferry alerts on drift. It does not remediate: there is no automatic apply of the default branch.
+With `playbooks:`, every series also has `playbook="NAME"`, including the last-run timestamp.
+Every enabled bound project runs in file order; `playbooks[].drift: false` opts out independently
+of `autoplan`. Service drift holds one inventory lock from before credentials through reporting;
+CLI drift remains credential-free and lock-free. Legacy output and return values are unchanged.
 
-Under `ferry serve`, drift runs every `FERRY_DRIFT_INTERVAL_HOURS` and takes each inventory's lock
-first. An inventory that is locked is skipped and recorded as such. Under CI, schedule
-`ferry drift` on the default branch. Settings are in the
-[configuration reference](configuration.md#drift).
+One final report merges a host's projects into one file. Ansible `--list-hosts` discovers targets;
+failed discovery contributes only observed check-result aliases. A literal-name gate precedes the
+pre-role and every host-side task, even if Ansible expands an alias as a pattern. Blocked/deferred
+hosts and hosts unreachable in every check are excluded. An empty eligible set invokes no report.
+Removed/disabled/non-target series are pruned only on hosts still targeted by an enabled project.
+A host no project targets is never contacted for cleanup: its file stays stale until an **operator
+removes the old file**.
+
+Successful host checks advance time. A host with a failed task keeps its old time, but changed,
+failed and commit samples are new, so failure-count alerts still work. A target without a result
+keeps everything unless the run ended by itself with rc 0: then it is a checked zero-change target
+(empty/meta-only plays). Cutoff, unreachable and busy/deferred results keep all old samples.
+Known never-checked targets use time **0**. Unknown coverage fails the job without inventing host
+membership; alert on recent failed **or errored** drift jobs as well as host staleness
+([examples](operations.md)). Busy/deferred hosts are `not_checked`, not failed jobs.
+
+The previous file is untrusted. Only four unique exact samples for an enabled project are accepted;
+malformed/duplicate sets or files over 1 MiB supply no trusted set. No new per-host state is stored
+in ferry. `drift.json` groups outcomes by `playbooks`; jobs, pages and audit records name projects.
+A runner that never started remains `not_started`, not `cut_off`.
+
+Each enabled project adds discovery and check invocations. A final report runs only when reporting
+is enabled and at least one host is eligible. `FERRY_JOB_TIMEOUT_MINUTES` is per invocation; one
+credential bundle per inventory must cover their sum and is not renewed between projects. S3
+renews ownership independently (every ten seconds), checked before discovery, checks and reporting.
+The lock is released on ordinary returns and exceptions while this process still owns state;
+crashes and ownership loss use the existing recovery/blocking rules. Added audit records and job
+rows shorten bounded histories; see [record volume](audit.md#drift-record-volume).
+
+**Limits:** as in legacy mode, a healthy host with a result can get a new time after `end_play` or
+another host's `any_errors_fatal` stops later tasks; this is not per-task completion evidence.
+A machine with two names in the inventory has one file, and the name that reports last drops the
+other's projects from it without a sign. Give each name its own file with
+`textfile_name: "ansible_drift_{{ inventory_hostname }}.prom"`, and remove the old file once.
+The combined artifact's run timestamp means process completion, not per-host successful freshness.
+Drift alerts; it never automatically applies the default branch. Under `ferry serve`, it runs every
+`FERRY_DRIFT_INTERVAL_HOURS`, skipping locked inventories. Under CI, schedule `ferry drift` on the
+default branch. Remove explicit project `drift` keys before downgrading to 0.23.0; plan digests stay
+valid when participation alone changes. See the [configuration reference](configuration.md#drift).
 
 ## Busy hosts
 

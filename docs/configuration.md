@@ -71,7 +71,8 @@ paths. Include the former default as a named project when migrating; it is not a
 | `name` | required | Unique command/marker identity, 1–100 characters: starts with a letter, digit or underscore; the rest may also contain dots and hyphens. |
 | `path` | required | Repository-relative `.yml` or `.yaml` playbook path; absolute paths and traversal are refused. |
 | `inventory` | all inventories | Optional name of one configured inventory. |
-| `autoplan` | `true` | Include this project when affected in bare and automatic plans. `false` requires an explicit `-p NAME` plan; it does not remove the project from the inventory apply gate. |
+| `autoplan` | `true` | Include this project when affected in bare and automatic plans. `false` requires an explicit `-p NAME` plan; it does not remove the project from the inventory apply gate or disable drift. |
+| `drift` | `true` | Check this project during drift runs on its bound inventories. `false` excludes it and removes its previous metric series when another enabled project next reports that host. If no project still targets the host, an operator must remove its old file. |
 
 `/ferry plan -p users` and `/ferry apply --playbook users` select the **name**, not the path.
 Each project has its own scope and signed plan. Bare apply selects every affected `autoplan: true`
@@ -83,9 +84,10 @@ YAML order across inventories, visiting each project's inventories in inventory 
 affected project must have applied or qualify as nothing to apply for the inventory gate to pass.
 See [Named playbook projects](concepts.md#named-playbook-projects) for scope rules and limits.
 
-The first project's path remains the drift default. Named projects are not added to deferred-host
-catch-up tracking, including the first project. Re-plan open changes after migration or upgrade:
-this schema changes the effective configuration digest. Omitting `playbooks` retains legacy behavior.
+Drift checks every enabled project in YAML order, independent of `autoplan`. Named projects are not added to deferred-host
+catch-up tracking, including the first project. Migrating from `playbook` to `playbooks` changes
+the effective configuration digest and requires re-planning open changes. Changing `drift` alone
+does not invalidate plans. Omitting `playbooks` retains legacy behavior.
 
 ### `report`
 
@@ -167,9 +169,14 @@ Each entry in `inventories`:
 | Key | Default | Meaning |
 |---|---|---|
 | `textfile_dir` | `/var/lib/prometheus/node-exporter` | The node_exporter textfile directory on the hosts |
-| `textfile_name` | `ansible_drift.prom` | The file ferry writes there |
+| `textfile_name` | `ansible_drift.prom` | The file ferry writes there. Ansible fills in templates: use `"ansible_drift_{{ inventory_hostname }}.prom"` when one machine has two names in the inventory |
 | `report_pre_role` | empty | A role run on each host before ferry writes the file, for example a busy-host guard. Empty disables it. |
 | `become` | `true` | Whether the report play uses `become` |
+
+Named-project drift adds a `playbook` label to every host and combined-artifact series. Keep that
+label in staleness alerts; see [drift](concepts.md#drift) for timestamp preservation, timestamp 0 for
+never-checked known targets, and unknown-coverage failures. `FERRY_JOB_TIMEOUT_MINUTES` is per Ansible
+invocation, so the full inventory job and its one credential bundle must accommodate all projects.
 
 ### `guard`
 
@@ -381,7 +388,7 @@ Commands:
 |---|---|
 | `ferry plan` | `--inventory NAME`, `--mr N`, `--sha SHA`, `--user NAME`, `-p`/`--playbook NAME`, `--limit PATTERN`, `--tags LIST`, `--skip-tags LIST`, `--summary FILE` (write a JSON summary) |
 | `ferry apply` | `--inventory NAME`, `--mr N`, `--sha SHA`, `--user NAME`, `-p`/`--playbook NAME`, `--summary FILE`. Host/task selections come from each project's plan. |
-| `ferry drift` | `--inventory NAME`, `--sha SHA`, `--no-report` (do not write textfiles on hosts), `--out DIR` (default `ferry-drift`) |
+| `ferry drift` | `--inventory NAME`, `--sha SHA`, `--no-report` (do not write textfiles on hosts), `--out DIR` (default `ferry-drift`). Drift remains credential-free and takes no code-host lock in this CLI driver. |
 | `ferry unlock` | `--inventory NAME`, `--commit SHA` (default `CI_COMMIT_SHA`) |
 | `ferry scope FILE...` | `--inventory NAME` |
 | `ferry policy` | none |

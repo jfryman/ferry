@@ -9,16 +9,17 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import tempfile
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import limits as limits_mod, policy, render, report as report_mod, scope as scope_mod, tracing
+from . import limits as limits_mod, policy, render, report as report_mod, scope as scope_mod, tracing, why as why_mod
 from .config import Config
 from .locks import LockStore, new_lock
-from .results import RunResult
+from .results import HostResult, RunResult
 from .runner import PLAYBOOK_DIR, RunNotStarted, RunRequest, Runner
 from .sanitize import Redactor
 from .vcs.base import VCSBackend, is_not_found
@@ -260,14 +261,16 @@ class Engine:
         rid = meta.pop("_audit_id", None) or (live.id if live is not None else audit_mod.new_run_id(self.clock()))
         execution_job = meta.pop("_execution_job", meta.get("job"))
         heading = f"ferry {action}: {inventory} @ {sha[:8]}"
-        kind = "plan" if action.endswith("plan") else "apply"  # "catch-up plan" reads as a plan (#154)
+        kind = "plan" if action.endswith("plan") or action == "drift" else "apply"  # "catch-up plan" reads as a plan (#154)
         try:
             with tracing.span("ferry.audit", {"ferry.inventory": inventory}):
                 record = audit_mod.build_record(
                     run_id=rid, action=action, repo=self.audit.repo,
                     change=cr.id if cr is not None else cr_id, sha=sha, inventory=inventory, user=user,
                     at=float(meta.get("at") or self.clock()),
-                    result={"verdict": report_mod.verdict(rep, kind), "clean": run.clean, "counts": run.counts(),
+                    result={"verdict": ("Drift checked" if meta.get("ok") else "Drift check failed") if action == "drift"
+                            else report_mod.verdict(rep, kind),
+                            "clean": meta.get("ok", run.clean) if action == "drift" else run.clean, "counts": run.counts(),
                             "ended": run.ended_by_itself, "killed_at_limit": run.timed_out},
                     rollup=report_mod.full(rep, heading, self.red, sc, plain=True, action=kind),
                     run=run, red=self.red, limit=meta.get("user_limit"),
@@ -1080,10 +1083,12 @@ class Engine:
     # ---- drift ---------------------------------------------------------------------------------
 
     def drift(self, sha: str, inventory: str | None = None, write_report: bool = True,
-              out_dir: str | Path | None = None) -> Outcome:
+              out_dir: str | Path | None = None, observer=None) -> Outcome:
         """Check-mode run over every host at `sha` (main). Writes per-host metrics to each host's
         textfile collector (via ferry's drift_report playbook) and a combined .prom/.json locally."""
         inv = self.cfg.inventory(inventory)
+        if self.cfg.playbooks:
+            return self._drift_projects(sha, inv, write_report, out_dir, observer)
         check = RunRequest(self.cfg.playbook, inv.path, None, check=True, diff=True)
         if self.start_guard is not None:
             self.start_guard(check, None)
@@ -1134,6 +1139,126 @@ class Engine:
         ok = run.rc in (0, 2) and not any(s["state"] in ("failed", "unreachable") for s in summary.values())
         return Outcome(ok, "drift", run=run, extra={"drifted": drifted, "hosts": summary, "report_rc": report_rc})
 
+    def _drift_run(self, request):
+        # Guards are outside the error isolation: losing state stops the whole inventory batch.
+        if self.start_guard is not None:
+            self.start_guard(request, None)
+        refusal = None
+        try:
+            run = tracing.run(self.runner, request, redact=self.red.text)
+        except Exception as exc:
+            from .s3state import Away, Fenced
+            if isinstance(exc, (Away, Fenced)):
+                raise
+            if isinstance(exc, RunNotStarted):
+                refusal = Why(why_mod.cause_of(exc), "Ansible was not started")
+            run = RunResult(rc=1, ended=False, log=type(exc).__name__)
+        if self.finish_guard is not None:
+            self.finish_guard(request, run, None)
+        return run, refusal
+
+    def _drift_projects(self, sha, inv, write_report, out_dir, observer):
+        """One check per configured project, then one host-local merge/write, never sibling overwrites."""
+        projects = [p for p in self.cfg.projects(inv.name) if p.drift]
+        results, targets, metrics, patterns = {}, {}, {}, {}
+        blocked, report_hosts, unreachable, reachable = set(), set(), set(), set()
+        combined, failed = [], {}
+        for project in projects:
+            if observer:
+                observer(project.name, None)
+            # Target discovery runs in the same isolated runner as the check, not in the service.
+            listed, discovery_refusal = self._drift_run(RunRequest(
+                project.path, inv.path, check=True, diff=False, list_hosts=True,
+                extra_env={"ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED": "True"}))
+            hosts = drift_listed_hosts(listed)
+            targets[project.name] = hosts
+            check = RunRequest(project.path, inv.path)
+            run, check_refusal = self._drift_run(check)
+            report_hosts.update(hosts if hosts is not None else run.hosts)
+            # Empty/meta-only targets in a normally ended rc-0 run are zero-change checks.
+            if hosts is not None and run.ended_by_itself and run.rc == 0:
+                for name in hosts:
+                    run.hosts.setdefault(name, HostResult(name))
+            now = self.clock()
+            summary = {}
+            if run is not None:
+                for name, host in sorted(run.hosts.items()):
+                    summary[name] = {"state": host.state, "changed": host.changed, "failed": host.failed}
+                    (unreachable if host.unreachable else reachable).add(name)
+                    if host.blocked or host.deferred:
+                        blocked.add(name)
+                    if (hosts is not None and name in hosts and run.ended_by_itself
+                            and not host.unreachable and not host.blocked and not host.deferred):
+                        metrics.setdefault(name, {})[project.name] = drift_samples(drift_textfile(
+                            inv.name, sha, 0 if host.failed else now, host.changed, host.failed, project.name))
+                        if host.failed:
+                            failed.setdefault(name, []).append(project.name)
+                combined.append(drift_combined(inv.name, sha, now, run, project.name))
+            missing = sorted(set(hosts or []) - run.hosts.keys())
+            not_checked = sorted(set(missing) | {name for name, h in run.hosts.items()
+                                 if h.blocked or h.deferred or h.unreachable or not run.ended_by_itself})
+            ok = (hosts is not None and run.ended_by_itself and run.rc in (0, 2) and not missing
+                  and not any(h.state in ("failed", "unreachable") for h in run.hosts.values()))
+            extra = {"playbook": project.name, "ok": ok, "hosts": summary, "not_reached": missing,
+                     "not_checked": not_checked,
+                     "coverage": "unknown" if hosts is None else "known"}
+            out = Outcome(ok, "drift", run=run, extra=extra,
+                          reasons=[r for r in (discovery_refusal, check_refusal) if r])
+            if self.audit is not None and run is not None:
+                self._report("drift", None, inv.name, sha, None, run, "schedule", extra)
+            extra["cause"] = why_mod.of_outcome(out)
+            results[project.name] = dict(extra)
+            log.info("drift %s/%s: %s", inv.name, project.name, "ok" if ok else "failed")
+            if observer:
+                observer(project.name, out)
+            # Each old sample must occur exactly once; report formatting groups projects by metric.
+            label = re.escape(f'inventory="{inv.name}",playbook="{project.name}"')
+            patterns[project.name] = []
+            for metric, _ in DRIFT_METRICS:
+                labels = label + (r',commit="[A-Za-z0-9_.-]{1,12}"' if metric == "ansible_drift_info" else "")
+                value = "1" if metric == "ansible_drift_info" else "[0-9]+"
+                patterns[project.name].append(rf'(?m)^{metric}\{{{labels}\}} {value}$')
+        report_hosts = sorted(report_hosts - blocked - (unreachable - reachable))
+        report_rc, report_cause = None, None
+        if write_report and report_hosts:
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+                json.dump({"ferry_report_hosts": ",".join(report_hosts), "ferry_drift_metrics": metrics,
+                           "ferry_drift_allowed_hosts": report_hosts, "ferry_drift_failed": failed,
+                           "ferry_drift_targets": targets, "ferry_drift_patterns": patterns,
+                           "ferry_drift_headers": [drift_header(*metric) for metric in DRIFT_METRICS],
+                           "ferry_drift_blocked": sorted(blocked),
+                           "ferry_drift_empty": {p.name: drift_samples(drift_textfile(inv.name, sha, 0, 0, 0, p.name))
+                                                 for p in projects},
+                           "ferry_textfile_dir": self.cfg.drift.textfile_dir,
+                           "ferry_textfile_name": self.cfg.drift.textfile_name,
+                           "ferry_report_pre_role": self.cfg.drift.report_pre_role,
+                           "ferry_report_become": self.cfg.drift.become}, fh)
+                vars_file = fh.name
+            try:
+                report = RunRequest(str(PLAYBOOK_DIR / "drift_report.yml"), inv.path, ",".join(report_hosts), check=False,
+                                    diff=False, extra_vars_file=vars_file,
+                                    extra_env={"ANSIBLE_ROLES_PATH": str(self.repo / self.cfg.scope.roles_dir)})
+                if self.start_guard is not None:
+                    # Metrics reporting rechecks drift readiness, not an apply execution receipt.
+                    self.start_guard(check, None)
+                reported = self.runner.run(report)
+                report_rc = reported.rc if reported.ended_by_itself else -1
+                report_cause = why_mod.of_run(reported) if report_rc else None
+            finally:
+                Path(vars_file).unlink(missing_ok=True)
+        cause = next((r["cause"] for r in results.values() if not r["ok"]), report_cause)
+        extra = {"playbooks": results, "report_rc": report_rc, "cause": cause}
+        if out_dir is not None:
+            out = Path(out_dir)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "drift.json").write_text(json.dumps({"sha": sha, "inventory": inv.name, **extra}, indent=2,
+                                                       sort_keys=True))
+            (out / "drift.prom").write_text(drift_grouped("".join(combined), (
+                ("ansible_drift_host_state", "The host state reported by the drift check."),
+                DRIFT_METRICS[1],
+                ("ansible_drift_run_timestamp_seconds", "When the project drift run finished."))))
+        return Outcome(all(r["ok"] for r in results.values()) and report_rc in (None, 0), "drift", extra=extra)
+
 
 def matched_no_hosts(plan: dict) -> bool:
     """A clean plan whose run matched no host at all (an empty inventory, or none in the scope),
@@ -1172,26 +1297,42 @@ def nothing_to_apply(plan: dict | None, sha: str, config_digest: str, auto_pass_
             and (matched_no_hosts(plan) or (auto_pass_unchanged and unchanged(plan))))
 
 
-def drift_textfile(inventory: str, sha: str, now: float, changed: int, failed: int) -> str:
+DRIFT_METRICS = (
+    ("ansible_drift_last_run_timestamp_seconds", "When ferry last finished a check-mode drift run on this host."),
+    ("ansible_drift_changed_tasks", "Tasks that check mode says would change (0 = host matches main)."),
+    ("ansible_drift_failed_tasks", "Tasks that failed during the drift check (the check itself is broken)."),
+    ("ansible_drift_info", "Commit the drift run compared against."),
+)
+
+
+def drift_header(metric, help_text):
+    return f"# HELP {metric} {help_text}\n# TYPE {metric} gauge\n"
+
+
+def drift_samples(text):
+    return [line for line in text.splitlines() if line and not line.startswith("#")]
+
+
+def drift_grouped(text, metrics):
+    """One HELP/TYPE pair per metric, then all its project samples."""
+    samples = drift_samples(text)
+    return "".join(drift_header(metric, help_text) + "".join(
+        line + "\n" for line in samples if line.startswith(metric + "{")) for metric, help_text in metrics)
+
+
+def drift_textfile(inventory: str, sha: str, now: float, changed: int, failed: int,
+                   playbook: str | None = None) -> str:
     lab = f'inventory="{inventory}"'
-    return "\n".join([
-        "# HELP ansible_drift_last_run_timestamp_seconds When ferry last finished a check-mode drift run on this host.",
-        "# TYPE ansible_drift_last_run_timestamp_seconds gauge",
-        f"ansible_drift_last_run_timestamp_seconds{{{lab}}} {now:.0f}",
-        "# HELP ansible_drift_changed_tasks Tasks that check mode says would change (0 = host matches main).",
-        "# TYPE ansible_drift_changed_tasks gauge",
-        f"ansible_drift_changed_tasks{{{lab}}} {changed}",
-        "# HELP ansible_drift_failed_tasks Tasks that failed during the drift check (the check itself is broken).",
-        "# TYPE ansible_drift_failed_tasks gauge",
-        f"ansible_drift_failed_tasks{{{lab}}} {failed}",
-        "# HELP ansible_drift_info Commit the drift run compared against.",
-        "# TYPE ansible_drift_info gauge",
-        f'ansible_drift_info{{{lab},commit="{sha[:12]}"}} 1',
-        "",
-    ])
+    if playbook is not None:
+        lab += f',playbook="{playbook}"'
+    text = ""
+    for (metric, help_text), value in zip(DRIFT_METRICS, (f"{now:.0f}", changed, failed, 1)):
+        labels = lab + (f',commit="{sha[:12]}"' if metric == "ansible_drift_info" else "")
+        text += drift_header(metric, help_text) + f"{metric}{{{labels}}} {value}\n"
+    return text
 
 
-def drift_combined(inventory: str, sha: str, now: float, run: RunResult) -> str:
+def drift_combined(inventory: str, sha: str, now: float, run: RunResult, playbook: str | None = None) -> str:
     """All hosts in one file (CI artifact / Pushgateway-style consumers); labelled by host."""
     lines = [
         "# TYPE ansible_drift_host_state gauge",
@@ -1200,4 +1341,26 @@ def drift_combined(inventory: str, sha: str, now: float, run: RunResult) -> str:
         lines.append(f'ansible_drift_host_state{{inventory="{inventory}",host="{name}",state="{h.state}"}} 1')
         lines.append(f'ansible_drift_changed_tasks{{inventory="{inventory}",host="{name}"}} {h.changed}')
     lines.append(f'ansible_drift_run_timestamp_seconds{{inventory="{inventory}",commit="{sha[:12]}"}} {now:.0f}')
-    return "\n".join(lines) + "\n"
+    text = "\n".join(lines) + "\n"
+    return text if playbook is None else text.replace("# TYPE ansible_drift_host_state gauge\n", "").replace(
+        f'inventory="{inventory}"', f'inventory="{inventory}",playbook="{playbook}"')
+
+
+def drift_listed_hosts(run: RunResult) -> list[str] | None:
+    """Ansible --list-hosts output; a missing or incomplete section never proves no targets."""
+    if run.rc or not run.ended_by_itself:
+        return None
+    hosts, remaining, sections = set(), 0, 0
+    for line in (run.log or run.log_tail).splitlines():
+        header = re.fullmatch(r"\s*hosts \((\d+)\):\s*", line)
+        if header:
+            if remaining:
+                return None
+            remaining, sections = int(header[1]), sections + 1
+        elif remaining:
+            host = line.strip()
+            if not re.fullmatch(r"[A-Za-z0-9_.:-]+", host):
+                return None
+            hosts.add(host)
+            remaining -= 1
+    return sorted(hosts) if sections and not remaining else None

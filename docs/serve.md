@@ -457,7 +457,7 @@ commands, but keep the aggregate gate closed. A selected manual plan still has t
 configuration, scope, age, applicability and all other prechecks before any selected apply runs.
 Execution follows project YAML order across inventories, then inventory order within each project.
 See [named playbook projects](concepts.md#named-playbook-projects) for scope rules and limits,
-lock retention, first-project-only drift and the exclusion of named projects from catch-up tracking.
+lock retention, drift across all enabled projects and the exclusion of named projects from catch-up tracking.
 
 **Redeliveries.** If ferry fails while it handles a delivery and no job was queued (the code host's API was
 down during the access check, for example), it forgets the delivery. Redeliver it from the webhook's page

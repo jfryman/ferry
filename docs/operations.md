@@ -276,15 +276,31 @@ ferry_enabled{switch="apply"} == 0
 # a host has drifted from the default branch
 ansible_drift_changed_tasks > 0
 
-# the drift check has not run on a host for two days
+# a host/project has not been checked for two days (timestamp 0 means never checked)
 time() - ansible_drift_last_run_timestamp_seconds > 172800
+
+# one alert per host, based on its OLDEST project, not its freshest project
+# retain job too if several scrape jobs share instance names
+time() - min by (job, instance, inventory) (ansible_drift_last_run_timestamp_seconds) > 172800
 ```
+
+With named projects, prefer the first staleness expression to identify the exact `playbook`.
+Do not use `max` over timestamps or select one fresh series per host: another project may still be
+stale. Also alert on recent failed or errored drift jobs, for example:
+
+```promql
+increase(ferry_jobs_total{action="drift",result=~"failed|error"}[2h]) > 0
+```
+
+Choose a window suited to the drift schedule. This also covers unknown targets with no host series
+and report/storage errors; the raw counter alone is not an alert and does not reset after success.
+Retain additional deployment/cluster identity labels in the per-host aggregation where needed.
 
 ## A deferred host is overdue
 
 This catch-up runbook applies to legacy single-playbook deployments. Named-project applies report
 and skip deferred hosts but do not add them to automatic catch-up tracking; arrange a fresh plan
-and apply of that named project when its hosts are available. Drift checks only the first project.
+and apply of that named project when its hosts are available. Drift checks every enabled project.
 
 `ferry_deferred_hosts_overdue > 0`: a host an apply skipped (a guard deferred it) has not been caught
 up within `FERRY_CATCHUP_OVERDUE_HOURS`. Open the skipping apply's audit page (linked from the apply

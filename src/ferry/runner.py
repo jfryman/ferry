@@ -47,6 +47,7 @@ class RunRequest:
     tags: str | None = None
     skip_tags: str | None = None
     latest_start: float | None = None  # same-host suspend-aware clock; never passed to Ansible
+    list_hosts: bool = False
 
 
 def check_latest_start(latest_start):
@@ -210,6 +211,8 @@ class AnsibleRunner:
         for flag, value in (("--tags", req.tags), ("--skip-tags", req.skip_tags)):
             if value is not None:
                 cmd += [flag, value]
+        if req.list_hosts:
+            cmd.append("--list-hosts")
         if req.check:
             cmd.append("--check")
         if req.diff:
