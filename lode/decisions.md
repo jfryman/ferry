@@ -27,6 +27,28 @@ authenticated job/audit pages, and may be printed by playbooks. Hard kills can
 leave private temporary files behind; ordinary exits and exceptions remove them.
 Service commands only: the legacy CI driver lacks a trusted default-branch
 configuration boundary, so it and operator runs reject this option.
+## Conservative project reach is separate from legacy scope (#260)
+
+`scope.project_reach` returns a boolean and reasons for the answer without a change number or plan. It
+requires a runner and policy checks by its caller. Ansible resolves changed host/group membership
+and project play patterns independently; inventory execution stays in the executor boundary.
+Existing empty scopes stay empty. Disjoint host/group variables do not reach the project, matching
+what today's host-limited run executes. Reads of another host's variables outside the project's
+plays remain an existing limitation, not a reason to widen all role-based projects. Unknown
+membership and unresolved graphs count as reaching. Recognized static inventory-changing task
+keys count as reaching too (short, builtin and legacy names); this is not general runtime
+dependency discovery.
+`compute` and current planning are unchanged, including signed bytes and config digests.
+This is a developer API only: no existing plan, configuration or digest changes. Unknown
+inputs count as reaching; inventory parsing stays in the supplied executor-backed runner.
+Graph inspection follows project playbooks, used roles/dependencies and static task imports.
+Visitation is keyed by file and context: role data subsequently imported as tasks is inspected
+again as tasks. Recognized `action`/`local_action` text and mapping forms are included;
+`!vault`, `!vault-encrypted` and `!unsafe` are plain data here, other tags remain unknown.
+
+Known gap [#207](https://github.com/jfryman/ferry/issues/207): legacy `_load_yaml` still hides plays
+when an inline Ansible tag makes `safe_load` fail. Existing empty-scope trust is unchanged; the
+new graph reader does not repair this old behavior. Draft #220 addresses that separate issue.
 
 ## Engine first, CI as a thin driver
 A CI workflow first and a service later, from the same code. All logic lives in
