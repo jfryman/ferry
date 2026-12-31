@@ -4,10 +4,13 @@ sends it."""
 
 import base64
 import json
+import re
 import threading
 import urllib.error
 import urllib.request
+from datetime import datetime
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 from fakes import FakeRunner
@@ -16,7 +19,7 @@ from test_service import clean_run, git
 
 from ferry.gitlab_service import GitLabService, verify_token
 from ferry.locks import SQLiteLocks, new_lock
-from ferry.service import Job, Settings, make_handler
+from ferry.service import Job, Settings, make_handler, parse_time
 from ferry.vcs.gitlab import GitLabBackend, GitLabClient
 from ferry.workspace import Workspace, _git_env
 
@@ -428,6 +431,39 @@ def test_a_replayed_body_is_a_duplicate_under_any_uuid(world, tmp_path):
 def test_old_notes_are_refused(world, kw, why):
     assert why in world.deliver("Note Hook", world.note_event("/ferry apply", **kw))[1]
     assert world.svc.jobs.empty()
+
+
+# Bodies as GitLab 19.2.11 sent them (names replaced). Since 19.0 the times in them are ISO 8601 with milliseconds;
+# before that "2026-12-31 05:47:20 UTC".
+@pytest.mark.parametrize("event,name,stamp,queued", [
+    ("Note Hook", "note", "created_at", "apply queued"),
+    ("Merge Request Hook", "merge_request_open", "updated_at", "plan queued"),
+])
+@pytest.mark.parametrize("old_times", [False, True])
+def test_real_gitlab_19_payloads(world, event, name, stamp, queued, old_times):
+    p = json.loads((Path(__file__).parent / "fixtures/gitlab" / f"{name}-19.2.11.json").read_text())
+    attrs = p["object_attributes"]
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", attrs[stamp])
+    sent = datetime.fromisoformat(attrs[stamp].replace("Z", "+00:00")).timestamp()
+    assert parse_time(attrs[stamp]) == sent
+    if old_times:  # as GitLab 18 sent the same event
+        for k in ("created_at", "updated_at"):
+            attrs[k] = attrs[k][:19].replace("T", " ") + " UTC"
+        assert parse_time(attrs[stamp]) == int(sent)
+    # The same change in this test's repository
+    p["project"]["id"] = attrs["source_project_id"] = attrs["target_project_id"] = 9
+    mr = p["merge_request"] if "merge_request" in p else attrs
+    mr["iid"], mr["last_commit"]["id"] = 1, world.sha
+    if name == "note":
+        world.gl.routes[("POST", f"{MR}/notes/{attrs['id']}/award_emoji")] = lambda u, d: (201, d)
+        attrs["note"] = f"/ferry apply --sha {world.sha[:12]}"
+
+    world.svc.clock = lambda: sent + 11 * 60
+    assert "stale event" in world.deliver(event, p)[1]
+    world.svc.clock = lambda: sent - 6 * 60
+    assert "in the future" in world.deliver(event, p)[1]
+    world.svc.clock = lambda: sent + 5
+    assert world.deliver(event, p)[1] == queued
 
 
 def test_a_replayed_mr_close_releases_nothing(world):
