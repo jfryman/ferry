@@ -53,6 +53,32 @@ No Pushgateway assumed. Managed hosts usually already run node_exporter, so ferr
 writes one textfile per host; staleness of that file is the "drift check didn't run" signal and
 needs no extra component. Cost: one write per host per drift run, skipped on blocked hosts.
 
+## Named-project drift preserves project freshness
+
+Named projects run in YAML order under one service inventory lock; `drift: false` alone opts a project out.
+CLI drift remains lock-free and requires no code-host credentials. Drift settings do not invalidate plans.
+Ansible `--list-hosts` in the runner establishes per-host project membership, not static YAML parsing.
+The final report is limited to the union of known project targets (observed results for unknown
+discovery), minus blocked/deferred hosts and hosts unreachable in every check. It skips execution
+when that set is empty. The report ends any selected alias outside its literal allowlist before
+roles or host-side tasks, independently of Ansible pattern splitting. A host no project targets is never contacted for cleanup; an operator must
+remove its obsolete file. Busy/deferred hosts are `not_checked`, not failed jobs.
+The final report merges one file per host using only complete sets of four unique exact samples for
+configured projects. Successful host checks refresh time. Failed tasks retain old time (zero if
+none) while changed/failed/info samples are new. Cutoff keeps every sample old. Ended rc-0 targets
+without callback results are checked zeros; other missing targets remain unchecked.
+It reads old samples on the host, avoiding a second ferry state store and avoiding a fresh sibling
+hiding an unchecked project's age. Known targets without a valid old sample set receive timestamp 0 so a
+staleness alert can find them. Unknown targets cannot get invented host series: discovery failure
+fails the job and preserves only valid old samples. Disabled/removed/non-target series are pruned
+only when an enabled project still targets the host and it can next be reported. Blocked/deferred hosts remain untouched across projects.
+Healthy results after early play termination or fatal-peer stops retain legacy freshness semantics,
+not per-task completion attestation. Each project adds an audit record and job row; the shared
+2,000-entry S3 index, 50-record/5 MiB pending spool and 200-row job history fill faster.
+The existing per-invocation timeout and independent S3 renewal remain unchanged; credentials must
+cover the sum of discovery/check/report runtimes. See [drift](../docs/concepts.md#drift) and
+[alerts](../docs/operations.md).
+
 ## Alert, don't remediate
 Drift raises alerts; auto-apply of main is not implemented (James to decide).
 
@@ -757,7 +783,7 @@ matching its current plan, a clean no-host/noop plan, or a qualifying unchanged 
 remain inventory-wide and persist after apply; a no-host sibling cannot release another project's
 working lock. Close, merge and explicit unlock retain their existing release semantics.
 
-Drift uses only the first project's path, or the legacy default when no named projects exist.
+Drift checks all enabled projects in inventory/file order, or the legacy default when no named projects exist.
 Named projects are not added to deferred-host/catch-up tracking, including the first project:
 catch-up executes the default playbook and cannot safely substitute it for a named project's code.
 For each named project/inventory, an apply reporting skipped or deferred hosts leaves completion
@@ -774,7 +800,8 @@ during apply permits a full retry that rechecks live host state: apply it again 
 or plan it again. Both paths require no user host or task selectors and add no catch-up.
 Pending legacy rows are retired without execution after migration to named projects, since their
 records have no playbook identity. The legacy-only catch-up workflow remains unchanged. Switching to
-or changing named-project configuration changes the digest and requires fresh plans; empty
+or changing plan/apply-relevant named-project configuration changes the digest and requires fresh plans;
+project drift participation is excluded. Empty
 `playbooks` is omitted from the digest for legacy compatibility. See [operator concepts](../docs/concepts.md#named-playbook-projects)
 and [configuration](../docs/configuration.md#named-projects).
 

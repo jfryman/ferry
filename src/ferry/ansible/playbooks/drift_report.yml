@@ -1,21 +1,84 @@
 ---
 # Shipped with ferry. Writes each host's drift metrics into node_exporter's textfile directory.
-# The only write ferry makes during a drift run; it runs only on hosts whose check-mode run finished,
-# and runs the configured pre-role first (the printer guard) so a busy host is still left alone.
+# The configured pre-role (for example a busy-host guard) runs before any report read/write.
+# Named projects merge previous host-local samples; blocked/deferred hosts are left alone.
 - name: Ferry drift report
   hosts: "{{ ferry_report_hosts }}"
   gather_facts: false
   become: "{{ ferry_report_become | bool }}"
   tasks:
+    - name: Leave hosts outside the literal report scope alone
+      ansible.builtin.meta: end_host
+      when:
+        - ferry_drift_allowed_hosts is defined
+        - inventory_hostname not in ferry_drift_allowed_hosts
+
+    - name: Leave blocked and deferred hosts alone
+      ansible.builtin.meta: end_host
+      when: inventory_hostname in (ferry_drift_blocked | default([]))
+
     - name: Run the pre-report role
       ansible.builtin.include_role:
         name: "{{ ferry_report_pre_role }}"
       when: ferry_report_pre_role | length > 0
       tags: [always]
 
+    - name: Inspect the previous named-project report
+      ansible.builtin.stat:
+        path: "{{ ferry_textfile_dir }}/{{ ferry_textfile_name }}"
+        get_checksum: false
+        get_mime: false
+      register: ferry_drift_previous
+      when: ferry_drift_targets is defined
+
+    - name: Read bounded host-local samples
+      ansible.builtin.slurp:
+        src: "{{ ferry_textfile_dir }}/{{ ferry_textfile_name }}"
+      register: ferry_drift_old
+      when:
+        - ferry_drift_targets is defined
+        - ferry_drift_previous.stat.isreg | default(false)
+        - ferry_drift_previous.stat.size | default(0) <= 1048576
+
+    - name: Merge only configured projects and validated previous samples
+      ansible.builtin.set_fact:
+        ferry_drift_merged: >-
+          {%- set old = (ferry_drift_old.content | default('') | b64decode) -%}
+          {%- set ns = namespace(projects=[], text='') -%}
+          {%- for project, hosts in ferry_drift_targets.items() -%}
+          {%- if hosts is none or inventory_hostname in hosts -%}
+          {%- set previous = namespace(samples=[]) -%}
+          {%- for pattern in ferry_drift_patterns[project] -%}
+          {%- set found = old | regex_findall(pattern) -%}
+          {%- if found | length == 1 -%}
+          {%- set previous.samples = previous.samples + found -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- set fresh = ferry_drift_metrics.get(inventory_hostname, {}).get(project) -%}
+          {%- set samples = fresh or (previous.samples if previous.samples | length == 4
+              else (ferry_drift_empty[project] if hosts is not none else [])) -%}
+          {%- if fresh and project in (ferry_drift_failed | default({})).get(inventory_hostname, []) -%}
+          {%- set prior = previous.samples if previous.samples | length == 4 else ferry_drift_empty[project] -%}
+          {%- set samples = [prior[0]] + fresh[1:] -%}
+          {%- endif -%}
+          {%- if samples -%}
+          {%- set ns.projects = ns.projects + [samples] -%}
+          {%- endif -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- for header in ferry_drift_headers -%}
+          {%- set index = loop.index0 -%}
+          {%- set ns.text = ns.text + header -%}
+          {%- for samples in ns.projects -%}
+          {%- set ns.text = ns.text + samples[index] + '\n' -%}
+          {%- endfor -%}
+          {%- endfor -%}
+          {{ ns.text }}
+      when: ferry_drift_targets is defined
+
     - name: Write the drift textfile
       ansible.builtin.copy:
-        content: "{{ ferry_drift_metrics[inventory_hostname] }}"
+        content: "{{ ferry_drift_merged if ferry_drift_targets is defined else ferry_drift_metrics[inventory_hostname] }}"
         dest: "{{ ferry_textfile_dir }}/{{ ferry_textfile_name }}"
         owner: root
         group: root

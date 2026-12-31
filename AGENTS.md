@@ -122,8 +122,9 @@ Do not break these. If a task seems to require it, stop and ask.
 
 24. No new runtime dependencies. The package depends on `PyYAML`, and `cryptography` for the
     service.
-25. Unknown `ferry.yaml` keys are an error. Adding a key changes the config digest, which
-    invalidates existing plans. That is expected. Say so in the changelog.
+25. Unknown `ferry.yaml` keys are an error. Adding or changing plan/apply-relevant configuration
+    changes the config digest and invalidates existing plans; document that in the changelog.
+    Presentation-only `report` and `playbooks[].drift` are excluded.
 
 ## Changelog
 

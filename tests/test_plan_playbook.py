@@ -82,14 +82,14 @@ def test_no_host_sibling_does_not_release_applied_inventory(env):
     assert locks.get("homelab").holder == 1
 
 
-def test_unplanned_project_refused_and_drift_uses_first_project(env):
+def test_unplanned_project_refused_and_drift_uses_every_project(env):
     cfg, vcs, locks, make = env
     eng, runner = make(plan_run())
     out = eng.apply(1, SHA, "operator", playbook="users")
     assert not out.ok and not runner.requests
     assert "no ferry plan" in " ".join(out.reasons)
     eng.drift(SHA2, write_report=False)
-    assert runner.requests[0].playbook == "site.yml"
+    assert [r.playbook for r in runner.requests] == ["site.yml", "site.yml", "users.yml", "users.yml"]
 
 
 @pytest.fixture

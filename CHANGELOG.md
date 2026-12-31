@@ -9,6 +9,19 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 - **The image is signed.** GitHub attests which workflow and commit built it, and the SBOM hangs on the signed digest.
   How to check it: [Container image](docs/serve.md#container-image). No key to manage.
 
+### Changed
+
+- **Breaking: with named playbooks, the drift metrics have a `playbook` label, and drift checks every project** (#253),
+  not only the first. Each host still has one file, with the series of all its projects. An alert that is quiet as soon as
+  one series per host is fresh now hides a project that isn't checked any more: use the oldest one,
+  `time() - min by (job, instance, inventory) (ansible_drift_last_run_timestamp_seconds) > 172800`.
+  `drift: false` on a project leaves it out; `autoplan: false` doesn't. Without `playbooks`, nothing changes.
+  - A project that couldn't be checked on a host, or whose check failed, keeps its old time there; one that never was has the time 0. Failed-task counts and commit information are new.
+  - The job is `failed` when one project is, and the others are still checked. `/jobs` has a row for each project.
+  - A drift run takes as long as all projects together. The job limit counts for each run of Ansible, so the lifetime of the
+    SSH certificate has to cover the sum.
+  - Open plans stay valid. Take `drift` out of `ferry.yaml` before you go back to 0.23.0, which doesn't know the key.
+
 ### Fixed
 
 - **With named playbooks, `failed` and `refused` say what happened** (#250), in `GET /jobs`, in `ferry_jobs_total` and on a
