@@ -146,10 +146,13 @@ def job_result(result: dict) -> str:
         return "error"
     if result.get("ok"):
         return "ok"
-    outcomes = list((result.get("inventories") or {}).values())
-    if outcomes and all(o["ok"] or o.get("reasons") for o in outcomes):
-        return "refused"
-    return "failed"
+    # An inventory of named playbooks sums up their reasons, "not run after earlier failure" too, so only
+    # each playbook by itself says whether a gate or Ansible stopped it (#250).
+    outcomes = [o for inv in (result.get("inventories") or {}).values()
+                for o in ((inv.get("playbooks") or {}).values() or [inv])]
+    if not outcomes:  # refused before ferry looked at any inventory
+        return "refused" if result.get("reasons") else "failed"
+    return "refused" if all(o["ok"] or o.get("reasons") for o in outcomes) else "failed"
 
 
 class _NoRunner:
@@ -2056,8 +2059,8 @@ class Service:
 
     @staticmethod
     def _recovered_cause(end: str | None, markers: list[dict]) -> str | None:
-        """Why, as far as the posted results say it: they carry no cause, and a named project's refusal says
-        "failed" too, with its reasons."""
+        """Why, as far as the posted results say it: they carry no cause, and up to 0.23.0 a named project's
+        refusal says "failed" too, with its reasons."""
         if end in ("ok", "skipped"):
             return None
         if end is None:
@@ -3097,7 +3100,7 @@ class Service:
                         # A named batch must account for each before a later result ends the job.
                         meta = {"inventory": inv, "playbook": name, "sha": job.sha, "at": self.clock(),
                                 "clean" if job.action == "plan" else "ok": out.ok, "reasons": out.reasons,
-                                **eng.stamp(inv, out.ok)}
+                                **eng.stamp(inv, out.ok, out.reasons)}
                         if job.action == "apply" and out.ok:
                             meta.update(config=plans[inv, name].get("config"),
                                         plan_digest=eng._plan_digest(plans[inv, name]))
@@ -3152,14 +3155,15 @@ class Service:
     @staticmethod
     def _project_stamp(job: Job, inv: str, name: str, selected, outcomes, batch):
         """Stamp a project before posting, so a kill after that post has no unfinished-result gap."""
-        def stamp(inventory: str, ok: bool) -> dict:
+        def stamp(inventory: str, ok: bool, reasons=()) -> dict:
             rest = [pair for pair in selected if pair not in outcomes and pair != (inv, name)]
             meta = {"job": job.id, "projects": batch["projects"],
                     "completed_projects": batch["completed_projects"]}
             stopped = job.action == "apply" and not ok
             if not rest or stopped:
-                prior_ok = all(outcome["ok"] for outcome in outcomes.values())
-                meta["end"] = "ok" if ok and prior_ok and not rest else "failed"
+                ends = {**outcomes, (inv, name): {"ok": ok, "reasons": reasons},
+                        **{pair: {"ok": False, "reasons": ["not run"]} for pair in rest}}
+                meta["end"] = job_result({"ok": all(o["ok"] for o in ends.values()), "inventories": ends})
                 if stopped and rest:
                     meta["not_run_projects"] = [{"inventory": target, "playbook": project}
                                                 for target, project in rest]
