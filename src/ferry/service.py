@@ -152,7 +152,7 @@ def job_result(result: dict) -> str:
                 for o in ((inv.get("playbooks") or {}).values() or [inv])]
     if not outcomes:  # refused before ferry looked at any inventory
         return "refused" if result.get("reasons") else "failed"
-    return "refused" if all(o["ok"] or o.get("reasons") for o in outcomes) else "failed"
+    return "refused" if all(o["ok"] or (o.get("reasons") and not o.get("ran")) for o in outcomes) else "failed"
 
 
 class _NoRunner:
@@ -2921,7 +2921,8 @@ class Service:
                             self._apply_status(job.sha, inv, out, job.user)
                         if out.extra:
                             selections[inv] = {k: out.extra.get(k) for k in ("tags", "skip_tags", "playbook")}
-                        outcomes[inv] = {**ended(inv, out.ok), "reasons": out.reasons, "cause": why_mod.of_outcome(out),
+                        outcomes[inv] = {**ended(inv, out.ok), "reasons": out.reasons, "ran": out.run is not None,
+                                         "cause": why_mod.of_outcome(out),
                                          **selections.get(inv, {})}
                         if job.action == "apply" and not out.ok:
                             culprit, why = inv, ("was refused" if out.run is None else
@@ -3108,7 +3109,8 @@ class Service:
                         self._post_result(job, job.pr,
                                           f"### ferry {job.action}: {render.inline(inv)}/{render.inline(name)} {state}\n\n" +
                                           render.marker(job.action, meta, self.marker_key()))
-                    outcomes[inv, name] = {"ok": out.ok, "reasons": out.reasons, "cause": why_mod.of_outcome(out),
+                    outcomes[inv, name] = {"ok": out.ok, "reasons": out.reasons, "ran": out.run is not None,
+                                           "cause": why_mod.of_outcome(out),
                                            **({"unsaved": True} if out.extra.get("unsaved") is not None else {})}
                     previous = page_outcomes.get(inv)
                     # Match recovery: never hide a failed execution behind a clean sibling.

@@ -85,6 +85,27 @@ def test_a_plan_with_one_failed_project_failed(side):
     assert end_of(side, "/ferry plan") == ("failed", "playbook_failed", 2)
 
 
+@pytest.mark.parametrize("projects", [True, False])
+def test_a_failed_run_with_a_reason_is_still_failed(kind, repo, tmp_path, monkeypatch, projects):  # noqa: F811
+    if not projects:  # one playbook, as in a ferry.yaml without `playbooks`
+        config = repo / "ferry.yaml"
+        config.write_text("".join(config.read_text().splitlines(keepends=True)[3:]))
+        assert "playbooks" not in config.read_text()
+    side = Restartable(kind, repo, tmp_path, runs=[reaches("ntp-1"), reaches("login-1")][:2 if projects else 1])
+    if projects:
+        affected_both(side)
+    side.planned()
+    real = Engine.apply
+
+    def apply(self, *args, **kw):
+        out = real(self, *args, **kw)
+        out.reasons = ["something to say about this run"]
+        return out
+    monkeypatch.setattr(Engine, "apply", apply)
+    side.runner.queue = [failed_run()]
+    assert end_of(side, "/ferry apply")[::2] == ("failed", 1)
+
+
 # ---- the same after a restart, from the posted results ----------------------------------------------
 
 def test_a_restart_finds_a_refused_project(side, monkeypatch):
