@@ -143,6 +143,7 @@ paths. Include the former default as a named project when migrating; it is not a
 | `inventory` | all inventories | Optional name of one configured inventory. |
 | `autoplan` | `true` | Include this project when affected in bare and automatic plans. `false` requires an explicit `-p NAME` plan; it does not remove the project from the inventory apply gate or disable drift. |
 | `drift` | `true` | Check this project during drift runs on its bound inventories. `false` excludes it and removes its previous metric series when another enabled project next reports that host. If no project still targets the host, an operator must remove its old file. |
+| `scope` | absent (changed-file scope) | Only `all` is accepted: a reaching PR change runs its plays without a host limit. PR plans refuse `--limit`. |
 
 `/ferry plan -p users` and `/ferry apply --playbook users` select the **name**, not the path.
 Each project has its own scope and signed plan. Bare apply selects every affected `autoplan: true`
@@ -153,6 +154,8 @@ configuration, scope, age and applicability, are prechecked before execution. Pr
 YAML order across inventories, visiting each project's inventories in inventory order. Every
 affected project must have applied or qualify as nothing to apply for the inventory gate to pass.
 See [Named playbook projects](concepts.md#named-playbook-projects) for scope rules and limits.
+
+See [All-host projects](concepts.md#all-host-projects) for matching rules, guard requirements, tags, operator-run limits and upgrade/downgrade behavior.
 
 Drift checks every enabled project in YAML order, independent of `autoplan`. Named projects are not added to deferred-host
 catch-up tracking, including the first project. Migrating from `playbook` to `playbooks` changes

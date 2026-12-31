@@ -31,6 +31,7 @@ class PlaybookConfig:
     autoplan: bool = True
     drift: bool = True
     extra_vars: list[str] = field(default_factory=list)
+    scope: str | None = None
 
 
 @dataclass
@@ -218,6 +219,10 @@ class Config:
         selected = self.select_playbook(identity)
         return next(p.path for p in self.projects() if p.name == selected)
 
+    def scope_all(self, identity: str | None) -> bool:
+        selected = self.select_playbook(identity)
+        return any(p.name == selected and p.scope == "all" for p in self.projects())
+
     def apply_for(self, inventory: str | None) -> ApplyConfig:
         """The apply rules for one inventory: the top-level ones with its overrides."""
         inv = self.inventory(inventory)
@@ -237,6 +242,8 @@ class Config:
         else:
             for project in values["playbooks"]:
                 project.pop("drift")
+                if project["scope"] is None:
+                    project.pop("scope")  # preserve existing named-project digests
         blob = json.dumps(values, sort_keys=True).encode()
         return hashlib.sha256(blob).hexdigest()[:16]
 
@@ -316,8 +323,9 @@ def load(path: str | Path) -> Config:
     from .extra_vars import validate_names
     projects = []
     for entry in cfg.playbooks:
-        if not isinstance(entry, dict) or set(entry) - {"name", "path", "inventory", "autoplan", "drift", "extra_vars"}:
-            raise ValueError("ferry.yaml: playbooks entries must be named project mappings with name, path, inventory, autoplan, drift, extra_vars")
+        if not isinstance(entry, dict) or set(entry) - {"name", "path", "inventory", "autoplan", "drift", "extra_vars", "scope"}:
+            raise ValueError("ferry.yaml: playbooks entries must be named project mappings with name, path, inventory, autoplan, drift, "
+                             "extra_vars, scope")
         name = entry.get("name")
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}", name):
             raise ValueError("ferry.yaml: playbooks name must be a plain project name")
@@ -332,6 +340,8 @@ def load(path: str | Path) -> Config:
         if not isinstance(entry.get("drift", True), bool):
             raise ValueError("ferry.yaml: playbooks drift must be true or false")
         validate_names(entry.get("extra_vars", []))
+        if "scope" in entry and entry["scope"] != "all":
+            raise ValueError("ferry.yaml: playbooks scope must be all when specified")
         projects.append(PlaybookConfig(**entry))
     if len({p.name for p in projects}) != len(projects):
         raise ValueError("ferry.yaml: playbooks names must be unique")

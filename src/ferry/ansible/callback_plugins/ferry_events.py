@@ -27,6 +27,7 @@ import re
 import shlex
 import time
 
+from ansible import context
 from ansible.plugins.callback import CallbackBase
 
 
@@ -222,7 +223,10 @@ class CallbackModule(CallbackBase):
         try:
             # The play's hosts after --limit (names only), so the live view knows who it waits on (#156).
             inventory = play.get_variable_manager()._inventory
-            event["hosts"] = [h.get_name() for h in inventory.get_hosts(play.hosts)][:5000]
+            names = [h.get_name() for h in inventory.get_hosts(play.hosts)]
+            event["hosts"], event["hosts_total"] = names[:5000], len(names)
+            # The task filter in effect: --tags and --skip-tags, and also what ansible.cfg or the environment set.
+            event["tags"], event["skip_tags"] = (sorted(context.CLIARGS.get(key) or ()) for key in ("tags", "skip_tags"))
         except Exception:  # noqa: BLE001 - never break a run over a report detail
             pass
         self._emit(event)

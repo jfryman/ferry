@@ -355,6 +355,91 @@ take over a lock held by a run or by drift, and a run cannot take a lock held by
 
 ## Scope
 
+### All-host projects
+
+A named project can set [`scope: all`](configuration.md#named-projects) when its plays depend on
+facts from other project hosts. A reaching PR change plans and applies its plays without a host
+limit. A changed replica file can therefore run the primary play that sets facts before the
+replica play uses them. Expected/not-from-this-change differences still follow changed files;
+the plan explains why the other hosts are included.
+
+Ansible matches changed host/group variables to the project's play hosts, including nested groups
+and exclusions. Variables known to be disjoint get a no-host plan. Unknown inventory membership
+and unresolved graphs count as reaching the project. Recognized static `add_host`/`group_by` tasks
+also count as reaching the project; this is not general runtime dependency discovery. Ignored
+files, unused roles and other projects' playbooks keep their existing exclusions.
+
+Outside-play `hostvars` dependencies are not discovered, as with existing scope: changing only
+`host_vars/web-1.yml` does not reach a db play reading `hostvars['web-1'].setting` when web-1 is
+outside its targets. Change another file reaching db too.
+
+PR plans refuse `--limit` for an all-host project. A bare limited plan is refused if an automatically
+selected configured project uses it; name an ordinary sibling explicitly to limit that sibling.
+Under `ferry serve`, refusal precedes the change checkout and host credentials. Separately
+authorized operator [`ferry run`](run.md) commands remain limitable: they are not a change's plan.
+Tags still select tasks; required cross-host fact setters need `always` and must not be skipped.
+
+**When the change reaches such a project, only a plan and apply of all its hosts complete it.** A task filter can
+leave out whole hosts without a sign, so ferry records at the start of each play which hosts it targets and which
+filter Ansible uses. The gates then hold to this:
+
+- A plan with `--tags` or `--skip-tags` can be applied, but it completes nothing. Plan and apply once more without
+  them before merging. The same goes for a filter in `ansible.cfg` (`[tags]` `run` or `skip`) or in
+  `ANSIBLE_RUN_TAGS`/`ANSIBLE_SKIP_TAGS`. ferry doesn't override those, so a repository that sets one can't complete
+  an all-host project. Use the `never` tag on the tasks instead.
+- The apply has to target the same hosts as its plan, all plays taken together. A dynamic inventory that answers
+  differently, or hosts added during the run (`add_host`) that differ, need a new plan and apply.
+- "Nothing to apply" takes proof: no play had a host, or (with `auto_pass_unchanged`) every targeted host reported
+  and none changes. A host without any result in the plan, for example because its only play ends early in check
+  mode, means that the project needs a real apply.
+- Without that record the gates stay closed. That's the case for a play of more than 5,000 hosts.
+
+The record has its limits:
+
+- It's one list of hosts for the whole run, not one per play, and it doesn't say what a play did on them. A play
+  that ends early only in the real apply (`meta: end_play` or `end_host` with `when: not ansible_check_mode`)
+  still counts as applied to its hosts. So does a host that `group_by` puts into another play than in the plan.
+- `auto_pass_unchanged` trusts check mode, as in every project. With a first play that reports on every host,
+  such as the guards below, a later play that does nothing in check mode isn't noticed. Leave
+  `auto_pass_unchanged` off for a playbook with such a play.
+- A plan that finds that the change reaches no host of the project completes it, and there is nothing to apply. That
+  answer is as old as the plan. If a dynamic inventory adds the changed host to the project later, plan again.
+
+A plan with any deferred host cannot apply: re-plan once every host is free. Named projects have
+no single-host catch-up.
+
+Put read-only guards for every project host in an initial play with `any_errors_fatal: true`,
+before any configuration work, using normal linear execution. Do not skip, ignore or rescue their
+failures. A first play without a global abort still lets healthy peers continue after another
+host defers. For example, `read_only_guards` inspects state and fails (or sets `ferry_defer` then
+fails) when any host is unsafe:
+
+```yaml
+- name: Read-only guards for every project host
+  hosts: primary:replica
+  gather_facts: false
+  strategy: linear
+  any_errors_fatal: true
+  roles:
+    - role: read_only_guards
+      tags: [always]
+- name: Configuration after every guard passed
+  hosts: primary:replica
+  roles: [database]
+```
+
+Conditions can change after the guard. ferry closes the gate on apply-time deferral, but cannot
+roll back work or guarantee distributed all-or-nothing execution.
+
+With `autoplan: false`, an unrelated host file can still appear under “manual playbooks affected”
+and keep the gate pending. Plan the project by name: all-host scope writes a no-host plan;
+ordinary scope runs a host-limited plan reaching zero hosts. The clean zero-host plan satisfies
+that project's inventory apply gate.
+
+Enabling `scope: all` changes the config digest and requires a fresh plan. With it absent, existing
+behavior, digests and records are unchanged. Before downgrading to 0.23.0, remove the key and
+re-plan: that version rejects the unknown key. No state migration is needed.
+
 ferry maps the files a change touches to the hosts and groups they affect. The result becomes
 `--limit`. Rules, first match wins per file:
 

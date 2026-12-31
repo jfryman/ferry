@@ -132,10 +132,70 @@ class Engine:
                   playbook: str | None = None) -> scope_mod.Scope:
         """`playbook` is a project name; None selects the first project or legacy default."""
         inv = self.cfg.inventory(inventory)
-        return scope_mod.compute(
+        sc = scope_mod.compute(
             self.repo, files, inv.path, self.cfg.playbook_path(playbook), self.cfg.scope.ignore, self.cfg.scope.roles_dir,
             inert=self._inert_files(files), playbooks=[p.path for p in self.cfg.projects()],
         )
+        if self.cfg.scope_all(playbook) and not sc.empty:
+            # Execution widens; expectation fields still describe only changed files.
+            sc.everything, sc.narrow = True, ["all"]
+            sc.patterns.clear()
+            sc.reasons.append(("ferry.yaml", "scope: all includes every host of this project's plays"))
+        return sc
+
+    def project_reach(self, files: list[str], inventory: str, playbook: str | None):
+        return scope_mod.project_reach(
+            self.repo, files, self.cfg.inventory(inventory).path, self.cfg.playbook_path(playbook),
+            self.cfg.scope.ignore, self.runner, self.cfg.scope.roles_dir, self._inert_files(files),
+            [p.path for p in self.cfg.projects()],
+        )
+
+    @staticmethod
+    def _scope_files(files: list[str]) -> str:
+        return hashlib.sha256(json.dumps(sorted(set(files))).encode()).hexdigest()
+
+    def scope_all_limit_reason(self, playbook: str | None) -> str | None:
+        if self.cfg.scope_all(playbook):
+            # Validated project names are safe inside code spans and commands.
+            name = self.cfg.select_playbook(playbook)
+            return Why("bad_request", f"Project `{name}` uses `scope: all`, so this request cannot use `--limit`. "
+                       f"Plan it without a limit: `/ferry plan -p {name}`. To limit a different project, name it "
+                       "explicitly: `/ferry plan -p NAME --limit PATTERN`.")
+        return None
+
+    @staticmethod
+    def _narrow_all_plan(plan: dict) -> bool:
+        return (plan.get("scope_mode") != "all" or any(k in plan for k in ("user_limit", "run_limit", "apply_limit"))
+                or not plan.get("noop") and plan.get("limit") is not None)
+
+    @staticmethod
+    def _uncovered(plan: dict) -> str | None:
+        """Why a plan of a `scope: all` project doesn't stand for all its hosts, or None. Such a plan can be applied, but
+        it opens no gate: a task filter leaves out whole hosts without a sign. A plan of no host leaves nothing out."""
+        if plan.get("noop"):
+            return None
+        if any(key in plan for key in ("tags", "skip_tags")):
+            return "planned with a task filter: plan and apply it without --tags or --skip-tags"
+        coverage = plan.get("coverage")
+        if not isinstance(coverage, dict) or type(coverage.get("hosts")) is not int:
+            return "ferry can't tell which hosts the plan covered: plan again"
+        if coverage.get("filtered") is not False:
+            return "planned with a task filter from ansible.cfg or the environment ([tags] run or skip)"
+        return None
+
+    def nothing_left_to_apply(self, plan: dict | None, sha: str, inventory: str, identity: str | None,
+                          config: str | None = None) -> bool:
+        """nothing_to_apply() for one project. For `scope: all`, no result isn't "no host": a play can end early in check
+        mode only. So there it takes proof that no play had a host, or an unchanged result from every one of them."""
+        auto = self.cfg.apply_for(inventory).auto_pass_unchanged
+        if not nothing_to_apply(plan, sha, config or self.cfg.digest(), auto):
+            return False
+        if not self.cfg.scope_all(identity) or plan.get("noop"):
+            return True
+        if self._uncovered(plan):
+            return False
+        targets = plan["coverage"]["hosts"]
+        return targets == 0 or auto and unchanged(plan) and plan["counts"]["hosts"] >= targets
 
     CONFIG_FILE = "ferry.yaml"
 
@@ -392,9 +452,13 @@ class Engine:
         only for play host patterns (#120). When it can't tell, it says yes: the lock is the safe side."""
         assert self.vcs is not None
         inv = self.cfg.inventory(inventory)
-        sc = self.scope_for(self.vcs.changed_files(cr_id) if files is None else files, inv.name, playbook)
+        files = self.vcs.changed_files(cr_id) if files is None else files
+        sc = self.scope_for(files, inv.name, playbook)
         if sc.empty:
             return False, None
+        if self.cfg.scope_all(playbook):
+            reach = self.project_reach(files, inv.name, playbook)
+            return reach.reaches, (("scope:all", self._scope_files(files)), reach)
         if sc.everything and sc.narrow:
             hosts = limits_mod.resolve_hosts(self.runner, inv.path, sc.narrow)
             return hosts != [], (tuple(sc.narrow), hosts)
@@ -510,8 +574,7 @@ class Engine:
                     # user_limit is an explicit selector; limit alone is change-derived scope.
                     full = not any(key in data for key in ("user_limit", "tags", "skip_tags", "extra_vars"))
                     if (full and not data.get("deferred") and data.get("sha") and data.get("config")
-                            and nothing_to_apply(data, data["sha"], data["config"],
-                                                 self.cfg.apply_for(inventory).auto_pass_unchanged)):
+                            and self.nothing_left_to_apply(data, data["sha"], inventory, identity, data["config"])):
                         owed = False
                         variable_owed = False
                 elif kind == "apply_start" and "extra_vars" in data:
@@ -526,14 +589,15 @@ class Engine:
                         if (data.get("ok") and data.get("unsaved") is None and applied_plan and not applied_plan.get("deferred")
                                 and data.get("sha") == applied_plan.get("sha")
                                 and data.get("config") == applied_plan.get("config")
-                                and not any(key in applied_plan for key in ("user_limit", "tags", "skip_tags", "extra_vars"))):
+                                and not any(key in applied_plan for key in ("user_limit", "tags", "skip_tags", "extra_vars"))
+                                and (not self.cfg.scope_all(identity) or not self._uncovered(applied_plan)
+                                     and data.get("coverage") == applied_plan.get("coverage"))):
                             owed = False
                             variable_owed = False
             if identity not in affected and not owed and not variable_owed:
                 continue
             plan = self.latest_plan(cr_id, inventory, identity)
-            done = nothing_to_apply(plan, sha, self.cfg.digest(),
-                                    self.cfg.apply_for(inventory).auto_pass_unchanged) and not (plan or {}).get("deferred")
+            done = self.nothing_left_to_apply(plan, sha, inventory, identity) and not (plan or {}).get("deferred")
             if plan and plan.get("sha") == sha and plan.get("config") == self.cfg.digest():
                 for kind, data in markers:
                     if kind == "unlock" or (kind == "apply_start" and self._plan_identity(data) == identity):
@@ -543,19 +607,31 @@ class Engine:
                             for item in data.get("projects", []) if item not in data.get("completed_projects", [])):
                         done = False
                     elif kind == "plan" and self._plan_identity(data) == identity:
-                        done = data == plan and nothing_to_apply(
-                            plan, sha, self.cfg.digest(), self.cfg.apply_for(inventory).auto_pass_unchanged
-                        ) and not plan.get("deferred")
+                        done = (data == plan and self.nothing_left_to_apply(plan, sha, inventory, identity)
+                                and not plan.get("deferred"))
                     elif kind == "apply" and self._plan_identity(data) == identity:
                         done = bool(data.get("sha") == sha and data.get("ok") and data.get("unsaved") is None
                                     and data.get("plan_digest") == self._plan_digest(plan)
                                     and data.get("config") == plan.get("config")
                                     and not data.get("skipped_deferred") and not data.get("deferred")
                                     and "extra_vars" not in data and "extra_vars" not in plan)
+            why = None
+            if self.cfg.scope_all(identity) and plan:
+                current_files = self.vcs.changed_files(cr_id) if files is None else files
+                why = self._uncovered(plan)
+                if (self._narrow_all_plan(plan) or plan.get("deferred")
+                        or plan.get("scope_files") != self._scope_files(current_files)):
+                    done = False
+                results = [data for kind, data in markers if kind == "apply" and self._plan_identity(data) == identity
+                           and data.get("plan_digest") == self._plan_digest(plan)]
+                if why is None and done and results and not plan.get("noop") and results[-1].get("coverage") != plan["coverage"]:
+                    why = "the apply didn't cover the same hosts as its plan: plan and apply again"
             if variable_owed:
                 missing.append(f"extra variables used; plain plan and apply required: {identity or self.cfg.playbook}")
             elif owed:
                 missing.append(f"{identity}: hosts were skipped: plan and apply it without --limit or --tags")
+            elif why:
+                missing.append(f"{identity}: {why}")
             elif not done:
                 missing.append(identity or self.cfg.playbook)
         if self.vcs.get_change_request(cr_id).head_sha != sha:
@@ -572,7 +648,12 @@ class Engine:
             if not project.autoplan and (not plan or plan.get("sha") != sha):
                 continue
             if not (plan and plan.get("sha") == sha and plan.get("config") == variables.config_digest(
-                    self.cfg.digest(), plan.get("extra_vars")) and plan.get("clean")):
+                    self.cfg.digest(), plan.get("extra_vars"))
+                    and plan.get("clean") and (not self.cfg.scope_all(identity)
+                                              or not self._uncovered(plan)
+                                              and not self._narrow_all_plan(plan) and not plan.get("deferred")
+                                              and plan.get("scope_files") == self._scope_files(
+                                                  self.vcs.changed_files(cr_id) if files is None else files))):
                 missing.append(identity)
         return not missing, missing
 
@@ -636,6 +717,8 @@ class Engine:
         except ValueError as e:
             return self._refuse("plan", cr_id, inv.name, sha, [Why("bad_request", str(e))])
         bad = limits_mod.problem(limit)
+        if limit is not None and self.cfg.scope_all(playbook):
+            return self._refuse("plan", cr_id, inv.name, sha, [self.scope_all_limit_reason(playbook)])
         if bad:
             return self._refuse("plan", cr_id, inv.name, sha, [Why("bad_request", bad)])
         # A closed or merged MR never sends another close event, so a lock it took would never be
@@ -657,7 +740,17 @@ class Engine:
             sc = self.scope_for(files, inv.name, playbook)
             behind, behind_why = self.divergence(cr)
             warnings = [behind_why + "; ferry will refuse to apply it until then"] if behind_why else []
-            if sc.everything and sc.narrow:
+            if self.cfg.scope_all(playbook) and not sc.empty:
+                token = ("scope:all", self._scope_files(files))
+                reach = resolved[1] if resolved is not None and resolved[0] == token else self.project_reach(files, inv.name, playbook)
+                sc.resolved_empty = not reach.reaches
+                sc.reasons.extend(reach.reasons)
+                if reach.reaches:
+                    warnings.append("scope: all includes every host of this project's plays; expected differences still follow the changed files")
+                    if tags is not None or skip_tags is not None:
+                        warnings.append("--tags and --skip-tags can leave out whole hosts: this plan can be applied, but the project "
+                                        "is complete only after a plan and apply without them")
+            elif sc.everything and sc.narrow:
                 # #120: the plays' host patterns, resolved by Ansible against this inventory. Before the
                 # lock: an inventory they don't reach is out of scope and must not wait on anyone.
                 if resolved is not None and tuple(resolved[0]) == tuple(sc.narrow):
@@ -681,6 +774,8 @@ class Engine:
             "config": variables.config_digest(self.cfg.digest(), extra_vars),
             "at": self.clock(),
         }
+        if self.cfg.scope_all(playbook):
+            meta.update(scope_mode="all", scope_files=self._scope_files(files))
         for key, value in (("tags", tags), ("skip_tags", skip_tags), ("playbook", playbook), ("extra_vars", extra_vars)):
             if value is not None:
                 meta[key] = value
@@ -735,11 +830,17 @@ class Engine:
             # #154: hosts a guard deferred. The plan stays clean; apply runs on the plan's hosts minus
             # these (a comma-separated limit, so it composes with the scope or a --limit).
             meta["deferred"] = run.deferred
-            if isinstance(meta.get("run_limit"), str):
-                base = [meta["run_limit"]]
+            if self.cfg.scope_all(meta.get("playbook")):
+                warnings.append("scope: all cannot apply while any planned host is deferred; plan again once all hosts are free")
             else:
-                base = sorted(sc.patterns) if (sc.patterns and not sc.everything) else ["all"]
-            meta["apply_limit"] = ",".join(base + [f"!{h}" for h in sorted(run.deferred)])
+                base = [meta["run_limit"]] if isinstance(meta.get("run_limit"), str) else (
+                    sorted(sc.patterns) if sc.patterns and not sc.everything else ["all"])
+                meta["apply_limit"] = ",".join(base + [f"!{h}" for h in sorted(run.deferred)])
+        if self.cfg.scope_all(meta.get("playbook")):
+            meta["coverage"] = run.coverage
+            why = self._uncovered(meta)
+            if why and tags is None and skip_tags is None:  # with them, the warning is there already
+                warnings.append(f"{why}. This plan can be applied, but it doesn't complete the project")
         self._stamp(meta, run.clean)
         body = render.plan_comment(inv.name, sha, sc, run, meta, self.red, self.cfg.max_comment_chars, self.job_url,
                                    warnings=warnings, marker_key=self.marker_key, excluded=excluded,
@@ -860,6 +961,11 @@ class Engine:
                 reasons.append(Why("plan_outdated", "effective config changed since the plan (ferry.yaml or upgrade "
                                    "defaults): re-run the plan"))
             deferred = plan.get("deferred") if isinstance(plan.get("deferred"), dict) else {}
+            if self.cfg.scope_all(playbook):
+                if plan.get("deferred"):
+                    reasons.append(Why("hosts_deferred", "scope: all requires every host: plan again with no deferred hosts before applying"))
+                if self._narrow_all_plan(plan):
+                    reasons.append(Why("plan_outdated", "scope: all requires an unrestricted all-host plan: re-run the plan"))
             if deferred and len(deferred) >= int((plan.get("counts") or {}).get("hosts", 0) or 0):
                 # #154: nothing left to apply; ansible would refuse an empty limit anyway.
                 reasons.append(Why("hosts_deferred", "every planned host is deferred "
@@ -901,6 +1007,9 @@ class Engine:
         if plan is not None and not reasons:
             # Recompute scope at this SHA: it must be exactly what was planned.
             sc = self.scope_for(self.vcs.changed_files(cr_id), inventory, plan.get("playbook"))
+            if (self.cfg.scope_all(playbook) and plan.get("scope_files") !=
+                    self._scope_files(self.vcs.changed_files(cr_id))):
+                reasons.append(Why("plan_outdated", "changed-file scope differs from the plan's: re-run the plan"))
             # #120: a plan whose play patterns matched no host here is a noop for this same scope only
             bound = sc.narrow if sc.everything else (sorted(sc.patterns) or None)
             noop = sc.empty or (bool(plan.get("resolved_empty")) and bound is not None
@@ -964,7 +1073,10 @@ class Engine:
             return self._refuse("apply", cr_id, inv.name, sha, reasons)
         assert plan is not None
         if plan.get("noop"):
-            body = f"### ferry apply: `{inv.name}` @ `{sha[:8]}`\n\nNothing to apply: no host is affected."
+            why = "no host is affected"
+            if self.cfg.scope_all(playbook) and plan.get("resolved_empty"):  # true when it was planned, not looked up again
+                why = "the plan found that the change reaches no host of this project"
+            body = f"### ferry apply: `{inv.name}` @ `{sha[:8]}`\n\nNothing to apply: {why}."
             body += render.variable_selection(plan, self.red)
             body += render.task_selection(plan, self.red)
             self._post(cr_id, body)
@@ -1029,6 +1141,8 @@ class Engine:
         for key in ("tags", "skip_tags", "playbook", "extra_vars"):
             if key in plan:
                 meta[key] = plan[key]
+        if self.cfg.scope_all(plan.get("playbook")):
+            meta["coverage"] = run.coverage
         if "user_limit" in plan:
             meta["user_limit"], meta["run_limit"] = plan.get("user_limit"), run_limit
         if isinstance(plan.get("deferred"), dict) and plan["deferred"]:

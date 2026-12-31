@@ -364,7 +364,7 @@ ferry's note on an unlock.
 | `bad_request` | Act on the change or the command | The command or the request can't be carried out as written |
 | `nothing_to_unlock` | Act on the change or the command | The change holds no lock to release |
 | `inventory_locked` | Wait, then try again | Another change or run holds the inventory's lock |
-| `hosts_deferred` | Wait, then try again | A guard deferred every planned host |
+| `hosts_deferred` | Wait, then try again | A guard deferred every planned host, or any host in a scope: all project |
 | `earlier_run` | Wait, then try again | A run from before a restart may still be going |
 | `inventory_blocked` | Look at the hosts first | The inventory is blocked after a run that was cut off |
 | `cut_off` | Look at the hosts first | This run was cut off: no proof that Ansible ended by itself. After an apply the inventory is blocked |

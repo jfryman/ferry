@@ -37,7 +37,7 @@ CAUSES = {  # value -> (kind, meaning)
     "bad_request": ("change", "The command or the request can't be carried out as written"),
     "nothing_to_unlock": ("change", "The change holds no lock to release"),
     "inventory_locked": ("wait", "Another change or run holds the inventory's lock"),
-    "hosts_deferred": ("wait", "A guard deferred every planned host"),
+    "hosts_deferred": ("wait", "A guard deferred every planned host, or any host in a scope: all project"),
     "earlier_run": ("wait", "A run from before a restart may still be going"),
     "inventory_blocked": ("hosts", "The inventory is blocked after a run that was cut off"),
     "cut_off": ("hosts", "This run was cut off: no proof that Ansible ended by itself. After an apply the inventory is "

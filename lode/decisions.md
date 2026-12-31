@@ -27,6 +27,31 @@ authenticated job/audit pages, and may be printed by playbooks. Hard kills can
 leave private temporary files behind; ordinary exits and exceptions remove them.
 Service commands only: the legacy CI driver lacks a trusted default-branch
 configuration boundary, so it and operator runs reject this option.
+## All-host project execution preserves changed-file expectations (#255)
+
+`PlaybookConfig.scope == "all"` widens execution only after `project_reach`. Scope expectation
+fields retain the changed roles/hosts/groups. `scope_mode` and a digest of changed-file names are
+saved only for opted-in projects, preventing stale no-host resolution from authorizing a changed
+scope. Absent project scope is omitted from config digest serialization for compatibility.
+`--limit` is rejected before the change checkout and credentials. Any deferred plan host or
+narrowing field rejects apply. Apply-time guards may still split a run, so all-host playbooks put
+read-only guards for all hosts in an initial linear play with `any_errors_fatal: true`, without
+skipping, ignoring or rescuing failures. A first play alone does not stop peers. Conditions may
+change later; no rollback/distributed transaction is promised. Required fact setters use `always`.
+Named-project catch-up remains disabled.
+
+A task filter leaves out whole hosts without a sign, a tag that matches nothing looks like "nothing to apply", and filters also
+come from `ansible.cfg` and the environment. So the proof comes from the run: the callback writes each play's targeted hosts,
+their uncapped number and the filter in effect; `RunResult.coverage` joins them (None if any play's list is missing or cut),
+and the signed plan and apply markers keep `{filtered, hosts, names}` (`names` is a digest). `_uncovered` closes both gates
+for a filtered or unproven plan; the apply's coverage must equal the plan's; `nothing_left_to_apply` wants zero targets, or an unchanged
+result from every target. Every decision whether a named project's plan with a run needs an apply goes through that method. Repository filters aren't
+overridden: that would run tasks a repository leaves out on purpose. The record is the union of hosts over all plays, so it doesn't show which play a host was in, or what a play did there.
+A no-host plan (`noop`) that comes from the inventory has no record from a run: its answer comes from the resolver at plan time and opens the
+gate by itself, so resolving again at an apply would close nothing. Ordinary projects do the same.
+Ordinary projects keep the older rules and records. See [scope](../docs/concepts.md#all-host-projects) and
+[configuration](../docs/configuration.md#named-projects).
+
 ## Conservative project reach is separate from legacy scope (#260)
 
 `scope.project_reach` returns a boolean and reasons for the answer without a change number or plan. It

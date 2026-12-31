@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -86,6 +87,23 @@ class RunResult:
     # Timing only, for trace spans (tracing.ansible_spans): play/task starts, each result's task,
     # host, status and time, and the end. Never msg, diff or arguments.
     timeline: list[dict] = field(default_factory=list)
+
+    @property
+    def coverage(self) -> dict | None:
+        """Which hosts the run's plays targeted, and whether a task filter was in effect, from what Ansible says at the
+        start of each play. A host without a result is in it too. None when that isn't known for every play."""
+        plays = [ev for ev in self.events if ev.get("type") == "play"]
+        names, filtered = set(), False
+        for ev in plays:
+            hosts, tags, skip_tags = ev.get("hosts"), ev.get("tags"), ev.get("skip_tags")
+            if not all(isinstance(value, list) for value in (hosts, tags, skip_tags)) or ev.get("hosts_total") != len(hosts):
+                return None
+            names.update(hosts)
+            filtered = filtered or tags != ["all"] or bool(skip_tags)
+        if not plays:
+            return None
+        return {"filtered": filtered, "hosts": len(names),
+                "names": hashlib.sha256(json.dumps(sorted(names)).encode()).hexdigest()}
 
     @property
     def ended_by_itself(self) -> bool:
