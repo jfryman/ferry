@@ -15,6 +15,7 @@ def test_blocked_catchup_moves_next_check_before_next_tick(world):
     assert queued == 1
     [pending] = world.svc.state.defer_rows("homelab")
     assert pending["next_check"] == NOW + 15 * 60
-    assert len(world.svc.state.jobs(50)) == 1
+    [job] = world.svc.state.jobs(50)
+    assert (job["result"], job["cause"]) == ("refused", "inventory_blocked")  # nothing ran (#250)
     assert world.runner.requests == []
     assert len(world.svc.state.blocks()) == 1

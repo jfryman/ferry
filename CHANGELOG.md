@@ -9,6 +9,14 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 - **The image is signed.** GitHub attests which workflow and commit built it, and the SBOM hangs on the signed digest.
   How to check it: [Container image](docs/serve.md#container-image). No key to manage.
 
+### Fixed
+
+- **With named playbooks, `failed` and `refused` say what happened** (#250), in `GET /jobs`, in `ferry_jobs_total` and on a
+  job's page. An apply that failed or was cut off at one playbook was counted as `refused` when another playbook had
+  nothing to apply or wasn't run because of it, so an alert on `failed` missed it. The other way round, a job that a gate
+  refused as a whole (inventory locked or blocked, an unknown `--playbook`) was counted as `failed`. So was, with or
+  without named playbooks, a catch-up on a blocked inventory. `cause`, the comments and the statuses were right. Nothing to do; an alert on `failed` can fire where it was silent before.
+
 ## [0.23.0] - 2026-12-29
 
 ### Added

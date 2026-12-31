@@ -620,6 +620,8 @@ def test_job_results():
     assert job_result({"ok": False, "error": "RuntimeError: x"}) == "error"
     assert job_result({"ok": False, "inventories": {"a": {"ok": False, "reasons": ["no approval"]}}}) == "refused"
     assert job_result({"ok": False, "inventories": {"a": {"ok": False, "reasons": []}}}) == "failed"
+    assert job_result({"ok": False, "reasons": ["inventory locked"]}) == "refused"  # before any inventory
+    assert job_result({"ok": False}) == "failed"
 
 
 def test_metric_labels_are_escaped_and_bounded():
