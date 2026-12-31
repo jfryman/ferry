@@ -1,0 +1,148 @@
+{
+  "object_kind": "merge_request",
+  "event_type": "merge_request",
+  "user": {
+    "id": 3,
+    "name": "Bob",
+    "username": "bob",
+    "avatar_url": "https://gitlab.example.com/avatar.png",
+    "email": "[REDACTED]"
+  },
+  "project": {
+    "id": 1,
+    "name": "ansible",
+    "description": null,
+    "web_url": "https://gitlab.example.com/acme/ansible",
+    "avatar_url": null,
+    "git_ssh_url": "git@gitlab.example.com:acme/ansible.git",
+    "git_http_url": "https://gitlab.example.com/acme/ansible.git",
+    "namespace": "acme",
+    "visibility_level": 0,
+    "path_with_namespace": "acme/ansible",
+    "default_branch": "main",
+    "ci_config_path": null,
+    "homepage": "https://gitlab.example.com/acme/ansible",
+    "url": "git@gitlab.example.com:acme/ansible.git",
+    "ssh_url": "git@gitlab.example.com:acme/ansible.git",
+    "http_url": "https://gitlab.example.com/acme/ansible.git"
+  },
+  "object_attributes": {
+    "assignee_id": null,
+    "author_id": 3,
+    "created_at": "2026-12-31T05:45:56.975Z",
+    "description": null,
+    "draft": false,
+    "head_pipeline_id": null,
+    "id": 17,
+    "iid": 9,
+    "last_edited_at": null,
+    "last_edited_by_id": null,
+    "merge_commit_sha": null,
+    "merge_error": null,
+    "merge_params": {
+      "force_remove_source_branch": true
+    },
+    "merge_status": "checking",
+    "merge_user_id": null,
+    "merge_when_pipeline_succeeds": false,
+    "milestone_id": null,
+    "source_branch": "reg",
+    "source_project_id": 1,
+    "squash_commit_sha": null,
+    "state_id": 1,
+    "target_branch": "main",
+    "target_project_id": 1,
+    "time_estimate": 0,
+    "title": "reg",
+    "updated_at": "2026-12-31T05:45:57.504Z",
+    "updated_by_id": null,
+    "prepared_at": "2026-12-31T05:45:57.495Z",
+    "assignee_ids": [],
+    "blocking_discussions_resolved": true,
+    "detailed_merge_status": "checking",
+    "first_contribution": false,
+    "human_time_change": null,
+    "human_time_estimate": null,
+    "human_total_time_spent": null,
+    "labels": [],
+    "last_commit": {
+      "id": "fb9362222342210e30dd7bdb5cd935e69a81deb2",
+      "message": "The registry stays with its files\n",
+      "title": "The registry stays with its files",
+      "timestamp": "2026-12-31T05:45:57+00:00",
+      "url": "https://gitlab.example.com/acme/ansible/-/commit/fb9362222342210e30dd7bdb5cd935e69a81deb2",
+      "author": {
+        "name": "bob",
+        "email": "bob@example.com"
+      }
+    },
+    "merged_at": null,
+    "reviewer_ids": [],
+    "source": {
+      "id": 1,
+      "name": "ansible",
+      "description": null,
+      "web_url": "https://gitlab.example.com/acme/ansible",
+      "avatar_url": null,
+      "git_ssh_url": "git@gitlab.example.com:acme/ansible.git",
+      "git_http_url": "https://gitlab.example.com/acme/ansible.git",
+      "namespace": "acme",
+      "visibility_level": 0,
+      "path_with_namespace": "acme/ansible",
+      "default_branch": "main",
+      "ci_config_path": null,
+      "homepage": "https://gitlab.example.com/acme/ansible",
+      "url": "git@gitlab.example.com:acme/ansible.git",
+      "ssh_url": "git@gitlab.example.com:acme/ansible.git",
+      "http_url": "https://gitlab.example.com/acme/ansible.git"
+    },
+    "state": "opened",
+    "system": false,
+    "target": {
+      "id": 1,
+      "name": "ansible",
+      "description": null,
+      "web_url": "https://gitlab.example.com/acme/ansible",
+      "avatar_url": null,
+      "git_ssh_url": "git@gitlab.example.com:acme/ansible.git",
+      "git_http_url": "https://gitlab.example.com/acme/ansible.git",
+      "namespace": "acme",
+      "visibility_level": 0,
+      "path_with_namespace": "acme/ansible",
+      "default_branch": "main",
+      "ci_config_path": null,
+      "homepage": "https://gitlab.example.com/acme/ansible",
+      "url": "git@gitlab.example.com:acme/ansible.git",
+      "ssh_url": "git@gitlab.example.com:acme/ansible.git",
+      "http_url": "https://gitlab.example.com/acme/ansible.git"
+    },
+    "target_branch_protected": true,
+    "time_change": 0,
+    "total_time_spent": 0,
+    "url": "https://gitlab.example.com/acme/ansible/-/merge_requests/9",
+    "work_in_progress": false,
+    "action": "open",
+    "actioned_at": "2026-12-31T05:45:57.529Z"
+  },
+  "labels": [],
+  "changes": {
+    "merge_status": {
+      "previous": "preparing",
+      "current": "checking"
+    },
+    "updated_at": {
+      "previous": "2026-12-31T05:45:56.975Z",
+      "current": "2026-12-31T05:45:57.504Z"
+    },
+    "prepared_at": {
+      "previous": null,
+      "current": "2026-12-31T05:45:57.495Z"
+    }
+  },
+  "repository": {
+    "name": "ansible",
+    "url": "git@gitlab.example.com:acme/ansible.git",
+    "description": null,
+    "homepage": "https://gitlab.example.com/acme/ansible"
+  }
+}
