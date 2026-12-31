@@ -11,6 +11,14 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   until a plain plan/apply or qualifying plain unchanged/no-host plan. Service commands only; never use secrets:
   values are visible in the comments; plan again after changing a list, and before returning to 0.23.0 remove
   the new allowlists and make fresh plain plans ([configuration](docs/configuration.md#allowed-extra-variables)).
+- **Run interdependent project hosts together** with per-project `scope: all` (#255).
+  Host/group variables known to be disjoint from the project's play hosts get a no-host plan; uncertain
+  membership keeps the project in scope.
+  `--limit` is refused and a deferred host prevents apply. A plan and its apply record which hosts their plays
+  targeted and whether a task filter was in effect. The gates open only for an unfiltered plan, and an apply of the
+  same hosts: with `--tags`, `--skip-tags` or a filter from `ansible.cfg` or the environment, the project stays
+  incomplete. Enabling the setting requires a fresh plan;
+  absent settings preserve existing behavior and digests. Remove the key and re-plan before downgrading to 0.23.0.
 
 - **The image is signed.** GitHub attests which workflow and commit built it, and the SBOM hangs on the signed digest.
   How to check it: [Container image](docs/serve.md#container-image). No key to manage.

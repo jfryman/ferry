@@ -28,6 +28,9 @@ def driver(monkeypatch):
         def apply_for(self, inventory):
             return SimpleNamespace(auto_pass_unchanged=False)
 
+        def scope_all(self, identity):
+            return False
+
         def select_playbook(self, name):
             if name not in [p.name for p in projects]:
                 raise ValueError("unknown project")
@@ -35,6 +38,8 @@ def driver(monkeypatch):
 
     class Engine:
         project_apply_targets = ProjectEngine.project_apply_targets
+        nothing_left_to_apply = ProjectEngine.nothing_left_to_apply
+        _uncovered = staticmethod(ProjectEngine._uncovered)
         cfg = Config()
         red = SimpleNamespace(text=lambda text: text)
         calls = []
@@ -220,6 +225,15 @@ def test_bare_apply_skips_unchanged_projects(driver):
         "counts": {"hosts": 1, "changed_tasks": 0, "failed_tasks": 0}}
     assert cli.main(["apply"]) == 0
     assert driver.calls == []
+
+
+def test_bare_apply_runs_an_all_host_project_without_proof_of_nothing_to_apply(driver):
+    driver.cfg.scope_all = lambda name: name == "manual"
+    driver.latest_plan = lambda mr, inventory, playbook=None: {
+        "sha": "a" * 40, "config": "digest", "clean": True, "playbook": playbook,
+        "counts": {"hosts": 0, "changed_tasks": 0, "failed_tasks": 0}}
+    assert cli.main(["apply"]) == 0
+    assert driver.calls == [("precheck", "lab", "manual"), ("apply", "lab", "manual")]
 
 
 @pytest.mark.parametrize("manual_plan", [None, {"sha": "b" * 40}])

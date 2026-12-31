@@ -758,13 +758,11 @@ def _run_projects(eng, args, mr: int, sha: str, user: str):
                 eng._post(mr, eng.red.text(notice))
     if args.cmd == "apply":
         if args.inventory is None and selected is None:
-            from .engine import nothing_to_apply
             runnable = []
             for inventory, name in batch:
                 plan = eng.latest_plan(mr, inventory, playbook=name)
                 _, missing = eng.project_gate(mr, sha, inventory, files=files)
-                if (name not in missing and nothing_to_apply(
-                        plan, sha, eng.cfg.digest(), eng.cfg.apply_for(inventory).auto_pass_unchanged)):
+                if name not in missing and eng.nothing_left_to_apply(plan, sha, inventory, name):
                     outcomes.append((inventory, name, Outcome(True, "apply", extra={"skipped": True})))
                 else:
                     runnable.append((inventory, name))

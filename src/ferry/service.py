@@ -2811,6 +2811,13 @@ class Service:
         if job.extra_vars is not None and not cfg.playbooks:
             self._report_not_run(job, variables.NAMED_PROJECT_REQUIRED)
             return {"ok": False, "reasons": [Why("bad_request", variables.NAMED_PROJECT_REQUIRED)]}
+        if job.action == "plan" and job.limit is not None:
+            for project in cfg.projects(job.inventory):
+                selected = project.name == job.playbook if job.playbook is not None else project.autoplan
+                if selected and project.scope == "all":
+                    reason = Engine(cfg, main_dir, _NoRunner()).scope_all_limit_reason(project.name)
+                    self._report_not_run(job, reason)
+                    return {"ok": False, "reasons": [reason]}
         self._page(job, "inventories", [job.inventory] if job.inventory else [i.name for i in cfg.inventories])
         rebased = self._auto_rebase(cfg, cr, job)
         if rebased is not None:
@@ -3074,8 +3081,7 @@ class Service:
             for inv, name in pairs:
                 plan = pre.latest_plan(job.pr, inv, name)
                 _, missing = pre.project_gate(job.pr, job.sha, inv, files=files)
-                if (name not in missing and nothing_to_apply(
-                        plan, job.sha, cfg.digest(), cfg.apply_for(inv).auto_pass_unchanged)):
+                if name not in missing and pre.nothing_left_to_apply(plan, job.sha, inv, name):
                     outcomes[inv, name] = {"ok": True, "reasons": ["nothing to apply"], "skipped": True}
             pairs = [pair for pair in pairs if pair not in outcomes]
         if job.action == "apply":
@@ -3105,7 +3111,7 @@ class Service:
                     self._status(job.sha, "apply", inv, "failure", "policy check failed")
                 return {"ok": False, "reasons": [Why("policy", v) for v in violations]}
             for inv, name in pairs:
-                if pre.scope_for(files, inv, name).narrow and isinstance(pre.runner, _NoRunner):
+                if (cfg.scope_all(name) or pre.scope_for(files, inv, name).narrow) and isinstance(pre.runner, _NoRunner):
                     pre.runner = self._runner(cfg, checkout, env, self._redactor(cfg, env))
                 reaches, resolved[inv, name] = pre.reaches_hosts(job.pr, inv, files, name)
                 if reaches:

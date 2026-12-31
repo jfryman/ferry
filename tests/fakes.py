@@ -119,6 +119,18 @@ class FakeRunner:
         return parse_events(lines, self.busy_marker, rc=rc, log_tail=tail[0] if tail else "")
 
 
+def ev_play(*hosts, tags=("all",), skip_tags=()):
+    return json.dumps({"type": "play", "play": "p", "hosts": list(hosts), "hosts_total": len(hosts),
+                       "tags": list(tags), "skip_tags": list(skip_tags)})
+
+
+def covered(run):
+    """A canned run with the play event real Ansible writes first: it targets every host of the final stats."""
+    lines, *rest = run
+    hosts = [host for line in lines if json.loads(line)["type"] == "stats" for host in json.loads(line)["hosts"]]
+    return ([ev_play(*hosts), *lines], *rest)
+
+
 def resolve_run(limit_hosts, scope_hosts, rc=0):
     """What ferry's resolve_limit.yml reports (#102): the hosts the pattern and the scope match."""
     return ([ev_result("localhost", "ferry_resolve_limit", "ok",
