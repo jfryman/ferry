@@ -6,6 +6,12 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ### Added
 
+- **Plan with extra variables** (#254): on named projects, allow names with `extra_vars` in the default
+  branch and use `/ferry plan -e NAME=VALUE` or JSON; apply reuses those values and leaves the project incomplete
+  until a plain plan/apply or qualifying plain unchanged/no-host plan. Service commands only; never use secrets:
+  values are visible in the comments; plan again after changing a list, and before returning to 0.23.0 remove
+  the new allowlists and make fresh plain plans ([configuration](docs/configuration.md#allowed-extra-variables)).
+
 - **The image is signed.** GitHub attests which workflow and commit built it, and the SBOM hangs on the signed digest.
   How to check it: [Container image](docs/serve.md#container-image). No key to manage.
 
@@ -29,6 +35,8 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   nothing to apply or wasn't run because of it, so an alert on `failed` missed it. The other way round, a job that a gate
   refused as a whole (inventory locked or blocked, an unknown `--playbook`) was counted as `failed`. So was, with or
   without named playbooks, a catch-up on a blocked inventory. `cause`, the comments and the statuses were right. Nothing to do; an alert on `failed` can fire where it was silent before.
+- **Interrupted jobs keep their selected playbook:** after a restart, stopped comments and job history retain
+  `--playbook` even when no extra variables were used.
 
 ## [0.23.0] - 2026-12-29
 

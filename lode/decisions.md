@@ -1,5 +1,33 @@
 # Design decisions
 
+## Extra-variable allowlists (#254)
+
+Only named projects accept `extra_vars`; top-level lists and values supplied to
+legacy single-playbook configuration are refused. Named completion already uses
+the aggregate project gate and named runs already exclude default-playbook
+catch-up. Legacy status, note reads and deferred-host paths are unchanged.
+Interrupted jobs retain their selected playbook in stopped comments and job history
+after restart, including ordinary jobs without extra variables.
+No inheritance expands a sibling project's authorization. Absent and empty lists serialize
+as before in the configuration digest. Names exclude controller, connection and
+magic variables, private names and the ansible-core 2.20 reserved-name snapshot.
+Values are JSON data with a 4096-byte cap and depth limit 20; template markers,
+`#jinja2:` headers and `__ansible` object keys are refused recursively instead of
+relying on Ansible unsafe string tags. NAME=VALUE is text; JSON is necessary for booleans and numbers.
+Extra-variable plans use a `:extra-vars-v1` configuration suffix: 0.23.0 ignores
+unknown marker fields but its configuration gate refuses this value. Apply
+revalidates the current allowlist and materializes exactly the signed data in a
+temporary file. Such applies leave completion owed across heads until a plain
+whole-project plan is applied, or qualifies for auto-pass. A plain no-host plan
+also clears it, consistently with ordinary completion; an extra-variable no-host
+plan never does. Queue comparison and pinned-plan comparison preserve JSON type
+distinctions (false is not zero). Only verified names appear in public job
+history. Values are saved in state and audit, visible in change comments and
+authenticated job/audit pages, and may be printed by playbooks. Hard kills can
+leave private temporary files behind; ordinary exits and exceptions remove them.
+Service commands only: the legacy CI driver lacks a trusted default-branch
+configuration boundary, so it and operator runs reject this option.
+
 ## Engine first, CI as a thin driver
 A CI workflow first and a service later, from the same code. All logic lives in
 `Engine`; the CLI only maps CI variables to arguments. A service calls the same methods.

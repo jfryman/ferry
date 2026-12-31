@@ -28,12 +28,21 @@ JOB_HISTORY = 200
 # What the job history keeps: no error text or refusal reasons (they can name internal hosts and
 # paths, and the history is served unauthenticated); those are on the PR and in the service log. `cause` is
 # why it was refused or failed, one of why.CAUSES; `reason` is an operator's own words.
-JOB_FIELDS = ("id", "action", "pr", "sha", "user", "inventory", "result", "started", "seconds", "trigger", "run_id", "subject", "limit", "mode", "certificate_serial", "counts", "display_name", "playbook", "reason", "tags", "skip_tags", "limit_host_count", "trace_id", "apply_tracked", "cause")
+JOB_FIELDS = ("id", "action", "pr", "sha", "user", "inventory", "result", "started", "seconds", "trigger", "run_id", "subject", "limit", "mode", "certificate_serial", "counts", "display_name", "playbook", "reason", "tags", "skip_tags", "limit_host_count", "trace_id", "apply_tracked", "cause", "extra_vars", "extra_vars_names")
 # A job opened when it was queued (#89) carries one of these results until it finishes. The jobs array lists
 # finished jobs only; the ack comment's id is stored with the row and never served.
 UNFINISHED = ("queued", "running")
 UNFINISHED_FIELDS = ("id", "action", "pr", "sha", "user", "inventory", "limit", "tags", "skip_tags", "started",
-                     "reason", "result", "ack", "apply_tracked")
+                     "reason", "result", "ack", "apply_tracked", "extra_vars", "extra_vars_names", "playbook")
+
+
+def public_variables(job):
+    # /jobs is unauthenticated: only identifiers that passed the trusted allowlist, never values.
+    job.pop("extra_vars", None)
+    names = job.pop("extra_vars_names", None)
+    if names is not None:
+        job["extra_vars"] = names
+    return job
 
 
 class MemoryState:
@@ -183,7 +192,7 @@ class MemoryState:
     def jobs(self, limit: int = 50) -> list[dict]:
         """The newest finished jobs first."""
         with self._lock:
-            done = [{f: j.get(f) for f in JOB_FIELDS if f != "apply_tracked"}
+            done = [public_variables({f: j.get(f) for f in JOB_FIELDS if f != "apply_tracked"})
                     for j in self._jobs if j.get("result") not in UNFINISHED]
             return list(reversed(done[-max(0, limit):])) if limit > 0 else []
 
@@ -407,7 +416,7 @@ class SQLiteState(MemoryState):
         cols = JOB_FIELDS[1:]
         with closing(self._connect()) as db:
             cur = db.execute(f"INSERT INTO jobs ({', '.join(chr(34) + c + chr(34) for c in cols)}) VALUES ({', '.join('?' * len(cols))})",
-                             [json.dumps(job.get(c)) if c == "counts" and job.get(c) is not None else job.get(c) for c in cols])
+                             [json.dumps(job.get(c)) if c in ("counts", "extra_vars", "extra_vars_names") and job.get(c) is not None else job.get(c) for c in cols])
             db.execute("DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE result IS NULL OR result NOT IN (?, ?)"
                        " ORDER BY id DESC LIMIT -1 OFFSET ?)", (*UNFINISHED, self.job_history))
             return cur.lastrowid
@@ -416,7 +425,7 @@ class SQLiteState(MemoryState):
         cols = [c for c in fields if c in JOB_FIELDS[1:] or c == "ack"]
         if not cols:
             return
-        values = [json.dumps(fields[c]) if c == "counts" and fields[c] is not None else fields[c] for c in cols]
+        values = [json.dumps(fields[c]) if c in ("counts", "extra_vars", "extra_vars_names") and fields[c] is not None else fields[c] for c in cols]
         with closing(self._connect()) as db:
             cur = db.execute(f"UPDATE jobs SET {', '.join(chr(34) + c + chr(34) + ' = ?' for c in cols)} WHERE id = ?",
                              [*values, job_id])
@@ -427,7 +436,12 @@ class SQLiteState(MemoryState):
         with closing(self._connect()) as db:
             rows = db.execute(f"SELECT {', '.join(chr(34) + c + chr(34) for c in UNFINISHED_FIELDS)} FROM jobs"
                               " WHERE result IN (?, ?) ORDER BY id", UNFINISHED).fetchall()
-        return [dict(zip(UNFINISHED_FIELDS, r)) for r in rows]
+        jobs = [dict(zip(UNFINISHED_FIELDS, r)) for r in rows]
+        for job in jobs:
+            for key in ("extra_vars", "extra_vars_names"):
+                if job.get(key) is not None:
+                    job[key] = json.loads(job[key])
+        return jobs
 
     def jobs(self, limit=50):
         if limit <= 0:
@@ -441,6 +455,11 @@ class SQLiteState(MemoryState):
             job.pop("apply_tracked", None)
             if job.get('counts') is not None:
                 job['counts'] = json.loads(job['counts'])
+            if job.get('extra_vars') is not None:
+                job['extra_vars'] = json.loads(job['extra_vars'])
+            if job.get('extra_vars_names') is not None:
+                job['extra_vars_names'] = json.loads(job['extra_vars_names'])
+            public_variables(job)
         return jobs
 
     def defer_put(self, row):

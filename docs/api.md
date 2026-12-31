@@ -2,6 +2,13 @@
 
 [Operator runs](run.md) · [Configuration](configuration.md)
 
+`GET /jobs` may include `extra_vars`, a list of names verified against a named
+project's default-branch allowlist. It never includes their values. Rows without
+extra variables omit this optional field. Typed values are on the authenticated
+job/audit pages and the change's plan comment; they must not contain secrets.
+Extra-variable comment commands are service-only and do not extend `ferry run`
+or its capability-negotiated API.
+
 `GET /api/version` is unauthenticated and returns `{"api": 9, "version": "0.13.0",
 "features": ["run.known_hosts", "run.limit_checked", "run.skip_tags", "run.ssh_key_types", "run.tags"],
 "ssh_key_types": ["ecdsa-p384", "ed25519"]}`. Every `/api/` response, including errors, carries `Ferry-API: 9`.

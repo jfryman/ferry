@@ -524,7 +524,8 @@ class InventoryBlocks:
                    + (f" Note: {certificate}." if certificate else ""))
 
     @contextmanager
-    def execution(self, inventory, sha, change, hosts, *, job=None, audit_id=None, certificate_expires_at=None, playbook=None):
+    def execution(self, inventory, sha, change, hosts, *, job=None, audit_id=None, certificate_expires_at=None,
+                  playbook=None, extra_vars=None):
         with self.mutex:
             why = self.refusal(inventory)
             if why:
@@ -542,7 +543,8 @@ class InventoryBlocks:
                        deadline=now + limit if limit > 0 else None, audit_id=audit_id,
                        certificate_expires_at=certificate_expires_at,
                        executor=bool(self.svc.settings.executor_socket),
-                       **({"playbook": playbook} if playbook else {}))
+                       **({"playbook": playbook} if playbook else {}),
+                       **({"extra_vars": extra_vars} if extra_vars is not None else {}))
             # This save must succeed before the runner can dispatch even one task.
             persistence = getattr(self.svc.state, "persistence", None)
             try:

@@ -837,6 +837,7 @@ def render_run(stored: Stored, base: str = "", followups: list[dict] | None = No
         *([("Catch-up of", f'<a href="{base}/runs/{_e(rec["catchup_of"])}"><code>{_e(rec["catchup_of"])}</code></a>')]
           if isinstance(rec.get("catchup_of"), str) and RUN_ID_RE.match(rec["catchup_of"]) else []),
         *([("Playbook", f'<code>{_e(rec["playbook"])}</code>')] if rec.get("playbook") else []),
+        *([("Extra variables", f'<pre>{_e(rec["extra_vars"])}</pre>')] if rec.get("extra_vars") else []),
         ("Limit", _e(rec.get("limit") or "none") + (f' (ran with <code>{_e(rec.get("run_limit"))}</code>)'
                                                      if rec.get("run_limit") else "")),
         ("Tags", _e(", ".join(f"{k} {v}" for k, v in (("tags", rec.get("tags")), ("skip-tags", rec.get("skip_tags"))) if v)

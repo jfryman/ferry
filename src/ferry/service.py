@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import config as config_mod
-from . import limits as limits_mod, render, tracing, why as why_mod
+from . import extra_vars as variables, limits as limits_mod, render, tracing, why as why_mod
 from .credentials import OpenBao, job_credentials
 from .s3state import Away, Fenced
 from .inventory_blocks import InventoryBlocks
@@ -210,6 +210,8 @@ class Job:
     share_url: str = ""  # a retry can itself share another plan
     tags: str | None = None
     skip_tags: str | None = None
+    extra_vars: dict | None = None
+    extra_vars_names: list | None = None
     playbook: str | None = None  # `/ferry plan --playbook PATH`; None is ferry.yaml's default
     # For the job's trace (#134), in epoch ns: when its webhook arrived and when it was queued.
     received_ns: int = 0
@@ -1162,6 +1164,11 @@ class Service:
         number = p["issue"]["number"]
         action, inventory, named, limit = command_groups(m)
         opts = command_options(m)
+        try:
+            extra_vars = self._command_variables(action, opts)
+        except ValueError as exc:
+            self._say_refused(number, str(exc))
+            return 202, f"{action} refused: bad extra variables"
         tags, skip_tags = opts.get("tags"), opts.get("skip-tags")
         bad_tags = self._tags_refusal(action, tags, skip_tags)
         if bad_tags:
@@ -1194,7 +1201,7 @@ class Service:
             return 202, f"{action} refused: the head isn't the one commented on"
         return self._enqueue(Job(action, number, sha, user, inventory, delivery, pinned=True,
                                  comment_id=p["comment"]["id"], limit=limit, tags=tags, skip_tags=skip_tags,
-                                 playbook=playbook),
+                                 playbook=playbook, extra_vars=extra_vars),
                              change_url=cr.web_url)
 
     def _tags_refusal(self, action, tags, skip_tags):
@@ -1210,6 +1217,28 @@ class Service:
             except ValueError as e:
                 return f"`/ferry plan` didn't run: invalid `{flag}`: {e}."
         return None
+
+    def _command_variables(self, action, opts):
+        if "extra-vars" in opts and action != "plan":
+            raise ValueError(self._variables_apply_refusal(action))
+        return variables.parse(opts.get("extra-vars"))
+
+    @staticmethod
+    def _variables_apply_refusal(action):
+        return (f"`/ferry {action}` takes no `--extra-vars`: it applies exactly the extra variables "
+                "of the latest plan. To change a value, run `/ferry plan` again.")
+
+    def _remember_variables(self, job, value):
+        if value is None:
+            return
+        job.extra_vars = value
+        job.extra_vars_names = sorted(set(job.extra_vars_names or []) | set(value))
+        if job.id:
+            self.state.update_job(job.id, {"extra_vars": value, "extra_vars_names": job.extra_vars_names})
+        text = (self._job_red or Redactor(values=list(self.startup_secret_values))).text(variables.typed(value))
+        if job.page is not None and job.page.state.get("extra_vars") not in (None, text):
+            text = job.page.state["extra_vars"] + "\n\n" + text
+        self._page(job, "variables", text)
 
     def _playbook_refusal(self, action: str, playbook: str | None) -> str | None:
         """What to say to a `--playbook` ferry won't take, or None. Whether ferry.yaml lists it is checked
@@ -1291,8 +1320,8 @@ class Service:
             if (other.action == "plan" and other.sha == job.sha and other.ack
                     and not other.answered
                     and (not other.inventory or other.inventory == job.inventory)
-                    and (other.limit, other.tags, other.skip_tags, other.playbook)
-                    == (job.limit, job.tags, job.skip_tags, job.playbook)):
+                    and (other.limit, other.tags, other.skip_tags, other.playbook, variables.identity(other.extra_vars))
+                    == (job.limit, job.tags, job.skip_tags, job.playbook, variables.identity(job.extra_vars))):
                 return other
             break
         return None
@@ -1413,7 +1442,8 @@ class Service:
         job.opened = self.clock()
         return {"action": job.action, "pr": job.pr, "sha": job.sha[:12] or None, "user": job.user or None,
                 "inventory": job.inventory, "limit": job.limit, "tags": job.tags, "skip_tags": job.skip_tags,
-                "started": job.opened, "trigger": "webhook"}
+                "started": job.opened, "trigger": "webhook", "playbook": job.playbook,
+                "extra_vars": job.extra_vars, "extra_vars_names": job.extra_vars_names}
 
     def _open_ack(self, job: Job) -> None:
         """A row in the job history and the ack comment. Neither may stop the job: without an ack,
@@ -1531,7 +1561,9 @@ class Service:
             job.page = self.live.open_job(
                 {"job": job.id or None, "row": job.opened, "action": job.action, "repo": self.audit.repo, "change": job.pr,
                  "sha": job.sha, "user": job.user, "inventory": job.inventory, "limit": job.limit,
-                 "tags": job.tags, "skip_tags": job.skip_tags}, self.audit.base_path)
+                 "tags": job.tags, "skip_tags": job.skip_tags,
+                 **({"extra_vars": Redactor(values=list(self.startup_secret_values)).text(variables.typed(job.extra_vars))}
+                    if job.extra_vars is not None else {})}, self.audit.base_path)
         except Exception:  # no page, no link: the job runs as it would without audit storage
             log.exception("couldn't open the page of job %s for #%s", job.id, job.pr)
 
@@ -1808,7 +1840,8 @@ class Service:
     def _recover_job(self, row: dict, notes: list[Note]) -> None:
         job = Job(row["action"] or "", int(row["pr"] or 0), str(row["sha"] or ""), row["user"] or "",
                   inventory=row["inventory"], id=row["id"], ack=int(row["ack"] or 0), limit=row["limit"],
-                  tags=row["tags"], skip_tags=row["skip_tags"], opened=row["started"])
+                  tags=row["tags"], skip_tags=row["skip_tags"], opened=row["started"], playbook=row.get("playbook"),
+                  extra_vars=row.get("extra_vars"), extra_vars_names=row.get("extra_vars_names"))
         if job.pr and job.sha and len(job.sha) < 40:
             candidates = {m.get("sha") for note in notes
                           for kind, m in [render.trusted_marker(note.body, self.marker_key()) or (None, {})]
@@ -2495,6 +2528,7 @@ class Service:
             row = {"action": job.action, "pr": job.pr or None, "sha": job.sha[:12] or None,
                    "user": job.user or None, "inventory": job.inventory, "limit": job.limit,
                    "tags": job.tags, "skip_tags": job.skip_tags, "playbook": job.playbook,
+                   "extra_vars": job.extra_vars, "extra_vars_names": job.extra_vars_names,
                    "result": result["result"], "cause": result["cause"], "started": started, "seconds": result["seconds"],
                    "trigger": "schedule" if job.action in SCHEDULED else "webhook",
                    "trace_id": tracing.trace_id()}
@@ -2680,6 +2714,8 @@ class Service:
                     rollup="Late result from an owner that lost ownership; see full task results and output.")
                 record["execution"] = {k: row.get(k) for k in ("run_id", "job", "inventory", "sha")}
                 record["deferred"] = run.deferred
+                if "extra_vars" in row:
+                    record["extra_vars"] = red.text(variables.typed(row["extra_vars"]))
                 persistence.retry(lambda: self.audit.store.deliver(record), waiting=waiting)
             # Append only: a successor may now own every old ack and status.
             if row.get("pr"):
@@ -2730,6 +2766,11 @@ class Service:
             log.exception("couldn't report on #%s", job.pr)
 
     def _plan_or_apply(self, job: Job) -> dict:
+        if job.action == "plan" and not job.pinned:
+            job.extra_vars = None  # automatic plans never inherit extra variables
+        if job.action != "plan" and job.extra_vars is not None:
+            self._report_not_run(job, self._variables_apply_refusal(job.action))
+            return {"ok": False, "reasons": [Why("bad_request", "apply takes no extra variables")]}
         bad_tags = self._tags_refusal(job.action, job.tags, job.skip_tags)
         if bad_tags:
             self._report_not_run(job, bad_tags)
@@ -2767,6 +2808,9 @@ class Service:
         except ValueError as e:  # before the checkout, the lock and any credential
             self._report_not_run(job, f"`--playbook` {render.inline(job.playbook[:120])}: {e}.")
             return {"ok": False, "reasons": [Why("bad_request", str(e))]}
+        if job.extra_vars is not None and not cfg.playbooks:
+            self._report_not_run(job, variables.NAMED_PROJECT_REQUIRED)
+            return {"ok": False, "reasons": [Why("bad_request", variables.NAMED_PROJECT_REQUIRED)]}
         self._page(job, "inventories", [job.inventory] if job.inventory else [i.name for i in cfg.inventories])
         rebased = self._auto_rebase(cfg, cr, job)
         if rebased is not None:
@@ -2989,6 +3033,13 @@ class Service:
             # Project YAML order is primary, including across inventory boundaries.
             order = {project.name: index for index, project in enumerate(cfg.projects())}
             pairs.sort(key=lambda pair: order[pair[1]])
+            if job.extra_vars is not None:
+                if not pairs:
+                    raise ValueError("extra variables need a selected project: use `/ferry plan -p NAME`")
+                for inv, name in pairs:
+                    project = next(p for p in cfg.projects(inv) if p.name == name)
+                    variables.validate(job.extra_vars, project.extra_vars)
+                self._remember_variables(job, job.extra_vars)
             bare = pre.bare_apply_reason(job.inventory) if job.action == "apply" else None
             if bare:
                 self._report_not_run(job, bare)
@@ -3036,6 +3087,7 @@ class Service:
                     report_not_run([pair for pair in pairs if pair != (inv, name)], "another project failed prechecks")
                     return {"ok": False, "inventories": {inv: {"ok": False, "reasons": out.reasons}}}
                 plans[inv, name] = plan
+                self._remember_variables(job, plan.get("extra_vars"))
             for inv, name in pairs:
                 if plans[inv, name].get("noop"):
                     continue
@@ -3087,7 +3139,7 @@ class Service:
                     if job.action == "plan":
                         out = eng.plan(job.pr, job.sha, job.user, inv, limit=job.limit,
                                        tags=job.tags, skip_tags=job.skip_tags,
-                                       resolved=resolved.get((inv, name)), playbook=name)
+                                       resolved=resolved.get((inv, name)), playbook=name, extra_vars=job.extra_vars)
                         self._status(job.sha, "plan", f"{inv}/{name}", "success" if out.ok else "failure",
                                      "plan is clean" if out.ok else "plan failed or refused")
                     else:
