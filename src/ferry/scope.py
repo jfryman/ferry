@@ -209,6 +209,155 @@ def _first_component(rest: str) -> str:
     return name
 
 
+@dataclass
+class Reach:
+    """A conservative file-to-project answer, independent of a plan or change number."""
+    reaches: bool
+    reasons: list[tuple[str, str]] = field(default_factory=list)
+
+
+def _changes_inventory(repo: Path, graph: RepoGraph) -> bool:
+    """Recognized static mutation tasks in this graph, not runtime dependency discovery."""
+    class AnsibleDataLoader(yaml.SafeLoader):
+        pass
+
+    def plain_data(loader, node):
+        return getattr(loader, f"construct_{node.id}")(node)
+
+    for tag in ("!vault", "!vault-encrypted", "!unsafe"):
+        AnsibleDataLoader.add_constructor(tag, plain_data)
+    plays = {(repo / name).resolve() for name in graph.playbook_files}
+    pending = list(plays)
+    tasks: set[Path] = set()
+    roles = {r for play in graph.plays for r in play.roles}
+    seen: set[tuple[Path, str]] = set()
+    seen_roles: set[str] = set()
+    mutations = {prefix + name for prefix in ("", "ansible.builtin.", "ansible.legacy.")
+                 for name in ("add_host", "group_by")}
+    imports = {"include_tasks", "import_tasks", "ansible.builtin.include_tasks", "ansible.builtin.import_tasks"}
+    while pending or roles:
+        for role in roles - seen_roles:
+            root = repo / graph.roles_dir / role
+            if "{{" in role or "{%" in role or not root.is_dir():
+                raise ValueError("unresolved role")
+            for path in root.rglob("*"):
+                if path.suffix in {".yml", ".yaml", ".json"}:
+                    pending.append(path)
+                    if any(path.is_relative_to(root / directory) for directory in ("tasks", "handlers")):
+                        tasks.add(path.resolve())
+        new_roles = roles - seen_roles
+        seen_roles |= roles
+        roles = {dep for role in new_roles for dep in graph.role_deps.get(role, ())} - seen_roles
+        if not pending:
+            continue
+        path = pending.pop().resolve()
+        context = "plays" if path in plays else "tasks" if path in tasks else "data"
+        # A file read as role data can later be imported as executable tasks.
+        visit = (path, context)
+        if visit in seen:
+            continue
+        if not path.is_relative_to(repo.resolve()):
+            raise ValueError("task import outside checkout")
+        seen.add(visit)
+        data = yaml.load(path.read_text(), Loader=AnsibleDataLoader)
+        if path.parent.name == "meta" and isinstance(data, dict):
+            dependencies = data.get("dependencies", [])
+            if not isinstance(dependencies, list):
+                raise ValueError("unresolved role dependencies")
+            names = {_role_name(entry) for entry in dependencies}
+            if any(not isinstance(name, str) for name in names):
+                raise ValueError("unresolved role dependency")
+            roles.update(names)
+        nodes = []
+        if path in plays:
+            for play in data:
+                if isinstance(play, dict):
+                    nodes.extend(play.get(key, []) for key in ("tasks", "pre_tasks", "post_tasks", "handlers"))
+        elif path in tasks:
+            nodes = [data]
+        seen_nodes: set[int] = set()
+        while nodes:
+            node = nodes.pop()
+            if isinstance(node, (dict, list)):
+                if id(node) in seen_nodes:
+                    continue
+                seen_nodes.add(id(node))
+            if isinstance(node, list):
+                nodes.extend(node)
+            elif isinstance(node, dict):
+                if mutations & node.keys():
+                    return True
+                for action in (node.get("action"), node.get("local_action")):
+                    if isinstance(action, dict):
+                        if mutations & action.keys():
+                            return True
+                        action = action.get("module")
+                    words = action.split(None, 1) if isinstance(action, str) else []
+                    if words and words[0] in mutations:
+                        return True
+                for key, value in node.items():
+                    if key in ROLE_INCLUDE_KEYS:
+                        name = _role_name(value)
+                        if not isinstance(name, str):
+                            raise ValueError("unresolved role include")
+                        roles.add(name)
+                    if key in imports:
+                        name = value.get("file") if isinstance(value, dict) else value
+                        if not isinstance(name, str) or "{{" in name or "{%" in name:
+                            raise ValueError("unresolved task import")
+                        target = (path.parent / name).resolve()
+                        tasks.add(target)
+                        pending.append(target)
+                    if key in ("block", "rescue", "always"):
+                        nodes.append(value)
+    return False
+
+
+def project_reach(repo: str | Path, changed_files: list[str], inventory_path: str,
+                  playbook: str, ignore: list[str], runner, roles_dir: str = "roles",
+                  inert: dict[str, str] | None = None, playbooks: list[str] | None = None) -> Reach:
+    """Whether existing file scope reaches a project's plays, with reasons for the answer.
+
+    Call after policy checks, with the executor-backed runner under serve. Like today's
+    limited plans, this does not discover hostvars reads of hosts outside the plays.
+    Unknown inventory membership counts as reaching, never as a negative answer.
+    """
+    from .limits import resolve_hosts
+
+    repo = Path(repo)
+    try:
+        sc = compute(repo, changed_files, inventory_path, playbook, ignore, roles_dir, inert, playbooks)
+        if sc.empty:
+            return Reach(False, sc.reasons)
+        # Inventory, plugins, configuration, playbooks and roles retain today's reach rules.
+        if sc.everything or not (sc.hosts or sc.groups):
+            return Reach(True, sc.reasons)
+        graph = RepoGraph(repo, playbook, roles_dir)
+        if not graph.imports_resolved or not graph.plays:
+            return Reach(True, [(playbook, "project play graph is unknown; conservatively reaches project")])
+        # A task can create inventory members after resolution. Only this project's
+        # imported plays, used roles/dependencies and task imports can do so.
+        if _changes_inventory(repo, graph):
+            return Reach(True, [(playbook, "runtime inventory mutation may change membership; conservatively reaches project")])
+        patterns = sorted({p.pattern for p in graph.plays})
+        project_hosts = resolve_hosts(runner, inventory_path, patterns, strict=True)
+        # Resolve separately: an unknown group among known ones must not disappear into a union.
+        changed_hosts = []
+        for pattern in sorted(sc.patterns):
+            hosts = resolve_hosts(runner, inventory_path, [pattern], strict=True)
+            if not hosts:
+                return Reach(True, [(pattern, "host/group membership is unknown; conservatively reaches project")])
+            changed_hosts.extend(hosts)
+        if not project_hosts:
+            return Reach(True, [(playbook, "play host membership is unknown; conservatively reaches project")])
+        matched = bool(set(project_hosts) & set(changed_hosts))
+        why = ("Ansible resolved changed variables to project play hosts" if matched else
+               "Ansible resolved no overlap with project play hosts (external hostvars reads are not tracked)")
+        return Reach(matched, [(f, why) for f, reason in sc.reasons if reason != "ignored"])
+    except (OSError, UnicodeError, yaml.YAMLError, ValueError, TypeError, RecursionError):
+        return Reach(True, [(playbook, "project reach is unknown; conservatively reaches project")])
+
+
 def compute(
     repo: str | Path,
     changed_files: list[str],
