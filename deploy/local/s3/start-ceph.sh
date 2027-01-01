@@ -3,6 +3,9 @@
 # Why: gives s3-client-lab.py a real S3 gateway on real Ceph storage to race against.
 # Who: started by s3-client-lab.py. Changes: only its own container. Data is in memory; throwaway keys.
 set -e
+# With a certificate and its key in /tls.pem, the gateway also answers on 8443 with TLS.
+tls=
+if [ -e /tls.pem ]; then tls=" ssl_port=8443 ssl_certificate=/tls.pem"; fi
 fsid=$(uuidgen)
 cat > /etc/ceph/ceph.conf <<CONF
 [global]
@@ -21,7 +24,7 @@ osd crush chooseleaf type = 0
 osd objectstore = memstore
 memstore device bytes = 2147483648
 [client.rgw.a]
-rgw frontends = beast port=8000
+rgw frontends = beast port=8000$tls
 rgw thread pool size = 128
 CONF
 mkdir -p /var/lib/ceph/mon/ceph-a /var/lib/ceph/osd/ceph-0 /var/lib/ceph/mgr/ceph-a
