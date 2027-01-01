@@ -2,11 +2,14 @@
 """rehearse.py: two ferry images against a real, disposable GitLab, with the state in S3.
 
 What:    a GitLab CE, a one-node Ceph, and ferry started by `ferry serve` and `ferry executor` from the images you name.
-         GitLab sends the hooks. Step 1: an upgrade from the old image with an open plan. Step 2: a project with
-         `scope: all` and two hosts next to a plain one, and a restart between plan and apply. Step 3: a task filter
-         must not finish the change. Step 4: back to the old image, with a plan of both hosts still open.
+         GitLab sends the hooks. Each step names the issue that it shows, and the end has a line for each.
+         Step 1: an upgrade from the old image with an open plan. Step 2 (#255): a project with `scope: all` and two
+         hosts next to a plain one, and a restart between plan and apply. Step 3 (#255): a task filter must not finish
+         the change. Step 4 (#255): back to the old image, with a plan of both hosts still open. Step 5 (#250): what
+         /jobs says when a project fails, and when nothing ran. Step 6 (#253): a drift run checks every project.
+         Step 7 (#254): a plan with an extra variable, a restart before its apply, and the way back.
 Why:     the unit tests and the local lab have a stand-in for the code host. Only a real GitLab answers like one.
-Who:     a maintainer, before a release. About 5 minutes once the images are there.
+Who:     a maintainer, before a release. About 8 minutes once the images are there.
 Needs:   Docker or Podman (LAB_RUNTIME chooses), git, openssl, Python 3.11, and about 5 GB of free memory for the
          containers. The processor is the host's: run it on amd64 to test the amd64 images.
 Changes: only this machine. Containers, volumes and a network named rehearsal-*, removed at the end, also after an error.
@@ -15,8 +18,10 @@ Network: the containers can reach what the runtime lets them reach. Ports are pu
          away from your network, make a network with a subnet of its own, closed the way you want, and name it with --network.
 Secrets: every token and key is made for this run, and dies with the containers.
 
-Usage:   deploy/local/gitlab/rehearse.py OLD_IMAGE NEW_IMAGE [--network NAME]
+Usage:   deploy/local/gitlab/rehearse.py OLD_IMAGE NEW_IMAGE [--network NAME] [--only ISSUE...]
          example: rehearse.py ghcr.io/jfryman/ferry:v0.23.0 ghcr.io/jfryman/ferry:edge
+         --only 250 253 254 255: only these issues' steps. 255 has the upgrade in step 1 with it.
+         The steps prove something only if they can fail: give 0.23.0 as both images, and 250, 253 and 254 fail.
 Ends with 0 when every check passed.
 """
 import argparse
@@ -31,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -69,6 +75,11 @@ playbooks:
 - {name: note, path: note.yml}
 """
 PLAIN, SCOPE_ALL = CONFIGURATION % "", CONFIGURATION % ", scope: all"
+# Both hosts are in one container here, so each one's report needs a name of its own.
+DRIFT = PLAIN + """drift: {become: false, textfile_dir: /run/ferry, textfile_name: "drift_{{ inventory_hostname }}.prom"}
+"""
+DRIFT_WITHOUT_NOTE = DRIFT.replace("path: note.yml}", "path: note.yml, drift: false}")
+VARIABLE = PLAIN.replace("path: note.yml}", "path: note.yml, extra_vars: [example]}")
 INVENTORY = """all:
   vars: {ansible_connection: local, ansible_python_interpreter: /usr/local/bin/python}
   children: {primary: {hosts: {host-1: }}, replica: {hosts: {host-2: }}}
@@ -95,6 +106,14 @@ NOTE = """- hosts: primary
   - name: Write the note
     ansible.builtin.copy: {dest: /run/ferry/note.txt, content: "{{ example | default('none') }}"}
 """
+# The first project breaks in an apply, and its plan is clean.
+BREAKS = DATABASE + """- hosts: primary
+  gather_facts: false
+  tasks:
+  - name: Break on purpose
+    ansible.builtin.fail: {msg: on purpose}
+    when: not ansible_check_mode and example | default('none') == 'broken'
+"""
 
 
 class Lab:
@@ -103,7 +122,7 @@ class Lab:
     own_network = True
     work = Path(tempfile.mkdtemp(prefix="ferry-rehearsal-"))
     containers, volumes = [], []
-    failures = 0
+    step, issue, results = 0, "", {}  # results: {issue: [passed, failed]}
     port = 0  # GitLab's, on 127.0.0.1
     tokens = {}  # root, operator, author, reviewer, ferry
     hooks_from = 0.0
@@ -158,9 +177,18 @@ def git(*arguments):
     return done.stdout.strip()
 
 
+def step(issue, title):
+    Lab.step, Lab.issue = Lab.step + 1, issue
+    print(f"Step {Lab.step} ({issue}): {title}", flush=True)
+
+
+def count(passed):
+    Lab.results.setdefault(Lab.issue, [0, 0])[0 if passed else 1] += 1
+
+
 def expect(description, wanted, actual):
-    """Print ok or FAILED for one comparison, and count the failures."""
-    Lab.failures += wanted != actual
+    """Print ok or FAILED for one comparison, and count it for the step's issue."""
+    count(wanted == actual)
     print(f"ok      {description} ({actual})" if wanted == actual else
           f"FAILED  {description}: wanted {wanted!r}, got {actual!r}", flush=True)
 
@@ -173,7 +201,15 @@ def wait(description, function, seconds=120):
         if value:
             return value
         time.sleep(0.5)
-    raise RuntimeError(f"timed out after {seconds}s waiting for: {description}")
+    raise TimeoutError(f"timed out after {seconds}s waiting for: {description}")
+
+
+def readable(name, text):
+    """A file for a container's user to read, whatever this shell's umask is."""
+    path = Lab.work / name
+    path.write_text(text + "\n")
+    path.chmod(0o644)
+    return path
 
 
 def free_port():
@@ -226,6 +262,7 @@ def start_ceph():
                                       "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")
     openssl("x509", "-req", "-in", "tls.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2",
             "-extfile", "tls.ext", "-out", "tls.crt")
+    (Lab.work / "ca.crt").chmod(0o644)  # ferry's user reads it, whatever this shell's umask is
     (Lab.work / "tls.pem").write_text((Lab.work / "tls.crt").read_text() + (Lab.work / "tls.key").read_text())
     Lab.containers.append(CEPH)
     docker("run", "--detach", "--name", CEPH, *on_network(CEPH), "--volume", f"{START_CEPH}:/start-ceph.sh:ro",
@@ -277,9 +314,12 @@ def make_project():
                                   {"name": "lab", "scopes": ["api", "write_repository"], "expires_at": day})["token"]
     Lab.tokens["ferry"] = gitlab("POST", f"{PROJECT}/access_tokens",
                                  {"name": "ferry", "scopes": ["api"], "access_level": 30, "expires_at": day})["token"]
+    gitlab("POST", f"{PROJECT}/hooks", {"url": f"http://{FERRY_ADDRESS}:8080/webhook", "token": WEBHOOK_SECRET, "push_events": False,
+                                       "note_events": True, "merge_requests_events": True, "enable_ssl_verification": False})
     subprocess.run(["git", "init", "--quiet", "--initial-branch", "main", str(Lab.work / "source")], check=True)
     (Lab.work / "source/inventories/homelab/host_vars").mkdir(parents=True)
     set_main(PLAIN, {"database.yml": DATABASE, "note.yml": NOTE, "inventories/homelab/hosts.yml": INVENTORY})
+    time.sleep(max(0, Lab.hooks_from - time.monotonic()))
 
 
 def address(who):
@@ -320,6 +360,12 @@ def open_change(value):
 
 def approve():
     gitlab("POST", f"{PROJECT}/merge_requests/{Lab.change}/approve", {"sha": Lab.commit}, "reviewer")
+
+
+def approve_again():
+    """After a push. GitLab's free edition keeps the old approval, and ferry doesn't count that one."""
+    gitlab("POST", f"{PROJECT}/merge_requests/{Lab.change}/unapprove", {}, "reviewer")
+    approve()
 
 
 def merge(ferry):
@@ -363,7 +409,8 @@ class Ferry:
     """One copy of ferry, the service and its executor, from one image. Its settings are an operator's."""
     copies = 0
 
-    def __init__(self, image):
+    def __init__(self, image, drift=False):
+        """drift: it starts a drift run every 36 seconds, so give it only to a copy that does nothing else."""
         Ferry.copies += 1
         self.name = f"rehearsal-ferry-{Ferry.copies}"
         self.executor = self.name + "-executor"
@@ -377,6 +424,12 @@ class Ferry:
             "FERRY_S3_CA_FILE": "/ca.crt", "FERRY_JOB_TIMEOUT_MINUTES": "45", "FERRY_AUDIT_URL": "http://127.0.0.1:1",
             "FERRY_AUDIT_PORT": "8081", "FERRY_AUDIT_AUTH": "header", "FERRY_AUDIT_USER_HEADER": "X-Lab-User",
             "FERRY_EXECUTOR_SOCKET": "/run/ferry/executor.sock", "FERRY_WORKDIR": "/work"}
+        users = []
+        if drift:
+            settings["FERRY_DRIFT_INTERVAL_HOURS"] = "0.01"
+            # The report gives its file to root, and the executor isn't root. So here root is the executor's own user.
+            users = ["--volume", f"{readable('passwd', 'root:x:10002:10002::/tmp:/bin/sh')}:/etc/passwd:ro",
+                     "--volume", f"{readable('group', 'root:x:10002:')}:/etc/group:ro"]
         environment = Lab.work / f"{self.name}.env"
         environment.touch(mode=0o600)
         environment.write_text("".join(f"{key}={value}\n" for key, value in settings.items()))
@@ -387,7 +440,7 @@ class Ferry:
                    "--volume", f"{volume}:{place}", image, "0777", place)
         Lab.containers.extend([self.name, self.executor])
         # Two users, as in production: the one that runs the playbooks can't read the service's secrets.
-        docker("run", "--detach", "--name", self.executor, *on_network(), "--user", "10002:10002",
+        docker("run", "--detach", "--name", self.executor, *on_network(), *users, "--user", "10002:10002",
                "--env", "FERRY_WORKDIR=/work", "--env", "FERRY_EXECUTOR_SOCKET=/run/ferry/executor.sock", "--env", "HOME=/tmp",
                "--volume", f"{checkouts}:/work:ro", "--volume", f"{shared}:/run/ferry", image, "executor")
         wait("the executor's socket", lambda: self.file("executor.sock", "test -S") == "yes", 30)
@@ -414,11 +467,34 @@ class Ferry:
         return json.loads(read(self.url + "/jobs")[1])["jobs"]
 
     def run(self, words):
-        """Comment `/ferry WORDS` on the merge request, wait for the job, and return (result, cause)."""
+        """Comment `/ferry WORDS` on the merge request, wait for the job, and return (result, cause). A version that doesn't
+        know the words starts no job."""
         before = {row["id"] for row in self.jobs()}
         gitlab("POST", f"{PROJECT}/merge_requests/{Lab.change}/notes", {"body": f"/ferry {words} --sha {Lab.commit}"}, "operator")
-        job = wait(words, lambda: next((row for row in self.jobs() if row["id"] not in before and row["action"] == words.split()[0]), None), 180)
+        try:
+            job = wait(words, lambda: next((row for row in self.jobs() if row["id"] not in before
+                                            and row["action"] == words.split()[0]), None), 180)
+        except TimeoutError:
+            return "no job", None
         return job["result"], job["cause"]
+
+    def drift(self):
+        """Wait for a whole drift run of main's newest commit, and return {project: result}. A version that checks only the
+        first project has no row for any, so that is {}."""
+        main, before = git("rev-parse", "main"), {row["id"] for row in self.jobs()}
+
+        def finished():
+            answer = json.loads(read(self.url + "/jobs")[1])
+            rows = [row for row in answer["jobs"] if row["id"] not in before and row["action"] == "drift"]
+            projects = [row for row in rows if row.get("playbook")]
+            newest = {row["playbook"]: row["result"] for row in projects if main.startswith(row["sha"] or "-")}
+            if answer["active"] == [] and rows and (newest or not projects):
+                return [newest]
+        return wait("a drift run", finished, 180)[0]
+
+    def drift_report(self, host):
+        """The projects that the host's report file has."""
+        return sorted(set(re.findall(r'playbook="([^"]+)"', self.file(f"drift_{host}.prom"))))
 
     def planned_by_itself(self):
         """Wait for the plan that GitLab's merge request hook started, and return its result."""
@@ -436,17 +512,11 @@ class Ferry:
 OK, NO_APPROVAL, NOTHING = ("ok", None), ("refused", "approval_missing"), ("absent",) * 3
 
 
-def rehearse(old_image, new_image):
-    start_ceph()
-    start_gitlab()
-    make_buckets()
-    make_project()
+# Each of these four starts with no ferry running and no lock held, and ends so.
 
-    print("Step 1: the old version plans a merge request by itself; upgrade; approval, apply, merge", flush=True)
+def upgrade_and_scope(old_image, new_image):
+    step("upgrade", "the old version plans a merge request by itself; upgrade; approval, apply, merge")
     old = Ferry(old_image)
-    gitlab("POST", f"{PROJECT}/hooks", {"url": f"http://{FERRY_ADDRESS}:8080/webhook", "token": WEBHOOK_SECRET, "push_events": False,
-                                       "note_events": True, "merge_requests_events": True, "enable_ssl_verification": False})
-    time.sleep(max(0, Lab.hooks_from - time.monotonic()))
     open_change("first")
     expect("the automatic plan", "ok", old.planned_by_itself())
     old.stop()
@@ -457,7 +527,7 @@ def rehearse(old_image, new_image):
     expect("GitLab shows the apply as done", "success", status("apply"))
     merge(new)
 
-    print("Step 2: scope: all, and a restart between plan and apply", flush=True)
+    step("#255", "scope: all, and a restart between plan and apply")
     set_main(SCOPE_ALL)
     open_change("second")
     expect("the automatic plan", "ok", new.planned_by_itself())
@@ -470,7 +540,7 @@ def rehearse(old_image, new_image):
     expect("both hosts and the note have the value", ("second",) * 3, again.files())
     expect("GitLab shows the apply as done", "success", status("apply"))
 
-    print("Step 3: a task filter never finishes the change", flush=True)
+    step("#255", "a task filter never finishes the change")
     expect("a plan with --tags", OK, again.run("plan -p database --tags replica"))
     expect("GitLab shows the plan as not enough", "failed", status("plan"))
     expect("its apply runs", OK, again.run("apply -p database"))
@@ -480,7 +550,7 @@ def rehearse(old_image, new_image):
     expect("GitLab shows the apply as done", "success", status("apply"))
     merge(again)
 
-    print("Step 4: back to the old version, with a plan of both hosts still open", flush=True)
+    step("#255", "back to the old version, with a plan of both hosts still open")
     open_change("third")
     expect("the automatic plan", "ok", again.planned_by_itself())
     approve()
@@ -503,13 +573,98 @@ def rehearse(old_image, new_image):
     kept = gitlab("GET", f"{PROJECT}/merge_requests/{Lab.change}/approvals")["approved_by"]
     expect("GitLab still has the approval of the commit before", ["reviewer"], [row["user"]["username"] for row in kept])
     expect("ferry doesn't count it", NO_APPROVAL, back.run("apply"))
-    gitlab("POST", f"{PROJECT}/merge_requests/{Lab.change}/unapprove", {}, "reviewer")
-    approve()
+    approve_again()
     expect("the apply", OK, back.run("apply"))
     expect("GitLab shows the apply as done", "success", status("apply"))
     merge(back)
     expect("GitLab could deliver its hooks to the end", "executable", gitlab("GET", f"{PROJECT}/hooks")[0]["alert_status"])
     back.stop()
+
+
+def results_of_projects(old_image, new_image):
+    step("#250", "/jobs says failed when a project failed, and refused when nothing ran")
+    set_main(PLAIN, {"database.yml": BREAKS})
+    ferry = Ferry(new_image)
+    open_change("broken")
+    expect("the automatic plan", "ok", ferry.planned_by_itself())
+    approve()
+    expect("an apply that fails at the first of two projects", ("failed", "playbook_failed"), ferry.run("apply"))
+    expect("the first one ran, the second never started", ("broken", "absent"), ferry.files()[::2])
+    expect("a project that doesn't exist", ("refused", "bad_request"), ferry.run("plan -p nothing-has-this-name"))
+    (Lab.work / "source/inventories/homelab/host_vars/host-1.yml").write_text("example: mended\n")
+    git("commit", "--quiet", "--all", "--message", "Mend it")
+    push_change()
+    expect("the plan of the mended change", "ok", ferry.planned_by_itself())
+    approve_again()
+    expect("its apply", OK, ferry.run("apply"))
+    merge(ferry)
+    ferry.stop()
+
+
+def drift_of_projects(old_image, new_image):
+    step("#253", "a drift run checks every project")
+    set_main(DRIFT, {"database.yml": DATABASE})
+    ferry = Ferry(new_image, drift=True)
+    expect("a result for each project", {"database": "ok", "note": "ok"}, ferry.drift())
+    expect("the first host's report has both, the second host's its only one", (["database", "note"], ["database"]),
+           (ferry.drift_report("host-1"), ferry.drift_report("host-2")))
+    expect("no lock is left", 0, ferry.metric("ferry_locks_held"))
+    set_main(DRIFT_WITHOUT_NOTE)
+    expect("with drift: false on one, a result for the other", {"database": "ok"}, ferry.drift())
+    expect("and the report doesn't have it any more", ["database"], ferry.drift_report("host-1"))
+    expect("no lock is left", 0, ferry.metric("ferry_locks_held"))
+    ferry.stop()
+
+
+def extra_variables(old_image, new_image):
+    step("#254", "a plan with an extra variable, a restart before its apply, and the way back")
+    set_main(VARIABLE, {"database.yml": DATABASE})
+    first = Ferry(new_image)
+    open_change("usual")
+    expect("the automatic plan", "ok", first.planned_by_itself())
+    approve()
+    expect("a name that the project doesn't allow", ("refused", "bad_request"), first.run("plan -p note -e capacity=x"))
+    expect("a plan with a value", OK, first.run("plan -p note -e 'example=just once'"))
+    first.stop()
+    second = Ferry(new_image)
+    expect("the apply after the restart", OK, second.run("apply -p note"))
+    expect("it used the planned value", "just once", second.file("note.txt"))
+    expect("the value isn't in /jobs", False, "just once" in read(second.url + "/jobs")[1])
+    expect("GitLab doesn't show the change as done", "failed", status("apply"))
+    expect("another plan with a value", OK, second.run("plan -p note -e example=never-applied"))
+    second.stop()
+
+    strict = Ferry(old_image)
+    expect("the old version does nothing with a key that it doesn't know", "error", strict.run("apply -p note")[0])
+    expect("nothing ran", NOTHING, strict.files())
+    strict.stop()
+    git("switch", "--quiet", "main")
+    set_main(PLAIN)
+    back = Ferry(old_image)
+    expect("without the key, it doesn't apply the plan with a value", "refused", back.run("apply -p note")[0])
+    expect("nothing ran", NOTHING, back.files())
+    git("switch", "--quiet", "change-usual")
+    git("merge", "--quiet", "--no-edit", "main")
+    push_change()
+    expect("a push is planned by itself", "ok", back.planned_by_itself())
+    approve_again()
+    expect("the apply", OK, back.run("apply"))
+    expect("with the usual value", "usual", back.file("note.txt"))
+    merge(back)
+    back.stop()
+
+
+STEPS = {"255": upgrade_and_scope, "250": results_of_projects, "253": drift_of_projects, "254": extra_variables}
+
+
+def rehearse(old_image, new_image, only):
+    start_ceph()
+    start_gitlab()
+    make_buckets()
+    make_project()
+    for issue, run in STEPS.items():
+        if not only or issue in only:
+            run(old_image, new_image)
 
 
 def save_logs():
@@ -534,6 +689,7 @@ def main():
     parser.add_argument("old_image")
     parser.add_argument("new_image")
     parser.add_argument("--network", help="an existing network with a subnet of its own, for example one that can't reach yours")
+    parser.add_argument("--only", nargs="+", choices=STEPS, metavar="ISSUE", help="only the steps of these issues: " + ", ".join(STEPS))
     options = parser.parse_args()
     if docker("ps", "--all", "--quiet", "--filter", "name=^rehearsal-"):
         sys.exit("STOP: containers named rehearsal-* are there already. Another run? Else remove them first.")
@@ -548,16 +704,21 @@ def main():
             if subprocess.run([RUNTIME, "image", "inspect", image], capture_output=True).returncode:
                 docker("pull", "--quiet", image)
             print(f"{docker('image', 'inspect', image, '--format', '{{.Architecture}}')} image in {RUNTIME}: {image}", flush=True)
-        rehearse(options.old_image, options.new_image)
-    except Exception:
+        rehearse(options.old_image, options.new_image, options.only)
+    except Exception as error:
+        count(False)
+        print(f"FAILED  stopped here: {error}", flush=True)
+        traceback.print_exc()
         if "root" in Lab.tokens:
             deliveries()
-        raise
     finally:
         save_logs()
         remove_everything()
-    print(f"{Lab.failures} check(s) failed" if Lab.failures else "all checks passed")
-    sys.exit(1 if Lab.failures else 0)
+    for issue, (passed, failed) in Lab.results.items():
+        print(f"{issue:8} {passed} passed, {failed} failed")
+    failures = sum(failed for _, failed in Lab.results.values())
+    print(f"{failures} check(s) failed" if failures else f"all {sum(passed for passed, _ in Lab.results.values())} checks passed")
+    sys.exit(1 if failures else 0)
 
 
 if __name__ == "__main__":
