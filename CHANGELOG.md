@@ -2,6 +2,8 @@
 
 All notable changes to ferry. Versions follow [semver](https://semver.org); tags are `vX.Y.Z`.
 
+## [Unreleased]
+
 ## [0.24.0] - 2027-01-01
 
 ### Added
@@ -50,8 +52,12 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 - Tested in an isolated GitLab/S3 rehearsal only. A live downgrade with an unresolved
   inventory block was not tested; do not downgrade while a block remains unresolved.
-  Remove the new per-project `drift`, `extra_vars` and `scope: all` settings and make
-  fresh plans on 0.23.0 rather than reusing plans made with the new settings.
+  In a separate isolated S3 test, 0.23.0 preserved an open block written by the
+  0.24.0 candidate, refused applies while it remained open, and let an operator release it.
+- Before starting 0.23.0, remove the per-project `drift`, `extra_vars` and `scope`
+  keys from `ferry.yaml` on the default branch. 0.23.0 rejects the entire file if any
+  of those keys remain. Then update open changes from the default branch and make
+  fresh plans on 0.23.0 instead of reusing plans made with the new settings.
 
 ## [0.23.0] - 2026-12-29
 
@@ -1278,7 +1284,7 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.24.0...HEAD
 [0.24.0]: https://github.com/jfryman/ferry/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/jfryman/ferry/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/jfryman/ferry/compare/v0.21.0...v0.22.0
