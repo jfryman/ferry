@@ -7,12 +7,12 @@ What:    a GitLab CE, a one-node Ceph, and ferry started by `ferry serve` and `f
          must not finish the change. Step 4: back to the old image, with a plan of both hosts still open.
 Why:     the unit tests and the local lab have a stand-in for the code host. Only a real GitLab answers like one.
 Who:     a maintainer, before a release. About 5 minutes once the images are there.
-Needs:   Docker, git, curl, openssl, Python 3.11, and about 5 GB of free memory for Docker. The processor is the host's:
-         run it on amd64 to test the amd64 images.
+Needs:   Docker or Podman (LAB_RUNTIME chooses), git, openssl, Python 3.11, and about 5 GB of free memory for the
+         containers. The processor is the host's: run it on amd64 to test the amd64 images.
 Changes: only this machine. Containers, volumes and a network named rehearsal-*, removed at the end, also after an error.
          The logs stay in a temporary directory, whose path is printed.
-Network: the containers can reach what Docker lets them reach. Ports are published on 127.0.0.1 only. To keep the lab
-         away from your network, make a Docker network that is closed the way you want and name it with --network.
+Network: the containers can reach what the runtime lets them reach. Ports are published on 127.0.0.1 only. To keep the lab
+         away from your network, make a network with a subnet of its own, closed the way you want, and name it with --network.
 Secrets: every token and key is made for this run, and dies with the containers.
 
 Usage:   deploy/local/gitlab/rehearse.py OLD_IMAGE NEW_IMAGE [--network NAME]
@@ -20,9 +20,12 @@ Usage:   deploy/local/gitlab/rehearse.py OLD_IMAGE NEW_IMAGE [--network NAME]
 Ends with 0 when every check passed.
 """
 import argparse
+import ipaddress
 import json
+import os
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -32,12 +35,14 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-GITLAB_IMAGE = "gitlab/gitlab-ce:19.2.11-ce.0"  # 19.2 is the version whose hooks the tests have
+GITLAB_IMAGE = "docker.io/gitlab/gitlab-ce:19.2.11-ce.0"  # 19.2 is the version whose hooks the tests have
 CEPH_IMAGE = "quay.io/ceph/ceph:v20.2.4"
 START_CEPH = Path(__file__).resolve().parents[1] / "s3/start-ceph.sh"
 
 GITLAB, CEPH = "rehearsal-gitlab", "rehearsal-ceph"
 FERRY_ADDRESS = "rehearsal-ferry"  # every copy of ferry answers under this name, one after the other
+# Fixed places in the network, and every container gets the names in its /etc/hosts. Rootless Podman can be without DNS.
+PLACES = {GITLAB: 101, CEPH: 102, FERRY_ADDRESS: 103}
 PROJECT = "/projects/example%2Fansible"
 STATE_BUCKET, AUDIT_BUCKET = "rehearsal-state", "rehearsal-audit"
 ACCESS_KEY, SECRET_KEY = "REHEARSAL" + secrets.token_hex(3).upper(), secrets.token_hex(16)
@@ -94,7 +99,7 @@ NOTE = """- hosts: primary
 
 class Lab:
     """What this run has made, and its results."""
-    network = "rehearsal-net"
+    network, subnet = "rehearsal-net", "172.30.77.0/24"
     own_network = True
     work = Path(tempfile.mkdtemp(prefix="ferry-rehearsal-"))
     containers, volumes = [], []
@@ -107,11 +112,42 @@ class Lab:
 
 # ---- helpers ----------------------------------------------------------------------------------------
 
+def container_runtime():
+    """docker or podman; LAB_RUNTIME decides, as in the local lab."""
+    chosen = os.environ.get("LAB_RUNTIME") or next((name for name in ("docker", "podman") if shutil.which(name)), None)
+    if not chosen or not shutil.which(chosen):
+        sys.exit("the rehearsal needs docker or podman")
+    return chosen
+
+
+RUNTIME = container_runtime()
+
+
 def docker(*arguments, check=True):
-    answer = subprocess.run(["docker", *map(str, arguments)], capture_output=True, text=True)
+    answer = subprocess.run([RUNTIME, *map(str, arguments)], capture_output=True, text=True)
     if check and answer.returncode:
-        raise RuntimeError(f"docker {arguments[0]} failed: {answer.stderr.strip()[-600:]}")
+        raise RuntimeError(f"{RUNTIME} {arguments[0]} failed: {answer.stderr.strip()[-600:]}")
     return answer.stdout.strip()
+
+
+def on_network(name=None):
+    """The options that put a container on the lab's network, and at its fixed place when it has one."""
+    addresses = {host: str(Lab.subnet[place]) for host, place in PLACES.items()}
+    options = ["--network", Lab.network]
+    for host, place in addresses.items():
+        options += ["--add-host", f"{host}:{place}"]
+    return options + (["--ip", addresses[name]] if name else [])
+
+
+def read_subnet():
+    """The network's IPv4 subnet, as Docker or Podman tells it."""
+    details = json.loads(docker("network", "inspect", Lab.network))[0]
+    rows = (details.get("IPAM") or {}).get("Config") or details.get("subnets") or []
+    for row in rows:
+        subnet = ipaddress.ip_network(row.get("Subnet") or row.get("subnet"))
+        if subnet.version == 4 and subnet.num_addresses > max(PLACES.values()) + 1:
+            return subnet
+    sys.exit(f"STOP: the network {Lab.network} needs an IPv4 subnet with at least {max(PLACES.values()) + 2} addresses")
 
 
 def git(*arguments):
@@ -174,7 +210,7 @@ def gitlab(method, path, data=None, who="root"):
 
 def curl(container, *arguments):
     """The HTTP status that curl gets inside a container."""
-    return subprocess.run(["docker", "exec", container, "curl", "--silent", "--insecure", "--output", "/dev/null",
+    return subprocess.run([RUNTIME, "exec", container, "curl", "--silent", "--insecure", "--output", "/dev/null",
                            "--write-out", "%{http_code}", *arguments], capture_output=True, text=True).stdout
 
 
@@ -192,7 +228,7 @@ def start_ceph():
             "-extfile", "tls.ext", "-out", "tls.crt")
     (Lab.work / "tls.pem").write_text((Lab.work / "tls.crt").read_text() + (Lab.work / "tls.key").read_text())
     Lab.containers.append(CEPH)
-    docker("run", "--detach", "--name", CEPH, "--network", Lab.network, "--volume", f"{START_CEPH}:/start-ceph.sh:ro",
+    docker("run", "--detach", "--name", CEPH, *on_network(CEPH), "--volume", f"{START_CEPH}:/start-ceph.sh:ro",
            "--volume", f"{Lab.work}/tls.pem:/tls.pem:ro", "--entrypoint", "bash", CEPH_IMAGE, "/start-ceph.sh")
 
     wait("Ceph's gateway", lambda: curl(CEPH, "https://localhost:8443/") == "200", 180)
@@ -214,7 +250,7 @@ def make_buckets():
 def start_gitlab():
     Lab.port = free_port()
     Lab.containers.append(GITLAB)
-    docker("run", "--detach", "--name", GITLAB, "--network", Lab.network, "--shm-size", "256m",
+    docker("run", "--detach", "--name", GITLAB, *on_network(GITLAB), "--ipc", "private", "--shm-size", "256m",
            "--publish", f"127.0.0.1:{Lab.port}:80", "--env", f"GITLAB_OMNIBUS_CONFIG={GITLAB_SETTINGS}", GITLAB_IMAGE)
     began = time.monotonic()
     wait("GitLab", lambda: read(f"http://127.0.0.1:{Lab.port}/users/sign_in")[0] == 200, 900)
@@ -270,8 +306,16 @@ def open_change(value):
     git("add", "--all")
     git("commit", "--quiet", "--message", f"Set {value}")
     push_change()
-    Lab.change = gitlab("POST", f"{PROJECT}/merge_requests", {"source_branch": f"change-{value}", "target_branch": "main",
-                                                             "title": f"Set {value}"}, "author")["iid"]
+
+    def create():
+        """None as long as GitLab doesn't know the branch: it takes note of a push in the background."""
+        try:
+            return gitlab("POST", f"{PROJECT}/merge_requests", {"source_branch": f"change-{value}", "target_branch": "main",
+                                                               "title": f"Set {value}"}, "author")["iid"]
+        except RuntimeError as error:
+            if '"source_branch":["does not exist"]' not in str(error):
+                raise
+    Lab.change = wait("GitLab to know the pushed branch", create, 60)
 
 
 def approve():
@@ -343,11 +387,11 @@ class Ferry:
                    "--volume", f"{volume}:{place}", image, "0777", place)
         Lab.containers.extend([self.name, self.executor])
         # Two users, as in production: the one that runs the playbooks can't read the service's secrets.
-        docker("run", "--detach", "--name", self.executor, "--network", Lab.network, "--user", "10002:10002",
+        docker("run", "--detach", "--name", self.executor, *on_network(), "--user", "10002:10002",
                "--env", "FERRY_WORKDIR=/work", "--env", "FERRY_EXECUTOR_SOCKET=/run/ferry/executor.sock", "--env", "HOME=/tmp",
                "--volume", f"{checkouts}:/work:ro", "--volume", f"{shared}:/run/ferry", image, "executor")
         wait("the executor's socket", lambda: self.file("executor.sock", "test -S") == "yes", 30)
-        docker("run", "--detach", "--name", self.name, "--network", Lab.network, "--network-alias", FERRY_ADDRESS,
+        docker("run", "--detach", "--name", self.name, *on_network(FERRY_ADDRESS),
                "--user", "10001:10001", "--env-file", environment, "--publish", f"127.0.0.1:{port}:8080",
                "--volume", f"{Lab.work}/ca.crt:/ca.crt:ro", "--volume", f"{checkouts}:/work",
                "--volume", f"{shared}:/run/ferry", image, "serve")
@@ -470,7 +514,7 @@ def rehearse(old_image, new_image):
 
 def save_logs():
     for name in Lab.containers:
-        text = subprocess.run(["docker", "logs", name], capture_output=True, text=True)
+        text = subprocess.run([RUNTIME, "logs", name], capture_output=True, text=True)
         (Lab.work / f"{name}.log").write_text(text.stdout + text.stderr)
     print(f"logs: {Lab.work}")
 
@@ -489,7 +533,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("old_image")
     parser.add_argument("new_image")
-    parser.add_argument("--network", help="an existing Docker network, for example one that can't reach yours")
+    parser.add_argument("--network", help="an existing network with a subnet of its own, for example one that can't reach yours")
     options = parser.parse_args()
     if docker("ps", "--all", "--quiet", "--filter", "name=^rehearsal-"):
         sys.exit("STOP: containers named rehearsal-* are there already. Another run? Else remove them first.")
@@ -497,13 +541,13 @@ def main():
     if options.network:
         Lab.network, Lab.own_network = options.network, False
     else:
-        docker("network", "create", Lab.network)
-    machine = docker("version", "--format", "{{.Server.Arch}}")
+        docker("network", "create", "--subnet", Lab.subnet, Lab.network)
     try:
+        Lab.subnet = read_subnet()
         for image in (options.old_image, options.new_image):
-            if subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode:
+            if subprocess.run([RUNTIME, "image", "inspect", image], capture_output=True).returncode:
                 docker("pull", "--quiet", image)
-            print(f"{docker('image', 'inspect', image, '--format', '{{.Architecture}}')} image on {machine}: {image}", flush=True)
+            print(f"{docker('image', 'inspect', image, '--format', '{{.Architecture}}')} image in {RUNTIME}: {image}", flush=True)
         rehearse(options.old_image, options.new_image)
     except Exception:
         if "root" in Lab.tokens:
