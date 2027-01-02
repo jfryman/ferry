@@ -4,6 +4,8 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
 
 ## [Unreleased]
 
+## [0.24.0] - 2027-01-01
+
 ### Added
 
 - **Plan with extra variables** (#254): on named projects, allow names with `extra_vars` in the default
@@ -45,6 +47,17 @@ All notable changes to ferry. Versions follow [semver](https://semver.org); tags
   without named playbooks, a catch-up on a blocked inventory. `cause`, the comments and the statuses were right. Nothing to do; an alert on `failed` can fire where it was silent before.
 - **Interrupted jobs keep their selected playbook:** after a restart, stopped comments and job history retain
   `--playbook` even when no extra variables were used.
+
+### Downgrade to 0.23.0
+
+- Tested in an isolated GitLab/S3 rehearsal only. A live downgrade with an unresolved
+  inventory block was not tested; do not downgrade while a block remains unresolved.
+  In a separate isolated S3 test, 0.23.0 preserved an open block written by the
+  0.24.0 candidate, refused applies while it remained open, and let an operator release it.
+- Before starting 0.23.0, remove the per-project `drift`, `extra_vars` and `scope`
+  keys from `ferry.yaml` on the default branch. 0.23.0 rejects the entire file if any
+  of those keys remain. Then update open changes from the default branch and make
+  fresh plans on 0.23.0 instead of reusing plans made with the new settings.
 
 ## [0.23.0] - 2026-12-29
 
@@ -1271,7 +1284,8 @@ GitLab project that holds its own credentials. The GitLab CI driver is unchanged
 ### Added
 - The plan/apply/drift engine, the GitLab backend, tag locks, the CLI driver for GitLab CI, and drift metrics as node_exporter textfiles.
 
-[Unreleased]: https://github.com/jfryman/ferry/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/jfryman/ferry/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/jfryman/ferry/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/jfryman/ferry/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/jfryman/ferry/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/jfryman/ferry/compare/v0.20.0...v0.21.0
